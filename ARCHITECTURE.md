@@ -146,6 +146,17 @@ Each entry says what we chose, why, and what we decided against. If you want to 
 
 ---
 
+## Smoothness rules
+
+The cards are rebuilt whenever something they watch changes. A few values change on **every frame** (scroll position while edge scrolling, grid width while the sidebar or Inspector slides). If the cards watch those, the whole grid is rebuilt 60–120 times a second and animations stutter. This crept in gradually from v0.5.49 to v0.5.58 as each card did a little more work.
+
+1. **Never let the cards watch a value that changes every frame.** Keep it in a separate piece (like `GridScroller` for the scroll position), mark it as not watched, or give the cards a "settled" version that only updates after movement stops (like `previewLayoutWidth`).
+2. **Before adding work to each card, ask:** does this depend on anything that changes while scrolling, dragging, resizing or animating? If yes, base it on a settled value.
+3. **Check grid changes in motion, not just on a still screen.** Every "what to check" note for a grid change should include edge scrolling with a picture in hand, sliding the sidebar and Inspector, and moving the size slider.
+4. **Treat "slightly less smooth" as an early warning.** It's usually this pattern starting, and it's easiest to fix while small.
+
+---
+
 ## Known weak spots
 
 - **The grid builds every card in a folder at once, not just the ones on screen.** That's fine for hundreds of pictures but heavy for thousands. Changing it is the biggest improvement left, and risky, because dragging, edge scrolling and the fade-in all assume every card exists.

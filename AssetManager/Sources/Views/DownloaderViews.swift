@@ -98,20 +98,7 @@ struct DownloadCenterView: View {
     private var headerBar: some View {
         HStack(spacing: 10) {
             if !library.isSidebarVisible {
-                Spacer().frame(width: 64)
-                Button {
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        library.isSidebarVisible = true
-                    }
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 13))
-                        .foregroundStyle(StudioTheme.textSecondary)
-                        .frame(width: 26, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Show Sidebar (⌘\\)")
+                Spacer().frame(width: 102)
             }
 
             Image(systemName: "arrow.down.circle")

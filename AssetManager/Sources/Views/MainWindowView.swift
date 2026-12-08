@@ -3,15 +3,14 @@ import SwiftUI
 struct MainWindowView: View {
     @Bindable var library: LibraryStore
     @Bindable var downloads: DownloadManager
-    @FocusState private var isSearchFocused: Bool
 
     var body: some View {
-        ZStack(alignment: .bottomLeading) {
+        ZStack(alignment: .topLeading) {
             // Core 3-Pane Layout
             HStack(spacing: 0) {
                 if library.isSidebarVisible {
                     SidebarView(library: library, downloads: downloads)
-                        .transition(.move(edge: .leading).combined(with: .opacity))
+                        .transition(.move(edge: .leading))
                 }
 
                 if library.selection == .downloads {
@@ -32,6 +31,27 @@ struct MainWindowView: View {
             }
             .background(StudioTheme.bgCanvas)
             .ignoresSafeArea(.container, edges: .top)
+
+            // Single pixel-locked sidebar toggle button (never moves or flashes when toggling)
+            if library.lightboxAsset == nil {
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        library.isSidebarVisible.toggle()
+                    }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 13))
+                        .foregroundStyle(library.isSidebarVisible ? StudioTheme.textSecondary : StudioTheme.textPrimary)
+                        .frame(width: 28, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(library.isSidebarVisible ? "Hide Sidebar (⌘\\)" : "Show Sidebar (⌘\\)")
+                .padding(.leading, 82)
+                .frame(height: 48)
+                .ignoresSafeArea(.container, edges: .top)
+                .zIndex(10)
+            }
 
             // Full-Window Lightbox Darkroom Focus Mode
             if let activeLightbox = library.lightboxAsset {
@@ -56,24 +76,12 @@ struct MainWindowView: View {
 
     private var topToolbar: some View {
         HStack(spacing: 12) {
+            // Clear traffic lights + pinned sidebar toggle when sidebar is collapsed
             if !library.isSidebarVisible {
-                Spacer().frame(width: 64)
-                Button {
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        library.isSidebarVisible = true
-                    }
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 13))
-                        .foregroundStyle(StudioTheme.textSecondary)
-                        .frame(width: 26, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Show Sidebar (⌘\\)")
+                Spacer().frame(width: 102)
             }
 
-            // Breadcrumb + count chip (aligned in line with macOS traffic lights)
+            // Breadcrumb + count chip (aligned dead-center with traffic lights)
             HStack(spacing: 7) {
                 Text(library.breadcrumbTitle.parent)
                     .font(StudioTheme.ui(13))
@@ -93,53 +101,9 @@ struct MainWindowView: View {
                     .background(StudioTheme.bgSurface, in: Capsule())
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 12)
 
-            // Minimal Search Bar
-            HStack(spacing: 7) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(StudioTheme.textMuted)
-
-                TextField("Search assets, format, URL...", text: $library.searchQuery)
-                    .textFieldStyle(.plain)
-                    .font(StudioTheme.ui(12))
-                    .foregroundStyle(StudioTheme.textPrimary)
-                    .focused($isSearchFocused)
-
-                if !library.searchQuery.isEmpty {
-                    Button {
-                        library.searchQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(StudioTheme.textMuted)
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Text("⌘K")
-                        .font(StudioTheme.mono(10, weight: .medium))
-                        .foregroundStyle(StudioTheme.textSecondary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(StudioTheme.bgChip, in: RoundedRectangle(cornerRadius: 4))
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .frame(width: 260)
-            .background(
-                RoundedRectangle(cornerRadius: 7)
-                    .fill(StudioTheme.bgSurface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7)
-                            .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                    )
-            )
-
-            Spacer(minLength: 8)
-
-            // Right Controls: Compact Scale Slider + Single Animated View Switcher + Inspector Toggle
+            // Right Controls: Snapping Scale Slider + Animated Grid Switcher + Info Inspector
             HStack(spacing: 10) {
                 scaleSlider
                 viewModeIconButton
@@ -170,12 +134,6 @@ struct MainWindowView: View {
         .overlay(alignment: .bottom) {
             Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
         }
-        .background {
-            // Hidden shortcut button for ⌘K search focus
-            Button("") { isSearchFocused = true }
-                .keyboardShortcut("k", modifiers: .command)
-                .hidden()
-        }
     }
 
     private var scaleSlider: some View {
@@ -196,7 +154,7 @@ struct MainWindowView: View {
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
                 .contentTransition(.symbolEffect(.replace))
-                .frame(width: 30, height: 28)
+                .frame(width: 30, height: 26)
                 .background(
                     RoundedRectangle(cornerRadius: 6)
                         .fill(StudioTheme.bgSurface)

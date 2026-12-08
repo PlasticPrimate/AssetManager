@@ -3,66 +3,66 @@ import SwiftUI
 struct SidebarView: View {
     @Bindable var library: LibraryStore
     @Bindable var downloads: DownloadManager
+    @FocusState private var isSearchFocused: Bool
+
+    @ViewState private var isLibraryExpanded: Bool = true
+    @ViewState private var isSourcesExpanded: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Top bar aligned dead-center with macOS traffic lights + sidebar collapse icon
-            HStack(spacing: 8) {
-                Spacer().frame(width: 68)
-                Button {
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        library.isSidebarVisible = false
-                    }
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 13))
-                        .foregroundStyle(StudioTheme.textSecondary)
-                        .frame(width: 26, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Hide Sidebar (⌘\\)")
-                Spacer()
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 48)
+            // Clear the 48pt top chrome (traffic lights + pinned sidebar toggle icon)
+            Spacer().frame(height: 48)
 
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 20) {
-                    // LIBRARY
+                VStack(alignment: .leading, spacing: 18) {
+                    // SEARCH TAB (above Library)
+                    searchRow
+
+                    // LIBRARY (collapsible with icon)
                     VStack(alignment: .leading, spacing: 2) {
-                        sectionHeader("LIBRARY")
-                        sidebarRow(
-                            title: "All Assets",
-                            icon: "square.grid.2x2",
-                            count: library.allAssets.count,
-                            isSelected: library.selection == .allAssets
-                        ) {
-                            library.selection = .allAssets
-                        }
-                        sidebarRow(
-                            title: "Recent",
-                            icon: "clock",
-                            count: nil,
-                            isSelected: library.selection == .recent
-                        ) {
-                            library.selection = .recent
-                        }
-                        sidebarRow(
-                            title: "Favorites",
-                            icon: "star",
-                            count: library.favoritePaths.count,
-                            isSelected: library.selection == .favorites
-                        ) {
-                            library.selection = .favorites
+                        collapsibleSectionHeader(
+                            title: "LIBRARY",
+                            icon: "square.stack",
+                            isExpanded: $isLibraryExpanded
+                        )
+
+                        if isLibraryExpanded {
+                            sidebarRow(
+                                title: "All Assets",
+                                icon: "square.grid.2x2",
+                                count: library.allAssets.count,
+                                isSelected: library.selection == .allAssets
+                            ) {
+                                library.selection = .allAssets
+                            }
+                            sidebarRow(
+                                title: "Recent",
+                                icon: "clock",
+                                count: nil,
+                                isSelected: library.selection == .recent
+                            ) {
+                                library.selection = .recent
+                            }
+                            sidebarRow(
+                                title: "Favorites",
+                                icon: "star",
+                                count: library.favoritePaths.count,
+                                isSelected: library.selection == .favorites
+                            ) {
+                                library.selection = .favorites
+                            }
                         }
                     }
 
-                    // SOURCES (Local + ZimaOS SMB)
+                    // SOURCES (collapsible with icon + add folder button)
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack {
-                            sectionHeader("SOURCES")
-                            Spacer()
+                        HStack(spacing: 4) {
+                            collapsibleSectionHeader(
+                                title: "SOURCES",
+                                icon: "externaldrive",
+                                isExpanded: $isSourcesExpanded
+                            )
+                            Spacer(minLength: 4)
                             Button {
                                 library.addStorageRootViaPanel()
                             } label: {
@@ -77,58 +77,60 @@ struct SidebarView: View {
                         }
                         .padding(.trailing, 4)
 
-                        if library.roots.isEmpty {
-                            Button {
-                                library.addStorageRootViaPanel()
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "folder.badge.plus")
-                                    Text("Add Local or SMB Folder")
+                        if isSourcesExpanded {
+                            if library.roots.isEmpty {
+                                Button {
+                                    library.addStorageRootViaPanel()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "folder.badge.plus")
+                                        Text("Add Local or SMB Folder")
+                                    }
+                                    .font(StudioTheme.ui(12))
+                                    .foregroundStyle(StudioTheme.textSecondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
                                 }
-                                .font(StudioTheme.ui(12))
-                                .foregroundStyle(StudioTheme.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            ForEach(library.roots) { root in
-                                VStack(alignment: .leading, spacing: 1) {
-                                    sidebarRow(
-                                        title: root.name,
-                                        icon: root.kind.systemImage,
-                                        count: library.assetCount(for: root.id),
-                                        isSelected: library.selection == .root(root.id),
-                                        statusColor: root.kind == .smb
-                                            ? (root.isAccessible ? StudioTheme.accentOnline : StudioTheme.accentOffline)
-                                            : nil
-                                    ) {
-                                        library.selection = .root(root.id)
-                                    }
-                                    .contextMenu {
-                                        Button("Reveal in Finder") {
-                                            NSWorkspace.shared.open(root.url)
+                                .buttonStyle(.plain)
+                            } else {
+                                ForEach(library.roots) { root in
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        sidebarRow(
+                                            title: root.name,
+                                            icon: root.kind.systemImage,
+                                            count: library.assetCount(for: root.id),
+                                            isSelected: library.selection == .root(root.id),
+                                            statusColor: root.kind == .smb
+                                                ? (root.isAccessible ? StudioTheme.accentOnline : StudioTheme.accentOffline)
+                                                : nil
+                                        ) {
+                                            library.selection = .root(root.id)
                                         }
-                                        Button("Refresh Folder") {
-                                            Task { await library.refreshAll() }
+                                        .contextMenu {
+                                            Button("Reveal in Finder") {
+                                                NSWorkspace.shared.open(root.url)
+                                            }
+                                            Button("Refresh Folder") {
+                                                Task { await library.refreshAll() }
+                                            }
+                                            Divider()
+                                            Button("Remove from Sidebar", role: .destructive) {
+                                                library.removeStorageRoot(root)
+                                            }
                                         }
-                                        Divider()
-                                        Button("Remove from Sidebar", role: .destructive) {
-                                            library.removeStorageRoot(root)
-                                        }
-                                    }
 
-                                    // Nested subfolders
-                                    if let subfolders = library.subfoldersByRoot[root.id], !subfolders.isEmpty {
-                                        ForEach(subfolders) { folder in
-                                            sidebarRow(
-                                                title: folder.name,
-                                                icon: "folder",
-                                                count: folder.itemCount,
-                                                isSelected: library.selection == .folder(folder.url, rootID: root.id),
-                                                indent: 14
-                                            ) {
-                                                library.selection = .folder(folder.url, rootID: root.id)
+                                        // Nested subfolders
+                                        if let subfolders = library.subfoldersByRoot[root.id], !subfolders.isEmpty {
+                                            ForEach(subfolders) { folder in
+                                                sidebarRow(
+                                                    title: folder.name,
+                                                    icon: "folder",
+                                                    count: folder.itemCount,
+                                                    isSelected: library.selection == .folder(folder.url, rootID: root.id),
+                                                    indent: 14
+                                                ) {
+                                                    library.selection = .folder(folder.url, rootID: root.id)
+                                                }
                                             }
                                         }
                                     }
@@ -139,7 +141,12 @@ struct SidebarView: View {
 
                     // ATELIER ROADMAP HOOK
                     VStack(alignment: .leading, spacing: 4) {
-                        sectionHeader("ATELIER · SOON")
+                        Text("ATELIER · SOON")
+                            .font(StudioTheme.eyebrow(10))
+                            .tracking(0.9)
+                            .foregroundStyle(StudioTheme.textMuted)
+                            .padding(.horizontal, 8)
+                            .padding(.bottom, 2)
                         Text("Smart Tags & Atelier Bridge")
                             .font(StudioTheme.ui(11.5))
                             .foregroundStyle(StudioTheme.textMuted)
@@ -148,6 +155,7 @@ struct SidebarView: View {
                     }
                 }
                 .padding(.horizontal, 12)
+                .padding(.top, 4)
                 .padding(.bottom, 16)
             }
 
@@ -170,15 +178,101 @@ struct SidebarView: View {
                 .fill(StudioTheme.borderHairline)
                 .frame(width: 1)
         }
+        .background {
+            Button("") {
+                if library.selection == .downloads {
+                    library.selection = .allAssets
+                }
+                isSearchFocused = true
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            .hidden()
+        }
     }
 
-    private func sectionHeader(_ text: String) -> some View {
-        Text(text)
-            .font(StudioTheme.eyebrow(10))
-            .tracking(0.9)
-            .foregroundStyle(StudioTheme.textMuted)
+    // MARK: - Sidebar Search Tab
+
+    private var searchRow: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(isSearchFocused || !library.searchQuery.isEmpty ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .frame(width: 16, alignment: .center)
+
+            TextField("Search", text: $library.searchQuery)
+                .textFieldStyle(.plain)
+                .font(StudioTheme.ui(12.5))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .focused($isSearchFocused)
+                .onChange(of: library.searchQuery) { _, newValue in
+                    if !newValue.isEmpty && library.selection == .downloads {
+                        library.selection = .allAssets
+                    }
+                }
+
+            if !library.searchQuery.isEmpty {
+                Button {
+                    library.searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(StudioTheme.textMuted)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Text("⌘K")
+                    .font(StudioTheme.mono(9.5, weight: .medium))
+                    .foregroundStyle(StudioTheme.textMuted)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(isSearchFocused ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(isSearchFocused ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
+                )
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if library.selection == .downloads {
+                library.selection = .allAssets
+            }
+            isSearchFocused = true
+        }
+    }
+
+    // MARK: - Collapsible Section Header
+
+    private func collapsibleSectionHeader(title: String, icon: String, isExpanded: Binding<Bool>) -> some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.16)) {
+                isExpanded.wrappedValue.toggle()
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(StudioTheme.textMuted)
+                    .frame(width: 14, alignment: .center)
+
+                Text(title)
+                    .font(StudioTheme.eyebrow(10))
+                    .tracking(0.9)
+                    .foregroundStyle(StudioTheme.textMuted)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(StudioTheme.textMuted.opacity(0.75))
+                    .rotationEffect(.degrees(isExpanded.wrappedValue ? 90 : 0))
+            }
             .padding(.horizontal, 8)
-            .padding(.bottom, 4)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func sidebarRow(

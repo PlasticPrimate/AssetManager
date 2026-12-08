@@ -384,6 +384,7 @@ struct AssetGridContainer: View {
                             AssetTileView(
                                 item: item,
                                 library: library,
+                                isDragFrozen: dragController.draggingID != nil,
                                 previewTier: ThumbnailCache.gridTier(
                                     forCard: CGSize(
                                         width: colWidth,
@@ -653,6 +654,9 @@ struct AssetTileView: View {
     let item: AssetItem
     @Bindable var library: LibraryStore
     /// Grid preview size this card needs to look sharp (see ThumbnailCache.gridTier).
+    /// True while a picture is being dragged: cards keep the copy they're showing (no sharpening or
+    /// swapping) so edge scrolling with a picture in hand does no extra work.
+    let isDragFrozen: Bool
     let previewTier: Int
     let onDragStart: (NSImage?, CGPoint) -> Void
     let onDragMoved: (CGSize, Bool) -> Void
@@ -662,7 +666,10 @@ struct AssetTileView: View {
     @ViewState private var isHovered: Bool = false
     /// Sharp previews are only held while the card is on screen; off screen it keeps the small one,
     /// so big folders don't fill memory with large images.
-    @ViewState private var isOnScreen = false
+    /// On-screen flag, kept outside SwiftUI's change tracking so scrolling past doesn't redraw the card.
+    @ViewState private var visibility = TileVisibility()
+    /// The copy size this card is currently loading/showing.
+    @ViewState private var wantedTier = ThumbnailCache.gridTiers[0]
 
     private var isSelected: Bool {
         library.selectedAssetID == item.id
@@ -796,11 +803,14 @@ struct AssetTileView: View {
             }
         }
         .onScrollVisibilityChange(threshold: 0.01) { visible in
-            isOnScreen = visible
+            visibility.isOnScreen = visible
+            updateWantedTier()
         }
-        .task(id: "\(item.id)|\(isOnScreen ? previewTier : ThumbnailCache.gridTiers[0])") {
+        .onChange(of: previewTier) { _, _ in updateWantedTier() }
+        .onChange(of: isDragFrozen) { _, _ in updateWantedTier() }
+        .task(id: "\(item.id)|\(wantedTier)") {
             let base = ThumbnailCache.gridTiers[0]
-            let tier = isOnScreen ? previewTier : base
+            let tier = wantedTier
             // Show the best copy already in memory at once (no blank flash), then load the right size.
             if let quick = ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: tier), quick !== thumbnail {
                 thumbnail = quick
@@ -823,6 +833,16 @@ struct AssetTileView: View {
             }
         }
     }
+
+    private func updateWantedTier() {
+        guard !isDragFrozen else { return }
+        let tier = visibility.isOnScreen ? previewTier : ThumbnailCache.gridTiers[0]
+        if tier != wantedTier { wantedTier = tier }
+    }
+}
+
+private final class TileVisibility {
+    var isOnScreen = false
 }
 
 /// Single overlay over AssetGalleryLayout drawing the empty slot the carried tile was picked up from.

@@ -644,17 +644,21 @@ struct LightboxView: View {
             return items[target]
         }
 
-        let thumbStart = max(0, idx - 12)
-        let thumbEnd = min(items.count - 1, idx + 12)
+        let thumbStart = max(0, idx - 30)
+        let thumbEnd = min(items.count - 1, idx + 30)
         let thumbSlice = Array(items[thumbStart...thumbEnd])
+        let smallSize = CGFloat(ThumbnailCache.gridTiers[0])
 
-        Task.detached(priority: .utility) {
-            // Decode immediate neighbors first so ← / → feels instant
+        Task.detached(priority: .userInitiated) {
+            // Warm nearby filmstrip thumbnails into RAM straight from the Mac's saved 560px copies first
+            for item in thumbSlice {
+                if ThumbnailCache.shared.syncPreviewImage(for: item) == nil {
+                    _ = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: smallSize, lane: .grid)
+                }
+            }
+            // Decode immediate full-res neighbors so ← / → feels instant
             for item in fullNeighbors where item.mediaType == .image {
                 _ = await ThumbnailCache.shared.fullImage(for: item, lane: .grid)
-            }
-            for item in thumbSlice {
-                _ = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: 180)
             }
         }
     }
@@ -731,22 +735,22 @@ private struct FilmstripThumb: View {
     @ViewState private var thumb: NSImage?
 
     var body: some View {
+        let displayThumb = thumb ?? ThumbnailCache.shared.syncPreviewImage(for: item)
+
         Button(action: action) {
             Color.clear
                 .frame(width: isActive ? 68 : 50, height: isActive ? 48 : 38)
                 .overlay {
-                    GeometryReader { geo in
-                        if let thumb {
-                            Image(nsImage: thumb)
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
-                                .frame(width: geo.size.width, height: geo.size.height)
-                                .clipped()
-                        } else {
-                            StudioTheme.bgSurface
-                        }
+                    if let displayThumb {
+                        Image(nsImage: displayThumb)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .allowsHitTesting(false)
+                    } else {
+                        StudioTheme.bgSurface
                     }
                 }
+                .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 4))
                 .overlay(
                     RoundedRectangle(cornerRadius: 4)
@@ -756,7 +760,12 @@ private struct FilmstripThumb: View {
         }
         .buttonStyle(.plain)
         .task(id: item.id) {
-            thumb = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: 180)?.nsImage
+            if let hot = ThumbnailCache.shared.syncPreviewImage(for: item) {
+                thumb = hot
+                return
+            }
+            let smallSize = CGFloat(ThumbnailCache.gridTiers[0])
+            thumb = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: smallSize, lane: .grid)?.nsImage
         }
     }
 }

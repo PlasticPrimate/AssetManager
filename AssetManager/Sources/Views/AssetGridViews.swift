@@ -63,10 +63,12 @@ final class GridDragController {
     /// Scrolls the grid to a y offset (set by the grid).
     @ObservationIgnored var scrollToY: ((CGFloat) -> Void)?
     @ObservationIgnored private var grabPoint: CGPoint = .zero
-    @ObservationIgnored private var edgeTimer: Timer?
+    @ObservationIgnored private var edgeLink: CADisplayLink?
+    @ObservationIgnored private var edgeLinkTarget: EdgeScrollLinkTarget?
     @ObservationIgnored private var edgeEnteredAt: TimeInterval?
-    @ObservationIgnored private var edgeLastTick: TimeInterval = 0
     @ObservationIgnored private var edgeDirection: CGFloat = 0
+    /// Smoothed scroll speed (points per second, signed), eased toward the target each frame.
+    @ObservationIgnored private var edgeVelocity: CGFloat = 0
 
     private static let edgeZone: CGFloat = 56        // points from the grid's top/bottom edge
     private static let edgeHold: TimeInterval = 0.22 // wait before scrolling starts
@@ -80,27 +82,30 @@ final class GridDragController {
     }
 
     private func startEdgeScrolling() {
-        edgeTimer?.invalidate()
-        edgeEnteredAt = nil
-        edgeDirection = 0
-        // Common run-loop modes: the system drag runs its own tracking loop.
-        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.edgeScrollTick() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        edgeTimer = timer
+        stopEdgeScrolling()
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        // One step per screen refresh, in step with the display (a plain timer drifts against the
+        // refresh and judders). Common run-loop modes: the system drag runs its own tracking loop.
+        let target = EdgeScrollLinkTarget { [weak self] dt in self?.edgeScrollTick(dt: dt) }
+        let link = window.displayLink(target: target, selector: #selector(EdgeScrollLinkTarget.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        edgeLinkTarget = target
+        edgeLink = link
     }
 
     private func stopEdgeScrolling() {
-        edgeTimer?.invalidate()
-        edgeTimer = nil
+        edgeLink?.invalidate()
+        edgeLink = nil
+        edgeLinkTarget = nil
         edgeEnteredAt = nil
         edgeDirection = 0
+        edgeVelocity = 0
     }
 
-    private func edgeScrollTick() {
+    private func edgeScrollTick(dt rawDt: CFTimeInterval) {
         guard draggingID != nil, settleTarget == nil, !isOutsideWindow, gridViewport != .zero else {
             edgeEnteredAt = nil
+            edgeVelocity = 0
             return
         }
         let p = pointerGlobal
@@ -117,33 +122,36 @@ final class GridDragController {
             }
         }
         let now = ProcessInfo.processInfo.systemUptime
+        let dt = CGFloat(min(1.0 / 30.0, max(0, rawDt)))
         guard direction != 0 else {
             edgeEnteredAt = nil
             edgeDirection = 0
+            edgeVelocity = 0
             return
         }
         if edgeDirection != direction || edgeEnteredAt == nil {
             edgeDirection = direction
             edgeEnteredAt = now
-            edgeLastTick = now
+            edgeVelocity = 0
             return
         }
         let elapsed = now - (edgeEnteredAt ?? now)
-        let dt = min(1.0 / 30.0, now - edgeLastTick)
-        edgeLastTick = now
         guard elapsed >= Self.edgeHold else { return }
 
         let ramp = min(1, (elapsed - Self.edgeHold) / Self.edgeRamp)
-        let easedRamp = ramp * ramp * (3 - 2 * ramp)
+        let easedRamp = CGFloat(ramp * ramp * (3 - 2 * ramp))
         let d = min(1, max(0, depth))
-        let speed = Self.edgeMaxSpeed * (0.15 + 0.85 * d * d) * CGFloat(easedRamp)
-        let next = min(maxScrollOffsetY, max(0, scrollOffsetY + direction * speed * CGFloat(dt)))
-        guard next != scrollOffsetY else { return }
+        let targetVelocity = direction * Self.edgeMaxSpeed * (0.15 + 0.85 * d * d) * easedRamp
+        // Ease toward the target speed so small pointer wobbles don't make the scroll lurch.
+        edgeVelocity += (targetVelocity - edgeVelocity) * min(1, dt * 12)
+
+        let next = min(maxScrollOffsetY, max(0, scrollOffsetY + edgeVelocity * dt))
+        guard abs(next - scrollOffsetY) > 0.01 else { return }
+        let moved = next - scrollOffsetY
         scrollOffsetY = next
         scrollToY?(next)
         // The grid moved under a still pointer: keep the drop target current.
-        let layoutPoint = CGPoint(x: p.x - layoutOrigin.x, y: p.y - layoutOrigin.y + direction * speed * CGFloat(dt))
-        updateDrop(at: layoutPoint)
+        updateDrop(at: CGPoint(x: p.x - layoutOrigin.x, y: p.y - layoutOrigin.y + moved))
     }
 
     func beginDrag(
@@ -1076,5 +1084,23 @@ private struct LiftedTile: View {
         .onAppear {
             withAnimation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.18)) { raised = true }
         }
+    }
+}
+
+
+/// Bridges a display link (which needs an Objective-C target) to the drag controller.
+@MainActor
+private final class EdgeScrollLinkTarget: NSObject {
+    private let onTick: (CFTimeInterval) -> Void
+    private var lastTimestamp: CFTimeInterval?
+
+    init(onTick: @escaping (CFTimeInterval) -> Void) {
+        self.onTick = onTick
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        let dt = lastTimestamp.map { link.timestamp - $0 } ?? link.duration
+        lastTimestamp = link.timestamp
+        onTick(dt)
     }
 }

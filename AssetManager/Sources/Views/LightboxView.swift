@@ -344,21 +344,21 @@ struct LightboxView: View {
                             .transition(.opacity)
                         }
 
-                        Slider(value: logZoomBinding, in: -1.0...log2(12.0)) { editing in
-                            withAnimation(.easeOut(duration: 0.12)) {
-                                isSlidingZoom = editing
-                            }
-                        }
-                        .controlSize(.mini)
-                        .tint(StudioTheme.textSecondary)
-                        .frame(width: 88)
-                        .simultaneousGesture(
-                            TapGesture(count: 2).onEnded {
+                        MarkFreeZoomSlider(
+                            value: logZoomBinding,
+                            range: -1.0...log2(12.0),
+                            onEditingChanged: { editing in
+                                withAnimation(.easeOut(duration: 0.12)) {
+                                    isSlidingZoom = editing
+                                }
+                            },
+                            onDoubleClick: {
                                 withAnimation(.easeOut(duration: 0.16)) {
                                     zoomScale = 1.0
                                 }
                             }
                         )
+                        .frame(width: 88)
                         .help("Zoom (\(Int((zoomScale * 100).rounded()))%) — Double-click to reset to 100%")
                     }
                     .padding(.trailing, 8)
@@ -1126,5 +1126,78 @@ private struct FilmstripThumb: View {
             let smallSize = CGFloat(ThumbnailCache.gridTiers[0])
             thumb = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: smallSize, lane: .grid)?.nsImage
         }
+    }
+}
+
+
+/// The zoom slider, drawn exactly like the grid's size slider but without its size marks.
+///
+/// macOS gives a slider with size marks a narrower, upright knob than one without. So this is set up
+/// with marks, like the grid's slider (same knob), and simply doesn't draw them. It still slides smoothly
+/// (it doesn't snap to the marks).
+private struct MarkFreeZoomSlider: NSViewRepresentable {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    var onEditingChanged: (Bool) -> Void
+    var onDoubleClick: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeNSView(context: Context) -> ZoomNSSlider {
+        let slider = ZoomNSSlider()
+        slider.cell = MarkFreeSliderCell()
+        slider.controlSize = .mini
+        slider.isContinuous = true
+        slider.numberOfTickMarks = 7          // same as the grid's slider, so the knob matches
+        slider.allowsTickMarkValuesOnly = false
+        slider.trackFillColor = NSColor(StudioTheme.textSecondary)
+        slider.minValue = range.lowerBound
+        slider.maxValue = range.upperBound
+        slider.doubleValue = value
+        slider.target = context.coordinator
+        slider.action = #selector(Coordinator.changed(_:))
+        slider.coordinator = context.coordinator
+        return slider
+    }
+
+    func updateNSView(_ slider: ZoomNSSlider, context: Context) {
+        context.coordinator.parent = self
+        if abs(slider.doubleValue - value) > 0.0005 {
+            slider.doubleValue = value
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var parent: MarkFreeZoomSlider
+        init(parent: MarkFreeZoomSlider) { self.parent = parent }
+
+        @objc func changed(_ sender: NSSlider) {
+            parent.value = sender.doubleValue
+        }
+    }
+
+    final class ZoomNSSlider: NSSlider {
+        weak var coordinator: Coordinator?
+
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 2 {
+                coordinator?.parent.onDoubleClick()
+                return
+            }
+            coordinator?.parent.onEditingChanged(true)
+            super.mouseDown(with: event) // tracks the drag until the mouse is released
+            coordinator?.parent.onEditingChanged(false)
+        }
+    }
+
+    /// Draws the bar and knob only, not the size marks.
+    final class MarkFreeSliderCell: NSSliderCell {
+        override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
+            drawBar(inside: barRect(flipped: controlView.isFlipped), flipped: controlView.isFlipped)
+            drawKnob()
+        }
+
+        override func drawTickMarks() {}
     }
 }

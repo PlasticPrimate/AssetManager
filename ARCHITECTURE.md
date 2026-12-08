@@ -124,7 +124,7 @@ Each entry says what we chose, why, and what we decided against. If you want to 
   - The Sort menu has three options: **Alphabetical**, **Date** (when the file was added) and **Custom** (your own drag arrangement, remembered separately for each folder).
   - Clicking the active option again flips its direction, shown by an arrow: ↓ is A→Z or newest first, ↑ is the reverse.
   - The menu stays open while you pick, and closes when you click outside it or press Esc.
-  - When the sort or folder changes, the cards don't fly to their new spots. They fade in softly, row by row from the top. Dragging still uses the springy slide.
+  - When the order on screen changes (a new sort or a new folder), the cards don't fly to their new spots. Picks that leave the order as it is, like clicking Custom when it's already on, don't replay the fade. They fade in softly, row by row from the top. Dragging still uses the springy slide.
 - **Why:**
   - Hundreds of cards flying across the screen at once looked chaotic and bouncy.
   - Following Emil Kowalski's animation guidance: when the whole order is new, show it fresh rather than moving the old one around.

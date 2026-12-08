@@ -168,7 +168,10 @@ final class LibraryStore {
     /// Sort menu click. Returns true when the menu should stay open (the active option was flipped).
     @discardableResult
     func chooseSort(_ kind: SortKind) -> Bool {
-        defer { gridRevealToken += 1 }
+        // Replay the grid's fade-in only if the order on screen actually changed (not when clicking the
+        // active Custom option, or switching to Custom for the first time, which keeps the current order).
+        let before = filteredAssets.map(\.id)
+        defer { if filteredAssets.map(\.id) != before { gridRevealToken += 1 } }
         switch kind {
         case .alphabetical:
             if sortOrder.kind == .alphabetical {

@@ -41,8 +41,6 @@ final class GridDragController {
     /// use the exact same spring, so everything lands on the same frame.
     static let reorderMotion = Animation.spring(response: 0.34, dampingFraction: 0.88)
     static let settleAnimation = reorderMotion
-    /// When the real tile reappears under the carried copy (the spring is visually at rest by then).
-    static let settleDuration: Double = 0.5
 
     private(set) var snapshotIDs: [String] = []
     private(set) var snapshotRatios: [CGFloat] = []
@@ -132,11 +130,11 @@ final class GridDragController {
             width: layoutFrame.width,
             height: layoutFrame.height
         )
-        withAnimation(Self.settleAnimation) {
-            settleTarget = target
-        }
+        // The real tile reappears exactly when the glide has fully come to rest, not on a timer.
         let token = settleToken
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleDuration) { [weak self] in
+        withAnimation(Self.settleAnimation, completionCriteria: .removed) {
+            settleTarget = target
+        } completion: { [weak self] in
             guard let self, self.settleToken == token else { return }
             var t = Transaction()
             t.disablesAnimations = true

@@ -313,6 +313,16 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
             case 125: // Down Arrow
                 library.stepGridSelection(.down)
                 return true
+            case 53: // Escape — clear grid selection
+                if library.selectedAssetID != nil {
+                    var t = Transaction()
+                    t.disablesAnimations = true
+                    withTransaction(t) {
+                        library.selectedAssetID = nil
+                    }
+                    return true
+                }
+                return false
             case 36, 76: // Return / Enter
                 if let selected = library.selectedAsset {
                     library.lightboxAssetID = selected.id

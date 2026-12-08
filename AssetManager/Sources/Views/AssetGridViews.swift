@@ -43,6 +43,19 @@ struct AssetGridContainer: View {
                     .animation(.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25), value: renderedColumns)
                     .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
                 }
+                .background(
+                    StudioTheme.bgCanvas
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            if library.selectedAssetID != nil {
+                                var t = Transaction()
+                                t.disablesAnimations = true
+                                withTransaction(t) {
+                                    library.selectedAssetID = nil
+                                }
+                            }
+                        }
+                )
                 .onChange(of: library.keyboardNavTrigger) { _, _ in
                     if let targetID = library.selectedAssetID {
                         withAnimation(.easeOut(duration: 0.14)) {

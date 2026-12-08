@@ -34,6 +34,10 @@ final class GridDragController {
     private(set) var liftStartOrigin: CGPoint = .zero
     /// Global origin of AssetGalleryLayout, updated on scroll/resize. Not observed.
     @ObservationIgnored var layoutOrigin: CGPoint = .zero
+    /// Visible area of the grid (global coordinates), updated on resize. Not observed.
+    @ObservationIgnored var gridViewport: CGRect = .zero
+    /// While the carried copy glides into its slot it is cut off at the grid's edges, like a real tile.
+    var settleClip: CGRect?
     @ObservationIgnored private var didCommit = false
     @ObservationIgnored private var settleToken = UUID()
 
@@ -88,6 +92,7 @@ final class GridDragController {
         settleToken = UUID()
         didCommit = false
         settleTarget = nil
+        settleClip = nil
         isOutsideWindow = false
         dragDelta = .zero
         liftSize = frames[idx].size
@@ -143,6 +148,7 @@ final class GridDragController {
             width: layoutFrame.width,
             height: layoutFrame.height
         )
+        settleClip = gridViewport == .zero ? nil : gridViewport
         withAnimation(Self.settleAnimation) {
             settleTarget = target
         }
@@ -208,6 +214,7 @@ final class GridDragController {
         hiddenID = nil
         liftImage = nil
         settleTarget = nil
+        settleClip = nil
         isOutsideWindow = false
         dragDelta = .zero
         draggingID = nil
@@ -302,6 +309,11 @@ struct AssetGridContainer: View {
                     .animation(.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25), value: renderedColumns)
                     .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
                     .animation(GridDragController.reorderMotion, value: items.map(\.id))
+                }
+                .onGeometryChange(for: CGRect.self) { geo in
+                    geo.frame(in: .global)
+                } action: { rect in
+                    dragController.gridViewport = rect
                 }
                 .onChange(of: library.keyboardNavTrigger) { _, _ in
                     if let targetID = library.selectedAssetID {
@@ -942,6 +954,15 @@ private struct LiftedTile: View {
         .scaleEffect(lifted ? 1.04 : 1)
         .offset(x: globalOrigin.x - layerOrigin.x, y: globalOrigin.y - layerOrigin.y)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .mask(alignment: .topLeading) {
+            if let clip = controller.settleClip {
+                Rectangle()
+                    .frame(width: clip.width, height: clip.height)
+                    .offset(x: clip.minX - layerOrigin.x, y: clip.minY - layerOrigin.y)
+            } else {
+                Rectangle()
+            }
+        }
         .opacity(controller.isOutsideWindow ? 0 : 1)
         .onAppear {
             withAnimation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.18)) { raised = true }

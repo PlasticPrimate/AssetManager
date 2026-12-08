@@ -13,6 +13,7 @@ struct LightboxView: View {
     @ViewState private var player: AVPlayer?
     @ViewState private var videoUnsupported: Bool = false
     @ViewState private var zoomScale: Double = 1.0
+    @ViewState private var isSlidingZoom: Bool = false
     @ViewState private var isChromeless: Bool = false
     @ViewState private var isEditBarVisible: Bool = false
     @ViewState private var isCropping: Bool = false
@@ -326,12 +327,42 @@ struct LightboxView: View {
             // Right Controls: Identical bare icons & spacing to the canvas top bar
             HStack(spacing: 8) {
                 if asset.mediaType == .image {
-                    Slider(value: logZoomBinding, in: -1.0...log2(12.0))
+                    HStack(spacing: 7) {
+                        if isSlidingZoom || abs(zoomScale - 1.0) > 0.015 {
+                            Button {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    zoomScale = 1.0
+                                }
+                            } label: {
+                                Text("\(Int((zoomScale * 100).rounded()))%")
+                                    .font(StudioTheme.mono(10.5))
+                                    .monospacedDigit()
+                                    .foregroundStyle(StudioTheme.textMuted)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Reset to 100% (⌃0)")
+                            .transition(.opacity)
+                        }
+
+                        Slider(value: logZoomBinding, in: -1.0...log2(12.0)) { editing in
+                            withAnimation(.easeOut(duration: 0.12)) {
+                                isSlidingZoom = editing
+                            }
+                        }
                         .controlSize(.mini)
                         .tint(StudioTheme.textSecondary)
                         .frame(width: 88)
-                        .padding(.trailing, 8)
-                        .help("Zoom (\(Int(zoomScale * 100))%) — Pinch or ⌃+ / ⌃-")
+                        .simultaneousGesture(
+                            TapGesture(count: 2).onEnded {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    zoomScale = 1.0
+                                }
+                            }
+                        )
+                        .help("Zoom (\(Int((zoomScale * 100).rounded()))%) — Double-click to reset to 100%")
+                    }
+                    .padding(.trailing, 8)
+                    .animation(.easeOut(duration: 0.12), value: isSlidingZoom || abs(zoomScale - 1.0) > 0.015)
 
                     toolbarIconButton(
                         "slider.horizontal.3",

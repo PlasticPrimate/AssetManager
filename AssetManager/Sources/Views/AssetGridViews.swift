@@ -32,6 +32,8 @@ final class GridDragController {
     var settleTarget: CGRect?
     /// Global origin of the tile when it was picked up.
     private(set) var liftStartOrigin: CGPoint = .zero
+    /// Where on the tile it was grabbed (0–1), so it shrinks into the pointer when leaving the window.
+    private(set) var liftGrabAnchor: UnitPoint = .center
     /// Global origin of AssetGalleryLayout, updated on scroll/resize. Not observed.
     @ObservationIgnored var layoutOrigin: CGPoint = .zero
     /// Visible area of the grid (global coordinates), updated on resize. Not observed.
@@ -197,6 +199,11 @@ final class GridDragController {
         liftSize = frames[idx].size
         liftImage = image
         liftStartOrigin = CGPoint(x: layoutOrigin.x + frames[idx].minX, y: layoutOrigin.y + frames[idx].minY)
+        let tileSize = frames[idx].size
+        liftGrabAnchor = UnitPoint(
+            x: min(1, max(0, grab.x / max(1, tileSize.width))),
+            y: min(1, max(0, grab.y / max(1, tileSize.height)))
+        )
         hiddenID = itemID
         grabPoint = grab
         startEdgeScrolling()
@@ -1128,6 +1135,7 @@ private struct LiftedTile: View {
     let controller: GridDragController
     let layerOrigin: CGPoint
     @ViewState private var raised = false
+    private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     var body: some View {
         let settling = controller.settleTarget != nil
@@ -1156,6 +1164,17 @@ private struct LiftedTile: View {
         .shadow(color: .black.opacity(lifted ? 0.45 : 0.0), radius: lifted ? 22 : 4, y: lifted ? 14 : 2)
         .rotationEffect(.degrees(lifted ? 1.5 : 0))
         .scaleEffect(lifted ? 1.04 : 1)
+        // Leaving the window, the picture becomes a file for other apps: it shrinks into the pointer and
+        // fades, handing over to the small file preview macOS shows outside. Coming back, it grows out of
+        // the pointer again. Only these two properties animate; the position keeps tracking the mouse.
+        .animation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.18)) { tile in
+            tile
+                .scaleEffect(
+                    controller.isOutsideWindow && !reduceMotion ? 0.35 : 1,
+                    anchor: controller.liftGrabAnchor
+                )
+                .opacity(controller.isOutsideWindow ? 0 : 1)
+        }
         .offset(x: globalOrigin.x - layerOrigin.x, y: globalOrigin.y - layerOrigin.y)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .mask(alignment: .topLeading) {
@@ -1167,7 +1186,6 @@ private struct LiftedTile: View {
                 Rectangle()
             }
         }
-        .opacity(controller.isOutsideWindow ? 0 : 1)
         .onAppear {
             withAnimation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.18)) { raised = true }
         }

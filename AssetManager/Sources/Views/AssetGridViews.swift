@@ -583,7 +583,8 @@ struct AssetTileView: View {
     }
 }
 
-/// Single overlay over AssetGalleryLayout drawing the recessed source placeholder and honest landing-slot outline.
+/// Single overlay over AssetGalleryLayout drawing the empty slot the carried tile was picked up from.
+/// No target highlight: the landing spot is computed silently and only used for the drop glide.
 private struct GridDragOverlay: View {
     let controller: GridDragController
 
@@ -596,17 +597,6 @@ private struct GridDragOverlay: View {
                     .offset(x: src.minX, y: src.minY)
             }
 
-            if let landing = controller.landingFrame {
-                RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
-                    .fill(Color.white.opacity(0.08))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
-                            .stroke(StudioTheme.accentFocus, lineWidth: 2)
-                    )
-                    .frame(width: landing.width, height: landing.height)
-                    .offset(x: landing.minX, y: landing.minY)
-                    .animation(.easeOut(duration: 0.12), value: landing)
-            }
         }
         .allowsHitTesting(false)
     }

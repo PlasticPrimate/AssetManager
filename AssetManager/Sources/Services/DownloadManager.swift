@@ -14,6 +14,7 @@ final class DownloadManager {
     var toolAvailabilityVersion: Int = 0
 
     private var activeProcesses: [UUID: Process] = [:]
+    private var ytDlpStreamStage: [UUID: Int] = [:] // 0 = first stream (video), 1 = second stream (audio)
     private let stagingRoot: URL
     let managedBinDir: URL
 
@@ -207,6 +208,7 @@ final class DownloadManager {
 
     func retryJob(_ id: UUID) {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+        ytDlpStreamStage[id] = 0
         jobs[idx].status = .queued
         jobs[idx].progress = 0
         jobs[idx].filesDownloaded = 0
@@ -453,14 +455,43 @@ final class DownloadManager {
         guard !lines.isEmpty else { return }
 
         for line in lines {
-            // yt-dlp percentage: e.g. "[download]  64.2% of 142.3MiB at 8.42MiB/s ETA 00:12"
-            if let range = line.range(of: #"(\d+(?:\.\d+)?)%"#, options: .regularExpression) {
-                let numStr = line[range].replacingOccurrences(of: "%", with: "")
-                if let pct = Double(numStr) {
-                    jobs[idx].progress = min(max(pct / 100.0, 0), 1)
+            if jobs[idx].resolvedEngine == .ytDlp {
+                // Capture real video title & detect when yt-dlp starts a second stream (audio)
+                if line.hasPrefix("[download] Destination:") {
+                    let path = line.replacingOccurrences(of: "[download] Destination:", with: "").trimmingCharacters(in: .whitespaces)
+                    let filename = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+                    if !filename.isEmpty && jobs[idx].title.contains("/") {
+                        jobs[idx].title = filename
+                    }
+                    if jobs[idx].progress > 0.5 {
+                        ytDlpStreamStage[id] = 1
+                    }
+                    continue
                 }
-                jobs[idx].detailText = line.replacingOccurrences(of: "[download]", with: "").trimmingCharacters(in: .whitespaces)
-            } else if line.localizedCaseInsensitiveContains("429") || line.localizedCaseInsensitiveContains("waiting") {
+
+                if line.hasPrefix("[Merger]") || line.hasPrefix("[ExtractAudio]") {
+                    jobs[idx].progress = max(jobs[idx].progress, 0.96)
+                    jobs[idx].detailText = "Merging video & audio..."
+                    continue
+                }
+
+                // Only parse genuine [download] percentage lines (ignore info.json / subtitle / fragment resets)
+                if line.hasPrefix("[download]"),
+                   let range = line.range(of: #"(\d+(?:\.\d+)?)%"#, options: .regularExpression) {
+                    let numStr = line[range].replacingOccurrences(of: "%", with: "")
+                    if let pct = Double(numStr) {
+                        let raw = min(max(pct / 100.0, 0), 1)
+                        let stage = ytDlpStreamStage[id] ?? 0
+                        // Map video stream to 0%..84%, audio stream to 84%..95% so bar moves smoothly forward
+                        let mapped = stage == 0 ? (raw * 0.84) : (0.84 + raw * 0.11)
+                        jobs[idx].progress = max(jobs[idx].progress, mapped)
+                    }
+                    jobs[idx].detailText = line.replacingOccurrences(of: "[download]", with: "").trimmingCharacters(in: .whitespaces)
+                    continue
+                }
+            }
+
+            if line.localizedCaseInsensitiveContains("429") || line.localizedCaseInsensitiveContains("waiting") {
                 jobs[idx].detailText = String(line.prefix(72))
             } else if jobs[idx].resolvedEngine == .galleryDl, line.contains("/") {
                 jobs[idx].filesDownloaded += 1
@@ -472,7 +503,7 @@ final class DownloadManager {
                 } else {
                     jobs[idx].detailText = "\(jobs[idx].filesDownloaded) files · \(filename)"
                 }
-            } else {
+            } else if !line.hasPrefix("[download]") {
                 jobs[idx].detailText = String(line.prefix(72))
             }
         }
@@ -480,6 +511,7 @@ final class DownloadManager {
 
     private func handleCompletion(id: UUID, exitCode: Int32, workDir: URL) async {
         activeProcesses.removeValue(forKey: id)
+        ytDlpStreamStage.removeValue(forKey: id)
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
         if jobs[idx].status == .cancelled { return }
 

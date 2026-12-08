@@ -23,11 +23,14 @@ final class LibraryStore {
     var subfoldersByRoot: [UUID: [FolderNode]] = [:]
     var allAssets: [AssetItem] = []
     var favoritePaths: Set<String> = []
-    var selection: SidebarSelection = .allAssets
+    var selection: SidebarSelection = .allAssets {
+        didSet { if oldValue != selection { gridRevealToken += 1 } }
+    }
     var viewMode: GridViewMode = .masonry
     var isSortMenuOpen = false
-    /// Changes whenever the user picks a sort, so the grid can replay its entrance.
-    var sortRevealToken = 0
+    /// Changes whenever the user picks a sort or opens another folder, in the same update as the
+    /// new order, so the tiles hide and replay their entrance without a flash of the new layout.
+    var gridRevealToken = 0
     var sortOrder: AssetSortOrder = .dateNewest {
         didSet {
             UserDefaults.standard.set(sortOrder.rawValue, forKey: sortOrderDefaultsKey)
@@ -165,7 +168,7 @@ final class LibraryStore {
     /// Sort menu click. Returns true when the menu should stay open (the active option was flipped).
     @discardableResult
     func chooseSort(_ kind: SortKind) -> Bool {
-        defer { sortRevealToken += 1 }
+        defer { gridRevealToken += 1 }
         switch kind {
         case .alphabetical:
             if sortOrder.kind == .alphabetical {

@@ -1,70 +1,62 @@
 # AssetManager
 
-A minimalist, native macOS creative asset manager built in Swift & SwiftUI for managing photos, videos, and design references across **local folders** and **ZimaOS SMB shares**, with a built-in **`gallery-dl`** + **`yt-dlp`** Download Center and **Sparkle 2** auto-updates.
+A minimal native macOS app (Swift and SwiftUI, macOS 15+) for browsing photos, videos and design references. They stay in your own folders, on the Mac or on a **ZimaOS NAS**. The app adds a built-in **gallery-dl / yt-dlp** download center and **Sparkle** auto-updates.
 
-**New here?** Read [ARCHITECTURE.md](ARCHITECTURE.md) for how the app works and why it was built this way.
+How it works and why is in [ARCHITECTURE.md](ARCHITECTURE.md). The visual style is in [DESIGN.md](DESIGN.md).
 
----
+## Features
 
-## Features (Current — v0.5.x)
+- **Browse in place.** Add local folders or NAS shares (`/Volumes/...`). Nothing is imported, and the app shows whether each drive is connected.
+- **Fast with big folders.** Small previews are made when a folder is added and saved on the Mac. Only the cards on screen are built, so folders of thousands scroll smoothly.
+- **Grid:**
+  - Masonry or Uniform layout, a size slider and instant search.
+  - Drag to rearrange, with edge scrolling. Dragging out of the window copies the file into other apps.
+  - Sort by name, date added or your own arrangement (remembered per folder). Click the active option again to reverse it.
+  - Favorites and Recent.
+  - Rename, or Move to Trash with Undo. NAS files are renamed inside the app only.
+- **Inspector:** size, format, path, Reveal in Finder, Copy Path, source info and a 5-color palette.
+- **Full-screen viewer:**
+  - Shows the original file, with trackpad zoom and video playback.
+  - Arrow keys move between pictures, and a filmstrip runs along the bottom.
+  - One click hides everything but the picture.
+  - Crop saves a cropped copy.
+- **Download Center:**
+  - Paste a link and the app picks gallery-dl or yt-dlp for you.
+  - It installs the tools itself, with no Homebrew needed.
+  - Downloads are staged on the Mac, then copied to the NAS without overwriting anything.
+  - It shows real progress and can keep source info.
+  - Gentle Speed avoids rate limits.
 
-- **Hybrid Storage (Local + ZimaOS SMB):** Mount any local folder or ZimaOS SMB share (`/Volumes/...`) side-by-side with live online/offline volume monitoring and a local disk + memory thumbnail cache so network browsing stays snappy.
-- **Studio Dark Gallery:** True-neutral charcoal surfaces (`#0A0A0C` → `#0E0E10` → `#131316`) so photography and design assets stay color-accurate.
-  - Switch between **Aspect-Ratio Masonry** and **Uniform Square Grid** with a single animated toolbar icon (`⌘⇧G`).
-  - Smooth **thumbnail scale slider** (`⌘-` / `⌘=`) and instant search (`⌘K`).
-  - **Drag to rearrange:** pick up a card and drop it anywhere; the grid scrolls when you drag near the top or bottom edge. Drag out of the window to copy the file into other apps.
-  - **Sort menu:** Alphabetical, Date added, or Custom (your own drag arrangement, remembered per folder). Click the active option again to flip its direction.
-  - **Sharp previews:** each card loads a picture copy sized for how big it is on screen.
-- **Collapsible Inspector (`⌘I`):** File dimensions, size, format, SMB/local path, `Reveal in Finder` / `Copy Path`, source attribution, and an auto-extracted 5-swatch **Dominant Color Palette**.
-- **Darkroom Lightbox:** Full-window `#0A0A0C` focus viewer with zoomable photos, native `AVKit` video playback, arrow-key navigation, and a bottom filmstrip scrubber.
-- **Full-Page Download Center (`⌘D`):**
-  - Unified URL composer with automatic **`gallery-dl`** vs. **`yt-dlp`** routing.
-  - **Zero-Homebrew Standalone Tool Installer:** Downloads official standalone macOS binaries (`yt-dlp`, `gallery-dl`, Apple Silicon `ffmpeg`) directly into `~/Library/Application Support/AssetManager/bin/`.
-  - **Safe SMB Transfer:** Stages downloads locally first, then moves cleanly to your ZimaOS SMB share on completion and auto-ingests into the library.
-  - **Real Determinate Progress:** Runs a lightweight 1-item metadata probe for `gallery-dl` albums (e.g., Flickr) to show `X / Total · %` progress bars, live unbuffered logs, **Keep Source Info** (`.info.json`), and **Gentle Speed** (anti-429 pacing + 60s backoff).
-- **Sparkle 2 Auto-Updates:** Native **`AssetManager → Check for Updates…`** backed by EdDSA-signed `appcast.xml` releases.
+## Keyboard shortcuts
 
----
-
-## Keyboard Shortcuts
-
-| Shortcut | Action |
+| Keys | Action |
 |---|---|
-| `⌘D` | Open Download Center & focus URL bar |
-| `⌘K` / `⌘F` | Focus library search |
-| `I` or `⌘I` | Toggle Inspector panel |
-| `⌘⇧G` | Toggle Masonry / Uniform grid |
-| `⌘-` / `⌘=` | Scale thumbnails smaller / larger |
-| `⌘⇧O` | Add Local or ZimaOS SMB folder |
-| `⌘R` | Refresh library |
-| `⌘\` | Show / hide sidebar |
-| `Space` | Open / close the selected picture full screen |
-| Arrow keys | Move the selection in the grid (or between pictures full screen) |
-| `Esc` | Close the Sort menu, clear the selection, or close full screen |
+| `⌘D` | Download Center |
+| `⌘K` / `⌘F` | Search |
+| `I` / `⌘I` | Inspector |
+| `⌘⇧G` | Masonry / Uniform |
+| `⌘-` / `⌘=` | Smaller / larger cards (zoom out / in when full screen) |
+| `⌃-` / `⌃=` / `⌃0` | Zoom out / in / reset, full screen |
+| `⌘⇧O` | Add a folder |
+| `⌘R` | Refresh |
+| `⌘\` | Sidebar |
+| `Space` | Open / close full screen |
+| Arrows | Move the selection, or go to the next picture when full screen |
+| `Esc` | Close a menu, clear the selection, or leave full screen |
 
----
-
-## Building & Releasing Locally (No Xcode Required)
-
-Builds run natively on Apple Silicon using Command Line Tools (`swift build`) and a vendored Sparkle 2 framework (`Vendor/Sparkle`):
+## Build and release (no Xcode needed)
 
 ```bash
-# Build Release app bundle -> build/AssetManager.app
-./scripts/build.sh release
-
-# Bump version, build, sign with EdDSA, and publish DMG + ZIP + appcast.xml to GitHub Releases (~10s)
-./scripts/release.sh          # patch bump (e.g. 0.3.2 -> 0.3.3)
-./scripts/release.sh 0.4.0    # explicit version
+./scripts/build.sh release                 # -> build/AssetManager.app
+RELEASE_NOTES="..." ./scripts/release.sh   # bump, sign, publish a GitHub release and Sparkle update
+./scripts/release.sh 0.6.0                 # explicit version
 ```
 
-- **Xcode Project:** [AssetManager.xcodeproj](AssetManager.xcodeproj) is also kept in sync via Xcode’s synchronized folder group if you prefer opening/debugging in Xcode.
-- **Sparkle Signing Key:** Stored locally at `~/.config/asset-manager/sparkle_ed25519.key` (`chmod 600`) and mirrored in GitHub Actions Secrets (`SPARKLE_PRIVATE_KEY`) for manual cloud fallback via `.github/workflows/release.yml`.
-
----
+- Builds use Command Line Tools and a bundled copy of Sparkle (`Vendor/Sparkle`). `AssetManager.xcodeproj` is kept for anyone who prefers Xcode.
+- The Sparkle signing key is stored outside the repo, in `~/.config/asset-manager/`. A copy is kept as a GitHub Actions secret for the cloud fallback (`.github/workflows/release.yml`).
 
 ## Roadmap
 
-- **Phases 1–3 (Done):** Hybrid Local/ZimaOS SMB storage, thumbnail caching, Masonry & Uniform gallery, Inspector, Darkroom Lightbox, Full-Page Download Center (`gallery-dl` + `yt-dlp`), Sparkle 2 auto-updates.
-- **Phase 4 (Next):** Persistent SQLite index (for offline ZimaOS browsing), hierarchical tags, smart collections, and ratings.
-- **Phase 5:** On-device Apple Vision / CoreML auto-tagging, OCR text search, and visual similarity search.
-- **Phase 6:** Seamless **Atelier** integration.
+- **Done:** local and NAS browsing, preview caching, Masonry and Uniform grids, Inspector, full-screen viewer, Download Center, auto-updates.
+- **Next:** two preview sizes with transparency, an offline-capable index, tags, smart collections and ratings.
+- **Later:** on-device auto-tagging, text search inside images, visual similarity, and merging with Atelier's Freeform canvas.

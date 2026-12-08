@@ -13,7 +13,6 @@ struct LightboxView: View {
     @ViewState private var player: AVPlayer?
     @ViewState private var videoUnsupported: Bool = false
     @ViewState private var zoomScale: Double = 1.0
-    @ViewState private var pinchStartZoom: Double?
     @ViewState private var isChromeless: Bool = false
     @ViewState private var isEditBarVisible: Bool = false
     @ViewState private var isCropping: Bool = false
@@ -205,7 +204,7 @@ struct LightboxView: View {
         }
         .onChange(of: library.lightboxZoomTrigger) { _, _ in
             guard asset.mediaType != .video, !isCropping else { return }
-            adjustZoom(by: library.pendingLightboxZoomDelta)
+            adjustZoom(stepIn: library.pendingLightboxZoomDelta > 0)
         }
         .background {
             // Reliable window-wide shortcuts for Lightbox (both normal and Total Full Screen)
@@ -235,25 +234,25 @@ struct LightboxView: View {
 
                 Button("") {
                     guard asset.mediaType != .video, !isCropping else { return }
-                    adjustZoom(by: 0.25)
+                    adjustZoom(stepIn: true)
                 }
                 .keyboardShortcut("=", modifiers: .control)
 
                 Button("") {
                     guard asset.mediaType != .video, !isCropping else { return }
-                    adjustZoom(by: 0.25)
+                    adjustZoom(stepIn: true)
                 }
                 .keyboardShortcut("+", modifiers: .control)
 
                 Button("") {
                     guard asset.mediaType != .video, !isCropping else { return }
-                    adjustZoom(by: -0.25)
+                    adjustZoom(stepIn: false)
                 }
                 .keyboardShortcut("-", modifiers: .control)
 
                 Button("") {
                     guard asset.mediaType != .video, !isCropping else { return }
-                    withAnimation(.easeOut(duration: 0.16)) {
+                    withAnimation(.easeOut(duration: 0.18)) {
                         zoomScale = 1.0
                     }
                 }
@@ -263,10 +262,25 @@ struct LightboxView: View {
         }
     }
 
-    private func adjustZoom(by delta: Double) {
-        withAnimation(.easeOut(duration: 0.14)) {
-            zoomScale = min(4.0, max(0.5, (zoomScale + delta * 1.0)))
+    /// Multiplicative zoom so every key press feels perceptually identical from 50% to 400%.
+    private func adjustZoom(stepIn: Bool) {
+        let factor = stepIn ? 1.18 : (1.0 / 1.18)
+        let next = min(4.0, max(0.5, zoomScale * factor))
+        let snapped = abs(next - 1.0) < 0.05 ? 1.0 : next
+        withAnimation(.easeOut(duration: 0.16)) {
+            zoomScale = snapped
         }
+    }
+
+    /// Logarithmic slider binding so dragging feels uniform across 50%–100%–200%–400%.
+    private var logZoomBinding: Binding<Double> {
+        Binding(
+            get: { log2(max(0.5, min(4.0, zoomScale))) },
+            set: { newLog in
+                let raw = pow(2.0, newLog)
+                zoomScale = abs(raw - 1.0) < 0.03 ? 1.0 : min(4.0, max(0.5, raw))
+            }
+        )
     }
 
     // MARK: - Top Bar (Matches Home Screen 46pt Unified Chrome)
@@ -310,7 +324,7 @@ struct LightboxView: View {
             // Right Controls: Identical bare icons & spacing to the canvas top bar
             HStack(spacing: 8) {
                 if asset.mediaType == .image {
-                    Slider(value: $zoomScale, in: 0.5...4.0)
+                    Slider(value: logZoomBinding, in: -1.0...2.0)
                         .controlSize(.mini)
                         .tint(StudioTheme.textSecondary)
                         .frame(width: 88)
@@ -495,29 +509,22 @@ struct LightboxView: View {
                 // Fit tightly to full vertical height first, clamping only if wider than viewport
                 let fitHeight = min(availH, availW / max(0.1, aspect))
                 let fitWidth = fitHeight * max(0.1, aspect)
-                let scaledW = fitWidth * CGFloat(zoomScale)
-                let scaledH = fitHeight * CGFloat(zoomScale)
 
-                if zoomScale > 1.02 {
-                    ScrollView([.horizontal, .vertical], showsIndicators: false) {
-                        imageContent(displayImage, width: scaledW, height: scaledH, isBlurUp: isShowingPreviewOnly)
-                            .frame(
-                                minWidth: size.width,
-                                minHeight: size.height,
-                                alignment: .center
-                            )
-                    }
-                    .gesture(pinchZoomGesture)
-                } else {
+                if !isChromeless, isCropping, let activeFull {
                     ZStack {
-                        imageContent(displayImage, width: scaledW, height: scaledH, isBlurUp: isShowingPreviewOnly)
-
-                        if !isChromeless, isCropping, let activeFull {
-                            cropOverlay(imageWidth: scaledW, imageHeight: scaledH, sourceImage: activeFull)
-                        }
+                        imageContent(displayImage, width: fitWidth, height: fitHeight, isBlurUp: isShowingPreviewOnly)
+                        cropOverlay(imageWidth: fitWidth, imageHeight: fitHeight, sourceImage: activeFull)
                     }
                     .frame(width: size.width, height: size.height)
-                    .gesture(pinchZoomGesture)
+                } else {
+                    ZoomableImageScrollView(
+                        zoomScale: $zoomScale,
+                        contentSize: CGSize(width: fitWidth, height: fitHeight),
+                        assetID: asset.id
+                    ) {
+                        imageContent(displayImage, width: fitWidth, height: fitHeight, isBlurUp: isShowingPreviewOnly)
+                    }
+                    .frame(width: size.width, height: size.height)
                 }
             } else if showDelayedSpinner {
                 ProgressView()
@@ -527,24 +534,6 @@ struct LightboxView: View {
                 Color.clear
             }
         }
-    }
-
-    private var pinchZoomGesture: some Gesture {
-        MagnifyGesture()
-            .onChanged { value in
-                guard !isCropping else { return }
-                let base = pinchStartZoom ?? zoomScale
-                if pinchStartZoom == nil { pinchStartZoom = base }
-                zoomScale = min(4.0, max(0.5, base * Double(value.magnification)))
-            }
-            .onEnded { _ in
-                pinchStartZoom = nil
-                if abs(zoomScale - 1.0) < 0.06 {
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        zoomScale = 1.0
-                    }
-                }
-            }
     }
 
     private func imageContent(_ nsImage: NSImage, width: CGFloat, height: CGFloat, isBlurUp: Bool = false) -> some View {
@@ -793,6 +782,162 @@ struct LightboxView: View {
                 )
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// Native AppKit NSScrollView with cursor-centered trackpad pinch magnification,
+/// inertia panning, and automatic centering when zoomed <= 100% (identical to macOS Preview).
+private struct ZoomableImageScrollView<Content: View>: NSViewRepresentable {
+    @Binding var zoomScale: Double
+    let contentSize: CGSize
+    let assetID: String
+    @ViewBuilder let content: () -> Content
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(zoomScale: $zoomScale)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        let clipView = CenteringClipView()
+        clipView.drawsBackground = false
+        scrollView.contentView = clipView
+
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasHorizontalScroller = false
+        scrollView.hasVerticalScroller = false
+        scrollView.allowsMagnification = true
+        scrollView.minMagnification = 0.5
+        scrollView.maxMagnification = 4.0
+        scrollView.magnification = CGFloat(zoomScale)
+
+        let hosting = NSHostingView(rootView: content())
+        hosting.frame = NSRect(origin: .zero, size: contentSize)
+        scrollView.documentView = hosting
+
+        context.coordinator.scrollView = scrollView
+        context.coordinator.hostingView = hosting
+        context.coordinator.lastAssetID = assetID
+        context.coordinator.startObserving(scrollView)
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.zoomScale = $zoomScale
+
+        if let hosting = context.coordinator.hostingView {
+            hosting.rootView = content()
+            let targetSize = NSSize(width: max(1, contentSize.width), height: max(1, contentSize.height))
+            if abs(hosting.frame.width - targetSize.width) > 0.5 || abs(hosting.frame.height - targetSize.height) > 0.5 {
+                hosting.setFrameSize(targetSize)
+                let constrained = scrollView.contentView.constrainBoundsRect(scrollView.contentView.bounds)
+                scrollView.contentView.scroll(to: constrained.origin)
+            }
+        }
+
+        // Photo changed: snap magnification back to 1.0 without animation
+        if context.coordinator.lastAssetID != assetID {
+            context.coordinator.lastAssetID = assetID
+            scrollView.magnification = 1.0
+            return
+        }
+
+        // Only push SwiftUI zoomScale -> NSScrollView when not actively pinching on trackpad
+        if !context.coordinator.isLiveMagnifying {
+            let desired = CGFloat(zoomScale)
+            if abs(scrollView.magnification - desired) > 0.005 {
+                let doc = scrollView.documentView
+                let center = NSPoint(
+                    x: (doc?.bounds.midX ?? contentSize.width / 2),
+                    y: (doc?.bounds.midY ?? contentSize.height / 2)
+                )
+                scrollView.setMagnification(desired, centeredAt: center)
+            }
+        }
+    }
+
+    static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        coordinator.stopObserving()
+    }
+
+    @MainActor
+    final class Coordinator {
+        var zoomScale: Binding<Double>
+        weak var scrollView: NSScrollView?
+        var hostingView: NSHostingView<Content>?
+        var lastAssetID: String = ""
+        var isLiveMagnifying: Bool = false
+        private var observers: [NSObjectProtocol] = []
+
+        init(zoomScale: Binding<Double>) {
+            self.zoomScale = zoomScale
+        }
+
+        func startObserving(_ scrollView: NSScrollView) {
+            let nc = NotificationCenter.default
+            observers.append(
+                nc.addObserver(forName: NSScrollView.willStartLiveMagnifyNotification, object: scrollView, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.isLiveMagnifying = true
+                    }
+                }
+            )
+            observers.append(
+                nc.addObserver(forName: NSScrollView.didEndLiveMagnifyNotification, object: scrollView, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let sv = self.scrollView else { return }
+                        self.isLiveMagnifying = false
+                        var mag = Double(sv.magnification)
+                        if abs(mag - 1.0) < 0.05 {
+                            mag = 1.0
+                            let center = NSPoint(
+                                x: sv.documentView?.bounds.midX ?? 0,
+                                y: sv.documentView?.bounds.midY ?? 0
+                            )
+                            sv.animator().setMagnification(1.0, centeredAt: center)
+                        }
+                        self.zoomScale.wrappedValue = mag
+                    }
+                }
+            )
+            // Keep the top-bar zoom slider in sync smoothly during live pinch
+            observers.append(
+                nc.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.isLiveMagnifying, let sv = self.scrollView else { return }
+                        let current = Double(sv.magnification)
+                        if abs(self.zoomScale.wrappedValue - current) > 0.008 {
+                            self.zoomScale.wrappedValue = current
+                        }
+                    }
+                }
+            )
+            scrollView.contentView.postsBoundsChangedNotifications = true
+        }
+
+        func stopObserving() {
+            for obs in observers {
+                NotificationCenter.default.removeObserver(obs)
+            }
+            observers.removeAll()
+        }
+    }
+}
+
+/// Keeps the document view centered inside the scroll view whenever it is smaller than the viewport.
+private final class CenteringClipView: NSClipView {
+    override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
+        var rect = super.constrainBoundsRect(proposedBounds)
+        guard let docView = documentView else { return rect }
+        let docFrame = docView.frame
+        if rect.width > docFrame.width {
+            rect.origin.x = (docFrame.width - rect.width) / 2.0
+        }
+        if rect.height > docFrame.height {
+            rect.origin.y = (docFrame.height - rect.height) / 2.0
+        }
+        return rect
     }
 }
 

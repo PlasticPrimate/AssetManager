@@ -90,6 +90,7 @@ Each entry says what we chose, why, and what we decided against. If you want to 
   - **A separate lane (2 at a time) for the picture you opened** in full screen or the Inspector, so a click never waits behind a screenful of cards.
   - **Shared loads:** two screens asking for the same picture load it once.
   - **Cancelling:** a card that scrolls away stops waiting at once; its load is dropped if nobody else wants it and it hasn't started.
+  - **Only on-screen cards load (v0.5.63).** Every card in a folder exists, but a card only asks for its picture while it's on screen, and lets go of it 2 seconds after leaving. Recent pictures stay in the memory cache (up to 400 MB), so scrolling back is instant. Before this, all cards loaded at once: the ones you were looking at waited behind hundreds you couldn't see, and a 1,800-picture folder held well over a gigabyte of pictures.
 - **Space estimate:** about 380 KB per picture for both copies, so roughly 380 MB per 1,000 pictures. Atelier's single PNG copy is about 2–3 MB per picture.
 - **Known gaps:**
   - Several parts of the app still ask for their own sizes: the Inspector uses 640 pixels, and the viewer uses 1,200, 1,600 and 1,800. They should move to the shared two.

@@ -703,8 +703,8 @@ struct AssetTileView: View {
 
     @ViewState private var thumbnail: NSImage?
     @ViewState private var isHovered: Bool = false
-    /// Sharp previews are only held while the card is on screen; off screen it keeps the small one,
-    /// so big folders don't fill memory with large images.
+    /// Previews are only loaded and held while the card is on screen, so cards you're looking at
+    /// never wait behind ones you can't see, and big folders don't fill memory.
     @ViewState private var isOnScreen = false
 
     private var isSelected: Bool {
@@ -841,9 +841,18 @@ struct AssetTileView: View {
         .onScrollVisibilityChange(threshold: 0.01) { visible in
             isOnScreen = visible
         }
-        .task(id: "\(item.id)|\(isOnScreen ? previewTier : ThumbnailCache.gridTiers[0])") {
+        .task(id: "\(item.id)|\(isOnScreen ? previewTier : 0)") {
+            guard isOnScreen else {
+                // Off screen: load nothing, and let go of the picture after a moment so a big folder
+                // doesn't hold thousands of pictures in memory. Recent ones stay in the preview
+                // memory cache, so scrolling back shows them again at once.
+                guard thumbnail != nil else { return }
+                try? await Task.sleep(for: .seconds(2))
+                if !Task.isCancelled { thumbnail = nil }
+                return
+            }
             let base = ThumbnailCache.gridTiers[0]
-            let tier = isOnScreen ? previewTier : base
+            let tier = previewTier
             // Show the best copy already in memory at once (no blank flash), then load the right size.
             if let quick = ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: tier), quick !== thumbnail {
                 thumbnail = quick

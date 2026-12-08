@@ -132,19 +132,7 @@ final class DownloadManager {
         try unzip.run()
         unzip.waitUntilExit()
 
-        guard let enumerator = fm.enumerator(at: extractDir, includingPropertiesForKeys: [.isRegularFileKey]) else {
-            throw NSError(domain: "ToolInstaller", code: -1, userInfo: [
-                NSLocalizedDescriptionKey: "Could not inspect downloaded \(binaryName) archive"
-            ])
-        }
-        var found: URL?
-        for case let fileURL as URL in enumerator {
-            if fileURL.lastPathComponent == binaryName {
-                found = fileURL
-                break
-            }
-        }
-        guard let extractedBinary = found else {
+        guard let extractedBinary = Self.findExtractedBinary(named: binaryName, in: extractDir) else {
             throw NSError(domain: "ToolInstaller", code: -2, userInfo: [
                 NSLocalizedDescriptionKey: "\(binaryName) not found inside downloaded archive"
             ])
@@ -157,6 +145,18 @@ final class DownloadManager {
         try fm.moveItem(at: extractedBinary, to: destination)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destination.path)
         Self.clearQuarantine(at: destination.path)
+    }
+
+    private nonisolated static func findExtractedBinary(named binaryName: String, in directory: URL) -> URL? {
+        guard let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            return nil
+        }
+        while let fileURL = enumerator.nextObject() as? URL {
+            if fileURL.lastPathComponent == binaryName {
+                return fileURL
+            }
+        }
+        return nil
     }
 
     private static func clearQuarantine(at path: String) {

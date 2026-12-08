@@ -6,6 +6,10 @@ import ImageIO
 import QuickLookThumbnailing
 import SwiftUI
 
+struct SendableImage: @unchecked Sendable {
+    let nsImage: NSImage
+}
+
 /// High-performance local memory + disk thumbnail cache so browsing ZimaOS SMB shares feels instant.
 actor ThumbnailCache {
     static let shared = ThumbnailCache()
@@ -23,17 +27,22 @@ actor ThumbnailCache {
         try? FileManager.default.createDirectory(at: diskCacheDir, withIntermediateDirectories: true)
     }
 
-    func thumbnail(for item: AssetItem, maxPixelSize: CGFloat = 520) async -> NSImage? {
+    func fullImage(for url: URL) -> SendableImage? {
+        guard let img = NSImage(contentsOf: url) else { return nil }
+        return SendableImage(nsImage: img)
+    }
+
+    func thumbnail(for item: AssetItem, maxPixelSize: CGFloat = 520) async -> SendableImage? {
         let key = cacheKey(for: item, size: Int(maxPixelSize))
 
         if let mem = memoryCache.object(forKey: key as NSString) {
-            return mem
+            return SendableImage(nsImage: mem)
         }
 
         let diskURL = diskCacheDir.appendingPathComponent("\(key).jpg")
         if let diskImage = NSImage(contentsOf: diskURL) {
             memoryCache.setObject(diskImage, forKey: key as NSString)
-            return diskImage
+            return SendableImage(nsImage: diskImage)
         }
 
         let generated: NSImage?
@@ -49,8 +58,9 @@ actor ThumbnailCache {
         if let generated {
             memoryCache.setObject(generated, forKey: key as NSString)
             saveToDisk(image: generated, at: diskURL)
+            return SendableImage(nsImage: generated)
         }
-        return generated
+        return nil
     }
 
     func dominantPalette(for item: AssetItem) async -> [Color] {
@@ -58,7 +68,7 @@ actor ThumbnailCache {
         if let cached = paletteCache.object(forKey: key) as? [NSColor] {
             return cached.map { Color(nsColor: $0) }
         }
-        guard let thumb = await thumbnail(for: item, maxPixelSize: 160),
+        guard let thumb = await thumbnail(for: item, maxPixelSize: 160)?.nsImage,
               let cgImage = thumb.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return []
         }

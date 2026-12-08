@@ -196,13 +196,13 @@ struct LightboxView: View {
                 player = avPlayer
                 avPlayer.play()
             } else if asset.mediaType == .image {
-                let url = asset.url
-                let img = await Task.detached(priority: .userInitiated) {
-                    NSImage(contentsOf: url)
-                }.value
-                fullImage = img ?? (await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1600))
+                if let img = await ThumbnailCache.shared.fullImage(for: asset.url)?.nsImage {
+                    fullImage = img
+                } else {
+                    fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1600)?.nsImage
+                }
             } else {
-                fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1400)
+                fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1400)?.nsImage
             }
         }
         .onDisappear {
@@ -294,7 +294,7 @@ private struct FilmstripThumb: View {
         }
         .buttonStyle(.plain)
         .task(id: item.id) {
-            thumb = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: 180)
+            thumb = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: 180)?.nsImage
         }
     }
 }

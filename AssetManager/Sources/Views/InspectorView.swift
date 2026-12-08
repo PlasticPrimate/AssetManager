@@ -135,7 +135,7 @@ struct InspectorView: View {
                     .padding(.bottom, 24)
                 }
                 .task(id: asset.id) {
-                    previewImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 640)
+                    previewImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 640)?.nsImage
                     palette = await ThumbnailCache.shared.dominantPalette(for: asset)
                 }
             } else {

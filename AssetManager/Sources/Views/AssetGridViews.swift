@@ -222,7 +222,7 @@ struct AssetTileView: View {
             }
         }
         .task(id: item.id) {
-            thumbnail = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: 560)
+            thumbnail = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: 560)?.nsImage
         }
     }
 }

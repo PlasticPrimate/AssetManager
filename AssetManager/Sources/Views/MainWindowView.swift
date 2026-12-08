@@ -28,6 +28,7 @@ struct MainWindowView: View {
                 }
             }
             .background(StudioTheme.bgCanvas)
+            .ignoresSafeArea(.container, edges: .top)
 
             // Full-Window Lightbox Darkroom Focus Mode
             if let activeLightbox = library.lightboxAsset {
@@ -162,7 +163,7 @@ struct MainWindowView: View {
             }
         }
         .padding(.horizontal, 20)
-        .frame(height: 54)
+        .frame(height: 46)
         .background(StudioTheme.bgCanvas)
         .overlay(alignment: .bottom) {
             Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)

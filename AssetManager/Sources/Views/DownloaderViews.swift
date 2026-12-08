@@ -95,9 +95,13 @@ struct DownloadCenterView: View {
     // MARK: - Top Minimal Header
 
     private var headerBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle")
+                .font(.system(size: 14.5, weight: .regular))
+                .foregroundStyle(downloads.activeJobCount > 0 ? StudioTheme.accentDownload : StudioTheme.textSecondary)
+
             Text("Downloads")
-                .font(StudioTheme.ui(14, weight: .medium))
+                .font(StudioTheme.ui(13.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
 
             if downloads.activeJobCount > 0 {
@@ -136,7 +140,7 @@ struct DownloadCenterView: View {
             }
         }
         .padding(.horizontal, 24)
-        .frame(height: 54)
+        .frame(height: 46)
         .background(StudioTheme.bgCanvas)
         .overlay(alignment: .bottom) {
             Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
@@ -269,9 +273,21 @@ struct DownloadCenterView: View {
                         )
                 )
 
-                optionToggle("Stage locally → SMB", isOn: $stageLocally)
-                optionToggle("Save metadata", isOn: $saveMetadata)
-                optionToggle("Anti-429 pacing", isOn: $politeRateLimit)
+                optionToggle(
+                    "Safe SMB Transfer",
+                    help: "Downloads locally first, then moves to ZimaOS on completion to avoid broken network writes.",
+                    isOn: $stageLocally
+                )
+                optionToggle(
+                    "Keep Source Info",
+                    help: "Saves original URL and uploader metadata (.info.json) alongside downloaded files.",
+                    isOn: $saveMetadata
+                )
+                optionToggle(
+                    "Gentle Speed",
+                    help: "Paces requests and automatically backs off on rate limits (recommended for Flickr & large albums).",
+                    isOn: $politeRateLimit
+                )
 
                 Spacer()
             }
@@ -613,7 +629,7 @@ struct DownloadCenterView: View {
         .buttonStyle(.plain)
     }
 
-    private func optionToggle(_ label: String, isOn: Binding<Bool>) -> some View {
+    private func optionToggle(_ label: String, help: String, isOn: Binding<Bool>) -> some View {
         Button {
             isOn.wrappedValue.toggle()
         } label: {
@@ -638,6 +654,7 @@ struct DownloadCenterView: View {
             }
         }
         .buttonStyle(.plain)
+        .help(help)
     }
 
     private func toolStatusPill(_ name: String, installed: Bool) -> some View {

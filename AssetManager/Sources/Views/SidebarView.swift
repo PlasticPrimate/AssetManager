@@ -6,17 +6,8 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Top Window Header (aligned with macOS traffic lights)
-            HStack {
-                Spacer()
-                Text("VAULT")
-                    .font(StudioTheme.eyebrow(10))
-                    .tracking(1.6)
-                    .foregroundStyle(StudioTheme.textMuted)
-            }
-            .padding(.top, 14)
-            .padding(.bottom, 16)
-            .padding(.horizontal, 16)
+            // Clear macOS traffic lights cleanly without redundant wordmark
+            Spacer().frame(height: 38)
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 20) {
@@ -228,10 +219,10 @@ struct DownloadStatusPill: View {
     var body: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(downloads.activeJobCount > 0 ? StudioTheme.accentDownload : StudioTheme.textMuted)
-                        .frame(width: 6, height: 6)
+                HStack(spacing: 7) {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(downloads.activeJobCount > 0 ? StudioTheme.accentDownload : StudioTheme.textSecondary)
 
                     Text(downloads.activeJobCount > 0
                          ? "\(downloads.activeJobCount) Downloading"

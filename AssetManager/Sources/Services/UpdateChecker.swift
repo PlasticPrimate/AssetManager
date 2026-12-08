@@ -6,9 +6,8 @@ enum UpdateState: Sendable {
     case idle
     case checking
     case upToDate(latestVersion: String)
-    case updateAvailable(version: String, notes: String, htmlURL: URL, dmgURL: URL?)
-    case downloading
-    case readyToInstall(dmgURL: URL)
+    case updateAvailable(version: String, notes: String, htmlURL: URL, zipURL: URL?, dmgURL: URL?)
+    case installing(status: String)
     case error(String)
 }
 
@@ -59,13 +58,16 @@ final class UpdateChecker {
             let currentClean = Self.normalizeVersion(currentVersion)
 
             if Self.isVersion(latestClean, newerThan: currentClean) {
+                let zipAsset = release.assets.first { $0.name.lowercased().hasSuffix(".zip") }
                 let dmgAsset = release.assets.first { $0.name.lowercased().hasSuffix(".dmg") }
+                let zipURL = zipAsset.flatMap { URL(string: $0.browserDownloadURL) }
                 let dmgURL = dmgAsset.flatMap { URL(string: $0.browserDownloadURL) }
                 let htmlURL = URL(string: release.htmlURL) ?? releasesPageURL
                 state = .updateAvailable(
                     version: release.tagName,
                     notes: release.body ?? "",
                     htmlURL: htmlURL,
+                    zipURL: zipURL,
                     dmgURL: dmgURL
                 )
             } else {
@@ -76,26 +78,83 @@ final class UpdateChecker {
         }
     }
 
-    func downloadAndOpenDMG(from downloadURL: URL, version: String) async {
-        state = .downloading
+    /// Seamless 1-click self-update: downloads AssetManager.app.zip, unzips, strips quarantine,
+    /// swaps the running .app bundle in place, and relaunches automatically.
+    func updateAndRelaunch(zipURL: URL?, dmgURL: URL?, version: String) async {
+        guard let zipURL else {
+            if let dmgURL {
+                NSWorkspace.shared.open(dmgURL)
+                isPresented = false
+            }
+            return
+        }
+
+        let currentAppURL = Bundle.main.bundleURL
+        guard currentAppURL.pathExtension == "app" else {
+            state = .error("Self-update only works from an installed .app bundle.")
+            return
+        }
+
+        state = .installing(status: "Downloading AssetManager \(version)...")
 
         do {
-            let (tempURL, response) = try await URLSession.shared.download(from: downloadURL)
+            let (tempZip, response) = try await URLSession.shared.download(from: zipURL)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 state = .error("Download failed (HTTP \(http.statusCode)).")
                 return
             }
 
-            let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
-            let cleanVer = Self.normalizeVersion(version)
-            let destURL = downloadsDir.appendingPathComponent("AssetManager-\(cleanVer).dmg")
-            if FileManager.default.fileExists(atPath: destURL.path) {
-                try? FileManager.default.removeItem(at: destURL)
-            }
-            try FileManager.default.moveItem(at: tempURL, to: destURL)
+            state = .installing(status: "Extracting update...")
 
-            state = .readyToInstall(dmgURL: destURL)
-            NSWorkspace.shared.open(destURL)
+            let fm = FileManager.default
+            let stagingDir = fm.temporaryDirectory.appendingPathComponent("AssetManagerUpdate-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+            let unzip = Process()
+            unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            unzip.arguments = ["-xk", tempZip.path, stagingDir.path]
+            try unzip.run()
+            unzip.waitUntilExit()
+
+            let extractedApp = stagingDir.appendingPathComponent("AssetManager.app")
+            guard fm.fileExists(atPath: extractedApp.path) else {
+                state = .error("AssetManager.app not found in downloaded update.")
+                return
+            }
+
+            // Clear quarantine so macOS relaunches cleanly without a Gatekeeper prompt
+            let xattr = Process()
+            xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+            xattr.arguments = ["-dr", "com.apple.quarantine", extractedApp.path]
+            xattr.standardOutput = Pipe()
+            xattr.standardError = Pipe()
+            try? xattr.run()
+            xattr.waitUntilExit()
+
+            state = .installing(status: "Installing & relaunching...")
+
+            // Spawn detached updater shell script that waits for this PID to quit, swaps the .app, and reopens it
+            let pid = ProcessInfo.processInfo.processIdentifier
+            let targetPath = currentAppURL.path
+            let sourcePath = extractedApp.path
+            let stagingPath = stagingDir.path
+
+            let script = """
+            while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done
+            rm -rf \(Self.shellQuote(targetPath))
+            mv \(Self.shellQuote(sourcePath)) \(Self.shellQuote(targetPath))
+            rm -rf \(Self.shellQuote(stagingPath))
+            open -n \(Self.shellQuote(targetPath))
+            """
+
+            let launcher = Process()
+            launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
+            launcher.arguments = ["-c", script]
+            try launcher.run()
+
+            // Give UI a beat to show status, then quit so the swap completes
+            try? await Task.sleep(for: .milliseconds(250))
+            NSApplication.shared.terminate(nil)
         } catch {
             state = .error(error.localizedDescription)
         }
@@ -103,6 +162,10 @@ final class UpdateChecker {
 
     func openReleasesInBrowser() {
         NSWorkspace.shared.open(releasesPageURL)
+    }
+
+    private static func shellQuote(_ path: String) -> String {
+        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     private static func normalizeVersion(_ raw: String) -> String {

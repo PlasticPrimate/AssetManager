@@ -7,7 +7,10 @@ struct UpdateModalView: View {
         ZStack {
             Color.black.opacity(0.56)
                 .ignoresSafeArea()
-                .onTapGesture { updater.isPresented = false }
+                .onTapGesture {
+                    if case .installing = updater.state { return }
+                    updater.isPresented = false
+                }
 
             VStack(alignment: .leading, spacing: 16) {
                 // Header
@@ -21,17 +24,21 @@ struct UpdateModalView: View {
                             .foregroundStyle(StudioTheme.textMuted)
                     }
                     Spacer()
-                    Button {
-                        updater.isPresented = false
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(StudioTheme.textSecondary)
-                            .frame(width: 24, height: 24)
-                            .background(StudioTheme.bgChip, in: Circle())
+                    if case .installing = updater.state {
+                        EmptyView()
+                    } else {
+                        Button {
+                            updater.isPresented = false
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(StudioTheme.textSecondary)
+                                .frame(width: 24, height: 24)
+                                .background(StudioTheme.bgChip, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .keyboardShortcut(.escape, modifiers: [])
                     }
-                    .buttonStyle(.plain)
-                    .keyboardShortcut(.escape, modifiers: [])
                 }
 
                 statusContent
@@ -57,7 +64,7 @@ struct UpdateModalView: View {
             HStack(spacing: 10) {
                 ProgressView()
                     .controlSize(.small)
-                Text("Checking GitHub Releases...")
+                Text("Checking for updates...")
                     .font(StudioTheme.ui(12.5))
                     .foregroundStyle(StudioTheme.textSecondary)
             }
@@ -68,7 +75,7 @@ struct UpdateModalView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(StudioTheme.accentOnline)
-                    Text("You’re up to date (\(latest)).")
+                    Text("AssetManager is up to date (\(latest)).")
                         .font(StudioTheme.ui(13, weight: .medium))
                         .foregroundStyle(StudioTheme.textPrimary)
                 }
@@ -94,7 +101,7 @@ struct UpdateModalView: View {
                 }
             }
 
-        case .updateAvailable(let version, let notes, let htmlURL, let dmgURL):
+        case .updateAvailable(let version, let notes, let htmlURL, let zipURL, let dmgURL):
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Circle()
@@ -125,57 +132,14 @@ struct UpdateModalView: View {
 
                     Spacer()
 
-                    if let dmgURL {
-                        Button("Download & Open DMG") {
-                            Task { await updater.downloadAndOpenDMG(from: dmgURL, version: version) }
+                    Button("Update & Relaunch") {
+                        Task {
+                            await updater.updateAndRelaunch(
+                                zipURL: zipURL,
+                                dmgURL: dmgURL,
+                                version: version
+                            )
                         }
-                        .buttonStyle(.plain)
-                        .font(StudioTheme.ui(12, weight: .medium))
-                        .foregroundStyle(StudioTheme.bgCanvas)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
-                    }
-                }
-            }
-
-        case .downloading:
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Downloading AssetManager.dmg...")
-                        .font(StudioTheme.ui(12.5))
-                        .foregroundStyle(StudioTheme.textPrimary)
-                }
-                Text("The installer will open automatically once finished.")
-                    .font(StudioTheme.ui(11.5))
-                    .foregroundStyle(StudioTheme.textMuted)
-            }
-            .padding(.vertical, 6)
-
-        case .readyToInstall(let dmgURL):
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(StudioTheme.accentOnline)
-                    Text("DMG downloaded & opened")
-                        .font(StudioTheme.ui(13, weight: .medium))
-                        .foregroundStyle(StudioTheme.textPrimary)
-                }
-                Text("Drag AssetManager.app into Applications to replace this version, then relaunch.")
-                    .font(StudioTheme.ui(11.5))
-                    .foregroundStyle(StudioTheme.textSecondary)
-                HStack {
-                    Button("Reveal DMG") {
-                        NSWorkspace.shared.activateFileViewerSelecting([dmgURL])
-                    }
-                    .buttonStyle(.plain)
-                    .font(StudioTheme.ui(11.5))
-                    .foregroundStyle(StudioTheme.textSecondary)
-                    Spacer()
-                    Button("Quit to Replace") {
-                        NSApplication.shared.terminate(nil)
                     }
                     .buttonStyle(.plain)
                     .font(StudioTheme.ui(12, weight: .medium))
@@ -185,6 +149,21 @@ struct UpdateModalView: View {
                     .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
                 }
             }
+
+        case .installing(let status):
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(status)
+                        .font(StudioTheme.ui(12.5, weight: .medium))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                }
+                Text("AssetManager will automatically relaunch when ready.")
+                    .font(StudioTheme.ui(11.5))
+                    .foregroundStyle(StudioTheme.textMuted)
+            }
+            .padding(.vertical, 6)
 
         case .error(let msg):
             VStack(alignment: .leading, spacing: 10) {

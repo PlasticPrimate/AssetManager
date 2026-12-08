@@ -6,7 +6,9 @@ struct LightboxView: View {
     let asset: AssetItem
     @Bindable var library: LibraryStore
 
+    @ViewState private var previewImage: NSImage?
     @ViewState private var fullImage: NSImage?
+    @ViewState private var loadedAssetID: String?
     @ViewState private var player: AVPlayer?
     @ViewState private var zoomScale: Double = 1.0
     @ViewState private var isEditBarVisible: Bool = false
@@ -89,6 +91,7 @@ struct LightboxView: View {
         .background(StudioTheme.bgDarkroom)
         .ignoresSafeArea(.container, edges: .top)
         .task(id: asset.id) {
+            let targetID = asset.id
             zoomScale = 1.0
             isCropping = false
             brightness = 0.0
@@ -97,20 +100,49 @@ struct LightboxView: View {
             rotationDegrees = 0.0
             player?.pause()
             player = nil
-            fullImage = nil
 
             if asset.mediaType == .video {
+                previewImage = nil
+                fullImage = nil
+                loadedAssetID = targetID
                 let avPlayer = AVPlayer(url: asset.url)
                 player = avPlayer
                 avPlayer.play()
             } else if asset.mediaType == .image {
-                if let img = await ThumbnailCache.shared.fullImage(for: asset.url)?.nsImage {
-                    fullImage = img
+                // 1. Instant hit if already preloaded in RAM (0ms, zero blur-up)
+                if let hot = await ThumbnailCache.shared.cachedFullImage(for: asset)?.nsImage {
+                    guard !Task.isCancelled else { return }
+                    previewImage = nil
+                    fullImage = hot
+                    loadedAssetID = targetID
                 } else {
-                    fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1800)?.nsImage
+                    // 2. Show cached grid thumbnail immediately (blur-up placeholder) while decoding full-res
+                    let cachedThumb = await ThumbnailCache.shared.cachedPreview(for: asset)?.nsImage
+                    guard !Task.isCancelled else { return }
+                    fullImage = nil
+                    previewImage = cachedThumb
+                    loadedAssetID = targetID
+
+                    // 3. Eagerly decode full-res off main thread and cross-fade in
+                    let decoded = await ThumbnailCache.shared.fullImage(for: asset)?.nsImage
+                    guard !Task.isCancelled else { return }
+                    if let decoded {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            fullImage = decoded
+                        }
+                    } else if cachedThumb == nil {
+                        fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1800)?.nsImage
+                    }
                 }
             } else {
-                fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1600)?.nsImage
+                previewImage = await ThumbnailCache.shared.cachedPreview(for: asset)?.nsImage
+                fullImage = nil
+                loadedAssetID = targetID
+                let rendered = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1600)?.nsImage
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.14)) {
+                    fullImage = rendered
+                }
             }
 
             // Preload adjacent filmstrip thumbnails + neighboring full-res images in background
@@ -329,18 +361,21 @@ struct LightboxView: View {
             }
 
         case .image, .design, .other:
-            if let fullImage {
-                let imgSize = fullImage.size
-                let aspect = (imgSize.width > 0 && imgSize.height > 0) ? (imgSize.width / imgSize.height) : 1.0
+            let displayImage = (loadedAssetID == asset.id) ? (fullImage ?? previewImage) : nil
+            let isShowingPreviewOnly = (loadedAssetID == asset.id) && fullImage == nil && previewImage != nil
+
+            if let displayImage {
+                let imgSize = displayImage.size
+                let aspect = (imgSize.width > 0 && imgSize.height > 0) ? (imgSize.width / imgSize.height) : asset.aspectRatio
                 // Fit tightly to full vertical height first, clamping only if wider than viewport
-                let fitHeight = min(availH, availW / aspect)
-                let fitWidth = fitHeight * aspect
+                let fitHeight = min(availH, availW / max(0.1, aspect))
+                let fitWidth = fitHeight * max(0.1, aspect)
                 let scaledW = fitWidth * CGFloat(zoomScale)
                 let scaledH = fitHeight * CGFloat(zoomScale)
 
                 if zoomScale > 1.02 {
                     ScrollView([.horizontal, .vertical], showsIndicators: false) {
-                        imageContent(fullImage, width: scaledW, height: scaledH)
+                        imageContent(displayImage, width: scaledW, height: scaledH, isBlurUp: isShowingPreviewOnly)
                             .frame(
                                 minWidth: size.width,
                                 minHeight: size.height,
@@ -349,9 +384,9 @@ struct LightboxView: View {
                     }
                 } else {
                     ZStack {
-                        imageContent(fullImage, width: scaledW, height: scaledH)
+                        imageContent(displayImage, width: scaledW, height: scaledH, isBlurUp: isShowingPreviewOnly)
 
-                        if isCropping {
+                        if isCropping, let fullImage {
                             cropOverlay(imageWidth: scaledW, imageHeight: scaledH, sourceImage: fullImage)
                         }
                     }
@@ -359,15 +394,18 @@ struct LightboxView: View {
                 }
             } else {
                 ProgressView()
+                    .controlSize(.small)
+                    .tint(StudioTheme.textSecondary)
             }
         }
     }
 
-    private func imageContent(_ nsImage: NSImage, width: CGFloat, height: CGFloat) -> some View {
+    private func imageContent(_ nsImage: NSImage, width: CGFloat, height: CGFloat, isBlurUp: Bool = false) -> some View {
         Image(nsImage: nsImage)
             .resizable()
             .aspectRatio(contentMode: .fit)
             .frame(width: width, height: height)
+            .blur(radius: isBlurUp ? 2.5 : 0)
             .brightness(brightness)
             .contrast(contrast)
             .saturation(saturation)
@@ -549,20 +587,25 @@ struct LightboxView: View {
         let items = library.filteredAssets
         guard let idx = items.firstIndex(where: { $0.id == asset.id }) else { return }
 
+        // Priority order for full-res Lightbox preloading: next, prev, next+1, prev-1
+        let neighborOffsets = [1, -1, 2, -2]
+        let fullNeighbors = neighborOffsets.compactMap { offset -> AssetItem? in
+            let target = idx + offset
+            guard items.indices.contains(target) else { return nil }
+            return items[target]
+        }
+
         let thumbStart = max(0, idx - 12)
         let thumbEnd = min(items.count - 1, idx + 12)
         let thumbSlice = Array(items[thumbStart...thumbEnd])
 
-        let fullStart = max(0, idx - 2)
-        let fullEnd = min(items.count - 1, idx + 2)
-        let fullSlice = Array(items[fullStart...fullEnd])
-
         Task.detached(priority: .utility) {
+            // Decode immediate neighbors first so ← / → feels instant
+            for item in fullNeighbors where item.mediaType == .image {
+                _ = await ThumbnailCache.shared.fullImage(for: item)
+            }
             for item in thumbSlice {
                 _ = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: 180)
-            }
-            for item in fullSlice where item.mediaType == .image {
-                _ = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: 1600)
             }
         }
     }

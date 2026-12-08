@@ -15,6 +15,7 @@ actor ThumbnailCache {
     static let shared = ThumbnailCache()
 
     private let memoryCache = NSCache<NSString, NSImage>()
+    private let fullImageCache = NSCache<NSString, NSImage>()
     private let diskCacheDir: URL
     private let paletteCache = NSCache<NSString, NSArray>()
 
@@ -22,9 +23,64 @@ actor ThumbnailCache {
         memoryCache.countLimit = 450
         memoryCache.totalCostLimit = 220 * 1024 * 1024 // ~220 MB
 
+        fullImageCache.countLimit = 14
+        fullImageCache.totalCostLimit = 180 * 1024 * 1024 // ~180 MB
+
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
         diskCacheDir = caches.appendingPathComponent("com.atelier.AssetManager/Thumbnails", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskCacheDir, withIntermediateDirectories: true)
+    }
+
+    /// Returns an already-cached full-res image from RAM (0ms, no disk/SMB I/O).
+    func cachedFullImage(for item: AssetItem) -> SendableImage? {
+        let key = cacheKey(for: item, size: 3200) as NSString
+        if let mem = fullImageCache.object(forKey: key) {
+            return SendableImage(nsImage: mem)
+        }
+        return nil
+    }
+
+    /// Returns the best already-cached preview image (memory first, then local disk cache) for instant Lightbox blur-up.
+    func cachedPreview(for item: AssetItem) -> SendableImage? {
+        if let full = cachedFullImage(for: item) {
+            return full
+        }
+        for size in [520, 180] {
+            let key = cacheKey(for: item, size: size)
+            if let mem = memoryCache.object(forKey: key as NSString) {
+                return SendableImage(nsImage: mem)
+            }
+        }
+        for size in [520, 180] {
+            let key = cacheKey(for: item, size: size)
+            let diskURL = diskCacheDir.appendingPathComponent("\(key).jpg")
+            if let diskImage = NSImage(contentsOf: diskURL) {
+                memoryCache.setObject(diskImage, forKey: key as NSString)
+                return SendableImage(nsImage: diskImage)
+            }
+        }
+        return nil
+    }
+
+    /// Eagerly decodes and caches a crisp Lightbox-resolution image off the main thread.
+    func fullImage(for item: AssetItem, maxPixelSize: Int = 3200) -> SendableImage? {
+        let key = cacheKey(for: item, size: maxPixelSize) as NSString
+        if let mem = fullImageCache.object(forKey: key) {
+            return SendableImage(nsImage: mem)
+        }
+
+        // Eagerly decode with EXIF orientation applied so rendering on main thread never stutters.
+        if let decoded = generateImageThumbnail(url: item.url, maxPixelSize: CGFloat(maxPixelSize)) {
+            let cost = Int(decoded.size.width * decoded.size.height * 4)
+            fullImageCache.setObject(decoded, forKey: key, cost: max(1, cost))
+            return SendableImage(nsImage: decoded)
+        }
+
+        if let fallback = NSImage(contentsOf: item.url) {
+            fullImageCache.setObject(fallback, forKey: key)
+            return SendableImage(nsImage: fallback)
+        }
+        return nil
     }
 
     func fullImage(for url: URL) -> SendableImage? {

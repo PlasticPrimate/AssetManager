@@ -124,11 +124,16 @@ actor ThumbnailCache {
             scale: 2.0,
             representationTypes: .thumbnail
         )
-        return await withCheckedContinuation { continuation in
+        let result: SendableImage? = await withCheckedContinuation { continuation in
             QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
-                continuation.resume(returning: rep?.nsImage)
+                if let img = rep?.nsImage {
+                    continuation.resume(returning: SendableImage(nsImage: img))
+                } else {
+                    continuation.resume(returning: nil)
+                }
             }
         }
+        return result?.nsImage
     }
 
     private func saveToDisk(image: NSImage, at url: URL) {

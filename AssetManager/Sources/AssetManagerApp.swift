@@ -73,12 +73,22 @@ struct AssetManagerApp: App {
                 .keyboardShortcut("g", modifiers: [.command, .shift])
 
                 Button("Smaller Thumbnails") {
-                    library.gridSizeStep = max(1, library.gridSizeStep - 1)
+                    if library.lightboxAssetID != nil {
+                        library.pendingLightboxZoomDelta = -0.25
+                        library.lightboxZoomTrigger += 1
+                    } else {
+                        library.gridSizeStep = max(1, library.gridSizeStep - 1)
+                    }
                 }
                 .keyboardShortcut("-", modifiers: .command)
 
                 Button("Larger Thumbnails") {
-                    library.gridSizeStep = min(7, library.gridSizeStep + 1)
+                    if library.lightboxAssetID != nil {
+                        library.pendingLightboxZoomDelta = 0.25
+                        library.lightboxZoomTrigger += 1
+                    } else {
+                        library.gridSizeStep = min(7, library.gridSizeStep + 1)
+                    }
                 }
                 .keyboardShortcut("=", modifiers: .command)
             }

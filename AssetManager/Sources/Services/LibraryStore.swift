@@ -87,6 +87,8 @@ final class LibraryStore {
     var focusSearchTrigger: Int = 0
     var pendingSearchFocus: Bool = false
     var keyboardNavTrigger: Int = 0
+    var lightboxZoomTrigger: Int = 0
+    var pendingLightboxZoomDelta: Double = 0
     /// Live grid width, updated on every frame while the sidebar/Inspector slide. Deliberately not
     /// observed: the cards must not rebuild on every frame of those animations (that made them sluggish).
     @ObservationIgnored var gridLayoutWidth: CGFloat = 1000 {

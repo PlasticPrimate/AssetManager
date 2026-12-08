@@ -251,6 +251,7 @@ struct MainWindowView: View {
             .controlSize(.mini)
             .tint(StudioTheme.textSecondary)
             .frame(width: 88)
+            .padding(.trailing, 8)
             .help("Thumbnail Size · \(library.gridColumnCount) columns (⌘- / ⌘=)")
     }
 

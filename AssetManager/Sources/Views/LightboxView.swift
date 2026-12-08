@@ -13,6 +13,8 @@ struct LightboxView: View {
     @ViewState private var player: AVPlayer?
     @ViewState private var videoUnsupported: Bool = false
     @ViewState private var zoomScale: Double = 1.0
+    @ViewState private var pinchStartZoom: Double?
+    @ViewState private var isChromeless: Bool = false
     @ViewState private var isEditBarVisible: Bool = false
     @ViewState private var isCropping: Bool = false
     @ViewState private var brightness: Double = 0.0
@@ -29,50 +31,82 @@ struct LightboxView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            topBar
+        ZStack(alignment: .topTrailing) {
+            VStack(spacing: 0) {
+                if !isChromeless {
+                    topBar
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
 
-            if isEditBarVisible && asset.mediaType == .image {
-                quickEditBar
-            }
+                if !isChromeless && isEditBarVisible && asset.mediaType == .image {
+                    quickEditBar
+                        .transition(.opacity)
+                }
 
-            // Main Stage + Optional Inspector
-            HStack(spacing: 0) {
-                GeometryReader { stageGeo in
-                    ZStack {
-                        StudioTheme.bgDarkroom
+                // Main Stage + Optional Inspector
+                HStack(spacing: 0) {
+                    GeometryReader { stageGeo in
+                        ZStack {
+                            StudioTheme.bgDarkroom
 
-                        mediaStage(in: stageGeo.size)
+                            mediaStage(in: stageGeo.size)
 
-                        // Subtle Left / Right Navigation Chevrons
-                        if !isCropping {
-                            HStack {
-                                navButton("chevron.left") {
-                                    library.stepLightbox(by: -1)
+                            // Subtle Left / Right Navigation Chevrons
+                            if !isChromeless && !isCropping {
+                                HStack {
+                                    navButton("chevron.left") {
+                                        library.stepLightbox(by: -1)
+                                    }
+                                    Spacer()
+                                    navButton("chevron.right") {
+                                        library.stepLightbox(by: 1)
+                                    }
                                 }
-                                Spacer()
-                                navButton("chevron.right") {
-                                    library.stepLightbox(by: 1)
-                                }
+                                .padding(.horizontal, 18)
+                                .transition(.opacity)
                             }
-                            .padding(.horizontal, 18)
                         }
+                        .frame(width: stageGeo.size.width, height: stageGeo.size.height)
                     }
-                    .frame(width: stageGeo.size.width, height: stageGeo.size.height)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if library.isInspectorVisible {
-                    InspectorView(library: library)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                    if !isChromeless && library.isInspectorVisible {
+                        InspectorView(library: library)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
+                }
+
+                // Centered, Preloaded Bottom Filmstrip
+                if !isChromeless {
+                    filmstripView
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
 
-            // Centered, Preloaded Bottom Filmstrip
-            filmstripView
+            // Quiet X button in the exact top-right slot where Info sat during Total Full Screen
+            if isChromeless {
+                Button {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        isChromeless = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(StudioTheme.textSecondary)
+                        .frame(width: 30, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Exit Full Screen (Esc)")
+                .padding(.top, 11)
+                .padding(.trailing, 16)
+                .transition(.opacity)
+                .zIndex(5)
+            }
         }
         .background(StudioTheme.bgDarkroom)
         .ignoresSafeArea(.container, edges: .top)
+        .animation(.easeOut(duration: 0.2), value: isChromeless)
         .task(id: asset.id) {
             let targetID = asset.id
             zoomScale = 1.0
@@ -169,9 +203,24 @@ struct LightboxView: View {
             player?.pause()
             player = nil
         }
+        .onChange(of: library.lightboxZoomTrigger) { _, _ in
+            guard asset.mediaType != .video, !isCropping else { return }
+            adjustZoom(by: library.pendingLightboxZoomDelta)
+        }
         .background {
-            // Reliable window-wide Left/Right arrow navigation regardless of focus state
+            // Reliable window-wide shortcuts for Lightbox (both normal and Total Full Screen)
             Group {
+                Button("") {
+                    if isChromeless {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            isChromeless = false
+                        }
+                    } else {
+                        library.lightboxAssetID = nil
+                    }
+                }
+                .keyboardShortcut(.escape, modifiers: [])
+
                 Button("") {
                     guard !isCropping else { return }
                     library.stepLightbox(by: -1)
@@ -183,8 +232,40 @@ struct LightboxView: View {
                     library.stepLightbox(by: 1)
                 }
                 .keyboardShortcut(.rightArrow, modifiers: [])
+
+                Button("") {
+                    guard asset.mediaType != .video, !isCropping else { return }
+                    adjustZoom(by: 0.25)
+                }
+                .keyboardShortcut("=", modifiers: .control)
+
+                Button("") {
+                    guard asset.mediaType != .video, !isCropping else { return }
+                    adjustZoom(by: 0.25)
+                }
+                .keyboardShortcut("+", modifiers: .control)
+
+                Button("") {
+                    guard asset.mediaType != .video, !isCropping else { return }
+                    adjustZoom(by: -0.25)
+                }
+                .keyboardShortcut("-", modifiers: .control)
+
+                Button("") {
+                    guard asset.mediaType != .video, !isCropping else { return }
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        zoomScale = 1.0
+                    }
+                }
+                .keyboardShortcut("0", modifiers: .control)
             }
             .hidden()
+        }
+    }
+
+    private func adjustZoom(by delta: Double) {
+        withAnimation(.easeOut(duration: 0.14)) {
+            zoomScale = min(4.0, max(0.5, (zoomScale + delta * 1.0)))
         }
     }
 
@@ -199,20 +280,12 @@ struct LightboxView: View {
                 library.lightboxAssetID = nil
             } label: {
                 Image(systemName: "chevron.left")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(StudioTheme.textPrimary)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(StudioTheme.textSecondary)
                     .frame(width: 28, height: 26)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(StudioTheme.bgSurface)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                            )
-                    )
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .keyboardShortcut(.escape, modifiers: [])
             .help("Back to Library (Esc)")
 
             // File Path Breadcrumb
@@ -234,14 +307,15 @@ struct LightboxView: View {
 
             Spacer(minLength: 16)
 
-            // Right Controls: Icon-Free Zoom Slider + Edit + Crop + Info
-            HStack(spacing: 10) {
+            // Right Controls: Identical bare icons & spacing to the canvas top bar
+            HStack(spacing: 8) {
                 if asset.mediaType == .image {
                     Slider(value: $zoomScale, in: 0.5...4.0)
                         .controlSize(.mini)
                         .tint(StudioTheme.textSecondary)
                         .frame(width: 88)
-                        .help("Zoom (\(Int(zoomScale * 100))%) — Double-click image to reset")
+                        .padding(.trailing, 8)
+                        .help("Zoom (\(Int(zoomScale * 100))%) — Pinch or ⌃+ / ⌃-")
 
                     toolbarIconButton(
                         "slider.horizontal.3",
@@ -272,7 +346,7 @@ struct LightboxView: View {
                 toolbarIconButton(
                     "info.circle",
                     isActive: library.isInspectorVisible,
-                    help: "Toggle Inspector (⌘I)"
+                    help: "Toggle Inspector (I)"
                 ) {
                     withAnimation(.easeOut(duration: 0.15)) {
                         library.isInspectorVisible.toggle()
@@ -362,8 +436,8 @@ struct LightboxView: View {
 
     @ViewBuilder
     private func mediaStage(in size: CGSize) -> some View {
-        let padV: CGFloat = 10
-        let padH: CGFloat = 56
+        let padV: CGFloat = isChromeless ? 0 : 10
+        let padH: CGFloat = isChromeless ? 0 : 56
         let availW = max(100, size.width - padH * 2)
         let availH = max(100, size.height - padV * 2)
 
@@ -433,15 +507,17 @@ struct LightboxView: View {
                                 alignment: .center
                             )
                     }
+                    .gesture(pinchZoomGesture)
                 } else {
                     ZStack {
                         imageContent(displayImage, width: scaledW, height: scaledH, isBlurUp: isShowingPreviewOnly)
 
-                        if isCropping, let activeFull {
+                        if !isChromeless, isCropping, let activeFull {
                             cropOverlay(imageWidth: scaledW, imageHeight: scaledH, sourceImage: activeFull)
                         }
                     }
                     .frame(width: size.width, height: size.height)
+                    .gesture(pinchZoomGesture)
                 }
             } else if showDelayedSpinner {
                 ProgressView()
@@ -453,25 +529,40 @@ struct LightboxView: View {
         }
     }
 
+    private var pinchZoomGesture: some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                guard !isCropping else { return }
+                let base = pinchStartZoom ?? zoomScale
+                if pinchStartZoom == nil { pinchStartZoom = base }
+                zoomScale = min(4.0, max(0.5, base * Double(value.magnification)))
+            }
+            .onEnded { _ in
+                pinchStartZoom = nil
+                if abs(zoomScale - 1.0) < 0.06 {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        zoomScale = 1.0
+                    }
+                }
+            }
+    }
+
     private func imageContent(_ nsImage: NSImage, width: CGFloat, height: CGFloat, isBlurUp: Bool = false) -> some View {
         Image(nsImage: nsImage)
             .resizable()
             .aspectRatio(contentMode: .fit)
             .frame(width: width, height: height)
             .id(asset.id)
-            .transaction { tx in
-                if zoomScale == 1.0 && rotationDegrees == 0 {
-                    tx.animation = nil
-                }
-            }
+            .animation(nil, value: asset.id)
             .blur(radius: isBlurUp ? 2.5 : 0)
             .brightness(brightness)
             .contrast(contrast)
             .saturation(saturation)
             .rotationEffect(.degrees(rotationDegrees))
-            .onTapGesture(count: 2) {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    zoomScale = zoomScale > 1.05 ? 1.0 : 2.0
+            .onTapGesture {
+                guard !isCropping else { return }
+                withAnimation(.easeOut(duration: 0.2)) {
+                    isChromeless.toggle()
                 }
             }
     }
@@ -668,17 +759,20 @@ struct LightboxView: View {
     private func toolbarIconButton(_ systemName: String, isActive: Bool, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 13))
+                .font(.system(size: 13.5))
                 .foregroundStyle(isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                .frame(width: 30, height: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(isActive ? StudioTheme.bgChip : StudioTheme.bgSurface)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                        )
-                )
+                .frame(width: 30, height: 26)
+                .background {
+                    if isActive {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(StudioTheme.bgChip)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                            )
+                    }
+                }
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(help)

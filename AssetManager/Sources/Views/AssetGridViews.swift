@@ -567,6 +567,9 @@ struct AssetTileView: View {
                         library.selectedAssetID = item.id
                     }
                 },
+                onClickRelease: {
+                    library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+                },
                 onDoubleClick: {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
                     library.selectedAssetID = item.id
@@ -647,6 +650,7 @@ private struct GridDragOverlay: View {
 private struct TileDragInteractionOverlay: NSViewRepresentable {
     let item: AssetItem
     let onSelect: () -> Void
+    let onClickRelease: () -> Void
     let onDoubleClick: () -> Void
     let onDragStart: (NSImage?) -> Void
     let onDragMoved: (CGSize, Bool) -> Void
@@ -666,6 +670,7 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
         view.item = item
         view.onSelect = onSelect
         view.onDoubleClick = onDoubleClick
+        view.onClickRelease = onClickRelease
         view.onDragStart = onDragStart
         view.onDragMoved = onDragMoved
         view.onDragEnd = onDragEnd
@@ -675,6 +680,7 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
         var item: AssetItem?
         var onSelect: () -> Void = {}
         var onDoubleClick: () -> Void = {}
+        var onClickRelease: () -> Void = {}
         var onDragStart: (NSImage?) -> Void = { _ in }
         var onDragMoved: (CGSize, Bool) -> Void = { _, _ in }
         var onDragEnd: (NSDragOperation) -> Void = { _ in }
@@ -743,6 +749,9 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
         }
 
         override func mouseUp(with event: NSEvent) {
+            // Releasing on a picture is part of clicking it: refresh the tap time so the window's
+            // "click on empty space clears the selection" rule never clears it, however long the click.
+            if mouseDownPoint != nil { onClickRelease() }
             mouseDownPoint = nil
             didStartDrag = false
         }

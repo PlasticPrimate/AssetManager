@@ -22,11 +22,6 @@ struct MainWindowView: View {
                         AssetGridContainer(library: library)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .simultaneousGesture(
-                        TapGesture().onEnded {
-                            NSApp.keyWindow?.makeFirstResponder(nil)
-                        }
-                    )
 
                     if library.isInspectorVisible {
                         InspectorView(library: library)

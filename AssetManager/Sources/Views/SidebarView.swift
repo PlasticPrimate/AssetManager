@@ -274,6 +274,11 @@ struct SidebarView: View {
                         .stroke(isSearchActive ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
                 )
         )
+        .background(
+            OutsideClickMonitor(isActive: isSearchActive) {
+                deactivateSearch()
+            }
+        )
         .contentShape(Rectangle())
         .onTapGesture {
             if !isSearchActive {
@@ -358,6 +363,77 @@ struct SidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+struct OutsideClickMonitor: NSViewRepresentable {
+    let isActive: Bool
+    let onOutsideClick: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onOutsideClick: onOutsideClick)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        context.coordinator.view = view
+        context.coordinator.updateMonitoring(isActive: isActive)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.view = nsView
+        context.coordinator.onOutsideClick = onOutsideClick
+        context.coordinator.updateMonitoring(isActive: isActive)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.stopMonitoring()
+    }
+
+    @MainActor
+    final class Coordinator {
+        weak var view: NSView?
+        var onOutsideClick: () -> Void
+        private var monitor: Any?
+
+        init(onOutsideClick: @escaping () -> Void) {
+            self.onOutsideClick = onOutsideClick
+        }
+
+        func updateMonitoring(isActive: Bool) {
+            if isActive {
+                startMonitoring()
+            } else {
+                stopMonitoring()
+            }
+        }
+
+        func startMonitoring() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          let view = self.view,
+                          let eventWindow = event.window,
+                          eventWindow == view.window else {
+                        return
+                    }
+                    let localPoint = view.convert(event.locationInWindow, from: nil)
+                    if !view.bounds.contains(localPoint) {
+                        self.onOutsideClick()
+                    }
+                }
+                return event
+            }
+        }
+
+        func stopMonitoring() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
     }
 }
 

@@ -122,6 +122,17 @@ final class GridDragController {
         }
     }
 
+    /// The grid moved on screen (scrolling, resizing). If the carried copy is still gliding into place, it
+    /// lives above the grid and wouldn't move with it, so hand over to the real tile right away instead.
+    func layoutMoved(to origin: CGPoint) {
+        if settleTarget != nil, origin != layoutOrigin {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { endDrag() }
+        }
+        layoutOrigin = origin
+    }
+
     private func settle(into layoutFrame: CGRect) {
         sourceFrame = nil
         landingFrame = nil
@@ -273,7 +284,7 @@ struct AssetGridContainer: View {
                     .onGeometryChange(for: CGPoint.self) { geo in
                         geo.frame(in: .global).origin
                     } action: { origin in
-                        dragController.layoutOrigin = origin
+                        dragController.layoutMoved(to: origin)
                     }
                     .background(
                         GeometryReader { layoutGeo in

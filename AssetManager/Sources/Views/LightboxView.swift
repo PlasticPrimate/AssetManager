@@ -358,6 +358,7 @@ struct LightboxView: View {
                                 }
                             }
                         )
+                        .controlSize(.mini) // same size class as the grid's slider (SwiftUI passes this down)
                         .frame(width: 88)
                         .help("Zoom (\(Int((zoomScale * 100).rounded()))%) — Double-click to reset to 100%")
                     }
@@ -1162,6 +1163,7 @@ private struct MarkFreeZoomSlider: NSViewRepresentable {
 
     func updateNSView(_ slider: ZoomNSSlider, context: Context) {
         context.coordinator.parent = self
+        if slider.controlSize != .mini { slider.controlSize = .mini }
         if abs(slider.doubleValue - value) > 0.0005 {
             slider.doubleValue = value
         }

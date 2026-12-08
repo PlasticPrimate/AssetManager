@@ -811,6 +811,12 @@ struct AssetTileView: View {
                 thumbnail = img
             }
             guard !Task.isCancelled else { return }
+            // Upgrading to a sharper copy waits a moment, so cards that only fly past during a fast
+            // scroll don't load big copies at all (leaving the screen cancels the wait).
+            if tier != base, ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: tier) !== thumbnail {
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled else { return }
+            }
             if let img = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: CGFloat(tier))?.nsImage,
                !Task.isCancelled {
                 thumbnail = img

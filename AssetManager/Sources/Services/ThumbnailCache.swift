@@ -95,8 +95,8 @@ actor ThumbnailCache {
         for size in Self.gridTiers.reversed() + [180] {
             let key = cacheKey(for: item, size: size)
             let diskURL = diskCacheDir.appendingPathComponent("\(key).jpg")
-            if let diskImage = NSImage(contentsOf: diskURL) {
-                memoryCache.setObject(diskImage, forKey: key)
+            if let diskImage = Self.decodedImage(at: diskURL) {
+                memoryCache.setObject(diskImage, forKey: key, cost: Self.cost(of: diskImage))
                 return SendableImage(nsImage: diskImage)
             }
         }
@@ -137,7 +137,7 @@ actor ThumbnailCache {
         }
 
         let diskURL = diskCacheDir.appendingPathComponent("\(key).jpg")
-        if let diskImage = NSImage(contentsOf: diskURL) {
+        if let diskImage = Self.decodedImage(at: diskURL) {
             memoryCache.setObject(diskImage, forKey: key, cost: Self.cost(of: diskImage))
             return SendableImage(nsImage: diskImage)
         }
@@ -232,6 +232,15 @@ actor ThumbnailCache {
             }
         }
         return result?.nsImage
+    }
+
+    /// Reads a saved preview and unpacks it right away, off the main thread. (`NSImage(contentsOf:)` would
+    /// postpone the unpacking until the picture is first drawn, on the main thread, which stutters scrolling.)
+    private nonisolated static func decodedImage(at url: URL) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
 
     private nonisolated static func cost(of image: NSImage) -> Int {

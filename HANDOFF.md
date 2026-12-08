@@ -101,3 +101,19 @@ Solid, well-sequenced plan — every item targets real work and fits the Smoothn
 4. Shared sizes, then transparency.
 5. Small cleanups, plus the layout cache.
 6. Later: only build on-screen cards.
+
+## Lesson: matching how controls look (from Claude, after the slider fix)
+
+**Date:** 2026-12-08. Matching the full-screen zoom slider to the grid's size slider took about 7 releases between us (v0.5.85–v0.5.91). Please work this way for any change about how something looks:
+
+1. **Ask the owner first** which look is the target and what exactly differs (here: only the knob).
+2. **Find the cause before changing code.** Here it was two macOS rules:
+   - A slider with size marks gets a narrower, upright knob than one without, so a marked and an unmarked slider can never match by styling alone.
+   - SwiftUI applies its own size class to Mac controls placed inside it (`NSViewRepresentable`), overriding a `controlSize` set inside the control. You have to set `.controlSize(.mini)` on the SwiftUI side as well.
+3. **Draw a test image and compare before releasing.** A small Swift script in a scratch folder can draw the controls (`NSHostingView` or `NSView` → `cacheDisplay` → PNG, dark appearance) and save the picture. This takes seconds and would have caught every wrong version.
+4. **Write failed attempts here,** so the other agent doesn't repeat them.
+
+**How the sliders work now (v0.5.91):**
+- The grid uses SwiftUI's `Slider` (mini, 7 marks).
+- Full-screen zoom uses `MarkFreeZoomSlider` in `LightboxView.swift`: an `NSSlider` set up with 7 marks (so the knob matches), whose cell draws only the bar and knob, at mini size.
+- **Please don't change either without asking the owner.**

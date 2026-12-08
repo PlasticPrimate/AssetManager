@@ -120,15 +120,22 @@ struct LightboxView: View {
             player?.pause()
             player = nil
         }
-        .onKeyPress(.leftArrow) {
-            guard !isCropping else { return .ignored }
-            library.stepLightbox(by: -1)
-            return .handled
-        }
-        .onKeyPress(.rightArrow) {
-            guard !isCropping else { return .ignored }
-            library.stepLightbox(by: 1)
-            return .handled
+        .background {
+            // Reliable window-wide Left/Right arrow navigation regardless of focus state
+            Group {
+                Button("") {
+                    guard !isCropping else { return }
+                    library.stepLightbox(by: -1)
+                }
+                .keyboardShortcut(.leftArrow, modifiers: [])
+
+                Button("") {
+                    guard !isCropping else { return }
+                    library.stepLightbox(by: 1)
+                }
+                .keyboardShortcut(.rightArrow, modifiers: [])
+            }
+            .hidden()
         }
     }
 
@@ -425,33 +432,31 @@ struct LightboxView: View {
                         }
                 )
 
-            // Floating Crop Controls at bottom of image
+            // Minimal Crop Actions (Cancel / Save)
             VStack {
                 Spacer()
                 HStack(spacing: 10) {
-                    Text("Drag to adjust crop")
-                        .font(StudioTheme.mono(10.5))
-                        .foregroundStyle(StudioTheme.textSecondary)
-
                     Button("Cancel") {
                         isCropping = false
                     }
                     .buttonStyle(.plain)
-                    .font(StudioTheme.ui(11.5))
+                    .font(StudioTheme.ui(12, weight: .medium))
                     .foregroundStyle(StudioTheme.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
 
-                    Button("Save Cropped Copy") {
+                    Button("Save") {
                         saveCroppedCopy(from: sourceImage)
                     }
                     .buttonStyle(.plain)
-                    .font(StudioTheme.ui(11.5, weight: .medium))
+                    .font(StudioTheme.ui(12, weight: .medium))
                     .foregroundStyle(StudioTheme.bgCanvas)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 5)
-                    .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 5))
+                    .background(StudioTheme.textPrimary, in: Capsule())
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
                 .background(
                     Capsule()
                         .fill(StudioTheme.bgSurface.opacity(0.95))

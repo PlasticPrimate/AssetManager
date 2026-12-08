@@ -856,45 +856,64 @@ final class LibraryStore {
         let fresh = scanned.assets.filter { liveRootIDs.contains($0.rootID) }
         let merged = (kept + fresh).sorted { $0.dateModified > $1.dateModified }
 
-        // If the user is waiting on the loading screen (empty view), warm the first screenful (~24 cards)
-        // before revealing the grid so it opens completely filled in — everything else finishes in the background.
+        // If the user is waiting on the loading screen (empty view), prepare all missing previews
+        // before revealing the grid (keeping the first 24 hot in RAM and saving the rest to SSD).
         if wasEmpty {
-            let firstScreen = Array(filterAndSort(merged).prefix(24))
+            let ordered = filterAndSort(merged)
+            let firstScreenIDs = Set(ordered.prefix(24).map(\.id))
             let size = ThumbnailCache.gridTiers[0]
-            let missingFirst = await Task.detached(priority: .userInitiated) {
-                firstScreen.filter { !ThumbnailCache.shared.hasSavedCopy(for: $0, size: size) }
+            let missing = await Task.detached(priority: .userInitiated) {
+                ordered.filter { !ThumbnailCache.shared.hasSavedCopy(for: $0, size: size) }
             }.value
 
-            if !missingFirst.isEmpty {
+            if !missing.isEmpty {
                 if scanToken == token {
-                    scanProgress = ScanProgress(phase: .preparing, done: 0, total: missingFirst.count)
+                    scanProgress = ScanProgress(phase: .preparing, done: 0, total: missing.count)
                 }
                 var done = 0
                 await withTaskGroup(of: Void.self) { group in
                     var next = 0
-                    for _ in 0..<min(3, missingFirst.count) {
-                        let item = missingFirst[next]; next += 1
+                    for _ in 0..<min(3, missing.count) {
+                        let item = missing[next]; next += 1
+                        let keepInRAM = firstScreenIDs.contains(item.id)
                         group.addTask {
-                            _ = await ThumbnailCache.shared.thumbnail(
-                                for: item,
-                                maxPixelSize: CGFloat(size),
-                                lane: .grid
-                            )
-                        }
-                    }
-                    while await group.next() != nil {
-                        done += 1
-                        if self.scanToken == token {
-                            self.scanProgress = ScanProgress(phase: .preparing, done: done, total: missingFirst.count)
-                        }
-                        if next < missingFirst.count {
-                            let item = missingFirst[next]; next += 1
-                            group.addTask {
+                            if keepInRAM {
                                 _ = await ThumbnailCache.shared.thumbnail(
                                     for: item,
                                     maxPixelSize: CGFloat(size),
                                     lane: .grid
                                 )
+                            } else {
+                                await ThumbnailCache.shared.prepareSavedCopy(
+                                    for: item,
+                                    size: size,
+                                    lane: .grid
+                                )
+                            }
+                        }
+                    }
+                    while await group.next() != nil {
+                        done += 1
+                        if self.scanToken == token && (done % 3 == 0 || done == missing.count) {
+                            self.scanProgress = ScanProgress(phase: .preparing, done: done, total: missing.count)
+                        }
+                        if next < missing.count {
+                            let item = missing[next]; next += 1
+                            let keepInRAM = firstScreenIDs.contains(item.id)
+                            group.addTask {
+                                if keepInRAM {
+                                    _ = await ThumbnailCache.shared.thumbnail(
+                                        for: item,
+                                        maxPixelSize: CGFloat(size),
+                                        lane: .grid
+                                    )
+                                } else {
+                                    await ThumbnailCache.shared.prepareSavedCopy(
+                                        for: item,
+                                        size: size,
+                                        lane: .grid
+                                    )
+                                }
                             }
                         }
                     }

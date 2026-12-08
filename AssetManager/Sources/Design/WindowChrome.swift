@@ -32,6 +32,9 @@ private final class ChromeTrackingView: NSView {
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
     private var watchedViews: [ObjectIdentifier] = []
     private var isAdjusting = false
+    /// True while macOS animates into or out of full screen: it moves the title bar itself then, and
+    /// correcting it mid-animation made the buttons jump, the content flash and the animation stutter.
+    private var isInFullScreenTransition = false
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -43,8 +46,22 @@ private final class ChromeTrackingView: NSView {
         window.isMovableByWindowBackground = true
 
         let nc = NotificationCenter.default
+        // Hands off from the start of a full screen transition until it has finished.
+        for name in [NSWindow.willEnterFullScreenNotification, NSWindow.willExitFullScreenNotification] {
+            observers.append(nc.addObserver(forName: name, object: window, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated { self?.beginFullScreenTransition() }
+            })
+        }
+        for name in [NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
+            observers.append(nc.addObserver(forName: name, object: window, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isInFullScreenTransition = false
+                    self?.layoutTrafficLights()
+                }
+            })
+        }
         // `queue: nil` runs these straight away, inside the change, not later.
-        for name in [NSWindow.didResizeNotification, NSWindow.didExitFullScreenNotification,
+        for name in [NSWindow.didResizeNotification,
                      NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
             observers.append(nc.addObserver(forName: name, object: window, queue: nil) { [weak self] _ in
                 MainActor.assumeIsolated { self?.layoutTrafficLights() }
@@ -53,9 +70,26 @@ private final class ChromeTrackingView: NSView {
         layoutTrafficLights()
     }
 
+    private var transitionTimeout: Task<Void, Never>?
+
+    private func beginFullScreenTransition() {
+        isInFullScreenTransition = true
+        // Safety net: if a transition fails, macOS sends no "did" message, so don't stay hands-off forever.
+        transitionTimeout?.cancel()
+        transitionTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard let self, !Task.isCancelled, self.isInFullScreenTransition else { return }
+            self.isInFullScreenTransition = false
+            self.layoutTrafficLights()
+        }
+    }
+
     func layoutTrafficLights() {
         guard !isAdjusting,
+              !isInFullScreenTransition,
               let window,
+              // In full screen macOS shows the traffic lights in its own slide-down bar: leave them alone.
+              !window.styleMask.contains(.fullScreen),
               let close = window.standardWindowButton(.closeButton),
               let mini = window.standardWindowButton(.miniaturizeButton),
               let zoom = window.standardWindowButton(.zoomButton),
@@ -69,9 +103,7 @@ private final class ChromeTrackingView: NSView {
         watchFrames(of: [close, mini, zoom, titlebar] + (container.map { [$0] } ?? []))
 
         // Make the title bar area as tall as our top bar, so the moved buttons stay inside it (clickable).
-        // (Not in full screen, where macOS slides the title bar in and out itself.)
         if let container, let frameView = container.superview,
-           !window.styleMask.contains(.fullScreen),
            container.frame.height != topBarHeight {
             var frame = container.frame
             frame.size.height = topBarHeight

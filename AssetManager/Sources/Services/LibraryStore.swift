@@ -19,8 +19,22 @@ final class LibraryStore {
     var isSidebarVisible: Bool = true
     var isInspectorVisible: Bool = false
     var isScanning: Bool = false
+    var focusSearchTrigger: Int = 0
+    var pendingSearchFocus: Bool = false
     /// Discrete thumbnail size step (1 = 8 columns smallest ... 7 = 2 columns largest).
     var gridSizeStep: Double = 5
+
+    func requestSearchFocus() {
+        if lightboxAssetID != nil {
+            lightboxAssetID = nil
+        }
+        if selection == .downloads {
+            selection = .allAssets
+        }
+        isSidebarVisible = true
+        pendingSearchFocus = true
+        focusSearchTrigger += 1
+    }
 
     var gridColumnCount: Int {
         min(max(9 - Int(gridSizeStep.rounded()), 2), 8)

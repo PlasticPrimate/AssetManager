@@ -179,12 +179,17 @@ struct SidebarView: View {
                 .fill(StudioTheme.borderHairline)
                 .frame(width: 1)
         }
-        .background {
-            Button("") {
+        .onAppear {
+            if library.pendingSearchFocus {
+                library.pendingSearchFocus = false
                 activateSearch()
             }
-            .keyboardShortcut("k", modifiers: .command)
-            .hidden()
+        }
+        .onChange(of: library.focusSearchTrigger) { _, _ in
+            if library.pendingSearchFocus {
+                library.pendingSearchFocus = false
+                activateSearch()
+            }
         }
     }
 
@@ -193,7 +198,7 @@ struct SidebarView: View {
             library.selection = .allAssets
         }
         isSearchActive = true
-        DispatchQueue.main.async {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             isSearchFocused = true
         }
     }
@@ -254,7 +259,7 @@ struct SidebarView: View {
                 }
                 .buttonStyle(.plain)
             } else if !isSearchActive {
-                Text("⌘K")
+                Text("⌘F")
                     .font(StudioTheme.mono(9.5, weight: .medium))
                     .foregroundStyle(StudioTheme.textMuted)
             }

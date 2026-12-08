@@ -70,10 +70,20 @@ struct MainWindowView: View {
         .animation(.easeOut(duration: 0.15), value: library.lightboxAssetID)
         .preferredColorScheme(.dark)
         .background(WindowChromeConfigurator(topBarHeight: 48))
+        .background {
+            Group {
+                Button("") { library.requestSearchFocus() }
+                    .keyboardShortcut("f", modifiers: .control)
+                Button("") { library.requestSearchFocus() }
+                    .keyboardShortcut("k", modifiers: .command)
+            }
+            .hidden()
+        }
         .onAppear {
-            downloads.onDownloadCompleted = { [weak library] in
+            let store = library
+            downloads.onDownloadCompleted = { [weak store] in
                 Task { @MainActor in
-                    await library?.refreshAll()
+                    await store?.refreshAll()
                 }
             }
         }

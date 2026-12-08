@@ -48,6 +48,11 @@ struct AssetManagerApp: App {
             }
 
             CommandGroup(after: .sidebar) {
+                Button("Search Library") {
+                    library.requestSearchFocus()
+                }
+                .keyboardShortcut("f", modifiers: .command)
+
                 Button("Toggle Sidebar") {
                     library.isSidebarVisible.toggle()
                 }

@@ -408,6 +408,7 @@ struct AssetGalleryLayout: Layout {
             // (tile i goes in column i % columns), so the order reads like text. Moving a tile slides every
             // later tile one spot along, wrapping to the next row, exactly like a Justified or Uniform grid.
             var colHeights = Array(repeating: CGFloat(0), count: colCount)
+            var columnTiles = Array(repeating: [Int](), count: colCount)
             for idx in 0..<count {
                 let col = idx % colCount
                 let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
@@ -416,6 +417,26 @@ struct AssetGalleryLayout: Layout {
                 let y = colHeights[col]
                 frames.append(CGRect(x: x, y: y, width: colWidth, height: tileH))
                 colHeights[col] += tileH + spacing
+                columnTiles[col].append(idx)
+            }
+
+            // Fill in the bottom: while a column ends far above the tallest one, the last tile of the tallest
+            // column moves into that gap. Only tiles at the very bottom ever move; everything above keeps
+            // its row order.
+            var moves = 0
+            while moves < colCount * 4 {
+                guard let tallest = colHeights.indices.max(by: { colHeights[$0] < colHeights[$1] }),
+                      let shortest = colHeights.indices.min(by: { colHeights[$0] < colHeights[$1] }),
+                      tallest != shortest,
+                      let last = columnTiles[tallest].last else { break }
+                let step = frames[last].height + spacing
+                guard colHeights[shortest] + step < colHeights[tallest] else { break }
+                columnTiles[tallest].removeLast()
+                colHeights[tallest] -= step
+                frames[last].origin = CGPoint(x: CGFloat(shortest) * (colWidth + spacing), y: colHeights[shortest])
+                colHeights[shortest] += step
+                columnTiles[shortest].append(last)
+                moves += 1
             }
             let maxH = max(0, (colHeights.max() ?? 0) - spacing)
             return LayoutResult(frames: frames, totalHeight: maxH)

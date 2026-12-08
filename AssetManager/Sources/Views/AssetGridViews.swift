@@ -3,36 +3,49 @@ import SwiftUI
 struct AssetGridContainer: View {
     @Bindable var library: LibraryStore
 
+    private func columnCount(for availableWidth: CGFloat) -> Int {
+        let usable = max(200, availableWidth - 48)
+        let target = CGFloat(library.thumbnailScale)
+        let spacing: CGFloat = 14
+        let raw = Int(((usable + spacing) / (target + spacing)).rounded(.down))
+        return min(max(raw, 2), 9)
+    }
+
     var body: some View {
         let items = library.filteredAssets
 
         if items.isEmpty {
             emptyStateView
         } else {
-            ScrollView(.vertical) {
-                switch library.viewMode {
-                case .masonry:
-                    MasonryGridView(
-                        items: items,
-                        columns: library.columnCount,
-                        library: library
-                    )
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 20)
+            GeometryReader { geo in
+                let cols = columnCount(for: geo.size.width)
+                ScrollView(.vertical) {
+                    switch library.viewMode {
+                    case .masonry:
+                        MasonryGridView(
+                            items: items,
+                            columns: cols,
+                            library: library
+                        )
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 20)
 
-                case .uniform:
-                    let gridColumns = Array(
-                        repeating: GridItem(.flexible(), spacing: 16),
-                        count: library.columnCount
-                    )
-                    LazyVGrid(columns: gridColumns, spacing: 16) {
-                        ForEach(items) { item in
-                            AssetTileView(item: item, isUniform: true, library: library)
+                    case .uniform:
+                        let gridColumns = Array(
+                            repeating: GridItem(.flexible(), spacing: 14),
+                            count: cols
+                        )
+                        LazyVGrid(columns: gridColumns, spacing: 14) {
+                            ForEach(items) { item in
+                                AssetTileView(item: item, isUniform: true, library: library)
+                            }
                         }
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 20)
                     }
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 20)
                 }
+                .animation(.easeOut(duration: 0.16), value: cols)
+                .animation(.easeOut(duration: 0.18), value: library.viewMode)
             }
             .background(StudioTheme.bgCanvas)
         }
@@ -94,9 +107,9 @@ struct MasonryGridView: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 16) {
+        HStack(alignment: .top, spacing: 14) {
             ForEach(0..<distributedColumns.count, id: \.self) { colIdx in
-                LazyVStack(spacing: 16) {
+                LazyVStack(spacing: 14) {
                     ForEach(distributedColumns[colIdx]) { item in
                         AssetTileView(item: item, isUniform: false, library: library)
                     }
@@ -120,25 +133,28 @@ struct AssetTileView: View {
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            // Thumbnail Image
-            Group {
-                if let thumbnail {
-                    Image(nsImage: thumbnail)
-                        .resizable()
-                        .aspectRatio(contentMode: isUniform ? .fill : .fit)
-                } else {
-                    Rectangle()
-                        .fill(StudioTheme.bgSurface)
-                        .overlay {
-                            Image(systemName: item.mediaType == .video ? "film" : "photo")
-                                .font(.system(size: 18, weight: .light))
-                                .foregroundStyle(StudioTheme.textMuted.opacity(0.5))
+            // Strictly bounded tile geometry: prevents Uniform .fill images from overflowing grid cells
+            Color.clear
+                .aspectRatio(isUniform ? 1.0 : item.aspectRatio, contentMode: .fit)
+                .overlay {
+                    GeometryReader { geo in
+                        if let thumbnail {
+                            Image(nsImage: thumbnail)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .clipped()
+                        } else {
+                            StudioTheme.bgSurface
+                                .overlay {
+                                    Image(systemName: item.mediaType == .video ? "film" : "photo")
+                                        .font(.system(size: 18, weight: .light))
+                                        .foregroundStyle(StudioTheme.textMuted.opacity(0.5))
+                                }
                         }
+                    }
                 }
-            }
-            .frame(maxWidth: .infinity)
-            .aspectRatio(isUniform ? 1.0 : item.aspectRatio, contentMode: isUniform ? .fill : .fit)
-            .clipped()
+                .clipped()
 
             // Subtle Format / Duration Badge (top-right)
             if let badge = item.badgeText {

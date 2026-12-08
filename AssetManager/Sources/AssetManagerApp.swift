@@ -50,13 +50,13 @@ struct AssetManagerApp: App {
                 }
                 .keyboardShortcut("g", modifiers: [.command, .shift])
 
-                Button("Increase Grid Density") {
-                    library.columnCount = min(7, library.columnCount + 1)
+                Button("Smaller Thumbnails") {
+                    library.thumbnailScale = max(130, library.thumbnailScale - 35)
                 }
                 .keyboardShortcut("-", modifiers: .command)
 
-                Button("Decrease Grid Density") {
-                    library.columnCount = max(2, library.columnCount - 1)
+                Button("Larger Thumbnails") {
+                    library.thumbnailScale = min(380, library.thumbnailScale + 35)
                 }
                 .keyboardShortcut("=", modifiers: .command)
             }

@@ -137,9 +137,10 @@ struct MainWindowView: View {
 
             Spacer(minLength: 8)
 
-            // Right Controls: Masonry / Uniform Switcher + URL CTA + Inspector Toggle
+            // Right Controls: Compact Scale Slider + Single Animated View Switcher + URL CTA + Inspector Toggle
             HStack(spacing: 10) {
-                viewModeToggle
+                scaleSlider
+                viewModeIconButton
 
                 Button {
                     downloads.isIntakeModalPresented = true
@@ -194,40 +195,55 @@ struct MainWindowView: View {
         }
     }
 
-    private var viewModeToggle: some View {
-        HStack(spacing: 2) {
-            ForEach(GridViewMode.allCases) { mode in
-                let active = library.viewMode == mode
-                Button {
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        library.viewMode = mode
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: mode == .masonry ? "rectangle.3.group" : "square.grid.2x2")
-                            .font(.system(size: 11))
-                        Text(mode.label)
-                            .font(StudioTheme.ui(12, weight: active ? .medium : .regular))
-                    }
-                    .foregroundStyle(active ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5)
-                            .fill(active ? StudioTheme.bgChip : Color.clear)
-                    )
-                }
-                .buttonStyle(.plain)
-            }
+    private var scaleSlider: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "square.grid.3x3")
+                .font(.system(size: 9))
+                .foregroundStyle(StudioTheme.textMuted)
+
+            Slider(value: $library.thumbnailScale, in: 130...380)
+                .controlSize(.mini)
+                .tint(StudioTheme.textSecondary)
+                .frame(width: 72)
+
+            Image(systemName: "square")
+                .font(.system(size: 9))
+                .foregroundStyle(StudioTheme.textMuted)
         }
-        .padding(3)
+        .padding(.horizontal, 8)
+        .frame(height: 28)
         .background(
-            RoundedRectangle(cornerRadius: 7)
+            RoundedRectangle(cornerRadius: 6)
                 .fill(StudioTheme.bgSurface)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7)
+                    RoundedRectangle(cornerRadius: 6)
                         .stroke(StudioTheme.borderHairline, lineWidth: 1)
                 )
         )
+        .help("Thumbnail Size (⌘- / ⌘=)")
+    }
+
+    private var viewModeIconButton: some View {
+        Button {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                library.viewMode = library.viewMode == .masonry ? .uniform : .masonry
+            }
+        } label: {
+            Image(systemName: library.viewMode == .masonry ? "rectangle.3.group" : "square.grid.2x2")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 30, height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(StudioTheme.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .help(library.viewMode == .masonry ? "Switch to Uniform Grid (⌘⇧G)" : "Switch to Masonry Grid (⌘⇧G)")
     }
 }

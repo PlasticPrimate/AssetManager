@@ -5,6 +5,7 @@ import Foundation
 import ImageIO
 import QuickLookThumbnailing
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SendableImage: @unchecked Sendable {
     let nsImage: NSImage
@@ -247,13 +248,15 @@ actor ThumbnailCache {
         max(1, Int(image.size.width * image.size.height * 4))
     }
 
+    /// Encodes the copy straight to JPEG with ImageIO (Apple's standard image writer), instead of first
+    /// making a full-size uncompressed TIFF in memory just to convert it.
     private func saveToDisk(image: NSImage, at url: URL) {
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9]) else {
-            return
-        }
-        try? jpeg.write(to: url, options: .atomic)
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return }
+        try? (data as Data).write(to: url, options: .atomic)
     }
 
     private func extractPalette(from cgImage: CGImage, count: Int) -> [NSColor] {

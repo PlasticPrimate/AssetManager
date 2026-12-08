@@ -497,7 +497,9 @@ private struct GridContent: View {
         let isUniform = library.viewMode == .uniform
         let ratios = items.map(\.aspectRatio)
         let cols = max(1, renderedColumns)
-        let colWidth = max(40, (library.gridLayoutWidth - 14 * CGFloat(cols - 1)) / CGFloat(cols))
+        // Settled width, not the live one: while the sidebar/Inspector slide, the layout resizes the cards
+        // itself, and nothing here rebuilds or reloads until the width stops changing.
+        let colWidth = max(40, (library.previewLayoutWidth - 14 * CGFloat(cols - 1)) / CGFloat(cols))
         let screenScale = NSScreen.main?.backingScaleFactor ?? 2
         let rowByID = Dictionary(items.enumerated().map { ($1.id, $0 / cols) }, uniquingKeysWith: { a, _ in a })
 

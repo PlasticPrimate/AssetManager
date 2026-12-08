@@ -47,7 +47,31 @@ final class LibraryStore {
     var focusSearchTrigger: Int = 0
     var pendingSearchFocus: Bool = false
     var keyboardNavTrigger: Int = 0
-    var gridLayoutWidth: CGFloat = 1000
+    /// Live grid width, updated on every frame while the sidebar/Inspector slide. Deliberately not
+    /// observed: the cards must not rebuild on every frame of those animations (that made them sluggish).
+    @ObservationIgnored var gridLayoutWidth: CGFloat = 1000 {
+        didSet { schedulePreviewWidthUpdate() }
+    }
+    /// The grid width once it has stopped changing; cards pick their preview size from this.
+    var previewLayoutWidth: CGFloat = 1000
+    @ObservationIgnored private var previewWidthTask: Task<Void, Never>?
+    @ObservationIgnored private var hasMeasuredGridWidth = false
+
+    private func schedulePreviewWidthUpdate() {
+        previewWidthTask?.cancel()
+        guard hasMeasuredGridWidth else {
+            hasMeasuredGridWidth = true
+            previewLayoutWidth = gridLayoutWidth
+            return
+        }
+        previewWidthTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled else { return }
+            if abs(self.previewLayoutWidth - self.gridLayoutWidth) > 0.5 {
+                self.previewLayoutWidth = self.gridLayoutWidth
+            }
+        }
+    }
     var renderedGridColumns: Int = 4
     /// Pointer position when arrow-key navigation last moved the selection. While the pointer stays there,
     /// tiles scrolling underneath it don't light up their hover state (no flashing).

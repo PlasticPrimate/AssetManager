@@ -51,6 +51,14 @@ final class GridDragController {
     private var snapshotIsUniform: Bool = false
     private var snapshotWidth: CGFloat = 1000
     private var sourceIndex: Int?
+    /// Column of each snapshot tile (Masonry) and the pending Masonry drop: into `column`, above `beforeIndex`.
+    private var snapshotColumnIndices: [Int] = []
+    private var masonryTarget: (column: Int, beforeIndex: Int?)?
+
+    enum DropCommit {
+        case index(id: String, index: Int, visibleIDs: [String])
+        case masonry(id: String, column: Int, beforeID: String?, columns: Int, visibleIDs: [String], visibleColumns: [Int])
+    }
 
     func beginDrag(
         itemID: String,
@@ -58,18 +66,21 @@ final class GridDragController {
         columns: Int,
         isUniform: Bool,
         width: CGFloat,
+        assignedColumns: [Int]?,
         image: NSImage?
     ) {
         let ids = items.map(\.id)
         let ratios = items.map(\.aspectRatio)
-        let frames = AssetGalleryLayout.computeFrames(
+        let result = AssetGalleryLayout.computeFrames(
             containerWidth: width,
             columns: columns,
             spacing: 14,
             isUniform: isUniform,
             aspectRatios: ratios,
-            count: items.count
-        ).frames
+            count: items.count,
+            assignedColumns: isUniform ? nil : assignedColumns
+        )
+        let frames = result.frames
 
         guard let idx = ids.firstIndex(of: itemID), idx < frames.count else { return }
 
@@ -84,6 +95,8 @@ final class GridDragController {
         sourceFrame = frames[idx]
         targetIndex = nil
         landingFrame = nil
+        snapshotColumnIndices = result.columnIndices
+        masonryTarget = nil
 
         settleToken = UUID()
         didCommit = false
@@ -98,9 +111,23 @@ final class GridDragController {
 
     /// Successful drop on the grid: the lifted tile flies into its new slot while the rest glide.
     /// Returns the visible IDs and target index to commit, or nil if there is nothing to move.
-    func commitDrop() -> (id: String, index: Int, visibleIDs: [String])? {
-        guard let id = draggingID, let index = targetIndex, let landing = landingFrame else { return nil }
-        let result = (id, index, snapshotIDs)
+    func commitDrop() -> DropCommit? {
+        guard let id = draggingID, let landing = landingFrame else { return nil }
+        let result: DropCommit
+        if let target = masonryTarget {
+            result = .masonry(
+                id: id,
+                column: target.column,
+                beforeID: target.beforeIndex.map { snapshotIDs[$0] },
+                columns: snapshotColumns,
+                visibleIDs: snapshotIDs,
+                visibleColumns: snapshotColumnIndices
+            )
+        } else if let index = targetIndex {
+            result = .index(id: id, index: index, visibleIDs: snapshotIDs)
+        } else {
+            return nil
+        }
         didCommit = true
         settle(into: landing)
         return result
@@ -146,6 +173,10 @@ final class GridDragController {
 
     func updateDrop(at point: CGPoint) {
         guard settleTarget == nil, let srcIdx = sourceIndex, !snapshotFrames.isEmpty else { return }
+        if !snapshotIsUniform {
+            updateMasonryDrop(at: point, sourceIndex: srcIdx)
+            return
+        }
 
         // Direct hit inside a tile frame, else nearest tile center
         let hitIndex: Int
@@ -186,9 +217,58 @@ final class GridDragController {
         landingFrame = hitIndex < newFrames.count ? newFrames[hitIndex] : snapshotFrames[hitIndex]
     }
 
+    /// Masonry: the column under the pointer, and the slot above the first tile in it whose middle is below
+    /// the pointer. Only that column and the one the tile left will shift; every other tile stays put.
+    private func updateMasonryDrop(at point: CGPoint, sourceIndex srcIdx: Int) {
+        let colCount = max(1, snapshotColumns)
+        let spacing: CGFloat = 14
+        let colWidth = max(40, (snapshotWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
+        let column = min(colCount - 1, max(0, Int(floor(point.x / (colWidth + spacing)))))
+
+        let members = snapshotColumnIndices.indices.filter { snapshotColumnIndices[$0] == column && $0 != srcIdx }
+        let beforeIndex = members.first { snapshotFrames[$0].midY > point.y }
+
+        // Hovering where the tile already is: nothing to move.
+        if snapshotColumnIndices[srcIdx] == column && beforeIndex == members.first(where: { $0 > srcIdx }) {
+            masonryTarget = nil
+            targetIndex = nil
+            landingFrame = nil
+            return
+        }
+        if let current = masonryTarget, current.column == column, current.beforeIndex == beforeIndex { return }
+        masonryTarget = (column, beforeIndex)
+
+        // Landing frame: the same layout with the tile moved into its new column slot.
+        var ratios = snapshotRatios
+        var cols = snapshotColumnIndices
+        let movedRatio = ratios.remove(at: srcIdx)
+        cols.remove(at: srcIdx)
+        let insertAt: Int
+        if let b = beforeIndex {
+            insertAt = b > srcIdx ? b - 1 : b
+        } else if let last = members.last {
+            insertAt = (last > srcIdx ? last - 1 : last) + 1
+        } else {
+            insertAt = ratios.count
+        }
+        ratios.insert(movedRatio, at: insertAt)
+        cols.insert(column, at: insertAt)
+        let newFrames = AssetGalleryLayout.computeFrames(
+            containerWidth: snapshotWidth,
+            columns: snapshotColumns,
+            spacing: spacing,
+            isUniform: false,
+            aspectRatios: ratios,
+            count: ratios.count,
+            assignedColumns: cols
+        ).frames
+        landingFrame = insertAt < newFrames.count ? newFrames[insertAt] : nil
+    }
+
     func clearTarget() {
         targetIndex = nil
         landingFrame = nil
+        masonryTarget = nil
     }
 
     func endDrag() {
@@ -207,6 +287,8 @@ final class GridDragController {
         snapshotIDs = []
         snapshotRatios = []
         snapshotFrames = []
+        snapshotColumnIndices = []
+        masonryTarget = nil
     }
 }
 
@@ -224,6 +306,7 @@ struct AssetGridContainer: View {
         } else {
             let isUniform = library.viewMode == .uniform
             let ratios = items.map(\.aspectRatio)
+            let assigned = isUniform ? nil : library.masonryAssignment(for: items, columns: renderedColumns)
 
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
@@ -231,7 +314,8 @@ struct AssetGridContainer: View {
                         columns: renderedColumns,
                         spacing: 14,
                         isUniform: isUniform,
-                        aspectRatios: ratios
+                        aspectRatios: ratios,
+                        assignedColumns: assigned
                     ) {
                         ForEach(items) { item in
                             AssetTileView(
@@ -244,6 +328,7 @@ struct AssetGridContainer: View {
                                         columns: renderedColumns,
                                         isUniform: isUniform,
                                         width: library.gridLayoutWidth,
+                                        assignedColumns: assigned,
                                         image: image
                                     )
                                 },
@@ -291,6 +376,7 @@ struct AssetGridContainer: View {
                     .animation(.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25), value: renderedColumns)
                     .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
                     .animation(GridDragController.reorderMotion, value: items.map(\.id))
+                    .animation(GridDragController.reorderMotion, value: assigned)
                 }
                 .onChange(of: library.keyboardNavTrigger) { _, _ in
                     if let targetID = library.selectedAssetID {
@@ -368,10 +454,15 @@ struct AssetGalleryLayout: Layout {
     let spacing: CGFloat
     let isUniform: Bool
     let aspectRatios: [CGFloat]
+    /// Masonry only: the remembered column for each tile (-1 = shortest column). Tiles keep their column,
+    /// so moving one tile never makes unrelated tiles hop to another column.
+    var assignedColumns: [Int]? = nil
 
     struct LayoutResult {
         let frames: [CGRect]
         let totalHeight: CGFloat
+        /// Column of each frame.
+        var columnIndices: [Int] = []
     }
 
     static func computeFrames(
@@ -380,7 +471,8 @@ struct AssetGalleryLayout: Layout {
         spacing: CGFloat,
         isUniform: Bool,
         aspectRatios: [CGFloat],
-        count: Int
+        count: Int,
+        assignedColumns: [Int]? = nil
     ) -> LayoutResult {
         guard count > 0, containerWidth > 0 else {
             return LayoutResult(frames: [], totalHeight: 0)
@@ -402,11 +494,17 @@ struct AssetGalleryLayout: Layout {
             }
             let rows = Int(ceil(Double(count) / Double(colCount)))
             let totalH = CGFloat(rows) * colWidth + CGFloat(max(0, rows - 1)) * spacing
-            return LayoutResult(frames: frames, totalHeight: totalH)
+            return LayoutResult(frames: frames, totalHeight: totalH, columnIndices: (0..<count).map { $0 % colCount })
         } else {
             var colHeights = Array(repeating: CGFloat(0), count: colCount)
+            var columnIndices: [Int] = []
+            columnIndices.reserveCapacity(count)
             for idx in 0..<count {
-                let col = colHeights.enumerated().min(by: { $0.element < $1.element })?.offset ?? 0
+                let remembered = assignedColumns.flatMap { idx < $0.count ? $0[idx] : nil } ?? -1
+                let col = (0..<colCount).contains(remembered)
+                    ? remembered
+                    : (colHeights.enumerated().min(by: { $0.element < $1.element })?.offset ?? 0)
+                columnIndices.append(col)
                 let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
                 let tileH = colWidth / max(0.35, ratio)
                 let x = CGFloat(col) * (colWidth + spacing)
@@ -415,7 +513,7 @@ struct AssetGalleryLayout: Layout {
                 colHeights[col] += tileH + spacing
             }
             let maxH = max(0, (colHeights.max() ?? 0) - spacing)
-            return LayoutResult(frames: frames, totalHeight: maxH)
+            return LayoutResult(frames: frames, totalHeight: maxH, columnIndices: columnIndices)
         }
     }
 
@@ -426,7 +524,8 @@ struct AssetGalleryLayout: Layout {
             spacing: spacing,
             isUniform: isUniform,
             aspectRatios: aspectRatios,
-            count: count
+            count: count,
+            assignedColumns: isUniform ? nil : assignedColumns
         )
     }
 
@@ -828,7 +927,19 @@ private struct GridReorderDropDelegate: DropDelegate {
         // No target (dropped back on its own slot): the drag session ends as failed and the tile flies home.
         guard let drop = controller.commitDrop() else { return false }
         withAnimation(GridDragController.reorderMotion) {
-            library.moveAsset(id: drop.id, toIndex: drop.index, visibleIDs: drop.visibleIDs)
+            switch drop {
+            case let .index(id, index, visibleIDs):
+                library.moveAsset(id: id, toIndex: index, visibleIDs: visibleIDs)
+            case let .masonry(id, column, beforeID, columns, visibleIDs, visibleColumns):
+                library.moveAssetInMasonry(
+                    id: id,
+                    toColumn: column,
+                    beforeID: beforeID,
+                    columns: columns,
+                    visibleIDs: visibleIDs,
+                    visibleColumns: visibleColumns
+                )
+            }
         }
         return true
     }

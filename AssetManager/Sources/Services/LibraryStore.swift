@@ -48,6 +48,8 @@ final class LibraryStore {
     var lastSelectionPreservingTap: TimeInterval = 0
     var renamingAsset: AssetItem?
     var customOrderByView: [String: [String]] = [:]
+    /// Masonry columns that stay put in Custom order: "viewKey|columnCount" -> asset ID -> column.
+    var masonryColumnsByKey: [String: [String: Int]] = [:]
     var customNamesByPath: [String: String] = [:]
     var activeToast: ToastNotice?
     private var orderSaveTask: Task<Void, Never>?
@@ -117,6 +119,8 @@ final class LibraryStore {
     private let indexFileURL: URL
     private let customOrderFileURL: URL
     private let customNamesFileURL: URL
+    private let masonryColumnsFileURL: URL
+    private var masonrySaveTask: Task<Void, Never>?
 
     private struct PersistedIndex: Codable, Sendable {
         let assets: [AssetItem]
@@ -130,6 +134,7 @@ final class LibraryStore {
         self.indexFileURL = dir.appendingPathComponent("library_index.json")
         self.customOrderFileURL = dir.appendingPathComponent("custom_order.json")
         self.customNamesFileURL = dir.appendingPathComponent("custom_names.json")
+        self.masonryColumnsFileURL = dir.appendingPathComponent("masonry_columns.json")
 
         loadPersistedState()
         loadCachedIndex()
@@ -156,22 +161,76 @@ final class LibraryStore {
         customNamesByPath[item.url.path] != nil
     }
 
-    func moveAsset(id draggedID: String, toIndex targetIndex: Int, visibleIDs: [String]? = nil) {
+    /// Switches to Custom order if needed and returns the full saved order with every visible tile in it.
+    private func prepareCustomOrder(visibleIDs: [String]) -> [String] {
         let key = currentViewKey
-        let currentVisibleIDs = visibleIDs ?? filteredAssets.map(\.id)
-        guard currentVisibleIDs.contains(draggedID), !currentVisibleIDs.isEmpty else { return }
-
         if sortOrder != .custom {
-            customOrderByView[key] = currentVisibleIDs
+            customOrderByView[key] = visibleIDs
             sortOrder = .custom
         }
-
-        var order = customOrderByView[key] ?? currentVisibleIDs
+        var order = customOrderByView[key] ?? visibleIDs
         let existingSet = Set(order)
-        let missing = currentVisibleIDs.filter { !existingSet.contains($0) }
+        let missing = visibleIDs.filter { !existingSet.contains($0) }
         if !missing.isEmpty {
             order = missing + order
         }
+        return order
+    }
+
+    private func masonryColumnKey(columns: Int) -> String {
+        "\(currentViewKey)|\(columns)"
+    }
+
+    /// The remembered Masonry column of each item (-1 = shortest column), or nil when columns aren't pinned:
+    /// only in Masonry + Custom order, after the first drag in this view at this column count.
+    func masonryAssignment(for items: [AssetItem], columns: Int) -> [Int]? {
+        guard viewMode == .masonry, sortOrder == .custom,
+              let map = masonryColumnsByKey[masonryColumnKey(columns: columns)], !map.isEmpty else { return nil }
+        return items.map { map[$0.id] ?? -1 }
+    }
+
+    /// Masonry drop: the tile goes into `column`, just above `beforeID` (or at the bottom of that column).
+    /// Every other tile keeps its column, so only the two affected columns shift.
+    func moveAssetInMasonry(
+        id draggedID: String,
+        toColumn column: Int,
+        beforeID: String?,
+        columns: Int,
+        visibleIDs: [String],
+        visibleColumns: [Int]
+    ) {
+        guard visibleIDs.contains(draggedID), visibleIDs.count == visibleColumns.count else { return }
+        var order = prepareCustomOrder(visibleIDs: visibleIDs)
+        guard let fromIdx = order.firstIndex(of: draggedID) else { return }
+        order.remove(at: fromIdx)
+
+        let insertAt: Int
+        if let beforeID, let b = order.firstIndex(of: beforeID) {
+            insertAt = b
+        } else if let last = Array(zip(visibleIDs, visibleColumns)).last(where: { $0.1 == column && $0.0 != draggedID })?.0,
+                  let l = order.firstIndex(of: last) {
+            insertAt = l + 1
+        } else {
+            insertAt = order.count
+        }
+        order.insert(draggedID, at: insertAt)
+        customOrderByView[currentViewKey] = order
+
+        let key = masonryColumnKey(columns: columns)
+        var map = masonryColumnsByKey[key] ?? [:]
+        for (id, col) in zip(visibleIDs, visibleColumns) { map[id] = col }
+        map[draggedID] = column
+        masonryColumnsByKey[key] = map
+
+        persistCustomOrder()
+        persistMasonryColumns()
+    }
+
+    func moveAsset(id draggedID: String, toIndex targetIndex: Int, visibleIDs: [String]? = nil) {
+        let currentVisibleIDs = visibleIDs ?? filteredAssets.map(\.id)
+        guard currentVisibleIDs.contains(draggedID), !currentVisibleIDs.isEmpty else { return }
+
+        var order = prepareCustomOrder(visibleIDs: currentVisibleIDs)
 
         let clampedVisibleIdx = min(max(0, targetIndex), currentVisibleIDs.count - 1)
         let targetVisibleID = currentVisibleIDs[clampedVisibleIdx]
@@ -181,7 +240,7 @@ final class LibraryStore {
 
         order.remove(at: fromIdx)
         order.insert(draggedID, at: toIdx)
-        customOrderByView[key] = order
+        customOrderByView[currentViewKey] = order
         persistCustomOrder()
     }
 
@@ -277,6 +336,17 @@ final class LibraryStore {
             }
         }
         persistCustomOrder()
+        var remappedColumns = false
+        for (key, map) in masonryColumnsByKey {
+            if let col = map[oldPath] {
+                var m = map
+                m[oldPath] = nil
+                m[newPath] = col
+                masonryColumnsByKey[key] = m
+                remappedColumns = true
+            }
+        }
+        if remappedColumns { persistMasonryColumns() }
         if selectedAssetID == oldPath { selectedAssetID = newPath }
         if lightboxAssetID == oldPath { lightboxAssetID = newPath }
     }
@@ -286,6 +356,21 @@ final class LibraryStore {
         let snapshot = customOrderByView
         let target = customOrderFileURL
         orderSaveTask = Task {
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            await Task.detached(priority: .utility) {
+                if let data = try? JSONEncoder().encode(snapshot) {
+                    try? data.write(to: target, options: .atomic)
+                }
+            }.value
+        }
+    }
+
+    private func persistMasonryColumns() {
+        masonrySaveTask?.cancel()
+        let snapshot = masonryColumnsByKey
+        let target = masonryColumnsFileURL
+        masonrySaveTask = Task {
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled else { return }
             await Task.detached(priority: .utility) {
@@ -575,7 +660,8 @@ final class LibraryStore {
             spacing: 14,
             isUniform: viewMode == .uniform,
             aspectRatios: list.map(\.aspectRatio),
-            count: list.count
+            count: list.count,
+            assignedColumns: masonryAssignment(for: list, columns: renderedGridColumns)
         ).frames
         guard idx < frames.count else { return }
 
@@ -720,6 +806,10 @@ final class LibraryStore {
         if let orderData = try? Data(contentsOf: customOrderFileURL),
            let decodedOrder = try? JSONDecoder().decode([String: [String]].self, from: orderData) {
             self.customOrderByView = decodedOrder
+        }
+        if let columnsData = try? Data(contentsOf: masonryColumnsFileURL),
+           let decodedColumns = try? JSONDecoder().decode([String: [String: Int]].self, from: columnsData) {
+            self.masonryColumnsByKey = decodedColumns
         }
         if let namesData = try? Data(contentsOf: customNamesFileURL),
            let decodedNames = try? JSONDecoder().decode([String: String].self, from: namesData) {

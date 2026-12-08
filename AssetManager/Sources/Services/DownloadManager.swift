@@ -381,7 +381,7 @@ final class DownloadManager {
             // Cap probe at 8 seconds so slow sites never stall a download
             let deadline = Date().addingTimeInterval(8)
             while proc.isRunning && Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.1)
+                try? await Task.sleep(for: .milliseconds(100))
             }
             if proc.isRunning {
                 proc.terminate()

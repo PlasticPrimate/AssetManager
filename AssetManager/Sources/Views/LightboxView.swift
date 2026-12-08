@@ -20,7 +20,6 @@ struct LightboxView: View {
     @ViewState private var rotationDegrees: Double = 0.0
     @ViewState private var cropInsetX: CGFloat = 0.1
     @ViewState private var cropInsetY: CGFloat = 0.1
-    @ViewState private var statusBanner: String?
 
     private var displayPath: (folder: String, file: String) {
         let parent = asset.url.deletingLastPathComponent().path
@@ -56,24 +55,6 @@ struct LightboxView: View {
                                 }
                             }
                             .padding(.horizontal, 18)
-                        }
-
-                        // Subtle toast feedback (e.g. "Saved cropped copy")
-                        if let statusBanner {
-                            VStack {
-                                Spacer()
-                                Text(statusBanner)
-                                    .font(StudioTheme.mono(11, weight: .medium))
-                                    .foregroundStyle(StudioTheme.textPrimary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        Capsule()
-                                            .fill(StudioTheme.bgSurface.opacity(0.95))
-                                            .overlay(Capsule().stroke(StudioTheme.borderStrong, lineWidth: 1))
-                                    )
-                                    .padding(.bottom, 16)
-                            }
                         }
                     }
                     .frame(width: stageGeo.size.width, height: stageGeo.size.height)
@@ -553,20 +534,10 @@ struct LightboxView: View {
         do {
             try data.write(to: outURL, options: .atomic)
             isCropping = false
-            showToast("Saved \(outURL.lastPathComponent)")
+            library.showToast("Saved \(outURL.lastPathComponent)", icon: "crop")
             Task { await library.refreshAll() }
         } catch {
-            showToast("Crop failed: \(error.localizedDescription)")
-        }
-    }
-
-    private func showToast(_ msg: String) {
-        statusBanner = msg
-        Task {
-            try? await Task.sleep(for: .seconds(2.5))
-            if statusBanner == msg {
-                statusBanner = nil
-            }
+            library.showToast("Crop failed: \(error.localizedDescription)", icon: "exclamationmark.triangle", isError: true)
         }
     }
 

@@ -4,6 +4,14 @@ import Foundation
 import ImageIO
 import Observation
 
+struct ToastNotice: Identifiable, Equatable {
+    let id = UUID()
+    let message: String
+    let icon: String?
+    let undoLabel: String?
+    let isError: Bool
+}
+
 @MainActor
 @Observable
 final class LibraryStore {
@@ -21,8 +29,47 @@ final class LibraryStore {
     var isScanning: Bool = false
     var focusSearchTrigger: Int = 0
     var pendingSearchFocus: Bool = false
+    var activeToast: ToastNotice?
+    private var toastUndoAction: (@MainActor () -> Void)?
+    private var toastDismissTask: Task<Void, Never>?
     /// Discrete thumbnail size step (1 = 8 columns smallest ... 7 = 2 columns largest).
     var gridSizeStep: Double = 5
+
+    func showToast(
+        _ message: String,
+        icon: String? = "checkmark.circle",
+        undoLabel: String? = nil,
+        isError: Bool = false,
+        duration: Double? = nil,
+        onUndo: (@MainActor () -> Void)? = nil
+    ) {
+        toastDismissTask?.cancel()
+        let notice = ToastNotice(message: message, icon: icon, undoLabel: undoLabel, isError: isError)
+        toastUndoAction = onUndo
+        activeToast = notice
+
+        let displaySeconds = duration ?? (undoLabel != nil ? 4.5 : 2.4)
+        let noticeID = notice.id
+        toastDismissTask = Task {
+            try? await Task.sleep(for: .seconds(displaySeconds))
+            if !Task.isCancelled && activeToast?.id == noticeID {
+                activeToast = nil
+                toastUndoAction = nil
+            }
+        }
+    }
+
+    func triggerToastUndo() {
+        let action = toastUndoAction
+        dismissToast()
+        action?()
+    }
+
+    func dismissToast() {
+        toastDismissTask?.cancel()
+        activeToast = nil
+        toastUndoAction = nil
+    }
 
     func requestSearchFocus() {
         if lightboxAssetID != nil {
@@ -133,12 +180,21 @@ final class LibraryStore {
     }
 
     func toggleFavorite(_ item: AssetItem) {
-        if favoritePaths.contains(item.url.path) {
-            favoritePaths.remove(item.url.path)
+        let path = item.url.path
+        if favoritePaths.contains(path) {
+            favoritePaths.remove(path)
+            UserDefaults.standard.set(Array(favoritePaths), forKey: favoritesDefaultsKey)
+            showToast("Removed from Favorites", icon: "star", undoLabel: "Undo") { [weak self] in
+                guard let self else { return }
+                self.favoritePaths.insert(path)
+                UserDefaults.standard.set(Array(self.favoritePaths), forKey: self.favoritesDefaultsKey)
+                self.showToast("Restored to Favorites", icon: "star.fill")
+            }
         } else {
-            favoritePaths.insert(item.url.path)
+            favoritePaths.insert(path)
+            UserDefaults.standard.set(Array(favoritePaths), forKey: favoritesDefaultsKey)
+            showToast("Added to Favorites", icon: "star.fill")
         }
-        UserDefaults.standard.set(Array(favoritePaths), forKey: favoritesDefaultsKey)
     }
 
     func isFavorite(_ item: AssetItem) -> Bool {
@@ -170,17 +226,43 @@ final class LibraryStore {
         roots.append(root)
         persistRoots()
         selection = .root(root.id)
+        showToast("Added \(name)", icon: "folder.badge.plus")
         Task { await refreshAll() }
     }
 
     func removeStorageRoot(_ root: StorageRoot) {
+        let previousIndex = roots.firstIndex(where: { $0.id == root.id }) ?? roots.count
+        let removedSubfolders = subfoldersByRoot[root.id]
+        let removedAssets = allAssets.filter { $0.rootID == root.id }
+        let wasSelected: Bool
+        if case .root(let id) = selection, id == root.id {
+            wasSelected = true
+        } else {
+            wasSelected = false
+        }
+
         roots.removeAll { $0.id == root.id }
         subfoldersByRoot.removeValue(forKey: root.id)
         allAssets.removeAll { $0.rootID == root.id }
-        if case .root(let id) = selection, id == root.id {
+        if wasSelected {
             selection = .allAssets
         }
         persistRoots()
+
+        showToast("Removed \(root.name)", icon: "folder.badge.minus", undoLabel: "Undo") { [weak self] in
+            guard let self else { return }
+            let insertAt = min(previousIndex, self.roots.count)
+            self.roots.insert(root, at: insertAt)
+            if let removedSubfolders {
+                self.subfoldersByRoot[root.id] = removedSubfolders
+            }
+            self.allAssets = (self.allAssets + removedAssets).sorted { $0.dateModified > $1.dateModified }
+            if wasSelected {
+                self.selection = .root(root.id)
+            }
+            self.persistRoots()
+            self.showToast("Restored \(root.name)", icon: "folder")
+        }
     }
 
     func revealInFinder(_ item: AssetItem) {
@@ -190,16 +272,36 @@ final class LibraryStore {
     func copyPath(_ item: AssetItem) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(item.url.path, forType: .string)
+        showToast("Copied path", icon: "doc.on.doc")
     }
 
     func trashItem(_ item: AssetItem) {
         do {
-            try FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
+            var trashedURL: NSURL?
+            try FileManager.default.trashItem(at: item.url, resultingItemURL: &trashedURL)
             allAssets.removeAll { $0.id == item.id }
             if selectedAssetID == item.id { selectedAssetID = nil }
             if lightboxAssetID == item.id { lightboxAssetID = nil }
+
+            let originalURL = item.url
+            if let movedTo = trashedURL as URL? {
+                showToast("Moved \(item.filename) to Trash", icon: "trash", undoLabel: "Undo") { [weak self] in
+                    guard let self else { return }
+                    do {
+                        try FileManager.default.moveItem(at: movedTo, to: originalURL)
+                        self.allAssets.append(item)
+                        self.allAssets.sort { $0.dateModified > $1.dateModified }
+                        self.selectedAssetID = item.id
+                        self.showToast("Restored \(item.filename)", icon: "arrow.uturn.backward")
+                    } catch {
+                        self.showToast("Couldn't restore file", icon: "exclamationmark.triangle", isError: true)
+                    }
+                }
+            } else {
+                showToast("Moved \(item.filename) to Trash", icon: "trash")
+            }
         } catch {
-            print("Failed to trash item: \(error)")
+            showToast("Couldn't move to Trash", icon: "exclamationmark.triangle", isError: true)
         }
     }
 

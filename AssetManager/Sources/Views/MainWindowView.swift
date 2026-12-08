@@ -59,10 +59,27 @@ struct MainWindowView: View {
                     .transition(.opacity)
                     .zIndex(20)
             }
+
+            // Quiet Bottom-Center Studio Dark Confirmation / Undo Toast
+            if let toast = library.activeToast {
+                VStack {
+                    Spacer()
+                    StudioToastPill(
+                        toast: toast,
+                        onUndo: { library.triggerToastUndo() },
+                        onDismiss: { library.dismissToast() }
+                    )
+                    .padding(.bottom, library.lightboxAsset == nil ? 22 : 84)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(30)
+            }
         }
         .animation(.easeOut(duration: 0.18), value: library.isSidebarVisible)
         .animation(.easeOut(duration: 0.16), value: library.isInspectorVisible)
         .animation(.easeOut(duration: 0.15), value: library.lightboxAssetID)
+        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: library.activeToast)
         .preferredColorScheme(.dark)
         .background(WindowChromeConfigurator(topBarHeight: 48))
         .background {
@@ -79,6 +96,7 @@ struct MainWindowView: View {
             downloads.onDownloadCompleted = { [weak store] in
                 Task { @MainActor in
                     await store?.refreshAll()
+                    store?.showToast("Download saved to library", icon: "arrow.down.circle.fill")
                 }
             }
         }
@@ -176,5 +194,57 @@ struct MainWindowView: View {
         }
         .buttonStyle(.plain)
         .help(library.viewMode == .masonry ? "Switch to Uniform Grid (⌘⇧G)" : "Switch to Masonry Grid (⌘⇧G)")
+    }
+}
+
+private struct StudioToastPill: View {
+    let toast: ToastNotice
+    let onUndo: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if let icon = toast.icon {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(toast.isError ? StudioTheme.accentOffline : StudioTheme.textSecondary)
+            }
+
+            Text(toast.message)
+                .font(StudioTheme.ui(12, weight: .medium))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .lineLimit(1)
+
+            if let undoLabel = toast.undoLabel {
+                Rectangle()
+                    .fill(StudioTheme.borderStrong)
+                    .frame(width: 1, height: 12)
+
+                Button(undoLabel) {
+                    onUndo()
+                }
+                .buttonStyle(.plain)
+                .font(StudioTheme.ui(12, weight: .semibold))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(
+            Capsule()
+                .fill(StudioTheme.bgSurface.opacity(0.96))
+                .overlay(
+                    Capsule()
+                        .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                )
+                .shadow(color: Color.black.opacity(0.45), radius: 14, y: 6)
+        )
+        .onTapGesture {
+            if toast.undoLabel == nil {
+                onDismiss()
+            }
+        }
     }
 }

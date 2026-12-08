@@ -109,7 +109,7 @@ Each entry says what we chose, why, and what we decided against. If you want to 
   - The other cards slide out of the way.
   - Nothing highlights the spot where it will land.
   - When you let go, the copy springs into its new spot. If you let go somewhere that isn't the grid, like the sidebar or top bar, it flies back home. If its home spot has scrolled out of view (for example after edge scrolling), it flies toward it and slides under the top (or bottom) edge of the grid, like a picture being scrolled away, rather than drawing across the top bar. (A fade-out was tried and rejected.)
-  - Dragging out of the window gives a small preview for dropping into other apps. This always copies the file, never moves it. As it leaves the window, the picture shrinks into the pointer and fades (180ms) while macOS's small file preview takes over; coming back in, it grows out of the pointer again.
+  - Dragging out of the window gives a small preview for dropping into other apps. This always copies the file, never moves it. As the pointer nears the window's left, right or top edge, the picture gradually shrinks into exactly the small file preview macOS shows outside (same size, spot and border), so the swap at the edge is invisible. Coming back in, it grows again. The bottom edge is left out because that's where the grid scrolls; there the swap is instant. (A timed shrink-and-fade was tried first and rejected: it created a third in-between thumbnail.)
 - **Why:**
   - The system's own drag image shrank the picture and looked cheap. Drawing our own copy matches how Atelier feels.
   - A landing highlight looked noisy.

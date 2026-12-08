@@ -32,8 +32,17 @@ final class GridDragController {
     var settleTarget: CGRect?
     /// Global origin of the tile when it was picked up.
     private(set) var liftStartOrigin: CGPoint = .zero
-    /// Where on the tile it was grabbed (0–1), so it shrinks into the pointer when leaving the window.
+    /// Where on the tile it was grabbed (0–1), as a fraction of its size.
     private(set) var liftGrabAnchor: UnitPoint = .center
+    /// Size of the small file preview macOS shows once the picture leaves the window.
+    private(set) var compactSize: CGSize = CGSize(width: 112, height: 112)
+
+    /// The small "file" preview used outside the window. Shared by the system drag image and the lifted
+    /// tile, so the tile can shrink to exactly this before handing over.
+    static func compactPreviewSize(tileWidth: CGFloat, aspectRatio: CGFloat) -> CGSize {
+        let w = min(124, max(80, tileWidth * 0.48))
+        return CGSize(width: w, height: w / max(0.45, min(2.2, aspectRatio)))
+    }
     /// Global origin of AssetGalleryLayout, updated on scroll/resize. Not observed.
     @ObservationIgnored var layoutOrigin: CGPoint = .zero
     /// Visible area of the grid (global coordinates), updated on resize. Not observed.
@@ -64,7 +73,7 @@ final class GridDragController {
     @ObservationIgnored var maxScrollOffsetY: CGFloat = 0
     /// Scrolls the grid to a y offset (set by the grid).
     @ObservationIgnored var scrollToY: ((CGFloat) -> Void)?
-    @ObservationIgnored private var grabPoint: CGPoint = .zero
+    @ObservationIgnored private(set) var grabPoint: CGPoint = .zero
     @ObservationIgnored private var edgeLink: CADisplayLink?
     @ObservationIgnored private var edgeLinkTarget: EdgeScrollLinkTarget?
     @ObservationIgnored private var edgeEnteredAt: TimeInterval?
@@ -204,6 +213,7 @@ final class GridDragController {
             x: min(1, max(0, grab.x / max(1, tileSize.width))),
             y: min(1, max(0, grab.y / max(1, tileSize.height)))
         )
+        compactSize = Self.compactPreviewSize(tileWidth: tileSize.width, aspectRatio: ratios[idx])
         hiddenID = itemID
         grabPoint = grab
         startEdgeScrolling()
@@ -956,9 +966,7 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
             startScreenPoint = window.convertPoint(toScreen: startPt)
 
             let rawThumb = ThumbnailCache.shared.syncPreviewImage(for: item)
-            let compactW: CGFloat = min(124, max(80, bounds.width * 0.48))
-            let compactH: CGFloat = compactW / max(0.45, min(2.2, item.aspectRatio))
-            compactSize = NSSize(width: compactW, height: compactH)
+            compactSize = GridDragController.compactPreviewSize(tileWidth: bounds.width, aspectRatio: item.aspectRatio)
             compactSnapshot = Self.renderTileSnapshot(
                 image: rawThumb,
                 size: compactSize,
@@ -1122,7 +1130,7 @@ struct LiftedTileLayer: View {
         GeometryReader { geo in
             if controller.draggingID != nil, controller.liftSize != .zero {
                 let layerOrigin = geo.frame(in: .global).origin
-                LiftedTile(controller: controller, layerOrigin: layerOrigin)
+                LiftedTile(controller: controller, layerOrigin: layerOrigin, layerSize: geo.size)
                     .id(controller.draggingID)
             }
         }
@@ -1134,15 +1142,50 @@ struct LiftedTileLayer: View {
 private struct LiftedTile: View {
     let controller: GridDragController
     let layerOrigin: CGPoint
+    let layerSize: CGSize
     @ViewState private var raised = false
-    private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+    /// How far the picture has turned into the small Mac file (0 = full picture, 1 = exactly the file
+    /// preview macOS shows outside). It follows the pointer's distance to the window's left, right and top
+    /// edges (not the bottom, where the grid scrolls), so the swap at the edge is invisible.
+    /// Each edge's shrink zone is up to 64pt (44pt at the top), but never reaches where the pointer was at
+    /// pickup, so a card near the edge doesn't shrink the moment it's picked up.
+    private func fileProgress(pointer: CGPoint, start: CGPoint) -> CGFloat {
+        func zone(_ max: CGFloat, _ startDistance: CGFloat) -> CGFloat {
+            Swift.max(12, Swift.min(max, startDistance - 6))
+        }
+        let left = 1 - pointer.x / zone(64, start.x)
+        let right = 1 - (layerSize.width - pointer.x) / zone(64, layerSize.width - start.x)
+        let top = 1 - pointer.y / zone(44, start.y)
+        let t = min(1, max(0, max(left, right, top)))
+        return t * t * (3 - 2 * t) // smooth start and finish
+    }
 
     var body: some View {
         let settling = controller.settleTarget != nil
-        let size = controller.settleTarget?.size ?? controller.liftSize
+        // Pointer position inside this layer.
+        let pointer = CGPoint(
+            x: controller.liftStartOrigin.x + controller.grabPoint.x + controller.dragDelta.width - layerOrigin.x,
+            y: controller.liftStartOrigin.y + controller.grabPoint.y + controller.dragDelta.height - layerOrigin.y
+        )
+        let start = CGPoint(
+            x: controller.liftStartOrigin.x + controller.grabPoint.x - layerOrigin.x,
+            y: controller.liftStartOrigin.y + controller.grabPoint.y - layerOrigin.y
+        )
+        let p = settling ? 0 : fileProgress(pointer: pointer, start: start)
+        let lift = controller.liftSize, file = controller.compactSize
+        let size = controller.settleTarget?.size ?? CGSize(
+            width: lift.width + (file.width - lift.width) * p,
+            height: lift.height + (file.height - lift.height) * p
+        )
+        // The grabbed spot stays under the pointer, drifting to the centre as it becomes the file preview.
+        let anchor = UnitPoint(
+            x: controller.liftGrabAnchor.x + (0.5 - controller.liftGrabAnchor.x) * p,
+            y: controller.liftGrabAnchor.y + (0.5 - controller.liftGrabAnchor.y) * p
+        )
         let globalOrigin = controller.settleTarget?.origin ?? CGPoint(
-            x: controller.liftStartOrigin.x + controller.dragDelta.width,
-            y: controller.liftStartOrigin.y + controller.dragDelta.height
+            x: layerOrigin.x + pointer.x - anchor.x * size.width,
+            y: layerOrigin.y + pointer.y - anchor.y * size.height
         )
         let lifted = raised && !settling
 
@@ -1158,23 +1201,15 @@ private struct LiftedTile: View {
         .frame(width: size.width, height: size.height)
         .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
         .overlay(
+            // Blends into the file preview's border (white 35%, 2pt) as it becomes the file.
             RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
-                .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                .stroke(Color.white.opacity(0.10 + 0.25 * p), lineWidth: 1 + p)
         )
-        .shadow(color: .black.opacity(lifted ? 0.45 : 0.0), radius: lifted ? 22 : 4, y: lifted ? 14 : 2)
-        .rotationEffect(.degrees(lifted ? 1.5 : 0))
-        .scaleEffect(lifted ? 1.04 : 1)
-        // Leaving the window, the picture becomes a file for other apps: it shrinks into the pointer and
-        // fades, handing over to the small file preview macOS shows outside. Coming back, it grows out of
-        // the pointer again. Only these two properties animate; the position keeps tracking the mouse.
-        .animation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.18)) { tile in
-            tile
-                .scaleEffect(
-                    controller.isOutsideWindow && !reduceMotion ? 0.35 : 1,
-                    anchor: controller.liftGrabAnchor
-                )
-                .opacity(controller.isOutsideWindow ? 0 : 1)
-        }
+        .shadow(color: .black.opacity(lifted ? 0.45 * (1 - p) : 0.0), radius: lifted ? 22 : 4, y: lifted ? 14 : 2)
+        .rotationEffect(.degrees(lifted ? 1.5 * (1 - p) : 0))
+        .scaleEffect(lifted ? 1 + 0.04 * (1 - p) : 1, anchor: anchor)
+        // Outside the window macOS shows the file preview; by then this copy is the same size and spot.
+        .opacity(controller.isOutsideWindow ? 0 : 1)
         .offset(x: globalOrigin.x - layerOrigin.x, y: globalOrigin.y - layerOrigin.y)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .mask(alignment: .topLeading) {

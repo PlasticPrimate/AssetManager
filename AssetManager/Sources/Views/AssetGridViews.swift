@@ -37,8 +37,12 @@ final class GridDragController {
     @ObservationIgnored private var didCommit = false
     @ObservationIgnored private var settleToken = UUID()
 
-    static let settleDuration: Double = 0.48
-    static let settleAnimation = Animation.timingCurve(0.25, 0.9, 0.3, 1, duration: settleDuration)
+    /// One shared motion for a drop: the carried tile gliding into its slot and the neighbours sliding over
+    /// use the exact same spring, so everything lands on the same frame.
+    static let reorderMotion = Animation.spring(response: 0.34, dampingFraction: 0.88)
+    static let settleAnimation = reorderMotion
+    /// When the real tile reappears under the carried copy (the spring is visually at rest by then).
+    static let settleDuration: Double = 0.5
 
     private(set) var snapshotIDs: [String] = []
     private(set) var snapshotRatios: [CGFloat] = []
@@ -286,7 +290,7 @@ struct AssetGridContainer: View {
                     .padding(.vertical, 20)
                     .animation(.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25), value: renderedColumns)
                     .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
-                    .animation(.spring(response: 0.30, dampingFraction: 0.88), value: items.map(\.id))
+                    .animation(GridDragController.reorderMotion, value: items.map(\.id))
                 }
                 .onChange(of: library.keyboardNavTrigger) { _, _ in
                     if let targetID = library.selectedAssetID {
@@ -823,7 +827,7 @@ private struct GridReorderDropDelegate: DropDelegate {
     func performDrop(info: DropInfo) -> Bool {
         // No target (dropped back on its own slot): the drag session ends as failed and the tile flies home.
         guard let drop = controller.commitDrop() else { return false }
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+        withAnimation(GridDragController.reorderMotion) {
             library.moveAsset(id: drop.id, toIndex: drop.index, visibleIDs: drop.visibleIDs)
         }
         return true

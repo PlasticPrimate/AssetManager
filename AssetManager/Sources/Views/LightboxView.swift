@@ -586,7 +586,7 @@ struct LightboxView: View {
             try data.write(to: outURL, options: .atomic)
             isCropping = false
             library.showToast("Saved \(outURL.lastPathComponent)", icon: "crop")
-            Task { await library.refreshAll() }
+            Task { await library.refresh(containing: outURL) }
         } catch {
             library.showToast("Crop failed: \(error.localizedDescription)", icon: "exclamationmark.triangle", isError: true)
         }

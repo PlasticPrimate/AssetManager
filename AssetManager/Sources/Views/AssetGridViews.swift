@@ -377,10 +377,17 @@ struct AssetGridContainer: View {
 
     var body: some View {
         if library.filteredAssets.isEmpty {
-            emptyStateView
+            if library.isScanning {
+                ScanLoadingView(library: library)
+            } else {
+                emptyStateView
+            }
         } else {
             GridScroller(library: library, columns: renderedColumns)
             .background(StudioTheme.bgCanvas)
+            .overlay(alignment: .top) {
+                PreviewPrepBar(library: library)
+            }
             .onAppear {
                 renderedColumns = library.gridColumnCount
                 library.renderedGridColumns = library.gridColumnCount
@@ -406,11 +413,11 @@ struct AssetGridContainer: View {
 
     private var emptyStateView: some View {
         VStack(spacing: 14) {
-            Image(systemName: library.isScanning ? "arrow.triangle.2.circlepath" : "photo.on.rectangle.angled")
+            Image(systemName: "photo.on.rectangle.angled")
                 .font(.system(size: 28, weight: .light))
                 .foregroundStyle(StudioTheme.textMuted)
 
-            Text(library.isScanning ? "Indexing assets..." : "No assets in this view")
+            Text("No assets in this view")
                 .font(StudioTheme.ui(15, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
 

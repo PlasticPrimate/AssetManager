@@ -112,7 +112,7 @@ struct SidebarView: View {
                                                 NSWorkspace.shared.open(root.url)
                                             }
                                             Button("Refresh Folder") {
-                                                Task { await library.refreshAll() }
+                                                Task { await library.refresh(roots: [root]) }
                                             }
                                             Divider()
                                             Button("Remove from Sidebar", role: .destructive) {

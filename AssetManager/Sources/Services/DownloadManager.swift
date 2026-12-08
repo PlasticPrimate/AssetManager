@@ -18,7 +18,8 @@ final class DownloadManager {
     private let stagingRoot: URL
     let managedBinDir: URL
 
-    var onDownloadCompleted: (() -> Void)?
+    /// Called with the folder the files were saved to.
+    var onDownloadCompleted: ((URL) -> Void)?
 
     init() {
         let fm = FileManager.default
@@ -548,7 +549,7 @@ final class DownloadManager {
         jobs[idx].status = .completed
         jobs[idx].progress = 1.0
         jobs[idx].detailText = "Completed · \(job.destinationFolder.lastPathComponent)"
-        onDownloadCompleted?()
+        onDownloadCompleted?(job.destinationFolder)
     }
 
     private nonisolated static func moveContents(from sourceDir: URL, to destDir: URL) -> String? {

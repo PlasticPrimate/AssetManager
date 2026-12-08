@@ -13,9 +13,10 @@ actor PreviewLoader {
     enum Lane: Hashable, Sendable {
         case grid    // grid cards, filmstrip, preloading neighbours
         case viewer  // the picture the user is looking at (full screen, Inspector)
+        case background // making small copies ahead of time for newly added pictures
     }
 
-    private static let limits: [Lane: Int] = [.grid: 3, .viewer: 2]
+    private static let limits: [Lane: Int] = [.grid: 3, .viewer: 2, .background: 2]
 
     private var freeSlots: [Lane: Int] = PreviewLoader.limits
     private var slotQueue: [Lane: [(id: UUID, cont: CheckedContinuation<Bool, Never>)]] = [:]

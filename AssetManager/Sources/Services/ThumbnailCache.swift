@@ -162,19 +162,42 @@ actor ThumbnailCache {
         return await PreviewLoader.shared.load(key: key, lane: lane) { [self] in
             // Another load may have finished while this one waited.
             if let mem = memoryCache.object(forKey: key) { return SendableImage(nsImage: mem) }
-            let generated: NSImage?
-            switch item.mediaType {
-            case .image:
-                generated = Self.generateImageThumbnail(url: item.url, maxPixelSize: maxPixelSize)
-            case .video:
-                generated = await Self.generateVideoThumbnail(url: item.url, maxPixelSize: maxPixelSize)
-            case .design, .other:
-                generated = await Self.generateQuickLookThumbnail(url: item.url, maxPixelSize: maxPixelSize)
-            }
-            guard let generated else { return nil }
+            guard let generated = await Self.generate(for: item, maxPixelSize: maxPixelSize) else { return nil }
             memoryCache.setObject(generated, forKey: key, cost: Self.cost(of: generated))
             Self.saveToDisk(image: generated, at: diskURL)
             return SendableImage(nsImage: generated)
+        }
+    }
+
+    /// True if a copy of this size is already saved on the Mac.
+    nonisolated func hasSavedCopy(for item: AssetItem, size: Int) -> Bool {
+        let key = cacheKey(for: item, size: size)
+        return FileManager.default.fileExists(atPath: diskCacheDir.appendingPathComponent("\(key).jpg").path)
+    }
+
+    /// Makes and saves a copy ahead of time (when pictures are added), in the background lane so it
+    /// never slows what's on screen. Not kept in memory: thousands at once would push out what you're viewing.
+    nonisolated func prepareSavedCopy(for item: AssetItem, size: Int) async {
+        let key = cacheKey(for: item, size: size)
+        let diskURL = diskCacheDir.appendingPathComponent("\(key).jpg")
+        guard !FileManager.default.fileExists(atPath: diskURL.path) else { return }
+        _ = await PreviewLoader.shared.load(key: "prep|" + key, lane: .background) {
+            guard !FileManager.default.fileExists(atPath: diskURL.path),
+                  let generated = await Self.generate(for: item, maxPixelSize: CGFloat(size)) else { return nil }
+            Self.saveToDisk(image: generated, at: diskURL)
+            return nil
+        }
+    }
+
+    /// Makes a copy from the original file (the slow part, especially on the NAS).
+    private nonisolated static func generate(for item: AssetItem, maxPixelSize: CGFloat) async -> NSImage? {
+        switch item.mediaType {
+        case .image:
+            return generateImageThumbnail(url: item.url, maxPixelSize: maxPixelSize)
+        case .video:
+            return await generateVideoThumbnail(url: item.url, maxPixelSize: maxPixelSize)
+        case .design, .other:
+            return await generateQuickLookThumbnail(url: item.url, maxPixelSize: maxPixelSize)
         }
     }
 

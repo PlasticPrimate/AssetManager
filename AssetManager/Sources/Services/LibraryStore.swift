@@ -8,6 +8,23 @@ enum GridNavDirection {
     case left, right, up, down
 }
 
+/// What a scan is doing, for the loading screen shown while a newly added folder is scanned.
+struct ScanProgress: Equatable, Sendable {
+    enum Phase: Equatable, Sendable {
+        case finding   // listing the files (total not known yet)
+        case reading   // reading each new picture's size
+    }
+    var phase: Phase
+    var done: Int
+    var total: Int
+}
+
+/// Small copies being made ahead of time for newly added pictures (the slim bar at the top of the grid).
+struct PreviewPrepProgress: Equatable {
+    var done: Int
+    var total: Int
+}
+
 struct ToastNotice: Identifiable, Equatable {
     let id = UUID()
     let message: String
@@ -57,7 +74,15 @@ final class LibraryStore {
     var lightboxAssetID: String?
     var isSidebarVisible: Bool = true
     var isInspectorVisible: Bool = false
-    var isScanning: Bool = false
+    /// Scans in progress (several can overlap, e.g. a download finishing during a refresh).
+    var activeScans = 0
+    var isScanning: Bool { activeScans > 0 }
+    /// Progress of the latest scan. Only the loading screen watches this.
+    var scanProgress: ScanProgress?
+    /// Progress of making small copies ahead of time. Only the slim bar watches this.
+    var previewPrep: PreviewPrepProgress?
+    @ObservationIgnored private var previewPrepTask: Task<Void, Never>?
+    @ObservationIgnored private var scanToken = 0
     var focusSearchTrigger: Int = 0
     var pendingSearchFocus: Bool = false
     var keyboardNavTrigger: Int = 0
@@ -599,9 +624,13 @@ final class LibraryStore {
         let root = StorageRoot(name: name, path: normalized)
         roots.append(root)
         persistRoots()
+        // Counts as scanning straight away, so the new (empty) view shows the loading screen, not "No assets".
+        activeScans += 1
         selection = .root(root.id)
-        showToast("Added \(name)", icon: "folder.badge.plus")
-        Task { await refreshAll() }
+        Task {
+            await refresh(roots: [root])
+            activeScans -= 1
+        }
     }
 
     func removeStorageRoot(_ root: StorageRoot) {
@@ -622,6 +651,7 @@ final class LibraryStore {
             selection = .allAssets
         }
         persistRoots()
+        if previewPrepTask != nil { prepareSmallCopies() }
 
         showToast("Removed \(root.name)", icon: "folder.badge.minus", undoLabel: "Undo") { [weak self] in
             guard let self else { return }
@@ -773,31 +803,110 @@ final class LibraryStore {
     }
 
     func refreshAll() async {
-        isScanning = true
-        defer { isScanning = false }
+        await refresh(roots: roots)
+    }
 
-        let currentRoots = roots
-        let existingAssets = allAssets
-        let existingSubfolders = subfoldersByRoot
+    /// Re-checks the drive that holds `url` (after a download or a saved crop). Folders outside every
+    /// added drive aren't in the library, so nothing is scanned.
+    func refresh(containing url: URL) async {
+        let path = url.standardizedFileURL.path
+        guard let root = roots.first(where: { path == $0.path || path.hasPrefix($0.path.hasSuffix("/") ? $0.path : $0.path + "/") }) else { return }
+        await refresh(roots: [root])
+    }
 
+    /// Scans only `targets`, keeping every other drive's pictures as they are, then makes small copies
+    /// ahead of time for any new pictures.
+    func refresh(roots targets: [StorageRoot]) async {
+        guard !targets.isEmpty else { return }
+        activeScans += 1
+        defer { activeScans -= 1 }
+        scanToken += 1
+        let token = scanToken
+        scanProgress = ScanProgress(phase: .finding, done: 0, total: 0)
+
+        let targetIDs = Set(targets.map(\.id))
+        let existingAssets = allAssets.filter { targetIDs.contains($0.rootID) }
+        let existingSubfolders = subfoldersByRoot.filter { targetIDs.contains($0.key) }
+        let wasEmpty = filteredAssets.isEmpty
+
+        // Progress is passed back at most about 20 times a second, so the screen isn't flooded.
+        let reporter = ScanReporter { [weak self] progress in
+            Task { @MainActor in
+                guard let self, self.scanToken == token else { return }
+                self.scanProgress = progress
+            }
+        }
         let scanned = await Task.detached(priority: .userInitiated) {
             Self.scanRoots(
-                currentRoots,
+                targets,
                 existingAssets: existingAssets,
-                existingSubfolders: existingSubfolders
+                existingSubfolders: existingSubfolders,
+                reporter: reporter
             )
         }.value
 
-        let sortedAssets = scanned.assets.sorted { $0.dateModified > $1.dateModified }
-        self.allAssets = sortedAssets
-        self.subfoldersByRoot = scanned.subfolders
+        // Merge into the current list (it may have changed during the scan, e.g. a rename or a removed drive).
+        let liveRootIDs = Set(roots.map(\.id))
+        let kept = allAssets.filter { !targetIDs.contains($0.rootID) }
+        let fresh = scanned.assets.filter { liveRootIDs.contains($0.rootID) }
+        let merged = (kept + fresh).sorted { $0.dateModified > $1.dateModified }
+        allAssets = merged
+        for id in targetIDs where liveRootIDs.contains(id) {
+            subfoldersByRoot[id] = scanned.subfolders[id] ?? []
+        }
+        if scanToken == token { scanProgress = nil }
+        // A view that was empty while scanning plays the usual fade-in as its pictures arrive.
+        if wasEmpty, !filteredAssets.isEmpty { gridRevealToken += 1 }
 
-        let snapshot = PersistedIndex(assets: sortedAssets, subfolders: scanned.subfolders)
+        let snapshot = PersistedIndex(assets: merged, subfolders: subfoldersByRoot)
         let targetURL = indexFileURL
         Task.detached(priority: .utility) {
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: targetURL, options: .atomic)
             }
+        }
+        prepareSmallCopies()
+    }
+
+    /// Makes the small copy of every picture that doesn't have one saved yet, in the background, so
+    /// browsing is instant afterwards (what Photos and Lightroom do on import). Runs again after each scan;
+    /// pictures that already have a copy are skipped, so each copy is only ever made once.
+    private func prepareSmallCopies() {
+        previewPrepTask?.cancel()
+        let reachable = Set(roots.filter(\.isAccessible).map(\.id)) // one check per drive, not per picture
+        let items = allAssets.filter { reachable.contains($0.rootID) }
+        let size = ThumbnailCache.gridTiers[0]
+        previewPrepTask = Task { [weak self] in
+            let missing = await Task.detached(priority: .utility) {
+                items.filter { !ThumbnailCache.shared.hasSavedCopy(for: $0, size: size) }
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            guard !missing.isEmpty else {
+                self.previewPrep = nil
+                return
+            }
+            self.previewPrep = PreviewPrepProgress(done: 0, total: missing.count)
+            var done = 0
+            await withTaskGroup(of: Void.self) { group in
+                var next = 0
+                // A few in flight; the background lane itself limits how many run at once.
+                for _ in 0..<min(4, missing.count) {
+                    let item = missing[next]; next += 1
+                    group.addTask { await ThumbnailCache.shared.prepareSavedCopy(for: item, size: size) }
+                }
+                while await group.next() != nil {
+                    if Task.isCancelled { group.cancelAll(); break }
+                    done += 1
+                    if done % 5 == 0 || done == missing.count {
+                        self.previewPrep = PreviewPrepProgress(done: done, total: missing.count)
+                    }
+                    if next < missing.count {
+                        let item = missing[next]; next += 1
+                        group.addTask { await ThumbnailCache.shared.prepareSavedCopy(for: item, size: size) }
+                    }
+                }
+            }
+            if !Task.isCancelled { self.previewPrep = nil }
         }
     }
 
@@ -879,7 +988,8 @@ final class LibraryStore {
     private nonisolated static func scanRoots(
         _ roots: [StorageRoot],
         existingAssets: [AssetItem],
-        existingSubfolders: [UUID: [FolderNode]]
+        existingSubfolders: [UUID: [FolderNode]],
+        reporter: ScanReporter? = nil
     ) -> (assets: [AssetItem], subfolders: [UUID: [FolderNode]]) {
         let fm = FileManager.default
         let existingByPath = Dictionary(uniqueKeysWithValues: existingAssets.map { ($0.url.path, $0) })
@@ -938,12 +1048,14 @@ final class LibraryStore {
                 let modDate = rv.contentModificationDate ?? .distantPast
                 let addDate = rv.addedToDirectoryDate ?? modDate
                 candidateFiles.append((fileURL, ext, size, modDate, addDate))
+                reporter?.report(ScanProgress(phase: .finding, done: candidateFiles.count, total: 0))
             }
 
             var rootAssets: [AssetItem] = []
             rootAssets.reserveCapacity(candidateFiles.count)
 
-            for entry in candidateFiles {
+            for (n, entry) in candidateFiles.enumerated() {
+                reporter?.report(ScanProgress(phase: .reading, done: n, total: candidateFiles.count))
                 // Fast incremental reuse: skip CGImageSource & sidecar reads if unchanged
                 if let cached = existingByPath[entry.url.path],
                    cached.fileSize == entry.size,
@@ -1024,5 +1136,30 @@ final class LibraryStore {
             return (webURL, "gallery-dl")
         }
         return nil
+    }
+}
+
+/// Passes scan progress from the scanning thread to the screen, at most about 20 times a second.
+final class ScanReporter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastSent: TimeInterval = 0
+    private var lastPhase: ScanProgress.Phase?
+    private let send: @Sendable (ScanProgress) -> Void
+
+    init(send: @escaping @Sendable (ScanProgress) -> Void) {
+        self.send = send
+    }
+
+    func report(_ progress: ScanProgress) {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        // Always pass on a change of phase; otherwise at most every 50ms.
+        let due = progress.phase != lastPhase || now - lastSent >= 0.05
+        if due {
+            lastSent = now
+            lastPhase = progress.phase
+        }
+        lock.unlock()
+        if due { send(progress) }
     }
 }

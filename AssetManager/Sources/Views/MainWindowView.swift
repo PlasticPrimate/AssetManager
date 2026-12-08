@@ -172,9 +172,9 @@ struct MainWindowView: View {
         }
         .onAppear {
             let store = library
-            downloads.onDownloadCompleted = { [weak store] in
+            downloads.onDownloadCompleted = { [weak store] folder in
                 Task { @MainActor in
-                    await store?.refreshAll()
+                    await store?.refresh(containing: folder)
                     store?.showToast("Download saved to library", icon: "arrow.down.circle.fill")
                 }
             }

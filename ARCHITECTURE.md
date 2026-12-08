@@ -163,6 +163,15 @@ Each entry says what we chose, why, and what we decided against. If you want to 
 - **Fade-in:** only plays when you sort or open a folder. Cards built later, as you scroll, just appear (`gridRevealDate`).
 - **Why not Apple's collection view?** It would mean rewriting the Masonry layout, dragging and the fade-in. This keeps all of them as they are.
 
+### 9. Full-screen viewer: native AppKit zoom, Total Full Screen & shared filmstrip (v0.5.75–v0.5.80)
+
+- **Zooming (`ZoomableImageScrollView`):** uses a pure GPU layer-backed AppKit `NSImageView` inside `NSScrollView` (`allowsMagnification = true`, centered via `CenteringClipView`), matching macOS Preview.
+  - **Why not SwiftUI `MagnifyGesture` or `NSHostingView`?** SwiftUI's `MagnifyGesture` misses macOS trackpad pinch events, swapping between `ZStack` and `ScrollView` at 1.02× snapped to the top-left corner, and wrapping `NSHostingView` inside `NSScrollView` caused a startup hitch on pinch when SwiftUI re-laid out the image. A direct layer-backed `NSImageView` gives 0ms pinch start, cursor-centered 120Hz zoom, and native inertia panning.
+  - **Consistent zoom feel:** `⌃+`/`⌃-` and `⌘+`/`⌘-` scale multiplicatively (`×1.18`), and the top-bar zoom slider uses a logarithmic scale (`log2(0.5...4.0)`) so speed feels uniform from 50% to 400%. Slider sync is throttled during live pinch (and skipped in Total Full Screen) so SwiftUI never fights AppKit.
+- **Total Full Screen:** single-clicking a photo hides all chrome and expands it edge-to-edge, placing a bare `×` button in the exact top-right slot where the Info icon sat. Clicking the photo again, pressing `Esc`, or clicking `×` returns to normal full-screen view.
+- **Filmstrip:** reuses the already-preloaded `560px` copies synchronously on Frame 0 and warms ±30 neighbors in RAM, with full `68pt`-tall hit targets so clicking anywhere on the strip selects that photo immediately.
+- **Videos:** `scanRoots` reads real video pixel dimensions (applying `preferredTransform` so vertical/rotated MP4s render tall) and duration via `AVURLAsset`.
+
 ---
 
 ## Smoothness rules

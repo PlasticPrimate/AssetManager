@@ -19,6 +19,7 @@ struct MainWindowView: View {
                 } else {
                     VStack(spacing: 0) {
                         topToolbar
+                            .zIndex(5)
                         AssetGridContainer(library: library)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -46,7 +47,11 @@ struct MainWindowView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(library.isSidebarVisible ? "Hide Sidebar (⌘\\)" : "Show Sidebar (⌘\\)")
+                .studioTooltip(
+                    library.isSidebarVisible ? "Hide Sidebar" : "Show Sidebar",
+                    shortcut: "⌘\\",
+                    alignment: .leading
+                )
                 .padding(.leading, 82)
                 .frame(height: 48)
                 .ignoresSafeArea(.container, edges: .top)
@@ -155,7 +160,11 @@ struct MainWindowView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help("Toggle Inspector (⌘I)")
+                .studioTooltip(
+                    library.isInspectorVisible ? "Hide Inspector" : "Show Inspector",
+                    shortcut: "I",
+                    alignment: .trailing
+                )
             }
         }
         .padding(.horizontal, 16)
@@ -195,7 +204,76 @@ struct MainWindowView: View {
                 )
         }
         .buttonStyle(.plain)
-        .help(library.viewMode == .masonry ? "Switch to Uniform Grid (⌘⇧G)" : "Switch to Masonry Grid (⌘⇧G)")
+        .studioTooltip(
+            library.viewMode == .masonry ? "Uniform Layout" : "Masonry Layout",
+            shortcut: "⌘⇧G",
+            alignment: .trailing
+        )
+    }
+}
+
+private struct StudioTooltipModifier: ViewModifier {
+    let title: String
+    let shortcut: String
+    let alignment: HorizontalAlignment
+
+    @ViewState private var isVisible: Bool = false
+    @ViewState private var hoverTask: Task<Void, Never>?
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { hovering in
+                hoverTask?.cancel()
+                if hovering {
+                    hoverTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(220))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            isVisible = true
+                        }
+                    }
+                } else {
+                    withAnimation(.easeOut(duration: 0.08)) {
+                        isVisible = false
+                    }
+                }
+            }
+            .overlay(alignment: alignment == .leading ? .bottomLeading : .bottomTrailing) {
+                if isVisible {
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(StudioTheme.ui(11, weight: .medium))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                        Text(shortcut)
+                            .font(StudioTheme.mono(10, weight: .medium))
+                            .foregroundStyle(StudioTheme.textSecondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(StudioTheme.bgChip, in: RoundedRectangle(cornerRadius: 4))
+                    }
+                    .fixedSize()
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(StudioTheme.bgSurface.opacity(0.98))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                            )
+                            .shadow(color: Color.black.opacity(0.45), radius: 10, y: 4)
+                    )
+                    .offset(y: 34)
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .offset(y: -3)))
+                }
+            }
+    }
+}
+
+private extension View {
+    func studioTooltip(_ title: String, shortcut: String, alignment: HorizontalAlignment = .trailing) -> some View {
+        modifier(StudioTooltipModifier(title: title, shortcut: shortcut, alignment: alignment))
     }
 }
 

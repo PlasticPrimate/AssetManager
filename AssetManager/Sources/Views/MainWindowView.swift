@@ -535,6 +535,13 @@ private struct StudioTooltipModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .simultaneousGesture(TapGesture().onEnded {
+                hoverTask?.cancel()
+                hoverTask = nil
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) { isVisible = false }
+            })
             .onHover { hovering in
                 hoverTask?.cancel()
                 if hovering {
@@ -864,9 +871,8 @@ private struct SortMenuView: View {
                 ) {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
                     // The menu stays open after a pick; click outside or press Esc to close it.
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
-                        _ = library.chooseSort(kind)
-                    }
+                    // No animation here: the grid plays its own fade-in for the new order.
+                    _ = library.chooseSort(kind)
                 }
             }
         }

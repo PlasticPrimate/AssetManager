@@ -336,6 +336,9 @@ struct AssetGridContainer: View {
     @ViewState private var renderedColumns: Int = 4
     @ViewState private var columnCommitTask: Task<Void, Never>?
     @ViewState private var scrollPosition = ScrollPosition()
+    /// Bumped when the folder or sort changes: the grid is rebuilt and the tiles fade in fresh,
+    /// instead of every card flying across the screen to its new spot.
+    @ViewState private var revealID = 0
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
@@ -346,6 +349,8 @@ struct AssetGridContainer: View {
         } else {
             let isUniform = library.viewMode == .uniform
             let ratios = items.map(\.aspectRatio)
+            let cols = max(1, renderedColumns)
+            let rowByID = Dictionary(items.enumerated().map { ($1.id, $0 / cols) }, uniquingKeysWith: { a, _ in a })
 
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
@@ -380,9 +385,11 @@ struct AssetGridContainer: View {
                                     dragController.dragSessionEnded(operation: operation)
                                 }
                             )
+                            .modifier(TileEntrance(row: rowByID[item.id] ?? 0))
                             .id(item.id)
                         }
                     }
+                    .id(revealID)
                     .overlay(alignment: .topLeading) {
                         GridDragOverlay(controller: dragController)
                     }
@@ -413,7 +420,6 @@ struct AssetGridContainer: View {
                     .padding(.vertical, 20)
                     .animation(.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25), value: renderedColumns)
                     .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
-                    .animation(GridDragController.reorderMotion, value: items.map(\.id))
                 }
                 .onGeometryChange(for: CGRect.self) { geo in
                     geo.frame(in: .global)
@@ -429,6 +435,19 @@ struct AssetGridContainer: View {
                 }
                 .onAppear {
                     dragController.scrollToY = { y in scrollPosition.scrollTo(y: y) }
+                }
+                .onChange(of: library.currentViewKey) { _, _ in
+                    var t = Transaction()
+                    t.disablesAnimations = true
+                    withTransaction(t) {
+                        revealID += 1
+                        scrollPosition.scrollTo(edge: .top)
+                    }
+                }
+                .onChange(of: library.sortRevealToken) { _, _ in
+                    var t = Transaction()
+                    t.disablesAnimations = true
+                    withTransaction(t) { revealID += 1 }
                 }
                 .onChange(of: library.keyboardNavTrigger) { _, _ in
                     if let targetID = library.selectedAssetID {
@@ -1098,5 +1117,27 @@ private final class EdgeScrollLinkTarget: NSObject {
         let dt = lastTimestamp.map { link.timestamp - $0 } ?? link.duration
         lastTimestamp = link.timestamp
         onTick(dt)
+    }
+}
+
+
+/// How a tile arrives when a folder opens or the sort changes: it fades in while rising 8pt,
+/// row by row from the top (35ms apart, capped so lower rows don't wait). Strong ease-out, 280ms.
+/// With Reduce Motion it only fades.
+private struct TileEntrance: ViewModifier {
+    let row: Int
+    @ViewState private var shown = false
+
+    func body(content: Content) -> some View {
+        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        content
+            .opacity(shown ? 1 : 0)
+            .offset(y: shown || reduce ? 0 : 8)
+            .onAppear {
+                guard !shown else { return }
+                withAnimation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.28).delay(Double(min(row, 6)) * 0.035)) {
+                    shown = true
+                }
+            }
     }
 }

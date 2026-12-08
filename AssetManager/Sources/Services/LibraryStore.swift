@@ -26,6 +26,8 @@ final class LibraryStore {
     var selection: SidebarSelection = .allAssets
     var viewMode: GridViewMode = .masonry
     var isSortMenuOpen = false
+    /// Changes whenever the user picks a sort, so the grid can replay its entrance.
+    var sortRevealToken = 0
     var sortOrder: AssetSortOrder = .dateNewest {
         didSet {
             UserDefaults.standard.set(sortOrder.rawValue, forKey: sortOrderDefaultsKey)
@@ -163,6 +165,7 @@ final class LibraryStore {
     /// Sort menu click. Returns true when the menu should stay open (the active option was flipped).
     @discardableResult
     func chooseSort(_ kind: SortKind) -> Bool {
+        defer { sortRevealToken += 1 }
         switch kind {
         case .alphabetical:
             if sortOrder.kind == .alphabetical {

@@ -103,18 +103,25 @@ struct MainWindowView: View {
                         closeSortMenu()
                     }
                     .zIndex(17)
-
-                GeometryReader { geo in
-                    let origin = geo.frame(in: .global).origin
-                    SortMenuView(library: library, onClose: closeSortMenu)
-                        .padding(.top, max(0, sortButtonFrame.maxY - origin.y + 6))
-                        .padding(.trailing, max(8, geo.size.width - (sortButtonFrame.maxX - origin.x)))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                }
-                .ignoresSafeArea()
-                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .topTrailing)))
-                .zIndex(18)
             }
+
+            // The holder stays put; only the menu itself appears/leaves, so it grows out of the
+            // Sort button (its own top-right corner) rather than out of the window corner.
+            GeometryReader { geo in
+                let origin = geo.frame(in: .global).origin
+                ZStack(alignment: .topTrailing) {
+                    if library.isSortMenuOpen {
+                        SortMenuView(library: library)
+                            .transition(Self.sortMenuTransition)
+                    }
+                }
+                .padding(.top, max(0, sortButtonFrame.maxY - origin.y + 6))
+                .padding(.trailing, max(8, geo.size.width - (sortButtonFrame.maxX - origin.x)))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(library.isSortMenuOpen)
+            .zIndex(18)
 
             // Full-Window Lightbox Darkroom Focus Mode
             if let activeLightbox = library.lightboxAsset {
@@ -242,7 +249,7 @@ struct MainWindowView: View {
     private var sortMenuButton: some View {
         Button {
             library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
-            withAnimation(.easeOut(duration: 0.14)) {
+            withAnimation(Self.sortMenuAnimation) {
                 library.isSortMenuOpen.toggle()
             }
         } label: {
@@ -267,9 +274,18 @@ struct MainWindowView: View {
     }
 
     private func closeSortMenu() {
-        withAnimation(.easeOut(duration: 0.12)) {
+        withAnimation(Self.sortMenuAnimation) {
             library.isSortMenuOpen = false
         }
+    }
+
+    /// Menu motion: strong ease-out, 200ms, same path in and out.
+    static let sortMenuAnimation = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.2)
+
+    /// Grows from 95% out of the button's corner while fading in. With Reduce Motion: fade only.
+    static var sortMenuTransition: AnyTransition {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return .opacity }
+        return .opacity.combined(with: .scale(scale: 0.95, anchor: .topTrailing))
     }
 
     private var viewModeIconButton: some View {
@@ -665,7 +681,7 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
 
         private func handleKeyDown(_ event: NSEvent) -> Bool {
             if library.isSortMenuOpen, event.keyCode == 53 {
-                withAnimation(.easeOut(duration: 0.12)) { library.isSortMenuOpen = false }
+                withAnimation(MainWindowView.sortMenuAnimation) { library.isSortMenuOpen = false }
                 return true
             }
             // Never hijack keystrokes while typing in Search or Download Center text fields
@@ -837,7 +853,6 @@ private struct ToolbarActiveBox: View {
 /// App-styled Sort menu: Alphabetical, Date, Custom. Choosing the active option again flips its direction.
 private struct SortMenuView: View {
     @Bindable var library: LibraryStore
-    let onClose: () -> Void
 
     var body: some View {
         VStack(spacing: 2) {
@@ -848,10 +863,10 @@ private struct SortMenuView: View {
                     isReversed: library.sortOrder.isReversed
                 ) {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
-                    let keepOpen = withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
-                        library.chooseSort(kind)
+                    // The menu stays open after a pick; click outside or press Esc to close it.
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
+                        _ = library.chooseSort(kind)
                     }
-                    if !keepOpen { onClose() }
                 }
             }
         }

@@ -208,7 +208,7 @@ final class GridDragController {
         guard let id = draggingID, let index = targetIndex, let landing = landingFrame else { return nil }
         let result = (id, index, snapshotIDs)
         didCommit = true
-        settle(into: landing)
+        settle(into: landing, clipToGrid: true)
         return result
     }
 
@@ -222,7 +222,7 @@ final class GridDragController {
         }
         isOutsideWindow = false
         if let src = sourceFrame {
-            settle(into: src)
+            settle(into: src, clipToGrid: false)
         } else {
             endDrag()
         }
@@ -239,7 +239,7 @@ final class GridDragController {
         layoutOrigin = origin
     }
 
-    private func settle(into layoutFrame: CGRect) {
+    private func settle(into layoutFrame: CGRect, clipToGrid: Bool) {
         stopEdgeScrolling()
         sourceFrame = nil
         landingFrame = nil
@@ -250,7 +250,7 @@ final class GridDragController {
             width: layoutFrame.width,
             height: layoutFrame.height
         )
-        settleClip = gridViewport == .zero ? nil : gridViewport
+        settleClip = (clipToGrid && gridViewport != .zero) ? gridViewport : nil
         withAnimation(Self.settleAnimation) {
             settleTarget = target
         }

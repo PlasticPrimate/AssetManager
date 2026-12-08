@@ -75,6 +75,27 @@ enum GridViewMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// The three choices in the Sort menu. Alphabetical and Date flip direction when chosen again.
+enum SortKind: CaseIterable, Sendable {
+    case alphabetical, date, custom
+
+    var title: String {
+        switch self {
+        case .alphabetical: return "Alphabetical"
+        case .date: return "Date"
+        case .custom: return "Custom"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .alphabetical: return "textformat"
+        case .date: return "calendar"
+        case .custom: return "hand.draw"
+        }
+    }
+}
+
 enum AssetSortOrder: String, CaseIterable, Identifiable, Sendable {
     case dateNewest
     case dateOldest
@@ -93,6 +114,17 @@ enum AssetSortOrder: String, CaseIterable, Identifiable, Sendable {
         case .custom: return "Custom Order"
         }
     }
+
+    var kind: SortKind {
+        switch self {
+        case .nameAsc, .nameDesc: return .alphabetical
+        case .dateNewest, .dateOldest: return .date
+        case .custom: return .custom
+        }
+    }
+
+    /// Z→A or oldest first (the second click).
+    var isReversed: Bool { self == .nameDesc || self == .dateOldest }
 
     var shortLabel: String {
         switch self {

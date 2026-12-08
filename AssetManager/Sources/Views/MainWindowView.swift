@@ -3,6 +3,10 @@ import SwiftUI
 struct MainWindowView: View {
     @Bindable var library: LibraryStore
     @Bindable var downloads: DownloadManager
+    /// Layout button's box shows briefly when clicked, like a press flash.
+    @ViewState private var isLayoutFlashing = false
+    /// Sort button's position (global), to place the Sort menu under it.
+    @ViewState private var sortButtonFrame: CGRect = .zero
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -89,6 +93,28 @@ struct MainWindowView: View {
             // Carried tile while dragging to reorder (drawn above every pane, never clipped by the grid)
             LiftedTileLayer(controller: library.drag)
                 .zIndex(15)
+
+            // Sort menu (app-styled), with an invisible layer that closes it on any click outside
+            if library.isSortMenuOpen {
+                Color.black.opacity(0.001)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+                        closeSortMenu()
+                    }
+                    .zIndex(17)
+
+                GeometryReader { geo in
+                    let origin = geo.frame(in: .global).origin
+                    SortMenuView(library: library, onClose: closeSortMenu)
+                        .padding(.top, max(0, sortButtonFrame.maxY - origin.y + 6))
+                        .padding(.trailing, max(8, geo.size.width - (sortButtonFrame.maxX - origin.x)))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                }
+                .ignoresSafeArea()
+                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .topTrailing)))
+                .zIndex(18)
+            }
 
             // Full-Window Lightbox Darkroom Focus Mode
             if let activeLightbox = library.lightboxAsset {
@@ -186,14 +212,8 @@ struct MainWindowView: View {
                         .font(.system(size: 13.5))
                         .foregroundStyle(library.isInspectorVisible ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                         .frame(width: 30, height: 26)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(library.isInspectorVisible ? StudioTheme.bgChip : StudioTheme.bgSurface)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                                )
-                        )
+                        .background(ToolbarActiveBox(isActive: library.isInspectorVisible))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .studioTooltip(
@@ -220,38 +240,25 @@ struct MainWindowView: View {
     }
 
     private var sortMenuButton: some View {
-        Menu {
-            ForEach(AssetSortOrder.allCases) { option in
-                Button {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
-                        library.sortOrder = option
-                    }
-                } label: {
-                    HStack {
-                        Text(option.menuLabel)
-                        if library.sortOrder == option {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
+        Button {
+            library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+            withAnimation(.easeOut(duration: 0.14)) {
+                library.isSortMenuOpen.toggle()
             }
         } label: {
             Image(systemName: "arrow.up.arrow.down")
                 .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(library.sortOrder == .dateNewest ? StudioTheme.textSecondary : StudioTheme.textPrimary)
+                .foregroundStyle(library.isSortMenuOpen ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                 .frame(width: 30, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(StudioTheme.bgSurface)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                        )
-                )
+                .background(ToolbarActiveBox(isActive: library.isSortMenuOpen))
+                .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
+        .buttonStyle(.plain)
+        .onGeometryChange(for: CGRect.self) { geo in
+            geo.frame(in: .global)
+        } action: { frame in
+            sortButtonFrame = frame
+        }
         .studioTooltip(
             "Sort · \(library.sortOrder.shortLabel)",
             shortcut: "Click",
@@ -259,10 +266,23 @@ struct MainWindowView: View {
         )
     }
 
+    private func closeSortMenu() {
+        withAnimation(.easeOut(duration: 0.12)) {
+            library.isSortMenuOpen = false
+        }
+    }
+
     private var viewModeIconButton: some View {
         Button {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
                 library.viewMode = library.viewMode == .masonry ? .uniform : .masonry
+            }
+            // Press flash: the box shows at once, then fades out.
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { isLayoutFlashing = true }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                withAnimation(.easeOut(duration: 0.45)) { isLayoutFlashing = false }
             }
         } label: {
             Image(systemName: library.viewMode == .masonry ? "rectangle.3.group" : "square.grid.2x2")
@@ -270,14 +290,8 @@ struct MainWindowView: View {
                 .foregroundStyle(StudioTheme.textPrimary)
                 .contentTransition(.symbolEffect(.replace))
                 .frame(width: 30, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(StudioTheme.bgSurface)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                        )
-                )
+                .background(ToolbarActiveBox(isActive: isLayoutFlashing))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .studioTooltip(
@@ -650,6 +664,10 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
         }
 
         private func handleKeyDown(_ event: NSEvent) -> Bool {
+            if library.isSortMenuOpen, event.keyCode == 53 {
+                withAnimation(.easeOut(duration: 0.12)) { library.isSortMenuOpen = false }
+                return true
+            }
             // Never hijack keystrokes while typing in Search or Download Center text fields
             if NSApp.keyWindow?.firstResponder is NSTextView {
                 return false
@@ -797,5 +815,95 @@ private struct StudioToastPill: View {
                 onDismiss()
             }
         }
+    }
+}
+
+
+/// Box behind a toolbar icon, shown only while that control is active.
+private struct ToolbarActiveBox: View {
+    let isActive: Bool
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 6)
+            .fill(StudioTheme.bgChip)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(StudioTheme.borderHairline, lineWidth: 1)
+            )
+            .opacity(isActive ? 1 : 0)
+    }
+}
+
+/// App-styled Sort menu: Alphabetical, Date, Custom. Choosing the active option again flips its direction.
+private struct SortMenuView: View {
+    @Bindable var library: LibraryStore
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(spacing: 2) {
+            ForEach(SortKind.allCases, id: \.self) { kind in
+                SortMenuRow(
+                    kind: kind,
+                    isActive: library.sortOrder.kind == kind,
+                    isReversed: library.sortOrder.isReversed
+                ) {
+                    library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+                    let keepOpen = withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
+                        library.chooseSort(kind)
+                    }
+                    if !keepOpen { onClose() }
+                }
+            }
+        }
+        .padding(5)
+        .frame(width: 188)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(StudioTheme.bgSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
+        )
+    }
+}
+
+private struct SortMenuRow: View {
+    let kind: SortKind
+    let isActive: Bool
+    let isReversed: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: kind.icon)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .frame(width: 18)
+                    .foregroundStyle(isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                Text(kind.title)
+                    .font(StudioTheme.ui(12.5, weight: isActive ? .medium : .regular))
+                    .foregroundStyle(isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                Spacer(minLength: 8)
+                if isActive && kind != .custom {
+                    // First click ↓ (A→Z, newest first); second click ↑ (Z→A, oldest first).
+                    Image(systemName: isReversed ? "arrow.up" : "arrow.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                        .contentTransition(.symbolEffect(.replace))
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isActive ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }

@@ -25,6 +25,7 @@ final class LibraryStore {
     var favoritePaths: Set<String> = []
     var selection: SidebarSelection = .allAssets
     var viewMode: GridViewMode = .masonry
+    var isSortMenuOpen = false
     var sortOrder: AssetSortOrder = .dateNewest {
         didSet {
             UserDefaults.standard.set(sortOrder.rawValue, forKey: sortOrderDefaultsKey)
@@ -157,6 +158,34 @@ final class LibraryStore {
 
     func isVirtualName(for item: AssetItem) -> Bool {
         customNamesByPath[item.url.path] != nil
+    }
+
+    /// Sort menu click. Returns true when the menu should stay open (the active option was flipped).
+    @discardableResult
+    func chooseSort(_ kind: SortKind) -> Bool {
+        switch kind {
+        case .alphabetical:
+            if sortOrder.kind == .alphabetical {
+                sortOrder = sortOrder == .nameAsc ? .nameDesc : .nameAsc
+                return true
+            }
+            sortOrder = .nameAsc
+        case .date:
+            if sortOrder.kind == .date {
+                sortOrder = sortOrder == .dateNewest ? .dateOldest : .dateNewest
+                return true
+            }
+            sortOrder = .dateNewest
+        case .custom:
+            if sortOrder == .custom { return true }
+            // Never arranged here: start from the order on screen, so nothing jumps.
+            if (customOrderByView[currentViewKey] ?? []).isEmpty {
+                customOrderByView[currentViewKey] = filteredAssets.map(\.id)
+                persistCustomOrder()
+            }
+            sortOrder = .custom
+        }
+        return false
     }
 
     func moveAsset(id draggedID: String, toIndex targetIndex: Int, visibleIDs: [String]? = nil) {
@@ -344,9 +373,9 @@ final class LibraryStore {
 
         switch sortOrder {
         case .dateNewest:
-            return matched.sorted { $0.dateModified > $1.dateModified }
+            return matched.sorted { $0.dateAdded > $1.dateAdded }
         case .dateOldest:
-            return matched.sorted { $0.dateModified < $1.dateModified }
+            return matched.sorted { $0.dateAdded < $1.dateAdded }
         case .nameAsc:
             return matched.sorted {
                 displayName(for: $0).localizedStandardCompare(displayName(for: $1)) == .orderedAscending

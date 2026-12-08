@@ -209,16 +209,29 @@ final class LibraryStore {
     }
 
     func addStorageRootViaPanel() {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Local or ZimaOS SMB Folder"
-        panel.message = "Select a local folder or a mounted ZimaOS SMB share under /Volumes."
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            let panel = NSOpenPanel()
+            panel.title = "Choose Local or ZimaOS SMB Folder"
+            panel.message = "Select a local folder or a mounted ZimaOS SMB share under /Volumes."
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.allowsMultipleSelection = false
+            panel.canCreateDirectories = true
 
-        if panel.runModal() == .OK, let url = panel.url {
-            addStorageRoot(url: url)
+            let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+                guard response == .OK, let url = panel.url else { return }
+                Task { @MainActor [weak self] in
+                    self?.addStorageRoot(url: url)
+                }
+            }
+
+            if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+                panel.beginSheetModal(for: window, completionHandler: completion)
+            } else {
+                panel.begin(completionHandler: completion)
+            }
         }
     }
 

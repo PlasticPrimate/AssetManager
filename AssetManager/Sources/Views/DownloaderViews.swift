@@ -739,13 +739,27 @@ struct DownloadCenterView: View {
     }
 
     private func pickDestinationFolder() {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Download Destination"
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
-            destinationURL = url
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            let panel = NSOpenPanel()
+            panel.title = "Choose Download Destination"
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.canCreateDirectories = true
+
+            let completion: (NSApplication.ModalResponse) -> Void = { response in
+                if response == .OK, let url = panel.url {
+                    DispatchQueue.main.async {
+                        destinationURL = url
+                    }
+                }
+            }
+
+            if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+                panel.beginSheetModal(for: window, completionHandler: completion)
+            } else {
+                panel.begin(completionHandler: completion)
+            }
         }
     }
 

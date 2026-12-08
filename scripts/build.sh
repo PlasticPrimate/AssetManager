@@ -20,6 +20,7 @@ ditto "Vendor/Sparkle/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.frame
 cp "AssetManager/Info.plist" "$APP/Contents/Info.plist"
 
 /usr/libexec/PlistBuddy \
+  -c "Set :CFBundleDevelopmentRegion en" \
   -c "Set :CFBundleExecutable AssetManager" \
   -c "Set :CFBundleIdentifier com.atelier.AssetManager" \
   -c "Set :CFBundleName AssetManager" \

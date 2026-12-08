@@ -143,7 +143,8 @@ actor ThumbnailCache {
     nonisolated func thumbnail(
         for item: AssetItem,
         maxPixelSize: CGFloat = 560,
-        lane: PreviewLoader.Lane = .grid
+        lane: PreviewLoader.Lane = .grid,
+        generate: Bool = true
     ) async -> SendableImage? {
         let key = cacheKey(for: item, size: Int(maxPixelSize))
         if let mem = memoryCache.object(forKey: key) {
@@ -155,7 +156,8 @@ actor ThumbnailCache {
             memoryCache.setObject(diskImage, forKey: key, cost: Self.cost(of: diskImage))
             return SendableImage(nsImage: diskImage)
         }
-        if Task.isCancelled { return nil }
+        // `generate: false` only uses copies already saved on the Mac (no slow read of the original).
+        if Task.isCancelled || !generate { return nil }
 
         return await PreviewLoader.shared.load(key: key, lane: lane) { [self] in
             // Another load may have finished while this one waited.

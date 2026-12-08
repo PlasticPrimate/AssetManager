@@ -90,7 +90,7 @@ Each entry says what we chose, why, and what we decided against. If you want to 
   - **A separate lane (2 at a time) for the picture you opened** in full screen or the Inspector, so a click never waits behind a screenful of cards.
   - **Shared loads:** two screens asking for the same picture load it once.
   - **Cancelling:** a card that scrolls away stops waiting at once; its load is dropped if nobody else wants it and it hasn't started.
-  - **Only on-screen cards load (v0.5.63).** Every card in a folder exists, but a card only asks for its picture while it's on screen, and lets go of it 2 seconds after leaving. Recent pictures stay in the memory cache (up to 400 MB), so scrolling back is instant. Before this, all cards loaded at once: the ones you were looking at waited behind hundreds you couldn't see, and a 1,800-picture folder held well over a gigabyte of pictures.
+  - **Only on-screen cards fetch new copies.** Cards built just off screen only use small copies already saved on the Mac, so they're ready when you scroll to them without competing with the ones you're looking at.
 - **Space estimate:** about 380 KB per picture for both copies, so roughly 380 MB per 1,000 pictures. Atelier's single PNG copy is about 2–3 MB per picture.
 - **Known gaps:**
   - Several parts of the app still ask for their own sizes: the Inspector uses 640 pixels, and the viewer uses 1,200, 1,600 and 1,800. They should move to the shared two.
@@ -152,6 +152,17 @@ Each entry says what we chose, why, and what we decided against. If you want to 
 
 ---
 
+### 8. Only cards near the screen are built (v0.5.65)
+
+- **What happened:** the grid built every card in a folder at once. With thousands (All Assets, or a big NAS folder), every scroll frame checked every card, frames ran long and scrolling crawled and jittered.
+- **Now:** `GridContent` still works out every card's position (cheap maths, so the scroll height and Masonry order are unchanged), but only builds cards within about 1½ screens above and below the view. `AssetGalleryLayout` places those at their spots among all the pictures (`builtIndices`).
+- **The scroll position isn't watched every frame:** `GridScroller` turns it into a `GridWindow` that only changes every half screen, so the cards are rebuilt then, not on every frame (see Smoothness rules).
+- **Always built:** the selected card (the arrow keys scroll to it) and the dragged card (it runs the drag, including flying home).
+- **Fade-in:** only plays when you sort or open a folder. Cards built later, as you scroll, just appear (`gridRevealDate`).
+- **Why not Apple's collection view?** It would mean rewriting the Masonry layout, dragging and the fade-in. This keeps all of them as they are.
+
+---
+
 ## Smoothness rules
 
 The cards are rebuilt whenever something they watch changes. A few values change on **every frame** (scroll position while edge scrolling, grid width while the sidebar or Inspector slides). If the cards watch those, the whole grid is rebuilt 60–120 times a second and animations stutter. This crept in gradually from v0.5.49 to v0.5.58 as each card did a little more work.
@@ -166,7 +177,7 @@ The cards are rebuilt whenever something they watch changes. A few values change
 
 ## Known weak spots
 
-- **The grid builds every card in a folder at once, not just the ones on screen.** That's fine for hundreds of pictures but heavy for thousands. Changing it is the biggest improvement left, and risky, because dragging, edge scrolling and the fade-in all assume every card exists.
+- **Video sizes aren't read during the scan,** so every video card is wide (16:9) and tall phone videos are cropped. Planned: read each video's shape and length while scanning.
 - **Copies are made only when first seen,** so the first look at a big folder on the NAS is slow. Agreed fix: make the small copy when files are added (see decision 2).
 - **Screen sharpness is read from the main screen only.** On a second, non-Retina monitor the app loads larger copies than it needs. That wastes memory but doesn't look worse.
 

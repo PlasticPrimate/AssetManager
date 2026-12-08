@@ -37,7 +37,11 @@ final class LibraryStore {
     var isSortMenuOpen = false
     /// Changes whenever the user picks a sort or opens another folder, in the same update as the
     /// new order, so the tiles hide and replay their entrance without a flash of the new layout.
-    var gridRevealToken = 0
+    var gridRevealToken = 0 {
+        didSet { gridRevealDate = Date() }
+    }
+    /// When the current fade-in started. Cards built later (scrolled into view) skip the fade.
+    @ObservationIgnored var gridRevealDate = Date()
     var sortOrder: AssetSortOrder = .dateNewest {
         didSet {
             listVersion &+= 1

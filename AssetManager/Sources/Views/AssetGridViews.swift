@@ -447,12 +447,13 @@ private struct GridScroller: View {
     let library: LibraryStore
     let columns: Int
     @ViewState private var scrollPosition = ScrollPosition()
+    @ViewState private var window = GridWindow(top: 0, height: 1200)
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
-                GridContent(library: library, columns: columns)
+                GridContent(library: library, columns: columns, window: window)
             }
             .onGeometryChange(for: CGRect.self) { geo in
                 geo.frame(in: .global)
@@ -465,6 +466,14 @@ private struct GridScroller: View {
             } action: { _, value in
                 dragController.scrollOffsetY = value.x
                 dragController.maxScrollOffsetY = value.y
+            }
+            // Coarse version of the scroll position: changes every half screen, not every frame.
+            .onScrollGeometryChange(for: GridWindow.self) { geo in
+                let h = max(300, geo.containerSize.height.rounded())
+                let step = h / 2
+                return GridWindow(top: (max(0, geo.contentOffset.y) / step).rounded(.down) * step, height: h)
+            } action: { _, newWindow in
+                window = newWindow
             }
             .onAppear {
                 dragController.scrollToY = { y in scrollPosition.scrollTo(y: y) }
@@ -485,10 +494,27 @@ private struct GridScroller: View {
     }
 }
 
-/// All the cards. Only rebuilt when the library or column count changes, never by scrolling.
+/// The part of the grid in and near view, in steps of half a screen (see `GridContent`).
+struct GridWindow: Equatable {
+    var top: CGFloat
+    var height: CGFloat
+}
+
+/// A built card: its picture, and its place in the view (cards keep their identity by picture, so a
+/// sort moves them instead of rebuilding them).
+private struct BuiltTile: Identifiable {
+    let index: Int
+    let item: AssetItem
+    var id: String { item.id }
+}
+
+/// The cards. Every card's position is worked out (cheap maths), but only cards within about one and a
+/// half screens of the view are built, so a folder of thousands scrolls as smoothly as a small one.
+/// Rebuilt when the library or column count changes, or every half screen of scrolling, never every frame.
 private struct GridContent: View {
     let library: LibraryStore
     let columns: Int
+    let window: GridWindow
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
@@ -501,15 +527,36 @@ private struct GridContent: View {
         // itself, and nothing here rebuilds or reloads until the width stops changing.
         let colWidth = max(40, (library.previewLayoutWidth - 14 * CGFloat(cols - 1)) / CGFloat(cols))
         let screenScale = NSScreen.main?.backingScaleFactor ?? 2
-        let rowByID = Dictionary(items.enumerated().map { ($1.id, $0 / cols) }, uniquingKeysWith: { a, _ in a })
+        let revealDate = library.gridRevealDate
+
+        // Which cards to build: those near the view, plus the selected and dragged ones, which must
+        // always exist (arrow keys scroll to the selection; the dragged card runs the drag).
+        let frames = AssetGalleryLayout.computeFrames(
+            containerWidth: library.previewLayoutWidth,
+            columns: renderedColumns,
+            spacing: 14,
+            isUniform: isUniform,
+            aspectRatios: ratios,
+            count: items.count
+        ).frames
+        let margin = window.height * 1.5
+        let low = window.top - margin
+        let high = window.top + window.height * 1.5 + margin
+        let pinned = Set([library.selectedAssetID, dragController.draggingID, dragController.hiddenID].compactMap { $0 })
+        let built: [Int] = items.indices.filter { i in
+            (i < frames.count && frames[i].maxY >= low && frames[i].minY <= high) || pinned.contains(items[i].id)
+        }
 
         AssetGalleryLayout(
             columns: renderedColumns,
             spacing: 14,
             isUniform: isUniform,
-            aspectRatios: ratios
+            aspectRatios: ratios,
+            builtIndices: built
         ) {
-            ForEach(items) { item in
+            ForEach(built.map { BuiltTile(index: $0, item: items[$0]) }) { tile in
+                let index = tile.index
+                let item = tile.item
                 AssetTileView(
                     item: item,
                     library: library,
@@ -542,7 +589,7 @@ private struct GridContent: View {
                         dragController.dragSessionEnded(operation: operation)
                     }
                 )
-                .modifier(TileEntrance(row: rowByID[item.id] ?? 0, token: library.gridRevealToken))
+                .modifier(TileEntrance(row: index / cols, token: library.gridRevealToken, revealDate: revealDate))
                 .id(item.id)
             }
         }
@@ -586,7 +633,10 @@ struct AssetGalleryLayout: Layout {
     let columns: Int
     let spacing: CGFloat
     let isUniform: Bool
+    /// One per picture in the view, built or not.
     let aspectRatios: [CGFloat]
+    /// Which pictures the subviews are (in order). nil = every picture is built.
+    var builtIndices: [Int]? = nil
 
     struct LayoutResult {
         let frames: [CGRect]
@@ -673,15 +723,33 @@ struct AssetGalleryLayout: Layout {
         )
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width ?? 1000
-        let result = computeFrames(containerWidth: width, count: subviews.count)
-        return CGSize(width: width, height: result.totalHeight)
+    /// Positions for the last width, so sizing and placing in one layout pass share the work.
+    /// (SwiftUI rebuilds the cache whenever the layout's inputs change.)
+    struct Cache {
+        var width: CGFloat = -1
+        var result = LayoutResult(frames: [], totalHeight: 0)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let result = computeFrames(containerWidth: bounds.width, count: subviews.count)
-        for (idx, subview) in subviews.enumerated() where idx < result.frames.count {
+    func makeCache(subviews: Subviews) -> Cache { Cache() }
+
+    private func frames(for width: CGFloat, subviews: Subviews, cache: inout Cache) -> LayoutResult {
+        if cache.width == width { return cache.result }
+        let count = builtIndices == nil ? subviews.count : aspectRatios.count
+        let result = computeFrames(containerWidth: width, count: count)
+        cache = Cache(width: width, result: result)
+        return result
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        let width = proposal.width ?? 1000
+        return CGSize(width: width, height: frames(for: width, subviews: subviews, cache: &cache).totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        let result = frames(for: bounds.width, subviews: subviews, cache: &cache)
+        for (k, subview) in subviews.enumerated() {
+            let idx = builtIndices.map { k < $0.count ? $0[k] : -1 } ?? k
+            guard idx >= 0, idx < result.frames.count else { continue }
             let f = result.frames[idx]
             subview.place(
                 at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY),
@@ -703,8 +771,8 @@ struct AssetTileView: View {
 
     @ViewState private var thumbnail: NSImage?
     @ViewState private var isHovered: Bool = false
-    /// Previews are only loaded and held while the card is on screen, so cards you're looking at
-    /// never wait behind ones you can't see, and big folders don't fill memory.
+    /// Only on-screen cards fetch new previews (so they never wait behind ones you can't see) or hold
+    /// sharp ones; cards built just off screen use the small copy if it's already saved on the Mac.
     @ViewState private var isOnScreen = false
 
     private var isSelected: Bool {
@@ -847,16 +915,19 @@ struct AssetTileView: View {
             isOnScreen = visible
         }
         .task(id: "\(item.id)|\(isOnScreen ? previewTier : 0)") {
+            let base = ThumbnailCache.gridTiers[0]
             guard isOnScreen else {
-                // Off screen: load nothing, and let go of the picture after a moment so a big folder
-                // doesn't hold thousands of pictures in memory. Recent ones stay in the preview
-                // memory cache, so scrolling back shows them again at once.
-                guard thumbnail != nil else { return }
-                try? await Task.sleep(for: .seconds(2))
-                if !Task.isCancelled { thumbnail = nil }
+                // Built just off screen: get ready with the small copy if it's already saved on the Mac
+                // (no slow NAS read), and drop any large copy to save memory.
+                if let quick = ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: base) {
+                    if quick !== thumbnail { thumbnail = quick }
+                } else if let img = await ThumbnailCache.shared.thumbnail(
+                    for: item, maxPixelSize: CGFloat(base), generate: false
+                )?.nsImage, !Task.isCancelled {
+                    thumbnail = img
+                }
                 return
             }
-            let base = ThumbnailCache.gridTiers[0]
             let tier = previewTier
             // Show the best copy already in memory at once (no blank flash), then load the right size.
             if let quick = ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: tier), quick !== thumbnail {
@@ -1269,6 +1340,8 @@ private final class EdgeScrollLinkTarget: NSObject {
 private struct TileEntrance: ViewModifier {
     let row: Int
     let token: Int
+    /// When this fade-in started. A card built well after that (scrolled into view) just appears.
+    let revealDate: Date
     @ViewState private var revealedToken: Int?
 
     func body(content: Content) -> some View {
@@ -1283,6 +1356,12 @@ private struct TileEntrance: ViewModifier {
 
     private func reveal() {
         guard revealedToken != token else { return }
+        if Date().timeIntervalSince(revealDate) > 0.6 {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { revealedToken = token }
+            return
+        }
         // Softer ease-out (easeOutCubic), half a second, rows 50ms apart.
         withAnimation(.timingCurve(0.33, 1, 0.68, 1, duration: 0.5).delay(Double(min(row, 8)) * 0.05)) {
             revealedToken = token

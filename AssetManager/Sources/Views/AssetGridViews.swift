@@ -500,23 +500,23 @@ struct AssetTileView: View {
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            GeometryReader { geo in
-                if let thumbnail {
-                    Image(nsImage: thumbnail)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped()
-                } else {
-                    StudioTheme.bgSurface
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .overlay {
-                            Image(systemName: item.mediaType == .video ? "film" : "photo")
-                                .font(.system(size: 18, weight: .light))
-                                .foregroundStyle(StudioTheme.textMuted.opacity(0.5))
-                        }
+            // Fills the tile without a GeometryReader, so moving/resizing doesn't re-measure every frame.
+            Color.clear
+                .overlay {
+                    if let thumbnail {
+                        Image(nsImage: thumbnail)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    } else {
+                        StudioTheme.bgSurface
+                            .overlay {
+                                Image(systemName: item.mediaType == .video ? "film" : "photo")
+                                    .font(.system(size: 18, weight: .light))
+                                    .foregroundStyle(StudioTheme.textMuted.opacity(0.5))
+                            }
+                    }
                 }
-            }
+                .clipped()
 
             // Subtle Format / Duration Badge (top-right)
             if let badge = item.badgeText {
@@ -558,6 +558,8 @@ struct AssetTileView: View {
                 }
             }
         }
+        // Move and resize the whole tile as one piece during reflows and column changes.
+        .geometryGroup()
         .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
         .overlay(
             RoundedRectangle(cornerRadius: StudioTheme.radiusCard)

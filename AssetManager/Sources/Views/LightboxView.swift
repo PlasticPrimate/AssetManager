@@ -290,8 +290,10 @@ struct LightboxView: View {
 
     private var topBar: some View {
         HStack(spacing: 12) {
-            // Leave clean room for macOS traffic lights
-            Spacer().frame(width: 68)
+            // Leave clean room for macOS traffic lights (not needed in full screen, where they're hidden)
+            if !library.isWindowFullScreen {
+                Spacer().frame(width: 68)
+            }
 
             Button {
                 library.lightboxAssetID = nil

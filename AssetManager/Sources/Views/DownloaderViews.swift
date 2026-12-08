@@ -98,7 +98,7 @@ struct DownloadCenterView: View {
     private var headerBar: some View {
         HStack(spacing: 10) {
             if !library.isSidebarVisible {
-                Spacer().frame(width: 102)
+                Spacer().frame(width: library.topBarLeadingClearance)
             }
 
             Image(systemName: "arrow.down.circle")

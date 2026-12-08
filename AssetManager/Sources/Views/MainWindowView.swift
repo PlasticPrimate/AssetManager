@@ -89,7 +89,7 @@ struct MainWindowView: View {
                     shortcut: "⌘\\",
                     alignment: .leading
                 )
-                .padding(.leading, 82)
+                .padding(.leading, library.sidebarButtonLeading)
                 .frame(height: 48)
                 .ignoresSafeArea(.container, edges: .top)
                 .zIndex(10)
@@ -157,6 +157,13 @@ struct MainWindowView: View {
         .animation(.spring(response: 0.28, dampingFraction: 0.84), value: library.activeToast)
         .preferredColorScheme(.dark)
         .background(WindowChromeConfigurator(topBarHeight: 48))
+        // Full screen: give the traffic lights' room back to the interface (see `isWindowFullScreen`).
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
+            library.isWindowFullScreen = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { _ in
+            library.isWindowFullScreen = false
+        }
         .background(KeyboardNavigationMonitor(library: library))
         .background {
             Group {
@@ -185,7 +192,7 @@ struct MainWindowView: View {
         HStack(spacing: 12) {
             // Clear traffic lights + pinned sidebar toggle when sidebar is collapsed
             if !library.isSidebarVisible {
-                Spacer().frame(width: 102)
+                Spacer().frame(width: library.topBarLeadingClearance)
             }
 
             // Breadcrumb + count chip (aligned dead-center with traffic lights)

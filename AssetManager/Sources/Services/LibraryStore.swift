@@ -74,6 +74,13 @@ final class LibraryStore {
     var selectedAssetID: String?
     var lightboxAssetID: String?
     var isSidebarVisible: Bool = true
+    /// In macOS full screen the traffic lights only show in macOS's slide-down bar, so the room kept
+    /// for them at the top left is given back to the interface. Set as the transition starts.
+    var isWindowFullScreen = false
+    /// Where the sidebar button sits: just right of the traffic lights, or at the edge in full screen.
+    var sidebarButtonLeading: CGFloat { isWindowFullScreen ? 16 : 82 }
+    /// Room the top bars keep at the left for the traffic lights + sidebar button (sidebar hidden).
+    var topBarLeadingClearance: CGFloat { sidebarButtonLeading + 20 }
     var isInspectorVisible: Bool = false
     /// Scans in progress (several can overlap, e.g. a download finishing during a refresh).
     var activeScans = 0

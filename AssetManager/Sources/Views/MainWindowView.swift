@@ -11,16 +11,19 @@ struct MainWindowView: View {
                 if library.isSidebarVisible {
                     SidebarView(library: library, downloads: downloads)
                         .overlay(alignment: .trailing) {
-                            PaneResizeHandle(
-                                edge: .trailing,
-                                width: $library.sidebarWidth,
+                            NativePaneDivider(
+                                isLeadingPane: true,
+                                currentWidth: { library.sidebarWidth },
                                 minWidth: 190,
                                 maxWidth: 380,
-                                defaultWidth: 240
-                            ) {
-                                library.persistPaneWidths()
-                            }
+                                defaultWidth: 240,
+                                onResize: { library.sidebarWidth = $0 },
+                                onEnd: { library.persistPaneWidths() }
+                            )
+                            .frame(width: 8)
+                            .offset(x: 4)
                         }
+                        .zIndex(2)
                         .transition(.move(edge: .leading))
                 }
 
@@ -38,16 +41,19 @@ struct MainWindowView: View {
                     if library.isInspectorVisible {
                         InspectorView(library: library)
                             .overlay(alignment: .leading) {
-                                PaneResizeHandle(
-                                    edge: .leading,
-                                    width: $library.inspectorWidth,
+                                NativePaneDivider(
+                                    isLeadingPane: false,
+                                    currentWidth: { library.inspectorWidth },
                                     minWidth: 240,
                                     maxWidth: 440,
-                                    defaultWidth: 296
-                                ) {
-                                    library.persistPaneWidths()
-                                }
+                                    defaultWidth: 296,
+                                    onResize: { library.inspectorWidth = $0 },
+                                    onEnd: { library.persistPaneWidths() }
+                                )
+                                .frame(width: 8)
+                                .offset(x: -4)
                             }
+                            .zIndex(2)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
                 }
@@ -275,54 +281,119 @@ struct MainWindowView: View {
     }
 }
 
-private struct PaneResizeHandle: View {
-    enum Edge { case leading, trailing }
-
-    let edge: Edge
-    @Binding var width: CGFloat
+private struct NativePaneDivider: NSViewRepresentable {
+    let isLeadingPane: Bool
+    let currentWidth: () -> CGFloat
     let minWidth: CGFloat
     let maxWidth: CGFloat
     let defaultWidth: CGFloat
+    let onResize: (CGFloat) -> Void
     let onEnd: () -> Void
 
-    @ViewState private var isHovering: Bool = false
-    @ViewState private var dragStartWidth: CGFloat?
+    func makeNSView(context: Context) -> DividerNSView {
+        let view = DividerNSView()
+        update(view)
+        return view
+    }
 
-    var body: some View {
-        Rectangle()
-            .fill(isHovering || dragStartWidth != nil ? StudioTheme.borderStrong : Color.clear)
-            .frame(width: isHovering || dragStartWidth != nil ? 2 : 1)
-            .frame(width: 6, alignment: edge == .trailing ? .trailing : .leading)
-            .contentShape(Rectangle())
-            .onHover { hovering in
-                isHovering = hovering
-                if hovering {
-                    NSCursor.resizeLeftRight.push()
-                } else {
-                    NSCursor.pop()
-                }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                    .onChanged { value in
-                        if dragStartWidth == nil {
-                            dragStartWidth = width
-                        }
-                        let base = dragStartWidth ?? width
-                        let delta = edge == .trailing ? value.translation.width : -value.translation.width
-                        width = min(max(base + delta, minWidth), maxWidth)
-                    }
-                    .onEnded { _ in
-                        dragStartWidth = nil
-                        onEnd()
-                    }
+    func updateNSView(_ nsView: DividerNSView, context: Context) {
+        update(nsView)
+    }
+
+    private func update(_ view: DividerNSView) {
+        view.isLeadingPane = isLeadingPane
+        view.currentWidth = currentWidth
+        view.minWidth = minWidth
+        view.maxWidth = maxWidth
+        view.defaultWidth = defaultWidth
+        view.onResize = onResize
+        view.onEnd = onEnd
+    }
+
+    final class DividerNSView: NSView {
+        var isLeadingPane: Bool = true
+        var currentWidth: () -> CGFloat = { 240 }
+        var minWidth: CGFloat = 190
+        var maxWidth: CGFloat = 380
+        var defaultWidth: CGFloat = 240
+        var onResize: (CGFloat) -> Void = { _ in }
+        var onEnd: () -> Void = {}
+
+        private var isHovered = false {
+            didSet { needsDisplay = true }
+        }
+        private var isDragging = false {
+            didSet { needsDisplay = true }
+        }
+        private var trackingArea: NSTrackingArea?
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let trackingArea { removeTrackingArea(trackingArea) }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                owner: self,
+                userInfo: nil
             )
-            .onTapGesture(count: 2) {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    width = defaultWidth
-                }
-                onEnd()
+            addTrackingArea(area)
+            trackingArea = area
+        }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .resizeLeftRight)
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            isHovered = true
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            isHovered = false
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            super.draw(dirtyRect)
+            if isHovered || isDragging {
+                NSColor(white: 1.0, alpha: isDragging ? 0.28 : 0.16).setFill()
+                let lineX = (bounds.width - 2) / 2
+                NSRect(x: lineX, y: 0, width: 2, height: bounds.height).fill()
             }
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 2 {
+                onResize(defaultWidth)
+                onEnd()
+                return
+            }
+
+            guard let window else { return }
+            isDragging = true
+            let startScreenX = NSEvent.mouseLocation.x
+            let startWidth = currentWidth()
+            NSCursor.resizeLeftRight.set()
+
+            window.trackEvents(
+                matching: [.leftMouseDragged, .leftMouseUp],
+                timeout: NSEvent.foreverDuration,
+                mode: .eventTracking
+            ) { dragEvent, stop in
+                guard let dragEvent else { return }
+                if dragEvent.type == .leftMouseDragged {
+                    let currentScreenX = NSEvent.mouseLocation.x
+                    let delta = self.isLeadingPane
+                        ? (currentScreenX - startScreenX)
+                        : (startScreenX - currentScreenX)
+                    let clamped = min(max(startWidth + delta, self.minWidth), self.maxWidth)
+                    self.onResize(clamped)
+                } else if dragEvent.type == .leftMouseUp {
+                    self.isDragging = false
+                    self.onEnd()
+                    stop.pointee = true
+                }
+            }
+        }
     }
 }
 

@@ -160,6 +160,7 @@ struct AssetTileView: View {
 
     @ViewState private var thumbnail: NSImage?
     @ViewState private var isHovered: Bool = false
+    @ViewState private var lastClickTime: Date = .distantPast
 
     private var isSelected: Bool {
         library.selectedAssetID == item.id
@@ -239,12 +240,21 @@ struct AssetTileView: View {
                 isHovered = hovering
             }
         }
-        .onTapGesture(count: 2) {
-            library.selectedAssetID = item.id
-            library.lightboxAssetID = item.id
-        }
-        .onTapGesture(count: 1) {
-            library.selectedAssetID = item.id
+        .onTapGesture {
+            let now = Date()
+            let isDoubleClick = now.timeIntervalSince(lastClickTime) <= NSEvent.doubleClickInterval
+            lastClickTime = now
+
+            // 0ms immediate highlight (no SwiftUI 300ms double-tap wait)
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
+                library.selectedAssetID = item.id
+            }
+
+            if isDoubleClick {
+                library.lightboxAssetID = item.id
+            }
         }
         .contextMenu {
             Button("Open Lightbox") {

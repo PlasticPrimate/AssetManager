@@ -97,6 +97,23 @@ struct DownloadCenterView: View {
 
     private var headerBar: some View {
         HStack(spacing: 10) {
+            if !library.isSidebarVisible {
+                Spacer().frame(width: 64)
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        library.isSidebarVisible = true
+                    }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 13))
+                        .foregroundStyle(StudioTheme.textSecondary)
+                        .frame(width: 26, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Show Sidebar (⌘\\)")
+            }
+
             Image(systemName: "arrow.down.circle")
                 .font(.system(size: 14.5, weight: .regular))
                 .foregroundStyle(downloads.activeJobCount > 0 ? StudioTheme.accentDownload : StudioTheme.textSecondary)
@@ -140,8 +157,8 @@ struct DownloadCenterView: View {
                 )
             }
         }
-        .padding(.horizontal, 24)
-        .frame(height: 46)
+        .padding(.horizontal, 16)
+        .frame(height: 38)
         .background(StudioTheme.bgCanvas)
         .overlay(alignment: .bottom) {
             Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)

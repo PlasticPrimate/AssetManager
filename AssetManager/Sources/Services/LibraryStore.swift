@@ -16,6 +16,7 @@ final class LibraryStore {
     var searchQuery: String = ""
     var selectedAssetID: String?
     var lightboxAssetID: String?
+    var isSidebarVisible: Bool = true
     var isInspectorVisible: Bool = false
     var isScanning: Bool = false
     /// Discrete thumbnail size step (1 = 8 columns smallest ... 7 = 2 columns largest).

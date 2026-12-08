@@ -48,6 +48,11 @@ struct AssetManagerApp: App {
             }
 
             CommandGroup(after: .sidebar) {
+                Button("Toggle Sidebar") {
+                    library.isSidebarVisible.toggle()
+                }
+                .keyboardShortcut("\\", modifiers: .command)
+
                 Button("Toggle Inspector") {
                     library.isInspectorVisible.toggle()
                 }

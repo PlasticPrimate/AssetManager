@@ -221,7 +221,7 @@ struct LightboxView: View {
                 }
 
                 toolbarIconButton(
-                    "sidebar.right",
+                    "info.circle",
                     isActive: library.isInspectorVisible,
                     help: "Toggle Inspector (⌘I)"
                 ) {
@@ -232,7 +232,7 @@ struct LightboxView: View {
             }
         }
         .padding(.horizontal, 16)
-        .frame(height: 46)
+        .frame(height: 38)
         .background(StudioTheme.bgCanvas)
         .overlay(alignment: .bottom) {
             Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)

@@ -9,7 +9,10 @@ struct MainWindowView: View {
         ZStack(alignment: .bottomLeading) {
             // Core 3-Pane Layout
             HStack(spacing: 0) {
-                SidebarView(library: library, downloads: downloads)
+                if library.isSidebarVisible {
+                    SidebarView(library: library, downloads: downloads)
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                }
 
                 if library.selection == .downloads {
                     DownloadCenterView(downloads: downloads, library: library)
@@ -37,6 +40,7 @@ struct MainWindowView: View {
                     .zIndex(20)
             }
         }
+        .animation(.easeOut(duration: 0.18), value: library.isSidebarVisible)
         .animation(.easeOut(duration: 0.16), value: library.isInspectorVisible)
         .animation(.easeOut(duration: 0.15), value: library.lightboxAssetID)
         .preferredColorScheme(.dark)
@@ -50,8 +54,25 @@ struct MainWindowView: View {
     }
 
     private var topToolbar: some View {
-        HStack(spacing: 14) {
-            // Breadcrumb + count chip
+        HStack(spacing: 12) {
+            if !library.isSidebarVisible {
+                Spacer().frame(width: 64)
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        library.isSidebarVisible = true
+                    }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 13))
+                        .foregroundStyle(StudioTheme.textSecondary)
+                        .frame(width: 26, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Show Sidebar (⌘\\)")
+            }
+
+            // Breadcrumb + count chip (aligned in line with macOS traffic lights)
             HStack(spacing: 7) {
                 Text(library.breadcrumbTitle.parent)
                     .font(StudioTheme.ui(13))
@@ -145,10 +166,10 @@ struct MainWindowView: View {
                 Button {
                     library.isInspectorVisible.toggle()
                 } label: {
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 13))
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 13.5))
                         .foregroundStyle(library.isInspectorVisible ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                        .frame(width: 30, height: 28)
+                        .frame(width: 30, height: 26)
                         .background(
                             RoundedRectangle(cornerRadius: 6)
                                 .fill(library.isInspectorVisible ? StudioTheme.bgChip : StudioTheme.bgSurface)
@@ -162,8 +183,8 @@ struct MainWindowView: View {
                 .help("Toggle Inspector (⌘I)")
             }
         }
-        .padding(.horizontal, 20)
-        .frame(height: 46)
+        .padding(.horizontal, 16)
+        .frame(height: 38)
         .background(StudioTheme.bgCanvas)
         .overlay(alignment: .bottom) {
             Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)

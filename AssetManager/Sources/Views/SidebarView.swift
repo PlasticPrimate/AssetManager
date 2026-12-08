@@ -6,8 +6,26 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Clear macOS traffic lights cleanly without redundant wordmark
-            Spacer().frame(height: 38)
+            // Top bar aligned dead-center with macOS traffic lights + sidebar collapse icon
+            HStack(spacing: 8) {
+                Spacer().frame(width: 68)
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        library.isSidebarVisible = false
+                    }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 13))
+                        .foregroundStyle(StudioTheme.textSecondary)
+                        .frame(width: 26, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Hide Sidebar (⌘\\)")
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 38)
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 20) {

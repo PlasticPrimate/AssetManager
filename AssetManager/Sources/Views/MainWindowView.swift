@@ -321,6 +321,12 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
                 return false
             }
 
+            // I — Toggle Inspector
+            if mods.isEmpty, event.charactersIgnoringModifiers?.lowercased() == "i" {
+                library.isInspectorVisible.toggle()
+                return true
+            }
+
             // Space — Quick Look toggle (open Lightbox from grid, close from Lightbox for non-video)
             if event.keyCode == 49 {
                 if isInLightbox {

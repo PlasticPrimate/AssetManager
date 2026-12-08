@@ -247,12 +247,14 @@ struct MainWindowView: View {
     }
 
     private var scaleSlider: some View {
-        Slider(value: $library.gridSizeStep, in: 1...7, step: 1)
-            .controlSize(.mini)
-            .tint(StudioTheme.textSecondary)
-            .frame(width: 88)
-            .padding(.trailing, 8)
-            .help("Thumbnail Size · \(library.gridColumnCount) columns (⌘- / ⌘=)")
+        StudioSlider(
+            value: $library.gridSizeStep,
+            range: 1...7,
+            step: 1,
+            showTicks: true
+        )
+        .padding(.trailing, 8)
+        .help("Thumbnail Size · \(library.gridColumnCount) columns (⌘- / ⌘=)")
     }
 
     private var sortMenuButton: some View {

@@ -1,15 +1,12 @@
 name: Build & Release DMG (Sparkle)
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag (e.g. v0.3.2)"
+        description: "Release tag (e.g. v0.3.3)"
         required: true
-        default: "v0.3.2"
+        default: "v0.3.3"
 
 permissions:
   contents: write

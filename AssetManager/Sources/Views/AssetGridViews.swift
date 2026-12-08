@@ -717,9 +717,13 @@ struct AssetTileView: View {
             Color.clear
                 .overlay {
                     if let thumbnail {
+                        // A picture whose shape differs from the card (e.g. a vertical video in a 16:9 card)
+                        // spills past the card; clipping only hides it, so it must not catch the pointer,
+                        // or clicks and hover land on the wrong card.
                         Image(nsImage: thumbnail)
                             .resizable()
                             .aspectRatio(contentMode: .fill)
+                            .allowsHitTesting(false)
                     } else {
                         StudioTheme.bgSurface
                             .overlay {
@@ -730,6 +734,7 @@ struct AssetTileView: View {
                     }
                 }
                 .clipped()
+                .contentShape(Rectangle())
 
             // Subtle Format / Duration Badge (top-right)
             if let badge = item.badgeText {

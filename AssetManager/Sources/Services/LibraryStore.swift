@@ -18,8 +18,12 @@ final class LibraryStore {
     var lightboxAssetID: String?
     var isInspectorVisible: Bool = false
     var isScanning: Bool = false
-    /// Target thumbnail width in points (drives both Masonry and Uniform grid density smoothly).
-    var thumbnailScale: Double = 240
+    /// Discrete thumbnail size step (1 = 8 columns smallest ... 7 = 2 columns largest).
+    var gridSizeStep: Double = 5
+
+    var gridColumnCount: Int {
+        min(max(9 - Int(gridSizeStep.rounded()), 2), 8)
+    }
 
     private let rootsDefaultsKey = "AssetManager.StorageRoots.v1"
     private let favoritesDefaultsKey = "AssetManager.Favorites.v1"

@@ -59,12 +59,12 @@ struct AssetManagerApp: App {
                 .keyboardShortcut("g", modifiers: [.command, .shift])
 
                 Button("Smaller Thumbnails") {
-                    library.thumbnailScale = max(130, library.thumbnailScale - 35)
+                    library.gridSizeStep = max(1, library.gridSizeStep - 1)
                 }
                 .keyboardShortcut("-", modifiers: .command)
 
                 Button("Larger Thumbnails") {
-                    library.thumbnailScale = min(380, library.thumbnailScale + 35)
+                    library.gridSizeStep = min(7, library.gridSizeStep + 1)
                 }
                 .keyboardShortcut("=", modifiers: .command)
             }

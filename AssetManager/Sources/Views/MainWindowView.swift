@@ -177,11 +177,11 @@ struct MainWindowView: View {
     }
 
     private var scaleSlider: some View {
-        Slider(value: $library.thumbnailScale, in: 120...380)
+        Slider(value: $library.gridSizeStep, in: 1...7, step: 1)
             .controlSize(.mini)
             .tint(StudioTheme.textSecondary)
             .frame(width: 88)
-            .help("Thumbnail Size (⌘- / ⌘=)")
+            .help("Thumbnail Size · \(library.gridColumnCount) columns (⌘- / ⌘=)")
     }
 
     private var viewModeIconButton: some View {

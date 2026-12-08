@@ -3,41 +3,31 @@ import SwiftUI
 struct AssetGridContainer: View {
     @Bindable var library: LibraryStore
 
-    private func columnCount(for availableWidth: CGFloat) -> Int {
-        let usable = max(200, availableWidth - 48)
-        let target = CGFloat(library.thumbnailScale)
-        let spacing: CGFloat = 14
-        let raw = Int(((usable + spacing) / (target + spacing)).rounded())
-        return min(max(raw, 2), 9)
-    }
-
     var body: some View {
         let items = library.filteredAssets
 
         if items.isEmpty {
             emptyStateView
         } else {
-            GeometryReader { geo in
-                let cols = columnCount(for: geo.size.width)
-                let isUniform = library.viewMode == .uniform
-                let ratios = items.map(\.aspectRatio)
+            let cols = library.gridColumnCount
+            let isUniform = library.viewMode == .uniform
+            let ratios = items.map(\.aspectRatio)
 
-                ScrollView(.vertical) {
-                    AssetGalleryLayout(
-                        columns: cols,
-                        spacing: 14,
-                        isUniform: isUniform,
-                        aspectRatios: ratios
-                    ) {
-                        ForEach(items) { item in
-                            AssetTileView(item: item, library: library)
-                        }
+            ScrollView(.vertical) {
+                AssetGalleryLayout(
+                    columns: cols,
+                    spacing: 14,
+                    isUniform: isUniform,
+                    aspectRatios: ratios
+                ) {
+                    ForEach(items) { item in
+                        AssetTileView(item: item, library: library)
                     }
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 20)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.94), value: cols)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
                 }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 20)
+                .animation(.spring(response: 0.35, dampingFraction: 0.94), value: cols)
+                .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
             }
             .background(StudioTheme.bgCanvas)
         }

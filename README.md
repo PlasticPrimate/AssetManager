@@ -32,8 +32,10 @@ How it works and why is in [ARCHITECTURE.md](ARCHITECTURE.md). The visual style 
 | Keys | Action |
 |---|---|
 | `⌘D` | Download Center |
-| `⌘K` / `⌘F` | Search |
+| `⌘K` / `⌘F` / `⌃F` | Search |
 | `I` / `⌘I` | Inspector |
+| `F` | Favorite / unfavorite |
+| `⌘C` | Copy the selected file's path |
 | `⌘⇧G` | Masonry / Uniform |
 | `⌘-` / `⌘=` | Smaller / larger cards (zoom out / in when full screen) |
 | `⌃-` / `⌃=` / `⌃0` | Zoom out / in / reset, full screen |
@@ -41,6 +43,7 @@ How it works and why is in [ARCHITECTURE.md](ARCHITECTURE.md). The visual style 
 | `⌘R` | Refresh |
 | `⌘\` | Sidebar |
 | `Space` | Open / close full screen |
+| `Return` | Open full screen |
 | Arrows | Move the selection, or go to the next picture when full screen |
 | `Esc` | Close a menu, clear the selection, or leave full screen |
 
@@ -52,7 +55,7 @@ RELEASE_NOTES="..." ./scripts/release.sh   # bump, sign, publish a GitHub releas
 ./scripts/release.sh 0.6.0                 # explicit version
 ```
 
-- Builds use Command Line Tools and a bundled copy of Sparkle (`Vendor/Sparkle`). `AssetManager.xcodeproj` is kept for anyone who prefers Xcode.
+- Builds use Command Line Tools and a copy of Sparkle in `Vendor/Sparkle`. That folder isn't in git: `scripts/fetch_sparkle.sh` downloads and verifies it, and the build and release scripts call it. `AssetManager.xcodeproj` is kept for anyone who prefers Xcode.
 - The Sparkle signing key is stored outside the repo, in `~/.config/asset-manager/`. A copy is kept as a GitHub Actions secret for the cloud fallback (`.github/workflows/release.yml`).
 
 ## Roadmap

@@ -34,7 +34,7 @@ struct LightboxView: View {
             VStack(spacing: 0) {
                 if !isChromeless {
                     topBar
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .transition(.opacity)
                 }
 
                 if !isChromeless && isEditBarVisible && asset.mediaType == .image {
@@ -78,7 +78,7 @@ struct LightboxView: View {
                 // Centered, Preloaded Bottom Filmstrip
                 if !isChromeless {
                     filmstripView
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .transition(.opacity)
                 }
             }
 
@@ -105,7 +105,6 @@ struct LightboxView: View {
         }
         .background(StudioTheme.bgDarkroom)
         .ignoresSafeArea(.container, edges: .top)
-        .animation(.easeOut(duration: 0.2), value: isChromeless)
         .task(id: asset.id) {
             let targetID = asset.id
             zoomScale = 1.0

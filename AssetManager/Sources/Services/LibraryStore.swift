@@ -323,15 +323,73 @@ final class LibraryStore {
 
         let cols = max(1, gridColumnCount)
         let target: Int
-        switch direction {
-        case .left:
-            target = max(0, idx - 1)
-        case .right:
-            target = min(list.count - 1, idx + 1)
-        case .up:
-            target = max(0, idx - cols)
-        case .down:
-            target = min(list.count - 1, idx + cols)
+
+        if viewMode == .uniform {
+            switch direction {
+            case .left:
+                target = max(0, idx - 1)
+            case .right:
+                target = min(list.count - 1, idx + 1)
+            case .up:
+                target = idx >= cols ? idx - cols : idx
+            case .down:
+                target = (idx + cols < list.count) ? idx + cols : idx
+            }
+        } else {
+            // Spatial Masonry navigation: compute the exact (col, midY) matching AssetGalleryLayout
+            struct Slot {
+                let index: Int
+                let col: Int
+                let midY: CGFloat
+            }
+
+            let spacingRatio: CGFloat = 0.05
+            var colHeights = Array(repeating: CGFloat(0), count: cols)
+            var slots: [Slot] = []
+            slots.reserveCapacity(list.count)
+
+            for (i, item) in list.enumerated() {
+                let col = colHeights.enumerated().min(by: { $0.element < $1.element })?.offset ?? 0
+                let tileH = 1.0 / max(0.35, item.aspectRatio)
+                let y = colHeights[col]
+                slots.append(Slot(index: i, col: col, midY: y + tileH * 0.5))
+                colHeights[col] += tileH + spacingRatio
+            }
+
+            let current = slots[idx]
+            switch direction {
+            case .down:
+                // Next item straight below in the same column
+                target = slots
+                    .first(where: { $0.col == current.col && $0.index > current.index })?
+                    .index ?? idx
+
+            case .up:
+                // Previous item straight above in the same column
+                target = slots
+                    .last(where: { $0.col == current.col && $0.index < current.index })?
+                    .index ?? idx
+
+            case .right:
+                if current.col + 1 < cols {
+                    // Closest visual neighbor in the column directly to the right
+                    let rightCol = slots.filter { $0.col == current.col + 1 }
+                    target = rightCol.min(by: { abs($0.midY - current.midY) < abs($1.midY - current.midY) })?.index ?? idx
+                } else {
+                    // At right edge: wrap to first item below in column 0
+                    target = slots.first(where: { $0.col == 0 && $0.midY > current.midY })?.index ?? idx
+                }
+
+            case .left:
+                if current.col > 0 {
+                    // Closest visual neighbor in the column directly to the left
+                    let leftCol = slots.filter { $0.col == current.col - 1 }
+                    target = leftCol.min(by: { abs($0.midY - current.midY) < abs($1.midY - current.midY) })?.index ?? idx
+                } else {
+                    // At left edge: wrap to closest item above in the rightmost column
+                    target = slots.last(where: { $0.col == cols - 1 && $0.midY < current.midY })?.index ?? idx
+                }
+            }
         }
 
         if target != idx {

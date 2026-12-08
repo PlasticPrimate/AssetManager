@@ -20,10 +20,18 @@ struct WindowChromeConfigurator: NSViewRepresentable {
     }
 }
 
+/// macOS puts the traffic lights back in their usual spot whenever it lays out the title bar, which
+/// happens on every frame of a window resize. Correcting them afterwards (as this used to, a moment
+/// later) let each frame be drawn with them in the wrong place first, so they jumped around.
+///
+/// Instead this listens for the buttons (and the title bar area holding them) being moved, and puts them
+/// back at once, inside the same update, before anything is drawn.
 @MainActor
 private final class ChromeTrackingView: NSView {
     var topBarHeight: CGFloat = 48
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+    private var watchedViews: [ObjectIdentifier] = []
+    private var isAdjusting = false
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -34,54 +42,65 @@ private final class ChromeTrackingView: NSView {
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = true
 
-        layoutTrafficLights()
-
         let nc = NotificationCenter.default
-        let resizeObs = nc.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.layoutTrafficLights() }
+        // `queue: nil` runs these straight away, inside the change, not later.
+        for name in [NSWindow.didResizeNotification, NSWindow.didExitFullScreenNotification,
+                     NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            observers.append(nc.addObserver(forName: name, object: window, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated { self?.layoutTrafficLights() }
+            })
         }
-        let fsObs = nc.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.layoutTrafficLights() }
-        }
-        let keyObs = nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.layoutTrafficLights() }
-        }
-        observers = [resizeObs, fsObs, keyObs]
+        layoutTrafficLights()
     }
 
     func layoutTrafficLights() {
-        guard let window,
+        guard !isAdjusting,
+              let window,
               let close = window.standardWindowButton(.closeButton),
               let mini = window.standardWindowButton(.miniaturizeButton),
               let zoom = window.standardWindowButton(.zoomButton),
               let titlebar = close.superview else {
             return
         }
+        isAdjusting = true
+        defer { isAdjusting = false }
 
-        // Expand titlebar container height to match our topBarHeight if needed
-        if let container = titlebar.superview {
-            var cFrame = container.frame
-            if cFrame.height < topBarHeight {
-                let delta = topBarHeight - cFrame.height
-                cFrame.origin.y -= delta
-                cFrame.size.height = topBarHeight
-                container.frame = cFrame
-            }
+        let container = titlebar.superview
+        watchFrames(of: [close, mini, zoom, titlebar] + (container.map { [$0] } ?? []))
+
+        // Make the title bar area as tall as our top bar, so the moved buttons stay inside it (clickable).
+        // (Not in full screen, where macOS slides the title bar in and out itself.)
+        if let container, let frameView = container.superview,
+           !window.styleMask.contains(.fullScreen),
+           container.frame.height != topBarHeight {
+            var frame = container.frame
+            frame.size.height = topBarHeight
+            frame.origin.y = frameView.isFlipped ? 0 : frameView.bounds.height - topBarHeight
+            container.frame = frame
         }
 
-        let buttons = [close, mini, zoom]
         let btnH = close.frame.height
-        let centerY: CGFloat
-        if titlebar.isFlipped {
-            centerY = (topBarHeight - btnH) / 2.0
-        } else {
-            centerY = titlebar.bounds.height - (topBarHeight + btnH) / 2.0
-        }
-
+        let y = round(titlebar.isFlipped
+            ? (topBarHeight - btnH) / 2
+            : titlebar.bounds.height - (topBarHeight + btnH) / 2)
         let startX: CGFloat = 16
         let stepX: CGFloat = 20
-        for (idx, btn) in buttons.enumerated() {
-            btn.setFrameOrigin(NSPoint(x: startX + CGFloat(idx) * stepX, y: round(centerY)))
+        for (idx, btn) in [close, mini, zoom].enumerated() {
+            let origin = NSPoint(x: startX + CGFloat(idx) * stepX, y: y)
+            if btn.frame.origin != origin { btn.setFrameOrigin(origin) }
+        }
+    }
+
+    /// Re-corrects the buttons the moment macOS moves them. (The buttons can be replaced, e.g. after
+    /// full screen, so new ones are picked up here too.)
+    private func watchFrames(of views: [NSView]) {
+        let nc = NotificationCenter.default
+        for view in views where !watchedViews.contains(ObjectIdentifier(view)) {
+            watchedViews.append(ObjectIdentifier(view))
+            view.postsFrameChangedNotifications = true
+            observers.append(nc.addObserver(forName: NSView.frameDidChangeNotification, object: view, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated { self?.layoutTrafficLights() }
+            })
         }
     }
 
@@ -90,6 +109,7 @@ private final class ChromeTrackingView: NSView {
             NotificationCenter.default.removeObserver(obs)
         }
         observers.removeAll()
+        watchedViews.removeAll()
     }
 
     deinit {

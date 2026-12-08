@@ -207,6 +207,9 @@ struct MainWindowView: View {
                     .padding(.vertical, 2)
                     .background(StudioTheme.bgSurface, in: Capsule())
             }
+            // In a narrow window a long folder name shortens with "…" instead of pushing the window wider.
+            .lineLimit(1)
+            .layoutPriority(-1)
 
             Spacer(minLength: 12)
 

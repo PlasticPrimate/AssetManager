@@ -19,7 +19,7 @@ struct AssetManagerApp: App {
         WindowGroup {
             MainWindowView(library: library, downloads: downloads)
                 // Smallest size that still fits the sidebar, Inspector and a usable grid.
-                .frame(minWidth: 800, minHeight: 540)
+                .frame(minWidth: 720, minHeight: 480)
         }
         .windowStyle(.hiddenTitleBar)
         // The window itself stops at that size. Without this only the content refused to shrink: the

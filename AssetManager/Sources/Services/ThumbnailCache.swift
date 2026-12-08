@@ -10,31 +10,66 @@ struct SendableImage: @unchecked Sendable {
     let nsImage: NSImage
 }
 
+/// Thread-safe `NSCache` wrapper for Swift 6 strict concurrency (NSCache is thread-safe per Foundation docs).
+private final class SendableImageCache: @unchecked Sendable {
+    private let cache = NSCache<NSString, NSImage>()
+
+    init(countLimit: Int, totalCostLimit: Int) {
+        cache.countLimit = countLimit
+        cache.totalCostLimit = totalCostLimit
+    }
+
+    func object(forKey key: String) -> NSImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func setObject(_ image: NSImage, forKey key: String, cost: Int? = nil) {
+        if let cost {
+            cache.setObject(image, forKey: key as NSString, cost: cost)
+        } else {
+            cache.setObject(image, forKey: key as NSString)
+        }
+    }
+}
+
 /// High-performance local memory + disk thumbnail cache so browsing ZimaOS SMB shares feels instant.
 actor ThumbnailCache {
     static let shared = ThumbnailCache()
 
-    private let memoryCache = NSCache<NSString, NSImage>()
-    private let fullImageCache = NSCache<NSString, NSImage>()
+    private nonisolated let memoryCache = SendableImageCache(countLimit: 450, totalCostLimit: 220 * 1024 * 1024)
+    private nonisolated let fullImageCache = SendableImageCache(countLimit: 14, totalCostLimit: 180 * 1024 * 1024)
     private let diskCacheDir: URL
     private let paletteCache = NSCache<NSString, NSArray>()
 
     init() {
-        memoryCache.countLimit = 450
-        memoryCache.totalCostLimit = 220 * 1024 * 1024 // ~220 MB
-
-        fullImageCache.countLimit = 14
-        fullImageCache.totalCostLimit = 180 * 1024 * 1024 // ~180 MB
-
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
         diskCacheDir = caches.appendingPathComponent("com.atelier.AssetManager/Thumbnails", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskCacheDir, withIntermediateDirectories: true)
     }
 
+    /// Synchronous 0ms RAM lookup for an already-decoded full-res image (safe from MainActor, NSCache is thread-safe).
+    nonisolated func syncFullImage(for item: AssetItem) -> NSImage? {
+        let key = cacheKey(for: item, size: 3200)
+        return fullImageCache.object(forKey: key)
+    }
+
+    /// Synchronous 0ms RAM lookup for the best already-cached preview thumbnail (grid 560px, 520px, or filmstrip 180px).
+    nonisolated func syncPreviewImage(for item: AssetItem) -> NSImage? {
+        if let full = syncFullImage(for: item) {
+            return full
+        }
+        for size in [560, 520, 180] {
+            let key = cacheKey(for: item, size: size)
+            if let mem = memoryCache.object(forKey: key) {
+                return mem
+            }
+        }
+        return nil
+    }
+
     /// Returns an already-cached full-res image from RAM (0ms, no disk/SMB I/O).
     func cachedFullImage(for item: AssetItem) -> SendableImage? {
-        let key = cacheKey(for: item, size: 3200) as NSString
-        if let mem = fullImageCache.object(forKey: key) {
+        if let mem = syncFullImage(for: item) {
             return SendableImage(nsImage: mem)
         }
         return nil
@@ -42,20 +77,14 @@ actor ThumbnailCache {
 
     /// Returns the best already-cached preview image (memory first, then local disk cache) for instant Lightbox blur-up.
     func cachedPreview(for item: AssetItem) -> SendableImage? {
-        if let full = cachedFullImage(for: item) {
-            return full
+        if let mem = syncPreviewImage(for: item) {
+            return SendableImage(nsImage: mem)
         }
-        for size in [520, 180] {
-            let key = cacheKey(for: item, size: size)
-            if let mem = memoryCache.object(forKey: key as NSString) {
-                return SendableImage(nsImage: mem)
-            }
-        }
-        for size in [520, 180] {
+        for size in [560, 520, 180] {
             let key = cacheKey(for: item, size: size)
             let diskURL = diskCacheDir.appendingPathComponent("\(key).jpg")
             if let diskImage = NSImage(contentsOf: diskURL) {
-                memoryCache.setObject(diskImage, forKey: key as NSString)
+                memoryCache.setObject(diskImage, forKey: key)
                 return SendableImage(nsImage: diskImage)
             }
         }
@@ -64,7 +93,7 @@ actor ThumbnailCache {
 
     /// Eagerly decodes and caches a crisp Lightbox-resolution image off the main thread.
     func fullImage(for item: AssetItem, maxPixelSize: Int = 3200) -> SendableImage? {
-        let key = cacheKey(for: item, size: maxPixelSize) as NSString
+        let key = cacheKey(for: item, size: maxPixelSize)
         if let mem = fullImageCache.object(forKey: key) {
             return SendableImage(nsImage: mem)
         }
@@ -91,13 +120,13 @@ actor ThumbnailCache {
     func thumbnail(for item: AssetItem, maxPixelSize: CGFloat = 520) async -> SendableImage? {
         let key = cacheKey(for: item, size: Int(maxPixelSize))
 
-        if let mem = memoryCache.object(forKey: key as NSString) {
+        if let mem = memoryCache.object(forKey: key) {
             return SendableImage(nsImage: mem)
         }
 
         let diskURL = diskCacheDir.appendingPathComponent("\(key).jpg")
         if let diskImage = NSImage(contentsOf: diskURL) {
-            memoryCache.setObject(diskImage, forKey: key as NSString)
+            memoryCache.setObject(diskImage, forKey: key)
             return SendableImage(nsImage: diskImage)
         }
 
@@ -112,7 +141,7 @@ actor ThumbnailCache {
         }
 
         if let generated {
-            memoryCache.setObject(generated, forKey: key as NSString)
+            memoryCache.setObject(generated, forKey: key)
             saveToDisk(image: generated, at: diskURL)
             return SendableImage(nsImage: generated)
         }
@@ -134,7 +163,7 @@ actor ThumbnailCache {
         return colors.map { Color(nsColor: $0) }
     }
 
-    private func cacheKey(for item: AssetItem, size: Int) -> String {
+    private nonisolated func cacheKey(for item: AssetItem, size: Int) -> String {
         let raw = "\(item.url.path)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSince1970))|\(size)"
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()

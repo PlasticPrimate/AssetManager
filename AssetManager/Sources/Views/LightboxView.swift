@@ -9,6 +9,7 @@ struct LightboxView: View {
     @ViewState private var previewImage: NSImage?
     @ViewState private var fullImage: NSImage?
     @ViewState private var loadedAssetID: String?
+    @ViewState private var showDelayedSpinner: Bool = false
     @ViewState private var player: AVPlayer?
     @ViewState private var zoomScale: Double = 1.0
     @ViewState private var isEditBarVisible: Bool = false
@@ -98,8 +99,18 @@ struct LightboxView: View {
             contrast = 1.0
             saturation = 1.0
             rotationDegrees = 0.0
+            showDelayedSpinner = false
             player?.pause()
             player = nil
+
+            // Only show a spinner if we truly have no image after 300ms (Doherty Threshold)
+            let spinnerTask = Task {
+                try? await Task.sleep(for: .milliseconds(300))
+                if !Task.isCancelled {
+                    showDelayedSpinner = true
+                }
+            }
+            defer { spinnerTask.cancel() }
 
             if asset.mediaType == .video {
                 previewImage = nil
@@ -109,33 +120,43 @@ struct LightboxView: View {
                 player = avPlayer
                 avPlayer.play()
             } else if asset.mediaType == .image {
-                // 1. Instant hit if already preloaded in RAM (0ms, zero blur-up)
-                if let hot = await ThumbnailCache.shared.cachedFullImage(for: asset)?.nsImage {
-                    guard !Task.isCancelled else { return }
+                // 1. Synchronous 0ms hit if already preloaded in RAM
+                if let hot = ThumbnailCache.shared.syncFullImage(for: asset) {
                     previewImage = nil
                     fullImage = hot
                     loadedAssetID = targetID
                 } else {
-                    // 2. Show cached grid thumbnail immediately (blur-up placeholder) while decoding full-res
-                    let cachedThumb = await ThumbnailCache.shared.cachedPreview(for: asset)?.nsImage
-                    guard !Task.isCancelled else { return }
-                    fullImage = nil
-                    previewImage = cachedThumb
-                    loadedAssetID = targetID
+                    // 2. Synchronous RAM preview first, then local disk cache fallback
+                    let ramThumb = ThumbnailCache.shared.syncPreviewImage(for: asset)
+                    if let ramThumb {
+                        fullImage = nil
+                        previewImage = ramThumb
+                        loadedAssetID = targetID
+                    } else {
+                        let diskThumb = await ThumbnailCache.shared.cachedPreview(for: asset)?.nsImage
+                        guard !Task.isCancelled else { return }
+                        fullImage = nil
+                        previewImage = diskThumb
+                        loadedAssetID = targetID
+                    }
 
-                    // 3. Eagerly decode full-res off main thread and cross-fade in
+                    // 3. Eagerly decode full-res off main thread and smoothly sharpen in
                     let decoded = await ThumbnailCache.shared.fullImage(for: asset)?.nsImage
                     guard !Task.isCancelled else { return }
                     if let decoded {
                         withAnimation(.easeOut(duration: 0.14)) {
                             fullImage = decoded
                         }
-                    } else if cachedThumb == nil {
+                    } else if previewImage == nil {
                         fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1800)?.nsImage
                     }
                 }
             } else {
-                previewImage = await ThumbnailCache.shared.cachedPreview(for: asset)?.nsImage
+                if let ramThumb = ThumbnailCache.shared.syncPreviewImage(for: asset) {
+                    previewImage = ramThumb
+                } else {
+                    previewImage = await ThumbnailCache.shared.cachedPreview(for: asset)?.nsImage
+                }
                 fullImage = nil
                 loadedAssetID = targetID
                 let rendered = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1600)?.nsImage
@@ -361,8 +382,12 @@ struct LightboxView: View {
             }
 
         case .image, .design, .other:
-            let displayImage = (loadedAssetID == asset.id) ? (fullImage ?? previewImage) : nil
-            let isShowingPreviewOnly = (loadedAssetID == asset.id) && fullImage == nil && previewImage != nil
+            // Synchronous Frame-0 RAM lookup eliminates any blank frame or spinner flash
+            let syncFull = ThumbnailCache.shared.syncFullImage(for: asset)
+            let syncPreview = syncFull == nil ? ThumbnailCache.shared.syncPreviewImage(for: asset) : nil
+            let activeFull = (loadedAssetID == asset.id ? fullImage : nil) ?? syncFull
+            let displayImage = activeFull ?? (loadedAssetID == asset.id ? previewImage : nil) ?? syncPreview
+            let isShowingPreviewOnly = (activeFull == nil && displayImage != nil)
 
             if let displayImage {
                 let imgSize = displayImage.size
@@ -386,16 +411,18 @@ struct LightboxView: View {
                     ZStack {
                         imageContent(displayImage, width: scaledW, height: scaledH, isBlurUp: isShowingPreviewOnly)
 
-                        if isCropping, let fullImage {
-                            cropOverlay(imageWidth: scaledW, imageHeight: scaledH, sourceImage: fullImage)
+                        if isCropping, let activeFull {
+                            cropOverlay(imageWidth: scaledW, imageHeight: scaledH, sourceImage: activeFull)
                         }
                     }
                     .frame(width: size.width, height: size.height)
                 }
-            } else {
+            } else if showDelayedSpinner {
                 ProgressView()
                     .controlSize(.small)
                     .tint(StudioTheme.textSecondary)
+            } else {
+                Color.clear
             }
         }
     }

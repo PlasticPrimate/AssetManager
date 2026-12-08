@@ -1,0 +1,12 @@
+#!/bin/sh
+# Warns, never blocks, when agent docs outgrow their budget (see the owner's rules in ~/.claude/CLAUDE.md).
+# Turned on per clone with: git config core.hooksPath .githooks
+check() {
+  [ -f "$1" ] || return 0
+  n=$(wc -l < "$1" | tr -d ' ')
+  [ "$n" -gt "$2" ] && echo "⚠️  $1 is $n lines (budget $2). Clean it up: delete finished items, move lessons to the rules or architecture docs." >&2
+  return 0
+}
+check AGENTS.md 60
+check HANDOFF.md 30
+exit 0

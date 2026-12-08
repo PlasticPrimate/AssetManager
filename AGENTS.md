@@ -36,6 +36,7 @@
 ## Keeping docs clean
 - HANDOFF.md holds open work only. When an item ships, delete it in the same commit, and move any lasting lesson into ARCHITECTURE.md.
 - AGENTS.md stays under about 60 lines, and HANDOFF under about 30. Trim before adding.
+- A warn-only check runs on every commit and flags docs over budget. In a fresh clone, turn it on with `git config core.hooksPath .githooks`.
 
 ## Sessions
 - Start sessions in `~/AssetManager` so this file loads.

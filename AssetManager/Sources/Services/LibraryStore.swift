@@ -21,10 +21,17 @@ struct ToastNotice: Identifiable, Equatable {
 final class LibraryStore {
     var roots: [StorageRoot] = []
     var subfoldersByRoot: [UUID: [FolderNode]] = [:]
-    var allAssets: [AssetItem] = []
-    var favoritePaths: Set<String> = []
+    var allAssets: [AssetItem] = [] {
+        didSet { listVersion &+= 1; assetsVersion &+= 1 }
+    }
+    var favoritePaths: Set<String> = [] {
+        didSet { listVersion &+= 1 }
+    }
     var selection: SidebarSelection = .allAssets {
-        didSet { if oldValue != selection { gridRevealToken += 1 } }
+        didSet {
+            listVersion &+= 1
+            if oldValue != selection { gridRevealToken += 1 }
+        }
     }
     var viewMode: GridViewMode = .masonry
     var isSortMenuOpen = false
@@ -33,12 +40,15 @@ final class LibraryStore {
     var gridRevealToken = 0
     var sortOrder: AssetSortOrder = .dateNewest {
         didSet {
+            listVersion &+= 1
             UserDefaults.standard.set(sortOrder.rawValue, forKey: sortOrderDefaultsKey)
         }
     }
     var sidebarWidth: CGFloat = 240
     var inspectorWidth: CGFloat = 296
-    var searchQuery: String = ""
+    var searchQuery: String = "" {
+        didSet { listVersion &+= 1 }
+    }
     var selectedAssetID: String?
     var lightboxAssetID: String?
     var isSidebarVisible: Bool = true
@@ -80,8 +90,38 @@ final class LibraryStore {
     let drag = GridDragController()
     var lastSelectionPreservingTap: TimeInterval = 0
     var renamingAsset: AssetItem?
-    var customOrderByView: [String: [String]] = [:]
-    var customNamesByPath: [String: String] = [:]
+    var customOrderByView: [String: [String]] = [:] {
+        didSet { listVersion &+= 1 }
+    }
+    var customNamesByPath: [String: String] = [:] {
+        didSet { listVersion &+= 1 }
+    }
+
+    // Saved results, so the sorted list and lookups aren't rebuilt on every read.
+    // Each input above bumps a counter when it changes; a read rebuilds only if the
+    // counter moved since the last build. See "Smoothness rules" in ARCHITECTURE.md.
+    @ObservationIgnored private var listVersion = 0
+    @ObservationIgnored private var cachedListVersion = -1
+    @ObservationIgnored private var cachedList: [AssetItem] = []
+    @ObservationIgnored private var assetsVersion = 0
+    @ObservationIgnored private var cachedLookupVersion = -1
+    @ObservationIgnored private var cachedByID: [String: AssetItem] = [:]
+    @ObservationIgnored private var cachedCountByRoot: [UUID: Int] = [:]
+
+    private func rebuildLookupsIfNeeded() {
+        _ = allAssets // keep screens that read the lookups updating when files change
+        guard cachedLookupVersion != assetsVersion else { return }
+        var byID: [String: AssetItem] = [:]
+        var counts: [UUID: Int] = [:]
+        byID.reserveCapacity(allAssets.count)
+        for item in allAssets {
+            byID[item.id] = item
+            counts[item.rootID, default: 0] += 1
+        }
+        cachedByID = byID
+        cachedCountByRoot = counts
+        cachedLookupVersion = assetsVersion
+    }
     var activeToast: ToastNotice?
     private var orderSaveTask: Task<Void, Never>?
     private var toastUndoAction: (@MainActor () -> Void)?
@@ -372,6 +412,16 @@ final class LibraryStore {
     }
 
     var filteredAssets: [AssetItem] {
+        // Read every input so screens watching this list still update when one changes.
+        _ = (allAssets, favoritePaths, selection, searchQuery, sortOrder, customOrderByView, customNamesByPath)
+        if cachedListVersion == listVersion { return cachedList }
+        let list = buildFilteredAssets()
+        cachedList = list
+        cachedListVersion = listVersion
+        return list
+    }
+
+    private func buildFilteredAssets() -> [AssetItem] {
         let base: [AssetItem]
         switch selection {
         case .allAssets:
@@ -444,12 +494,14 @@ final class LibraryStore {
 
     var selectedAsset: AssetItem? {
         guard let id = selectedAssetID else { return nil }
-        return allAssets.first { $0.id == id }
+        rebuildLookupsIfNeeded()
+        return cachedByID[id]
     }
 
     var lightboxAsset: AssetItem? {
         guard let id = lightboxAssetID else { return nil }
-        return filteredAssets.first { $0.id == id } ?? allAssets.first { $0.id == id }
+        rebuildLookupsIfNeeded()
+        return cachedByID[id]
     }
 
     var breadcrumbTitle: (parent: String, current: String) {
@@ -480,7 +532,8 @@ final class LibraryStore {
     }
 
     func assetCount(for rootID: UUID) -> Int {
-        allAssets.filter { $0.rootID == rootID }.count
+        rebuildLookupsIfNeeded()
+        return cachedCountByRoot[rootID] ?? 0
     }
 
     func toggleFavorite(_ item: AssetItem) {

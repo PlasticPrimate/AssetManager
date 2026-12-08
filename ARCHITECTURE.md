@@ -154,6 +154,7 @@ The cards are rebuilt whenever something they watch changes. A few values change
 2. **Before adding work to each card, ask:** does this depend on anything that changes while scrolling, dragging, resizing or animating? If yes, base it on a settled value.
 3. **Check grid changes in motion, not just on a still screen.** Every "what to check" note for a grid change should include edge scrolling with a picture in hand, sliding the sidebar and Inspector, and moving the size slider.
 4. **Treat "slightly less smooth" as an early warning.** It's usually this pattern starting, and it's easiest to fix while small.
+5. **Don't redo the same work on every read.** The sorted, filtered picture list (`filteredAssets`) and the ID and per-drive count lookups are saved in `LibraryStore` and rebuilt only when one of their inputs changes: each input bumps a change counter. If you add something new that affects which pictures show or their order, bump `listVersion` when it changes, and read it in the `filteredAssets` getter.
 
 ---
 

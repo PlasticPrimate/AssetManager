@@ -1,0 +1,162 @@
+# How AssetManager Works
+
+A plain-English map of the app: what the main parts are, how a picture gets on screen, and **why** things were built the way they are. Read this before changing anything big.
+
+- For what the app does and its shortcuts, see [README.md](README.md).
+- For colors, fonts and visual style, see [DESIGN.md](DESIGN.md).
+
+---
+
+## The big picture
+
+AssetManager is a Mac app for browsing pictures and videos. They live in folders you already have, either on your Mac or on a network drive (a ZimaOS NAS).
+
+It never copies or moves your files into a library of its own. You point it at folders and it **browses them where they are**, like a smarter Finder. Everything it remembers about your library is kept separately on your Mac.
+
+```
+ Your folders (Mac or NAS)          AssetManager                         You
+ ─────────────────────────          ───────────────────────────          ───
+ photos, videos, designs   ──scan──▶ Library list (names, sizes, dates)
+                           ──read──▶ Picture copies (previews)  ──────▶  Grid, Inspector,
+                           ──open──▶ Real file (full screen)    ──────▶  Full-screen viewer
+```
+
+---
+
+## The main parts
+
+All code is in `AssetManager/Sources/`.
+
+| Part | File | What it does |
+|---|---|---|
+| **Library** | `Services/LibraryStore.swift` | The app's memory. It knows your folders and the files in them, what's selected, the sort order, your custom arrangements, and which panels are open. Most other parts read from it. |
+| **Picture copies** | `Services/ThumbnailCache.swift` | Makes and stores the smaller copies of pictures that the app shows (see "How a picture gets on screen" below). |
+| **Downloader** | `Services/DownloadManager.swift` | Downloads images and videos from web links using the `gallery-dl` and `yt-dlp` tools, then files them into your library. |
+| **Updates** | `Services/SparkleUpdater.swift` | Checks for and installs new versions of the app. |
+| **File info** | `Models/AssetModels.swift` | The description of a file (name, size, dates, shape) and the sort options. |
+| **Main window** | `Views/MainWindowView.swift` | Lays out the window (sidebar, top bar, grid, Inspector), plus the Sort menu, tooltips and keyboard handling. |
+| **Grid** | `Views/AssetGridViews.swift` | The picture grid: Masonry and Uniform layouts, the cards, drag-to-rearrange, edge scrolling and the fade-in. The biggest and most delicate file. |
+| **Sidebar** | `Views/SidebarView.swift` | Folder list, All / Recent / Favorites, and the Downloads entry. |
+| **Inspector** | `Views/InspectorView.swift` | The right-hand panel showing details about the selected file. |
+| **Full-screen viewer** | `Views/LightboxView.swift` | The dark full-screen view with zoom, video playback and the strip of small pictures along the bottom. |
+| **Download Center** | `Views/DownloaderViews.swift` | The screen for pasting links and watching downloads. |
+| **Look and feel** | `Design/StudioTheme.swift`, `Design/WindowChrome.swift` | Colors, fonts and the window's hidden title bar. |
+
+**Where the app keeps its own data on your Mac:**
+
+- `~/Library/Application Support/AssetManager/` holds:
+  - the library list (`library_index.json`)
+  - your custom arrangements (`custom_order.json`)
+  - renamed titles (`custom_names.json`)
+- `~/Library/Caches/com.atelier.AssetManager/Thumbnails/` holds the picture copies. macOS may clear this folder when your disk is nearly full. That's harmless: the copies are just rebuilt.
+
+---
+
+## How a picture gets on screen
+
+1. **Scan.** When you add a folder, and on every refresh, the app lists the files in it. It only reads names, sizes and dates, never the pictures themselves, so a scan is fast even on a NAS.
+2. **Make a copy.** The first time a card needs to show a picture, the app opens the real file once and makes a smaller copy.
+3. **Save the copy.** The copy is kept in memory for speed and saved as a file on your Mac. Next time it loads from your Mac's own drive in milliseconds, instead of fetching from the NAS again.
+4. **Full screen** opens the real file, so you see full quality.
+
+---
+
+## Key decisions (and why)
+
+Each entry says what we chose, why, and what we decided against. If you want to change one of these, read its "why" first.
+
+### 1. Browse folders in place, no importing
+
+- **What:** you point the app at your existing folders, and nothing is copied into an app library.
+- **Why:** your files live on a NAS and you want one copy of everything. Importing would double the storage and keep the app's files out of step with the real folders.
+- **Trade-off:** the app has to handle folders changing behind its back and a network drive going offline, which it does by watching for drives connecting and disconnecting.
+
+### 2. Picture copies (previews)
+
+- **What happened:** at first, every picture had one copy, at most 560 pixels on its longest side. On a Retina screen that's too small for most cards, and tall pictures looked especially soft. No reason was ever written down for that number.
+- **Now (v0.5.49):** each card picks a copy sized for how big it is on screen, from 560, 1,024, 1,600 or 2,400 pixels. Large copies are only kept while a card is on screen. Copies are saved at 90% JPEG quality.
+- **Agreed direction (not built yet):** simplify to **two copies per picture**:
+  - a **small** one (about 560 pixels) for tiny cards and the full-screen strip
+  - a **large** one (about 1,600 pixels, JPEG) for everything else
+  - the **real file** for full-screen view
+
+  Keep both copies on your Mac permanently, and make the small one as soon as a file is added (when you add a folder, or when a refresh finds new files).
+- **Why:**
+  - **Two sizes is what Apple Photos does,** and it's the sweet spot. Apps with many sizes, like Lightroom, end up with huge preview folders that users complain about.
+  - **Wiping copies to save space makes browsing slow again,** which is the main complaint about Adobe Bridge. A small copy is only about 40 KB, so keeping it permanently is cheap.
+  - **Keeping copies on the Mac is the standard fix for slow network drives.** That's also the advice of the digiKam developers.
+- **Space estimate:** about 380 KB per picture for both copies, so roughly 380 MB per 1,000 pictures. Atelier's single PNG copy is about 2–3 MB per picture.
+- **Known gaps:**
+  - Several parts of the app still ask for their own sizes: the Inspector uses 640 pixels, and the viewer uses 1,200, 1,600 and 1,800. They should move to the shared two.
+  - Old sizes are never cleaned up.
+  - JPEG can't store see-through backgrounds, so transparent PNGs may show a solid background in the grid. This hasn't been checked yet.
+
+### 3. Masonry fills row by row
+
+- **What:** picture 1 goes in column 1, picture 2 in column 2, and so on, wrapping to the next row like reading a page. If one column ends up much taller, the last picture or two may move to fill the gap at the bottom.
+- **Why:** the old method always placed each picture into whichever column was shortest. When you dragged one picture, faraway pictures would swap columns for no visible reason. Filling row by row makes rearranging predictable: things move like rows of text, the way you'd expect.
+- **Decided against:**
+  - pinning pictures to columns
+  - swapping only the two pictures involved
+  - Trello-style lists
+
+  All were tried or discussed, and all were more complex and less natural.
+
+### 4. Dragging pictures
+
+- **What:**
+  - When you pick up a card, the app draws its own copy of it, slightly tilted, enlarged and with a shadow, which follows your mouse.
+  - The other cards slide out of the way.
+  - Nothing highlights the spot where it will land.
+  - When you let go, the copy springs into its new spot. If you let go somewhere that isn't the grid, like the sidebar or top bar, it flies back home.
+  - Dragging out of the window gives a small preview for dropping into other apps. This always copies the file, never moves it.
+- **Why:**
+  - The system's own drag image shrank the picture and looked cheap. Drawing our own copy matches how Atelier feels.
+  - A landing highlight looked noisy.
+  - The fly-back is only clipped to the grid when landing in the grid, so it never half-disappears.
+- **Delicate parts:**
+  - If you scroll while a dropped card is still springing into place, the app hands over to the real card at once. Otherwise the copy would stay stuck to the screen for a moment.
+  - Near the top or bottom edge, the grid scrolls smoothly on its own: a short pause, then it speeds up gradually.
+
+### 5. Sort menu and the fade-in
+
+- **What:**
+  - The Sort menu has three options: **Alphabetical**, **Date** (when the file was added) and **Custom** (your own drag arrangement, remembered separately for each folder).
+  - Clicking the active option again flips its direction, shown by an arrow: ↓ is A→Z or newest first, ↑ is the reverse.
+  - The menu stays open while you pick, and closes when you click outside it or press Esc.
+  - When the sort or folder changes, the cards don't fly to their new spots. They fade in softly, row by row from the top. Dragging still uses the springy slide.
+- **Why:**
+  - Hundreds of cards flying across the screen at once looked chaotic and bouncy.
+  - Following Emil Kowalski's animation guidance: when the whole order is new, show it fresh rather than moving the old one around.
+  - The cards themselves are kept during the fade, so their pictures don't reload.
+
+### 6. Top bar spans the whole window
+
+- **What:** the top bar runs across the full width, including above the Inspector. The Inspector opens underneath it.
+- **Why:** before, opening the Inspector squeezed the top bar, so all the buttons slid left and the Inspector button moved out from under your mouse. Now nothing in the top bar moves.
+- **Also:** the top-right buttons are plain icons. They show a box only while active: Inspector while it's open, Sort while its menu is open, and a brief flash for Layout.
+
+### 7. How changes are tested and shipped
+
+- The owner tests every change by hand by installing updates. The developer only checks that the app builds (`swift build -c release`); there are no automated visual tests.
+- **One change per release,** each with a short "what to check" note, so it's clear which change helped or hurt.
+- Releases go out with `./scripts/release.sh`, which publishes a public GitHub release and a Sparkle update.
+
+---
+
+## Known weak spots
+
+- **The grid builds every card in a folder at once, not just the ones on screen.** That's fine for hundreds of pictures but heavy for thousands. Changing it is the biggest improvement left, and risky, because dragging, edge scrolling and the fade-in all assume every card exists.
+- **Copies are made only when first seen,** so the first look at a big folder on the NAS is slow. Agreed fix: make the small copy when files are added (see decision 2).
+- **Screen sharpness is read from the main screen only.** On a second, non-Retina monitor the app loads larger copies than it needs. That wastes memory but doesn't look worse.
+
+---
+
+## Thinking ahead: merging with Atelier
+
+The long-term plan is to bring AssetManager and Atelier, including Atelier's Freeform canvas, together. Keep these in mind:
+
+- **Use one shared way of making picture copies.** A card just says how big it's being drawn and gets the right copy back. Atelier currently makes a single 1,400-pixel PNG copy when a file is added. AssetManager makes JPEG copies when they're first seen. These should become one system.
+- **Freeform lets you make pictures any size,** not just a few grid sizes, which is why the copy has to be chosen by size rather than fixed.
+- **Keep see-through backgrounds see-through.** Atelier does, AssetManager may not.
+- **Only load pictures you can see.** A big Freeform board makes this essential.

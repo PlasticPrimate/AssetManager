@@ -2,14 +2,19 @@
 
 A minimalist, native macOS creative asset manager built in Swift & SwiftUI for managing photos, videos, and design references across **local folders** and **ZimaOS SMB shares**, with a built-in **`gallery-dl`** + **`yt-dlp`** Download Center and **Sparkle 2** auto-updates.
 
+**New here?** Read [ARCHITECTURE.md](ARCHITECTURE.md) for how the app works and why it was built this way.
+
 ---
 
-## Features (Current — v0.3.x)
+## Features (Current — v0.5.x)
 
 - **Hybrid Storage (Local + ZimaOS SMB):** Mount any local folder or ZimaOS SMB share (`/Volumes/...`) side-by-side with live online/offline volume monitoring and a local disk + memory thumbnail cache so network browsing stays snappy.
 - **Studio Dark Gallery:** True-neutral charcoal surfaces (`#0A0A0C` → `#0E0E10` → `#131316`) so photography and design assets stay color-accurate.
   - Switch between **Aspect-Ratio Masonry** and **Uniform Square Grid** with a single animated toolbar icon (`⌘⇧G`).
   - Smooth **thumbnail scale slider** (`⌘-` / `⌘=`) and instant search (`⌘K`).
+  - **Drag to rearrange:** pick up a card and drop it anywhere; the grid scrolls when you drag near the top or bottom edge. Drag out of the window to copy the file into other apps.
+  - **Sort menu:** Alphabetical, Date added, or Custom (your own drag arrangement, remembered per folder). Click the active option again to flip its direction.
+  - **Sharp previews:** each card loads a picture copy sized for how big it is on screen.
 - **Collapsible Inspector (`⌘I`):** File dimensions, size, format, SMB/local path, `Reveal in Finder` / `Copy Path`, source attribution, and an auto-extracted 5-swatch **Dominant Color Palette**.
 - **Darkroom Lightbox:** Full-window `#0A0A0C` focus viewer with zoomable photos, native `AVKit` video playback, arrow-key navigation, and a bottom filmstrip scrubber.
 - **Full-Page Download Center (`⌘D`):**
@@ -26,13 +31,16 @@ A minimalist, native macOS creative asset manager built in Swift & SwiftUI for m
 | Shortcut | Action |
 |---|---|
 | `⌘D` | Open Download Center & focus URL bar |
-| `⌘K` | Focus library search |
-| `⌘I` | Toggle Inspector panel |
+| `⌘K` / `⌘F` | Focus library search |
+| `I` or `⌘I` | Toggle Inspector panel |
 | `⌘⇧G` | Toggle Masonry / Uniform grid |
 | `⌘-` / `⌘=` | Scale thumbnails smaller / larger |
 | `⌘⇧O` | Add Local or ZimaOS SMB folder |
 | `⌘R` | Refresh library |
-| `←` / `→` / `Esc` | Navigate / close Lightbox |
+| `⌘\` | Show / hide sidebar |
+| `Space` | Open / close the selected picture full screen |
+| Arrow keys | Move the selection in the grid (or between pictures full screen) |
+| `Esc` | Close the Sort menu, clear the selection, or close full screen |
 
 ---
 

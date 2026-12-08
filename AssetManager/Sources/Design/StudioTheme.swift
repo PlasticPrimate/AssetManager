@@ -1,5 +1,10 @@
 import SwiftUI
 
+/// Command Line Tools omit SwiftUI's macro plugin (`SwiftUIMacros`), and macOS 27's SDK declares
+/// `@State` as a macro. Aliasing the underlying property-wrapper type sidesteps the macro so
+/// AssetManager compiles locally with `swift build` in ~5s (and still compiles in Xcode).
+typealias ViewState = SwiftUI.State
+
 /// Studio Dark design tokens matching the Figma "AssetManager — Studio Dark" specification.
 /// True-neutral charcoal surfaces prevent any color cast on photography and design assets.
 enum StudioTheme {

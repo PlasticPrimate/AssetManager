@@ -3,8 +3,8 @@ import SwiftUI
 
 @main
 struct AssetManagerApp: App {
-    @State private var library = LibraryStore()
-    @State private var downloads = DownloadManager()
+    @ViewState private var library = LibraryStore()
+    @ViewState private var downloads = DownloadManager()
     private let updaterController: SPUStandardUpdaterController
 
     init() {

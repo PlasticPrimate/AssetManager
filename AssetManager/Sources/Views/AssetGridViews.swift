@@ -124,8 +124,8 @@ struct AssetTileView: View {
     let isUniform: Bool
     @Bindable var library: LibraryStore
 
-    @State private var thumbnail: NSImage?
-    @State private var isHovered: Bool = false
+    @ViewState private var thumbnail: NSImage?
+    @ViewState private var isHovered: Bool = false
 
     private var isSelected: Bool {
         library.selectedAssetID == item.id

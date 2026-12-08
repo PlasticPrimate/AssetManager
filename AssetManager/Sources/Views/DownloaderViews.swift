@@ -16,14 +16,14 @@ struct DownloadCenterView: View {
     @Bindable var downloads: DownloadManager
     @Bindable var library: LibraryStore
 
-    @State private var urlInput: String = ""
-    @State private var selectedEngine: DownloadEngine = .auto
-    @State private var destinationURL: URL?
-    @State private var stageLocally: Bool = true
-    @State private var saveMetadata: Bool = true
-    @State private var politeRateLimit: Bool = true
-    @State private var filter: DownloadFilter = .all
-    @State private var expandedLogJobID: UUID?
+    @ViewState private var urlInput: String = ""
+    @ViewState private var selectedEngine: DownloadEngine = .auto
+    @ViewState private var destinationURL: URL?
+    @ViewState private var stageLocally: Bool = true
+    @ViewState private var saveMetadata: Bool = true
+    @ViewState private var politeRateLimit: Bool = true
+    @ViewState private var filter: DownloadFilter = .all
+    @ViewState private var expandedLogJobID: UUID?
     @FocusState private var isURLFocused: Bool
 
     private var detectedEngine: DownloadEngine {

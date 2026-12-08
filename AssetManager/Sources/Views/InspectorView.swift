@@ -3,8 +3,8 @@ import SwiftUI
 struct InspectorView: View {
     @Bindable var library: LibraryStore
 
-    @State private var previewImage: NSImage?
-    @State private var palette: [Color] = []
+    @ViewState private var previewImage: NSImage?
+    @ViewState private var palette: [Color] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

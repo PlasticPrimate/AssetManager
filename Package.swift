@@ -1,5 +1,10 @@
 // swift-tools-version: 6.0
+import Foundation
 import PackageDescription
+
+let vendor = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .appendingPathComponent("Vendor/Sparkle").path
 
 let package = Package(
     name: "AssetManager",
@@ -9,16 +14,20 @@ let package = Package(
     products: [
         .executable(name: "AssetManager", targets: ["AssetManager"])
     ],
-    dependencies: [
-        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.6.0")
-    ],
     targets: [
         .executableTarget(
             name: "AssetManager",
-            dependencies: [
-                .product(name: "Sparkle", package: "Sparkle")
+            path: "AssetManager/Sources",
+            swiftSettings: [
+                .unsafeFlags(["-F", vendor])
             ],
-            path: "AssetManager/Sources"
+            linkerSettings: [
+                .unsafeFlags([
+                    "-F", vendor,
+                    "-framework", "Sparkle",
+                    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"
+                ])
+            ]
         )
     ]
 )

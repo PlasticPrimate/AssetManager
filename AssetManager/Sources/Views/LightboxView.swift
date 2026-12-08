@@ -5,9 +5,9 @@ struct LightboxView: View {
     let asset: AssetItem
     @Bindable var library: LibraryStore
 
-    @State private var fullImage: NSImage?
-    @State private var player: AVPlayer?
-    @State private var zoomScale: CGFloat = 1.0
+    @ViewState private var fullImage: NSImage?
+    @ViewState private var player: AVPlayer?
+    @ViewState private var zoomScale: CGFloat = 1.0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -271,7 +271,7 @@ private struct FilmstripThumb: View {
     let isActive: Bool
     let action: () -> Void
 
-    @State private var thumb: NSImage?
+    @ViewState private var thumb: NSImage?
 
     var body: some View {
         Button(action: action) {

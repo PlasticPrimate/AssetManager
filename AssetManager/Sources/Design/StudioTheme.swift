@@ -59,65 +59,13 @@ extension Color {
     }
 }
 
-/// The app's one slider, used by both the grid's size control and the Lightbox's zoom, so they look
-/// identical (same knob, bar, colour and size). It's the native Mac slider (`NSSlider`, mini size).
-///
-/// - `tickCount`: shows that many size marks below the bar and snaps to them (the grid's size control).
-///   The marks hang below without moving the bar, so the bar and knob sit exactly where they do on a
-///   slider without marks.
-/// - `onDoubleClick`: e.g. reset the zoom to 100%.
-struct StudioSlider: View {
+/// Native macOS `NSSlider` (`.mini`, continuous, no tick marks) matching the Grid's native `Slider`
+/// while cleanly supporting double-click anywhere on the slider to reset to 100%.
+struct NativeZoomSlider: NSViewRepresentable {
     @Binding var value: Double
     let range: ClosedRange<Double>
-    var tickCount: Int = 0
     var onEditingChanged: ((Bool) -> Void)? = nil
     var onDoubleClick: (() -> Void)? = nil
-
-    /// Shared width, so both sliders match.
-    static let width: CGFloat = 88
-
-    var body: some View {
-        let plainHeight = NativeSlider.height(tickCount: 0)
-        let height = NativeSlider.height(tickCount: tickCount)
-        NativeSlider(
-            value: $value,
-            range: range,
-            tickCount: tickCount,
-            onEditingChanged: onEditingChanged,
-            onDoubleClick: onDoubleClick
-        )
-        .frame(width: Self.width, height: height)
-        // Lay out as tall as a slider without marks, bar at the same spot; the marks hang below.
-        .frame(width: Self.width, height: plainHeight, alignment: .top)
-    }
-}
-
-private struct NativeSlider: NSViewRepresentable {
-    @Binding var value: Double
-    let range: ClosedRange<Double>
-    let tickCount: Int
-    var onEditingChanged: ((Bool) -> Void)?
-    var onDoubleClick: (() -> Void)?
-
-    /// Natural height of a mini slider, with or without marks.
-    @MainActor static func height(tickCount: Int) -> CGFloat {
-        if let cached = heights[tickCount > 0] { return cached }
-        let probe = NSSlider()
-        configure(probe, tickCount: tickCount)
-        let h = probe.intrinsicContentSize.height
-        heights[tickCount > 0] = h
-        return h
-    }
-    @MainActor private static var heights: [Bool: CGFloat] = [:]
-
-    @MainActor private static func configure(_ slider: NSSlider, tickCount: Int) {
-        slider.controlSize = .mini
-        slider.isContinuous = true
-        slider.trackFillColor = NSColor(StudioTheme.textSecondary)
-        slider.numberOfTickMarks = tickCount
-        slider.tickMarkPosition = .below
-        slider.allowsTickMarkValuesOnly = tickCount > 0
-    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(value: $value, onEditingChanged: onEditingChanged, onDoubleClick: onDoubleClick)
@@ -125,13 +73,18 @@ private struct NativeSlider: NSViewRepresentable {
 
     func makeNSView(context: Context) -> DoubleClickNSSlider {
         let slider = DoubleClickNSSlider()
-        Self.configure(slider, tickCount: tickCount)
         slider.minValue = range.lowerBound
         slider.maxValue = range.upperBound
         slider.doubleValue = value
+        slider.controlSize = .mini
+        slider.isContinuous = true
+        slider.numberOfTickMarks = 0
+        slider.trackFillColor = NSColor(StudioTheme.textSecondary)
         slider.target = context.coordinator
         slider.action = #selector(Coordinator.valueChanged(_:))
-        slider.onDoubleClick = onDoubleClick == nil ? nil : { context.coordinator.onDoubleClick?() }
+        slider.onDoubleClick = {
+            context.coordinator.onDoubleClick?()
+        }
         return slider
     }
 
@@ -139,14 +92,8 @@ private struct NativeSlider: NSViewRepresentable {
         context.coordinator.value = $value
         context.coordinator.onEditingChanged = onEditingChanged
         context.coordinator.onDoubleClick = onDoubleClick
-        if (onDoubleClick == nil) != (slider.onDoubleClick == nil) {
-            slider.onDoubleClick = onDoubleClick == nil ? nil : { context.coordinator.onDoubleClick?() }
-        }
         slider.minValue = range.lowerBound
         slider.maxValue = range.upperBound
-        if slider.numberOfTickMarks != tickCount {
-            Self.configure(slider, tickCount: tickCount)
-        }
         if abs(slider.doubleValue - value) > 0.001 {
             slider.doubleValue = value
         }
@@ -170,9 +117,7 @@ private struct NativeSlider: NSViewRepresentable {
         }
 
         @objc func valueChanged(_ sender: NSSlider) {
-            if abs(value.wrappedValue - sender.doubleValue) > 0.0001 {
-                value.wrappedValue = sender.doubleValue
-            }
+            value.wrappedValue = sender.doubleValue
             let eventType = NSApp.currentEvent?.type
             if eventType == .leftMouseDown || eventType == .leftMouseDragged {
                 if !isTracking {
@@ -192,9 +137,8 @@ private struct NativeSlider: NSViewRepresentable {
         var onDoubleClick: (() -> Void)?
 
         override func mouseDown(with event: NSEvent) {
-            // Only sliders given a double-click action treat a double-click specially.
-            if event.clickCount == 2, let onDoubleClick {
-                onDoubleClick()
+            if event.clickCount == 2 {
+                onDoubleClick?()
                 return
             }
             super.mouseDown(with: event)

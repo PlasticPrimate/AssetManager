@@ -247,8 +247,10 @@ struct MainWindowView: View {
     }
 
     private var scaleSlider: some View {
-        // Same slider as the Lightbox's zoom; the only difference is the 7 size marks.
-        StudioSlider(value: $library.gridSizeStep, range: 1...7, tickCount: 7)
+        Slider(value: $library.gridSizeStep, in: 1...7, step: 1)
+            .controlSize(.mini)
+            .tint(StudioTheme.textSecondary)
+            .frame(width: 88)
             .padding(.trailing, 8)
             .help("Thumbnail Size · \(library.gridColumnCount) columns (⌘- / ⌘=)")
     }

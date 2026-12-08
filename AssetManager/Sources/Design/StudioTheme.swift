@@ -59,99 +59,89 @@ extension Color {
     }
 }
 
-/// Shared Studio Dark toolbar slider used identically in both the Canvas top bar and Lightbox top bar.
-/// Supports optional discrete step ticks (grid columns) and instant double-click reset (Lightbox 100%).
-struct StudioSlider: View {
+/// Native macOS `NSSlider` (`.mini`, continuous, no tick marks) matching the Grid's native `Slider`
+/// while cleanly supporting double-click anywhere on the slider to reset to 100%.
+struct NativeZoomSlider: NSViewRepresentable {
     @Binding var value: Double
     let range: ClosedRange<Double>
-    var step: Double? = nil
-    var showTicks: Bool = false
     var onEditingChanged: ((Bool) -> Void)? = nil
     var onDoubleClick: (() -> Void)? = nil
 
-    @ViewState private var isDragging: Bool = false
-    @ViewState private var lastClickTime: TimeInterval = 0
-
-    private var fraction: CGFloat {
-        let span = range.upperBound - range.lowerBound
-        guard span > 0 else { return 0 }
-        return CGFloat(min(1, max(0, (value - range.lowerBound) / span)))
+    func makeCoordinator() -> Coordinator {
+        Coordinator(value: $value, onEditingChanged: onEditingChanged, onDoubleClick: onDoubleClick)
     }
 
-    private var tickCount: Int {
-        guard showTicks, let step, step > 0 else { return 0 }
-        let span = range.upperBound - range.lowerBound
-        return Int((span / step).rounded()) + 1
-    }
-
-    var body: some View {
-        GeometryReader { geo in
-            let thumbSize: CGFloat = 11
-            let usableW = max(1, geo.size.width - thumbSize)
-            let thumbX = thumbSize / 2 + usableW * fraction
-
-            ZStack(alignment: .leading) {
-                // Optional subtle step tick marks (Grid slider only)
-                if tickCount > 1 {
-                    ForEach(0..<tickCount, id: \.self) { i in
-                        let t = CGFloat(i) / CGFloat(tickCount - 1)
-                        Rectangle()
-                            .fill(Color.white.opacity(0.22))
-                            .frame(width: 1, height: 4)
-                            .position(x: thumbSize / 2 + usableW * t, y: geo.size.height / 2 + 6)
-                    }
-                }
-
-                // Unfilled track
-                Capsule()
-                    .fill(Color.white.opacity(0.14))
-                    .frame(height: 3)
-
-                // Filled track
-                Capsule()
-                    .fill(StudioTheme.textSecondary)
-                    .frame(width: max(thumbSize / 2, thumbX), height: 3)
-
-                // Crisp monochrome circular thumb
-                Circle()
-                    .fill(StudioTheme.accentFocus)
-                    .frame(width: thumbSize, height: thumbSize)
-                    .shadow(color: Color.black.opacity(0.45), radius: 2, y: 1)
-                    .position(x: thumbX, y: geo.size.height / 2)
-            }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { gesture in
-                        if !isDragging {
-                            isDragging = true
-                            onEditingChanged?(true)
-                        }
-                        let rawT = min(1, max(0, (gesture.location.x - thumbSize / 2) / usableW))
-                        var next = range.lowerBound + Double(rawT) * (range.upperBound - range.lowerBound)
-                        if let step, step > 0 {
-                            next = (next / step).rounded() * step
-                            next = min(range.upperBound, max(range.lowerBound, next))
-                        }
-                        if value != next {
-                            value = next
-                        }
-                    }
-                    .onEnded { gesture in
-                        isDragging = false
-                        onEditingChanged?(false)
-                        if hypot(gesture.translation.width, gesture.translation.height) < 3 {
-                            let now = ProcessInfo.processInfo.systemUptime
-                            if now - lastClickTime <= NSEvent.doubleClickInterval {
-                                lastClickTime = 0
-                                onDoubleClick?()
-                            } else {
-                                lastClickTime = now
-                            }
-                        }
-                    }
-            )
+    func makeNSView(context: Context) -> DoubleClickNSSlider {
+        let slider = DoubleClickNSSlider()
+        slider.minValue = range.lowerBound
+        slider.maxValue = range.upperBound
+        slider.doubleValue = value
+        slider.controlSize = .mini
+        slider.isContinuous = true
+        slider.numberOfTickMarks = 0
+        slider.trackFillColor = NSColor(StudioTheme.textSecondary)
+        slider.target = context.coordinator
+        slider.action = #selector(Coordinator.valueChanged(_:))
+        slider.onDoubleClick = {
+            context.coordinator.onDoubleClick?()
         }
-        .frame(width: 88, height: 26)
+        return slider
+    }
+
+    func updateNSView(_ slider: DoubleClickNSSlider, context: Context) {
+        context.coordinator.value = $value
+        context.coordinator.onEditingChanged = onEditingChanged
+        context.coordinator.onDoubleClick = onDoubleClick
+        slider.minValue = range.lowerBound
+        slider.maxValue = range.upperBound
+        if abs(slider.doubleValue - value) > 0.001 {
+            slider.doubleValue = value
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var value: Binding<Double>
+        var onEditingChanged: ((Bool) -> Void)?
+        var onDoubleClick: (() -> Void)?
+        private var isTracking = false
+
+        init(
+            value: Binding<Double>,
+            onEditingChanged: ((Bool) -> Void)?,
+            onDoubleClick: (() -> Void)?
+        ) {
+            self.value = value
+            self.onEditingChanged = onEditingChanged
+            self.onDoubleClick = onDoubleClick
+        }
+
+        @objc func valueChanged(_ sender: NSSlider) {
+            value.wrappedValue = sender.doubleValue
+            let eventType = NSApp.currentEvent?.type
+            if eventType == .leftMouseDown || eventType == .leftMouseDragged {
+                if !isTracking {
+                    isTracking = true
+                    onEditingChanged?(true)
+                }
+            } else if eventType == .leftMouseUp {
+                if isTracking {
+                    isTracking = false
+                    onEditingChanged?(false)
+                }
+            }
+        }
+    }
+
+    final class DoubleClickNSSlider: NSSlider {
+        var onDoubleClick: (() -> Void)?
+
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 2 {
+                onDoubleClick?()
+                return
+            }
+            super.mouseDown(with: event)
+        }
     }
 }

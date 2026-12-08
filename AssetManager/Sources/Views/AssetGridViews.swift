@@ -19,33 +19,25 @@ struct AssetGridContainer: View {
         } else {
             GeometryReader { geo in
                 let cols = columnCount(for: geo.size.width)
-                ScrollView(.vertical) {
-                    switch library.viewMode {
-                    case .masonry:
-                        MasonryGridView(
-                            items: items,
-                            columns: cols,
-                            library: library
-                        )
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 20)
+                let isUniform = library.viewMode == .uniform
+                let ratios = items.map(\.aspectRatio)
 
-                    case .uniform:
-                        let gridColumns = Array(
-                            repeating: GridItem(.flexible(), spacing: 14),
-                            count: cols
-                        )
-                        LazyVGrid(columns: gridColumns, spacing: 14) {
-                            ForEach(items) { item in
-                                AssetTileView(item: item, isUniform: true, library: library)
-                            }
+                ScrollView(.vertical) {
+                    AssetGalleryLayout(
+                        columns: cols,
+                        spacing: 14,
+                        isUniform: isUniform,
+                        aspectRatios: ratios
+                    ) {
+                        ForEach(items) { item in
+                            AssetTileView(item: item, library: library)
                         }
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 20)
                     }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 20)
+                    .animation(.spring(response: 0.35, dampingFraction: 0.94), value: cols)
+                    .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
                 }
-                .animation(.spring(response: 0.34, dampingFraction: 0.86), value: cols)
-                .animation(.spring(response: 0.32, dampingFraction: 0.86), value: library.viewMode)
             }
             .background(StudioTheme.bgCanvas)
         }
@@ -87,42 +79,79 @@ struct AssetGridContainer: View {
     }
 }
 
-/// True multi-column aspect-ratio masonry grid matching Cosmos / Are.na / Figma Screen 01.
-struct MasonryGridView: View {
-    let items: [AssetItem]
+/// Unified single-identity SwiftUI Layout for both Aspect-Ratio Masonry and Uniform Square Grid.
+/// Because every tile keeps the exact same view identity across column changes and mode switches,
+/// SwiftUI physically glides and resizes every image with zero cross-dissolve or ghosting.
+struct AssetGalleryLayout: Layout {
     let columns: Int
-    @Bindable var library: LibraryStore
+    let spacing: CGFloat
+    let isUniform: Bool
+    let aspectRatios: [CGFloat]
 
-    private var distributedColumns: [[AssetItem]] {
-        let colCount = max(2, columns)
-        var buckets: [[AssetItem]] = Array(repeating: [], count: colCount)
-        var heights: [CGFloat] = Array(repeating: 0, count: colCount)
-
-        for item in items {
-            let shortestIdx = heights.enumerated().min(by: { $0.element < $1.element })?.offset ?? 0
-            buckets[shortestIdx].append(item)
-            heights[shortestIdx] += (1.0 / item.aspectRatio)
-        }
-        return buckets
+    struct LayoutResult {
+        let frames: [CGRect]
+        let totalHeight: CGFloat
     }
 
-    var body: some View {
-        HStack(alignment: .top, spacing: 14) {
-            ForEach(0..<distributedColumns.count, id: \.self) { colIdx in
-                LazyVStack(spacing: 14) {
-                    ForEach(distributedColumns[colIdx]) { item in
-                        AssetTileView(item: item, isUniform: false, library: library)
-                    }
-                }
-                .frame(maxWidth: .infinity)
+    private func computeFrames(containerWidth: CGFloat, count: Int) -> LayoutResult {
+        guard count > 0, containerWidth > 0 else {
+            return LayoutResult(frames: [], totalHeight: 0)
+        }
+        let colCount = max(1, columns)
+        let totalSpacing = spacing * CGFloat(colCount - 1)
+        let colWidth = max(40, (containerWidth - totalSpacing) / CGFloat(colCount))
+
+        var frames: [CGRect] = []
+        frames.reserveCapacity(count)
+
+        if isUniform {
+            for idx in 0..<count {
+                let col = idx % colCount
+                let row = idx / colCount
+                let x = CGFloat(col) * (colWidth + spacing)
+                let y = CGFloat(row) * (colWidth + spacing)
+                frames.append(CGRect(x: x, y: y, width: colWidth, height: colWidth))
             }
+            let rows = Int(ceil(Double(count) / Double(colCount)))
+            let totalH = CGFloat(rows) * colWidth + CGFloat(max(0, rows - 1)) * spacing
+            return LayoutResult(frames: frames, totalHeight: totalH)
+        } else {
+            var colHeights = Array(repeating: CGFloat(0), count: colCount)
+            for idx in 0..<count {
+                let col = colHeights.enumerated().min(by: { $0.element < $1.element })?.offset ?? 0
+                let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
+                let tileH = colWidth / max(0.35, ratio)
+                let x = CGFloat(col) * (colWidth + spacing)
+                let y = colHeights[col]
+                frames.append(CGRect(x: x, y: y, width: colWidth, height: tileH))
+                colHeights[col] += tileH + spacing
+            }
+            let maxH = max(0, (colHeights.max() ?? 0) - spacing)
+            return LayoutResult(frames: frames, totalHeight: maxH)
+        }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 1000
+        let result = computeFrames(containerWidth: width, count: subviews.count)
+        return CGSize(width: width, height: result.totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let result = computeFrames(containerWidth: bounds.width, count: subviews.count)
+        for (idx, subview) in subviews.enumerated() where idx < result.frames.count {
+            let f = result.frames[idx]
+            subview.place(
+                at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: f.width, height: f.height)
+            )
         }
     }
 }
 
 struct AssetTileView: View {
     let item: AssetItem
-    let isUniform: Bool
     @Bindable var library: LibraryStore
 
     @ViewState private var thumbnail: NSImage?
@@ -134,28 +163,23 @@ struct AssetTileView: View {
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            // Strictly bounded tile geometry: prevents Uniform .fill images from overflowing grid cells
-            Color.clear
-                .aspectRatio(isUniform ? 1.0 : item.aspectRatio, contentMode: .fit)
-                .overlay {
-                    GeometryReader { geo in
-                        if let thumbnail {
-                            Image(nsImage: thumbnail)
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
-                                .frame(width: geo.size.width, height: geo.size.height)
-                                .clipped()
-                        } else {
-                            StudioTheme.bgSurface
-                                .overlay {
-                                    Image(systemName: item.mediaType == .video ? "film" : "photo")
-                                        .font(.system(size: 18, weight: .light))
-                                        .foregroundStyle(StudioTheme.textMuted.opacity(0.5))
-                                }
+            GeometryReader { geo in
+                if let thumbnail {
+                    Image(nsImage: thumbnail)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                } else {
+                    StudioTheme.bgSurface
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .overlay {
+                            Image(systemName: item.mediaType == .video ? "film" : "photo")
+                                .font(.system(size: 18, weight: .light))
+                                .foregroundStyle(StudioTheme.textMuted.opacity(0.5))
                         }
-                    }
                 }
-                .clipped()
+            }
 
             // Subtle Format / Duration Badge (top-right)
             if let badge = item.badgeText {

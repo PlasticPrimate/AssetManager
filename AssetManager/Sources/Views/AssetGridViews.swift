@@ -70,6 +70,9 @@ final class GridDragController {
     // MARK: Edge scrolling (like Atelier): near the grid's top/bottom edge the grid scrolls, after a short hold.
     /// Scroll offset and its maximum, kept current by the grid. Not observed.
     @ObservationIgnored var scrollOffsetY: CGFloat = 0
+    /// Height of the grid laid out at the settled width (see `GridContent`), used to translate the live
+    /// scroll position while the width is still changing.
+    @ObservationIgnored var settledContentHeight: CGFloat = 0
     @ObservationIgnored var maxScrollOffsetY: CGFloat = 0
     /// Scrolls the grid to a y offset (set by the grid).
     @ObservationIgnored var scrollToY: ((CGFloat) -> Void)?
@@ -454,7 +457,7 @@ private struct GridScroller: View {
     let library: LibraryStore
     let columns: Int
     @ViewState private var scrollPosition = ScrollPosition()
-    @ViewState private var window = GridWindow(top: 0, height: 1200)
+    @ViewState private var window = GridWindow(top: 0, height: 1200, basis: 0)
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
@@ -474,10 +477,18 @@ private struct GridScroller: View {
                 dragController.maxScrollOffsetY = value.y
             }
             // Coarse version of the scroll position: changes every half screen, not every frame.
+            // It's given in terms of the settled-width layout that `GridContent` picks cards from. While the
+            // window or a sidebar is resizing, the live cards are bigger or smaller than that layout, so the
+            // live position is scaled by the ratio of the two heights (cards scale with the width). Without
+            // this, cards far down the page were built for the wrong spot and showed as black gaps.
             .onScrollGeometryChange(for: GridWindow.self) { geo in
-                let h = max(300, geo.containerSize.height.rounded())
+                let liveHeight = max(1, geo.contentSize.height)
+                let settled = dragController.settledContentHeight
+                let scale = settled > 0 ? settled / liveHeight : 1
+                let h = (max(300, geo.containerSize.height) / 200).rounded(.up) * 200
                 let step = h / 2
-                return GridWindow(top: (max(0, geo.contentOffset.y) / step).rounded(.down) * step, height: h)
+                let top = max(0, geo.contentOffset.y) * scale
+                return GridWindow(top: (top / step).rounded(.down) * step, height: h, basis: settled)
             } action: { _, newWindow in
                 window = newWindow
             }
@@ -533,6 +544,9 @@ private struct GridScroller: View {
 struct GridWindow: Equatable {
     var top: CGFloat
     var height: CGFloat
+    /// The settled layout height `top` was measured against (0 = unknown). If the settled layout has
+    /// changed since, `GridContent` rescales `top` to match.
+    var basis: CGFloat
 }
 
 /// A built card: its picture, and its place in the view (cards keep their identity by picture, so a
@@ -566,17 +580,21 @@ private struct GridContent: View {
 
         // Which cards to build: those near the view, plus the dragged one, which must always exist
         // (it runs the drag, including flying home).
-        let frames = AssetGalleryLayout.computeFrames(
+        let layout = AssetGalleryLayout.computeFrames(
             containerWidth: library.previewLayoutWidth,
             columns: renderedColumns,
             spacing: 14,
             isUniform: isUniform,
             aspectRatios: ratios,
             count: items.count
-        ).frames
+        )
+        let frames = layout.frames
+        let settledHeight = layout.totalHeight + 40 // plus the grid's top and bottom padding
+        let _ = recordSettledHeight(settledHeight)
+        let top = window.basis > 0 ? window.top * settledHeight / window.basis : window.top
         let margin = window.height * 1.5
-        let low = window.top - margin
-        let high = window.top + window.height * 1.5 + margin
+        let low = top - margin
+        let high = top + window.height * 1.5 + margin
         let pinned = Set([dragController.draggingID, dragController.hiddenID].compactMap { $0 })
         let built: [Int] = items.indices.filter { i in
             (i < frames.count && frames[i].maxY >= low && frames[i].minY <= high) || pinned.contains(items[i].id)
@@ -658,6 +676,12 @@ private struct GridContent: View {
         .padding(.vertical, 20)
         .animation(.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25), value: renderedColumns)
         .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
+    }
+
+    private func recordSettledHeight(_ height: CGFloat) {
+        if dragController.settledContentHeight != height {
+            dragController.settledContentHeight = height
+        }
     }
 }
 

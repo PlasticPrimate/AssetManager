@@ -578,6 +578,14 @@ struct AssetTileView: View {
             )
         }
         .onHover { hovering in
+            if let frozen = library.hoverFrozenAt {
+                if NSEvent.mouseLocation == frozen {
+                    // The grid scrolled under a still pointer (arrow keys): no hover flashes.
+                    if isHovered { isHovered = false }
+                    return
+                }
+                library.hoverFrozenAt = nil
+            }
             withAnimation(.easeOut(duration: 0.12)) {
                 isHovered = hovering
             }

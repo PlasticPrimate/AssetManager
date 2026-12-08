@@ -43,6 +43,9 @@ final class LibraryStore {
     var keyboardNavTrigger: Int = 0
     var gridLayoutWidth: CGFloat = 1000
     var renderedGridColumns: Int = 4
+    /// Pointer position when arrow-key navigation last moved the selection. While the pointer stays there,
+    /// tiles scrolling underneath it don't light up their hover state (no flashing).
+    @ObservationIgnored var hoverFrozenAt: NSPoint?
     /// Shared so the lifted tile can be drawn at window level (above sidebar/inspector), not clipped by the grid.
     let drag = GridDragController()
     var lastSelectionPreservingTap: TimeInterval = 0
@@ -634,6 +637,7 @@ final class LibraryStore {
         }
 
         if target != idx {
+            hoverFrozenAt = NSEvent.mouseLocation
             selectedAssetID = list[target].id
             keyboardNavTrigger += 1
         }

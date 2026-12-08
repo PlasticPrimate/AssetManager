@@ -36,8 +36,18 @@ struct ScanLoadingView: View {
     }
 
     private static func fraction(_ p: ScanProgress) -> Double? {
-        guard (p.phase == .reading || p.phase == .preparing), p.total > 0 else { return nil }
-        return Double(p.done) / Double(p.total)
+        switch p.phase {
+        case .finding:
+            return nil
+        case .reading:
+            guard p.total > 0 else { return 0.10 }
+            let pct = Double(p.done) / Double(p.total)
+            return 0.10 + 0.35 * min(1, max(0, pct))
+        case .preparing:
+            guard p.total > 0 else { return 0.45 }
+            let pct = Double(p.done) / Double(p.total)
+            return 0.45 + 0.55 * min(1, max(0, pct))
+        }
     }
 
     private static func status(_ p: ScanProgress?) -> String {

@@ -38,6 +38,9 @@ final class GridDragController {
     @ObservationIgnored var gridViewport: CGRect = .zero
     /// While the carried copy glides into its slot it is cut off at the grid's edges, like a real tile.
     var settleClip: CGRect?
+    /// A cancelled drag whose home slot has scrolled out of view fades out where it was let go,
+    /// instead of flying across the top bar toward a spot nobody can see.
+    var isVanishing = false
     @ObservationIgnored private var didCommit = false
     @ObservationIgnored private var settleToken = UUID()
 
@@ -192,6 +195,7 @@ final class GridDragController {
         didCommit = false
         settleTarget = nil
         settleClip = nil
+        isVanishing = false
         isOutsideWindow = false
         dragDelta = .zero
         liftSize = frames[idx].size
@@ -221,10 +225,36 @@ final class GridDragController {
             return
         }
         isOutsideWindow = false
-        if let src = sourceFrame {
+        guard let src = sourceFrame else {
+            endDrag()
+            return
+        }
+        let home = CGRect(
+            x: layoutOrigin.x + src.minX,
+            y: layoutOrigin.y + src.minY,
+            width: src.width,
+            height: src.height
+        )
+        if gridViewport == .zero || gridViewport.contains(home) {
             settle(into: src, clipToGrid: false)
         } else {
-            endDrag()
+            vanish()
+        }
+    }
+
+    /// Fade the carried copy out in place (200ms, strong ease-out, shrinking slightly); the real tile is
+    /// already back in its slot, out of view.
+    private func vanish() {
+        stopEdgeScrolling()
+        withAnimation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.2)) {
+            isVanishing = true
+        }
+        let token = settleToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+            guard let self, self.settleToken == token else { return }
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { self.endDrag() }
         }
     }
 
@@ -318,6 +348,7 @@ final class GridDragController {
         liftImage = nil
         settleTarget = nil
         settleClip = nil
+        isVanishing = false
         isOutsideWindow = false
         dragDelta = .zero
         draggingID = nil
@@ -1105,6 +1136,8 @@ private struct LiftedTile: View {
         .shadow(color: .black.opacity(lifted ? 0.45 : 0.0), radius: lifted ? 22 : 4, y: lifted ? 14 : 2)
         .rotationEffect(.degrees(lifted ? 1.5 : 0))
         .scaleEffect(lifted ? 1.04 : 1)
+        .scaleEffect(controller.isVanishing ? 0.95 : 1)
+        .opacity(controller.isVanishing ? 0 : 1)
         .offset(x: globalOrigin.x - layerOrigin.x, y: globalOrigin.y - layerOrigin.y)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .mask(alignment: .topLeading) {

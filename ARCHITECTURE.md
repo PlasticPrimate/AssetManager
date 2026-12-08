@@ -108,7 +108,7 @@ Each entry says what we chose, why, and what we decided against. If you want to 
   - When you pick up a card, the app draws its own copy of it, slightly tilted, enlarged and with a shadow, which follows your mouse.
   - The other cards slide out of the way.
   - Nothing highlights the spot where it will land.
-  - When you let go, the copy springs into its new spot. If you let go somewhere that isn't the grid, like the sidebar or top bar, it flies back home.
+  - When you let go, the copy springs into its new spot. If you let go somewhere that isn't the grid, like the sidebar or top bar, it flies back home. If its home spot has scrolled out of view (for example after edge scrolling), it fades out where you let go instead, rather than flying across the top bar to a spot you can't see.
   - Dragging out of the window gives a small preview for dropping into other apps. This always copies the file, never moves it.
 - **Why:**
   - The system's own drag image shrank the picture and looked cheap. Drawing our own copy matches how Atelier feels.

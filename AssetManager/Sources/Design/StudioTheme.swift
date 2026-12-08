@@ -1,0 +1,57 @@
+import SwiftUI
+
+/// Studio Dark design tokens matching the Figma "AssetManager — Studio Dark" specification.
+/// True-neutral charcoal surfaces prevent any color cast on photography and design assets.
+enum StudioTheme {
+    // Surfaces
+    static let bgDarkroom     = Color(hex: 0x0A0A0C)
+    static let bgCanvas       = Color(hex: 0x0E0E10)
+    static let bgSidebar      = Color(hex: 0x131316)
+    static let bgSurface      = Color(hex: 0x18181C)
+    static let bgSurfaceHover = Color(hex: 0x202026)
+    static let bgChip         = Color(hex: 0x26262E)
+
+    // Hairline Borders
+    static let borderHairline = Color(hex: 0x24242B)
+    static let borderStrong   = Color(hex: 0x383842)
+
+    // Ink
+    static let textPrimary    = Color(hex: 0xF4F4F6)
+    static let textSecondary  = Color(hex: 0x9898A4)
+    static let textMuted      = Color(hex: 0x5F5F6B)
+
+    // Accents
+    static let accentOnline   = Color(hex: 0x34D399)
+    static let accentOffline  = Color(hex: 0xF59E0B)
+    static let accentDownload = Color(hex: 0x60A5FA)
+    static let accentError    = Color(hex: 0xF87171)
+    static let accentFocus    = Color(hex: 0xE8E8EE)
+
+    // Radii
+    static let radiusWindow: CGFloat  = 12
+    static let radiusCard: CGFloat    = 6
+    static let radiusControl: CGFloat = 6
+    static let radiusModal: CGFloat   = 12
+
+    // Typography helpers (macOS native SF Pro + SF Mono tabular figures)
+    static func eyebrow(_ size: CGFloat = 10) -> Font {
+        .system(size: size, weight: .medium, design: .monospaced)
+    }
+
+    static func mono(_ size: CGFloat = 11, weight: Font.Weight = .regular) -> Font {
+        .system(size: size, weight: weight, design: .monospaced)
+    }
+
+    static func ui(_ size: CGFloat = 13, weight: Font.Weight = .regular) -> Font {
+        .system(size: size, weight: weight, design: .default)
+    }
+}
+
+extension Color {
+    init(hex: UInt32, opacity: Double = 1.0) {
+        let r = Double((hex >> 16) & 0xFF) / 255.0
+        let g = Double((hex >> 8) & 0xFF) / 255.0
+        let b = Double(hex & 0xFF) / 255.0
+        self.init(.sRGB, red: r, green: g, blue: b, opacity: opacity)
+    }
+}

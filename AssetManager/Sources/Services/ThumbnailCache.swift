@@ -1,0 +1,181 @@
+import AppKit
+import AVFoundation
+import CryptoKit
+import Foundation
+import ImageIO
+import QuickLookThumbnailing
+import SwiftUI
+
+/// High-performance local memory + disk thumbnail cache so browsing ZimaOS SMB shares feels instant.
+actor ThumbnailCache {
+    static let shared = ThumbnailCache()
+
+    private let memoryCache = NSCache<NSString, NSImage>()
+    private let diskCacheDir: URL
+    private let paletteCache = NSCache<NSString, NSArray>()
+
+    init() {
+        memoryCache.countLimit = 450
+        memoryCache.totalCostLimit = 220 * 1024 * 1024 // ~220 MB
+
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        diskCacheDir = caches.appendingPathComponent("com.atelier.AssetManager/Thumbnails", isDirectory: true)
+        try? FileManager.default.createDirectory(at: diskCacheDir, withIntermediateDirectories: true)
+    }
+
+    func thumbnail(for item: AssetItem, maxPixelSize: CGFloat = 520) async -> NSImage? {
+        let key = cacheKey(for: item, size: Int(maxPixelSize))
+
+        if let mem = memoryCache.object(forKey: key as NSString) {
+            return mem
+        }
+
+        let diskURL = diskCacheDir.appendingPathComponent("\(key).jpg")
+        if let diskImage = NSImage(contentsOf: diskURL) {
+            memoryCache.setObject(diskImage, forKey: key as NSString)
+            return diskImage
+        }
+
+        let generated: NSImage?
+        switch item.mediaType {
+        case .image:
+            generated = generateImageThumbnail(url: item.url, maxPixelSize: maxPixelSize)
+        case .video:
+            generated = await generateVideoThumbnail(url: item.url, maxPixelSize: maxPixelSize)
+        case .design, .other:
+            generated = await generateQuickLookThumbnail(url: item.url, maxPixelSize: maxPixelSize)
+        }
+
+        if let generated {
+            memoryCache.setObject(generated, forKey: key as NSString)
+            saveToDisk(image: generated, at: diskURL)
+        }
+        return generated
+    }
+
+    func dominantPalette(for item: AssetItem) async -> [Color] {
+        let key = "pal_\(item.url.path)_\(item.dateModified.timeIntervalSince1970)" as NSString
+        if let cached = paletteCache.object(forKey: key) as? [NSColor] {
+            return cached.map { Color(nsColor: $0) }
+        }
+        guard let thumb = await thumbnail(for: item, maxPixelSize: 160),
+              let cgImage = thumb.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return []
+        }
+
+        let colors = extractPalette(from: cgImage, count: 5)
+        paletteCache.setObject(colors as NSArray, forKey: key)
+        return colors.map { Color(nsColor: $0) }
+    }
+
+    private func cacheKey(for item: AssetItem, size: Int) -> String {
+        let raw = "\(item.url.path)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSince1970))|\(size)"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func generateImageThumbnail(url: URL, maxPixelSize: CGFloat) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int(maxPixelSize),
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
+
+    private func generateVideoThumbnail(url: URL, maxPixelSize: CGFloat) async -> NSImage? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
+        let time = CMTime(seconds: 1.0, preferredTimescale: 600)
+        do {
+            let (cgImage, _) = try await generator.image(at: time)
+            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        } catch {
+            do {
+                let (cgImage, _) = try await generator.image(at: .zero)
+                return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+            } catch {
+                return await generateQuickLookThumbnail(url: url, maxPixelSize: maxPixelSize)
+            }
+        }
+    }
+
+    private func generateQuickLookThumbnail(url: URL, maxPixelSize: CGFloat) async -> NSImage? {
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url,
+            size: CGSize(width: maxPixelSize, height: maxPixelSize),
+            scale: 2.0,
+            representationTypes: .thumbnail
+        )
+        return await withCheckedContinuation { continuation in
+            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
+                continuation.resume(returning: rep?.nsImage)
+            }
+        }
+    }
+
+    private func saveToDisk(image: NSImage, at url: URL) {
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.78]) else {
+            return
+        }
+        try? jpeg.write(to: url, options: .atomic)
+    }
+
+    private func extractPalette(from cgImage: CGImage, count: Int) -> [NSColor] {
+        let sampleW = 24
+        let sampleH = 24
+        var pixels = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: sampleW,
+            height: sampleH,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleW * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return [] }
+
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+
+        var buckets: [UInt32: (r: Int, g: Int, b: Int, n: Int)] = [:]
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let r = Int(pixels[i])
+            let g = Int(pixels[i + 1])
+            let b = Int(pixels[i + 2])
+            let qr = UInt32(r / 32)
+            let qg = UInt32(g / 32)
+            let qb = UInt32(b / 32)
+            let key = (qr << 10) | (qg << 5) | qb
+            if var existing = buckets[key] {
+                existing.r += r
+                existing.g += g
+                existing.b += b
+                existing.n += 1
+                buckets[key] = existing
+            } else {
+                buckets[key] = (r, g, b, 1)
+            }
+        }
+
+        let sorted = buckets.values.sorted { $0.n > $1.n }.prefix(count)
+        return sorted.map { b in
+            NSColor(
+                srgbRed: CGFloat(b.r) / CGFloat(b.n) / 255.0,
+                green: CGFloat(b.g) / CGFloat(b.n) / 255.0,
+                blue: CGFloat(b.b) / CGFloat(b.n) / 255.0,
+                alpha: 1.0
+            )
+        }
+    }
+}

@@ -1,0 +1,198 @@
+import SwiftUI
+
+struct InspectorView: View {
+    @Bindable var library: LibraryStore
+
+    @State private var previewImage: NSImage?
+    @State private var palette: [Color] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Header
+            HStack {
+                Text("INSPECTOR")
+                    .font(StudioTheme.eyebrow(10))
+                    .tracking(0.9)
+                    .foregroundStyle(StudioTheme.textMuted)
+                Spacer()
+                Text("⌘I")
+                    .font(StudioTheme.mono(10))
+                    .foregroundStyle(StudioTheme.textMuted)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 18)
+            .padding(.bottom, 14)
+
+            if let asset = library.selectedAsset {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        // Preview Thumbnail
+                        Group {
+                            if let previewImage {
+                                Image(nsImage: previewImage)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                            } else {
+                                Rectangle()
+                                    .fill(StudioTheme.bgSurface)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 174)
+                        .background(StudioTheme.bgDarkroom)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                        )
+                        .onTapGesture {
+                            library.lightboxAssetID = asset.id
+                        }
+
+                        // Filename & Storage Path
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(asset.filename)
+                                .font(StudioTheme.ui(13.5, weight: .medium))
+                                .foregroundStyle(StudioTheme.textPrimary)
+                                .textSelection(.enabled)
+
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(asset.url.path.hasPrefix("/Volumes/") ? StudioTheme.accentOnline : StudioTheme.textSecondary)
+                                    .frame(width: 6, height: 6)
+                                Text(asset.url.deletingLastPathComponent().path)
+                                    .font(StudioTheme.mono(10))
+                                    .foregroundStyle(StudioTheme.textSecondary)
+                                    .lineLimit(2)
+                                    .truncationMode(.middle)
+                            }
+                        }
+
+                        // Quick Actions
+                        HStack(spacing: 8) {
+                            inspectorAction("Reveal in Finder") {
+                                library.revealInFinder(asset)
+                            }
+                            inspectorAction("Copy Path") {
+                                library.copyPath(asset)
+                            }
+                        }
+
+                        // Properties Table
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("PROPERTIES")
+                                .font(StudioTheme.eyebrow(10))
+                                .tracking(0.9)
+                                .foregroundStyle(StudioTheme.textMuted)
+
+                            metaRow("Dimensions", asset.dimensionsText)
+                            metaRow("File Size", asset.formattedSize)
+                            metaRow("Format", asset.fileExtension.uppercased())
+                            metaRow("Modified", asset.dateModified.formatted(date: .abbreviated, time: .shortened))
+                            if let tool = asset.sourceTool {
+                                metaRow("Downloader", tool)
+                            }
+                            if let source = asset.sourceURL {
+                                metaRow("Source", URL(string: source)?.host ?? source)
+                            }
+                        }
+
+                        // Dominant Color Palette
+                        if !palette.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("DOMINANT PALETTE")
+                                    .font(StudioTheme.eyebrow(10))
+                                    .tracking(0.9)
+                                    .foregroundStyle(StudioTheme.textMuted)
+
+                                HStack(spacing: 6) {
+                                    ForEach(Array(palette.enumerated()), id: \.offset) { _, color in
+                                        RoundedRectangle(cornerRadius: 4)
+                                            .fill(color)
+                                            .frame(height: 22)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 4)
+                                                    .stroke(Color.white.opacity(0.1), lineWidth: 1)
+                                            )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Phase 4 Tags Placeholder
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("TAGS · PHASE 4")
+                                .font(StudioTheme.eyebrow(10))
+                                .tracking(0.9)
+                                .foregroundStyle(StudioTheme.textMuted)
+
+                            Text("Tagging, AI auto-captions, and Atelier links coming next.")
+                                .font(StudioTheme.ui(11.5))
+                                .foregroundStyle(StudioTheme.textMuted)
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 24)
+                }
+                .task(id: asset.id) {
+                    previewImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 640)
+                    palette = await ThumbnailCache.shared.dominantPalette(for: asset)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Text("No asset selected")
+                        .font(StudioTheme.ui(12.5, weight: .medium))
+                        .foregroundStyle(StudioTheme.textSecondary)
+                    Text("Click any item to inspect metadata, path, and color palette.")
+                        .font(StudioTheme.ui(11.5))
+                        .foregroundStyle(StudioTheme.textMuted)
+                        .multilineTextAlignment(.center)
+                    Spacer()
+                }
+                .padding(.horizontal, 24)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .frame(width: 296)
+        .background(StudioTheme.bgSidebar)
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(StudioTheme.borderHairline)
+                .frame(width: 1)
+        }
+    }
+
+    private func inspectorAction(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(StudioTheme.ui(11.5, weight: .medium))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(StudioTheme.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func metaRow(_ key: String, _ value: String) -> some View {
+        HStack {
+            Text(key)
+                .font(StudioTheme.ui(11.5))
+                .foregroundStyle(StudioTheme.textMuted)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(StudioTheme.mono(11))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+}

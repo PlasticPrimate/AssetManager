@@ -1,0 +1,58 @@
+import SwiftUI
+
+@main
+struct AssetManagerApp: App {
+    @State private var library = LibraryStore()
+    @State private var downloads = DownloadManager()
+
+    var body: some Scene {
+        WindowGroup {
+            MainWindowView(library: library, downloads: downloads)
+                .frame(minWidth: 1080, minHeight: 680)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1440, height: 900)
+        .commands {
+            CommandGroup(after: .newItem) {
+                Button("Download from URL...") {
+                    downloads.isIntakeModalPresented = true
+                }
+                .keyboardShortcut("d", modifiers: .command)
+
+                Button("Add Local or ZimaOS Folder...") {
+                    library.addStorageRootViaPanel()
+                }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+
+                Divider()
+
+                Button("Refresh Library") {
+                    Task { await library.refreshAll() }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+            }
+
+            CommandGroup(after: .sidebar) {
+                Button("Toggle Inspector") {
+                    library.isInspectorVisible.toggle()
+                }
+                .keyboardShortcut("i", modifiers: .command)
+
+                Button("Switch Masonry / Uniform Grid") {
+                    library.viewMode = library.viewMode == .masonry ? .uniform : .masonry
+                }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+
+                Button("Increase Grid Density") {
+                    library.columnCount = min(7, library.columnCount + 1)
+                }
+                .keyboardShortcut("-", modifiers: .command)
+
+                Button("Decrease Grid Density") {
+                    library.columnCount = max(2, library.columnCount - 1)
+                }
+                .keyboardShortcut("=", modifiers: .command)
+            }
+        }
+    }
+}

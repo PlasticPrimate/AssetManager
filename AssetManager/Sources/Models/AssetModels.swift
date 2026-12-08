@@ -186,6 +186,7 @@ struct DownloadJob: Identifiable, Sendable {
     let destinationFolder: URL
     let stageLocally: Bool
     let saveMetadata: Bool
+    let politeRateLimit: Bool
     var title: String
     var status: DownloadJobStatus
     var progress: Double
@@ -200,7 +201,8 @@ struct DownloadJob: Identifiable, Sendable {
         resolvedEngine: DownloadEngine,
         destinationFolder: URL,
         stageLocally: Bool,
-        saveMetadata: Bool
+        saveMetadata: Bool,
+        politeRateLimit: Bool = true
     ) {
         self.id = id
         self.sourceURL = sourceURL
@@ -209,6 +211,7 @@ struct DownloadJob: Identifiable, Sendable {
         self.destinationFolder = destinationFolder
         self.stageLocally = stageLocally
         self.saveMetadata = saveMetadata
+        self.politeRateLimit = politeRateLimit
         self.title = URL(string: sourceURL)?.host.map { host in
             let path = URL(string: sourceURL)?.lastPathComponent ?? ""
             return path.isEmpty || path == "/" ? host : "\(host)/\(path)"

@@ -183,7 +183,8 @@ final class DownloadManager {
         engine: DownloadEngine,
         destination: URL,
         stageLocally: Bool,
-        saveMetadata: Bool
+        saveMetadata: Bool,
+        politeRateLimit: Bool = true
     ) {
         let lines = rawURLs
             .components(separatedBy: .newlines)
@@ -198,11 +199,21 @@ final class DownloadManager {
                 resolvedEngine: resolved,
                 destinationFolder: destination,
                 stageLocally: stageLocally,
-                saveMetadata: saveMetadata
+                saveMetadata: saveMetadata,
+                politeRateLimit: politeRateLimit
             )
             jobs.insert(job, at: 0)
             startJob(job.id)
         }
+    }
+
+    func retryJob(_ id: UUID) {
+        guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+        jobs[idx].status = .queued
+        jobs[idx].progress = 0
+        jobs[idx].detailText = "Retrying..."
+        jobs[idx].logs = ""
+        startJob(id)
     }
 
     func cancelJob(_ id: UUID) {
@@ -252,12 +263,23 @@ final class DownloadManager {
         var args: [String] = []
         if job.resolvedEngine == .ytDlp {
             args.append(contentsOf: ["--newline", "--progress", "-P", workDir.path, "-o", "%(title)s.%(ext)s"])
+            if job.politeRateLimit {
+                args.append(contentsOf: ["--retries", "5", "--sleep-requests", "1"])
+            }
             if job.saveMetadata {
                 args.append("--write-info-json")
             }
             args.append(job.sourceURL)
         } else {
             args.append(contentsOf: ["-d", workDir.path])
+            if job.politeRateLimit {
+                args.append(contentsOf: [
+                    "--sleep", "1.0-2.5",
+                    "--sleep-request", "1.5-3.0",
+                    "--sleep-429", "60",
+                    "--retries", "8"
+                ])
+            }
             if job.saveMetadata {
                 args.append("--write-metadata")
             }

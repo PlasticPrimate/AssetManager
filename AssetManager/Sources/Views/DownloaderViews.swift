@@ -11,6 +11,7 @@ struct URLIntakeModal: View {
     @State private var destinationURL: URL?
     @State private var stageLocally: Bool = true
     @State private var saveMetadata: Bool = true
+    @State private var politeRateLimit: Bool = true
     @FocusState private var isURLFocused: Bool
 
     private var detectedEngine: DownloadEngine {
@@ -161,9 +162,12 @@ struct URLIntakeModal: View {
                 }
 
                 // Options Strip
-                HStack(spacing: 16) {
-                    optionToggle("Stage locally → Move to SMB on finish", isOn: $stageLocally)
-                    optionToggle("Save source metadata (.info.json)", isOn: $saveMetadata)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 16) {
+                        optionToggle("Stage locally → Move to SMB on finish", isOn: $stageLocally)
+                        optionToggle("Save source metadata (.info.json)", isOn: $saveMetadata)
+                    }
+                    optionToggle("Rate-limit pacing & 429 backoff (recommended for Flickr / albums)", isOn: $politeRateLimit)
                 }
 
                 // Standalone Tool Status & One-Click Installer (No Homebrew needed)
@@ -341,7 +345,8 @@ struct URLIntakeModal: View {
             engine: selectedEngine,
             destination: resolvedDestination,
             stageLocally: stageLocally,
-            saveMetadata: saveMetadata
+            saveMetadata: saveMetadata,
+            politeRateLimit: politeRateLimit
         )
         downloads.isIntakeModalPresented = false
         downloads.isQueuePopoverPresented = true
@@ -441,10 +446,25 @@ struct DownloadQueuePopover: View {
                     .background(StudioTheme.bgChip, in: RoundedRectangle(cornerRadius: 4))
             }
 
-            Text(job.detailText)
-                .font(StudioTheme.mono(10.5))
-                .foregroundStyle(job.status == .failed ? StudioTheme.accentError : StudioTheme.textMuted)
-                .lineLimit(2)
+            HStack {
+                Text(job.detailText)
+                    .font(StudioTheme.mono(10.5))
+                    .foregroundStyle(job.status == .failed ? StudioTheme.accentError : StudioTheme.textMuted)
+                    .lineLimit(2)
+
+                if job.status == .failed {
+                    Spacer(minLength: 6)
+                    Button("Retry") {
+                        downloads.retryJob(job.id)
+                    }
+                    .buttonStyle(.plain)
+                    .font(StudioTheme.mono(10, weight: .medium))
+                    .foregroundStyle(StudioTheme.textPrimary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(StudioTheme.bgChip, in: RoundedRectangle(cornerRadius: 4))
+                }
+            }
 
             if job.status == .downloading || job.status == .movingToDestination {
                 GeometryReader { geo in

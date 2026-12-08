@@ -1,0 +1,72 @@
+name: Build & Release DMG
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-dmg:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.version }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build AssetManager.app (Release, Apple Silicon)
+        run: |
+          xcodebuild \
+            -project AssetManager.xcodeproj \
+            -scheme AssetManager \
+            -configuration Release \
+            -arch arm64 \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Ad-hoc sign AssetManager.app
+        run: |
+          codesign --force --deep --sign - build/Build/Products/Release/AssetManager.app
+
+      - name: Package AssetManager.dmg
+        run: |
+          mkdir -p dmg-stage
+          cp -R build/Build/Products/Release/AssetManager.app dmg-stage/
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create \
+            -volname "AssetManager" \
+            -srcfolder dmg-stage \
+            -ov \
+            -format UDZO \
+            AssetManager.dmg
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" AssetManager.dmg --clobber
+          else
+            gh release create "$TAG" AssetManager.dmg \
+              --title "AssetManager $TAG" \
+              --notes "Native macOS Studio Dark AssetManager build (Apple Silicon). Drag AssetManager.app into Applications to install or update."
+          fi

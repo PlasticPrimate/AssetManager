@@ -18,9 +18,13 @@ struct AssetManagerApp: App {
     var body: some Scene {
         WindowGroup {
             MainWindowView(library: library, downloads: downloads)
-                .frame(minWidth: 1080, minHeight: 680)
+                // Smallest size that still fits the sidebar, Inspector and a usable grid.
+                .frame(minWidth: 800, minHeight: 540)
         }
         .windowStyle(.hiddenTitleBar)
+        // The window itself stops at that size. Without this only the content refused to shrink: the
+        // window kept shrinking around it, pushing the content (and the traffic lights) sideways.
+        .windowResizability(.contentMinSize)
         .defaultSize(width: 1440, height: 900)
         .commands {
             CommandGroup(after: .appInfo) {

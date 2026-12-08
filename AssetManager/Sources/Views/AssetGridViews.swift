@@ -2,6 +2,8 @@ import SwiftUI
 
 struct AssetGridContainer: View {
     @Bindable var library: LibraryStore
+    @ViewState private var renderedColumns: Int = 4
+    @ViewState private var columnCommitTask: Task<Void, Never>?
 
     var body: some View {
         let items = library.filteredAssets
@@ -9,13 +11,12 @@ struct AssetGridContainer: View {
         if items.isEmpty {
             emptyStateView
         } else {
-            let cols = library.gridColumnCount
             let isUniform = library.viewMode == .uniform
             let ratios = items.map(\.aspectRatio)
 
             ScrollView(.vertical) {
                 AssetGalleryLayout(
-                    columns: cols,
+                    columns: renderedColumns,
                     spacing: 14,
                     isUniform: isUniform,
                     aspectRatios: ratios
@@ -26,10 +27,23 @@ struct AssetGridContainer: View {
                 }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 20)
-                .animation(.spring(response: 0.35, dampingFraction: 0.94), value: cols)
+                .animation(.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25), value: renderedColumns)
                 .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
             }
             .background(StudioTheme.bgCanvas)
+            .onAppear {
+                renderedColumns = library.gridColumnCount
+            }
+            .onChange(of: library.gridColumnCount) { _, targetCols in
+                // Tiny 55ms coalesce: single clicks/slow drags feel instant, while fast drags
+                // skip noisy intermediate column counts and glide directly to the target size.
+                columnCommitTask?.cancel()
+                columnCommitTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(55))
+                    guard !Task.isCancelled else { return }
+                    renderedColumns = targetCols
+                }
+            }
         }
     }
 

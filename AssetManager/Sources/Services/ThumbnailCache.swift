@@ -36,7 +36,27 @@ private final class SendableImageCache: @unchecked Sendable {
 actor ThumbnailCache {
     static let shared = ThumbnailCache()
 
-    private nonisolated let memoryCache = SendableImageCache(countLimit: 450, totalCostLimit: 220 * 1024 * 1024)
+    private nonisolated let memoryCache = SendableImageCache(countLimit: 600, totalCostLimit: 400 * 1024 * 1024)
+
+    /// Grid preview sizes (longest side, pixels). A card uses the smallest one that covers it on screen.
+    nonisolated static let gridTiers = [560, 1024, 1600, 2400]
+
+    /// Smallest grid tier that fills a card of `size` points at `scale` (Retina = 2) without stretching.
+    nonisolated static func gridTier(forCard size: CGSize, aspectRatio: CGFloat, scale: CGFloat) -> Int {
+        let r = max(0.05, aspectRatio)
+        let w = size.width * scale, h = size.height * scale
+        // The cap applies to the image's longest side; work out what that side must be for the card to be covered.
+        let needed = r >= 1 ? max(w, h * r) : max(h, w / r)
+        return gridTiers.first { CGFloat($0) >= needed } ?? gridTiers.last!
+    }
+
+    /// Instant RAM lookup: the sharpest grid preview already decoded, up to `tier`.
+    nonisolated func cachedGridThumbnail(for item: AssetItem, upTo tier: Int) -> NSImage? {
+        for size in Self.gridTiers.reversed() where size <= tier {
+            if let mem = memoryCache.object(forKey: cacheKey(for: item, size: size)) { return mem }
+        }
+        return nil
+    }
     private nonisolated let fullImageCache = SendableImageCache(countLimit: 14, totalCostLimit: 180 * 1024 * 1024)
     private let diskCacheDir: URL
     private let paletteCache = NSCache<NSString, NSArray>()
@@ -58,7 +78,7 @@ actor ThumbnailCache {
         if let full = syncFullImage(for: item) {
             return full
         }
-        for size in [560, 520, 180] {
+        for size in Self.gridTiers.reversed() + [520, 180] {
             let key = cacheKey(for: item, size: size)
             if let mem = memoryCache.object(forKey: key) {
                 return mem
@@ -80,7 +100,7 @@ actor ThumbnailCache {
         if let mem = syncPreviewImage(for: item) {
             return SendableImage(nsImage: mem)
         }
-        for size in [560, 520, 180] {
+        for size in Self.gridTiers.reversed() + [520, 180] {
             let key = cacheKey(for: item, size: size)
             let diskURL = diskCacheDir.appendingPathComponent("\(key).jpg")
             if let diskImage = NSImage(contentsOf: diskURL) {
@@ -126,7 +146,7 @@ actor ThumbnailCache {
 
         let diskURL = diskCacheDir.appendingPathComponent("\(key).jpg")
         if let diskImage = NSImage(contentsOf: diskURL) {
-            memoryCache.setObject(diskImage, forKey: key)
+            memoryCache.setObject(diskImage, forKey: key, cost: Self.cost(of: diskImage))
             return SendableImage(nsImage: diskImage)
         }
 
@@ -141,7 +161,7 @@ actor ThumbnailCache {
         }
 
         if let generated {
-            memoryCache.setObject(generated, forKey: key)
+            memoryCache.setObject(generated, forKey: key, cost: Self.cost(of: generated))
             saveToDisk(image: generated, at: diskURL)
             return SendableImage(nsImage: generated)
         }
@@ -164,7 +184,8 @@ actor ThumbnailCache {
     }
 
     private nonisolated func cacheKey(for item: AssetItem, size: Int) -> String {
-        let raw = "\(item.url.path)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSince1970))|\(size)"
+        // "q90": previews are saved at 90% quality; older 78% ones are regenerated once.
+        let raw = "\(item.url.path)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSince1970))|\(size)|q90"
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
@@ -221,10 +242,14 @@ actor ThumbnailCache {
         return result?.nsImage
     }
 
+    private nonisolated static func cost(of image: NSImage) -> Int {
+        max(1, Int(image.size.width * image.size.height * 4))
+    }
+
     private func saveToDisk(image: NSImage, at url: URL) {
         guard let tiff = image.tiffRepresentation,
               let rep = NSBitmapImageRep(data: tiff),
-              let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.78]) else {
+              let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9]) else {
             return
         }
         try? jpeg.write(to: url, options: .atomic)

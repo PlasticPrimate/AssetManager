@@ -347,6 +347,8 @@ struct AssetGridContainer: View {
             let isUniform = library.viewMode == .uniform
             let ratios = items.map(\.aspectRatio)
             let cols = max(1, renderedColumns)
+            let colWidth = max(40, (library.gridLayoutWidth - 14 * CGFloat(cols - 1)) / CGFloat(cols))
+            let screenScale = NSScreen.main?.backingScaleFactor ?? 2
             let rowByID = Dictionary(items.enumerated().map { ($1.id, $0 / cols) }, uniquingKeysWith: { a, _ in a })
 
             ScrollViewReader { proxy in
@@ -361,6 +363,14 @@ struct AssetGridContainer: View {
                             AssetTileView(
                                 item: item,
                                 library: library,
+                                previewTier: ThumbnailCache.gridTier(
+                                    forCard: CGSize(
+                                        width: colWidth,
+                                        height: isUniform ? colWidth : colWidth / max(0.05, item.aspectRatio)
+                                    ),
+                                    aspectRatio: item.aspectRatio,
+                                    scale: screenScale
+                                ),
                                 onDragStart: { image, grab in
                                     dragController.beginDrag(
                                         itemID: item.id,
@@ -621,12 +631,17 @@ struct AssetGalleryLayout: Layout {
 struct AssetTileView: View {
     let item: AssetItem
     @Bindable var library: LibraryStore
+    /// Grid preview size this card needs to look sharp (see ThumbnailCache.gridTier).
+    let previewTier: Int
     let onDragStart: (NSImage?, CGPoint) -> Void
     let onDragMoved: (CGSize, Bool) -> Void
     let onDragEnd: (NSDragOperation) -> Void
 
     @ViewState private var thumbnail: NSImage?
     @ViewState private var isHovered: Bool = false
+    /// Sharp previews are only held while the card is on screen; off screen it keeps the small one,
+    /// so big folders don't fill memory with large images.
+    @ViewState private var isOnScreen = false
 
     private var isSelected: Bool {
         library.selectedAssetID == item.id
@@ -759,8 +774,26 @@ struct AssetTileView: View {
                 library.trashItem(item)
             }
         }
-        .task(id: item.id) {
-            thumbnail = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: 560)?.nsImage
+        .onScrollVisibilityChange(threshold: 0.01) { visible in
+            isOnScreen = visible
+        }
+        .task(id: "\(item.id)|\(isOnScreen ? previewTier : ThumbnailCache.gridTiers[0])") {
+            let base = ThumbnailCache.gridTiers[0]
+            let tier = isOnScreen ? previewTier : base
+            // Show the best copy already in memory at once (no blank flash), then load the right size.
+            if let quick = ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: tier), quick !== thumbnail {
+                thumbnail = quick
+            }
+            if thumbnail == nil, tier != base,
+               let img = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: CGFloat(base))?.nsImage,
+               !Task.isCancelled, thumbnail == nil {
+                thumbnail = img
+            }
+            guard !Task.isCancelled else { return }
+            if let img = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: CGFloat(tier))?.nsImage,
+               !Task.isCancelled {
+                thumbnail = img
+            }
         }
     }
 }

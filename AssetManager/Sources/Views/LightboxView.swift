@@ -327,39 +327,42 @@ struct LightboxView: View {
             // Right Controls: Identical bare icons & spacing to the canvas top bar
             HStack(spacing: 8) {
                 if asset.mediaType == .image {
-                    if isSlidingZoom || abs(zoomScale - 1.0) > 0.015 {
-                        Button {
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                zoomScale = 1.0
+                    HStack(spacing: 7) {
+                        if isSlidingZoom || abs(zoomScale - 1.0) > 0.015 {
+                            Button {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    zoomScale = 1.0
+                                }
+                            } label: {
+                                Text("\(Int((zoomScale * 100).rounded()))%")
+                                    .font(StudioTheme.mono(10.5))
+                                    .monospacedDigit()
+                                    .foregroundStyle(StudioTheme.textMuted)
                             }
-                        } label: {
-                            Text("\(Int((zoomScale * 100).rounded()))%")
-                                .font(StudioTheme.mono(10.5))
-                                .monospacedDigit()
-                                .foregroundStyle(StudioTheme.textMuted)
+                            .buttonStyle(.plain)
+                            .help("Reset to 100% (⌃0)")
+                            .transition(.opacity)
                         }
-                        .buttonStyle(.plain)
-                        .help("Reset to 100% (⌃0)")
-                        .transition(.opacity)
-                    }
 
-                    NativeZoomSlider(
-                        value: logZoomBinding,
-                        range: -1.0...log2(12.0),
-                        onEditingChanged: { editing in
+                        Slider(value: logZoomBinding, in: -1.0...log2(12.0)) { editing in
                             withAnimation(.easeOut(duration: 0.12)) {
                                 isSlidingZoom = editing
                             }
-                        },
-                        onDoubleClick: {
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                zoomScale = 1.0
-                            }
                         }
-                    )
-                    .frame(width: 88)
+                        .controlSize(.mini)
+                        .tint(StudioTheme.textSecondary)
+                        .frame(width: 88)
+                        .simultaneousGesture(
+                            TapGesture(count: 2).onEnded {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    zoomScale = 1.0
+                                }
+                            }
+                        )
+                        .help("Zoom (\(Int((zoomScale * 100).rounded()))%) — Double-click to reset to 100%")
+                    }
                     .padding(.trailing, 8)
-                    .help("Zoom (\(Int((zoomScale * 100).rounded()))%) — Double-click to reset to 100%")
+                    .animation(.easeOut(duration: 0.12), value: isSlidingZoom || abs(zoomScale - 1.0) > 0.015)
 
                     toolbarIconButton(
                         "slider.horizontal.3",

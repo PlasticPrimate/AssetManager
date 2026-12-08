@@ -18,6 +18,7 @@ struct DownloadCenterView: View {
 
     @ViewState private var urlInput: String = ""
     @ViewState private var selectedEngine: DownloadEngine = .auto
+    @ViewState private var videoFormat: VideoFormat = .mp4
     @ViewState private var destinationURL: URL?
     @ViewState private var stageLocally: Bool = true
     @ViewState private var saveMetadata: Bool = true
@@ -272,6 +273,46 @@ struct DownloadCenterView: View {
                                 .stroke(StudioTheme.borderHairline, lineWidth: 1)
                         )
                 )
+
+                // Video / Audio Format Picker (shown when Auto or yt-dlp is active)
+                if selectedEngine != .galleryDl {
+                    Menu {
+                        ForEach(VideoFormat.allCases) { fmt in
+                            Button {
+                                videoFormat = fmt
+                            } label: {
+                                HStack {
+                                    Text(fmt.menuLabel)
+                                    if videoFormat == fmt {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(videoFormat.shortLabel)
+                                .font(StudioTheme.mono(10.5, weight: .medium))
+                                .foregroundStyle(StudioTheme.textPrimary)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(StudioTheme.textMuted)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(StudioTheme.bgSidebar)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                                )
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Output format for video / audio downloads (yt-dlp)")
+                }
 
                 optionToggle(
                     "Safe SMB Transfer",
@@ -713,7 +754,8 @@ struct DownloadCenterView: View {
             destination: resolvedDestination,
             stageLocally: stageLocally,
             saveMetadata: saveMetadata,
-            politeRateLimit: politeRateLimit
+            politeRateLimit: politeRateLimit,
+            videoFormat: videoFormat
         )
         urlInput = ""
     }

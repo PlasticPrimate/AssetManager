@@ -183,7 +183,8 @@ final class DownloadManager {
         destination: URL,
         stageLocally: Bool,
         saveMetadata: Bool,
-        politeRateLimit: Bool = true
+        politeRateLimit: Bool = true,
+        videoFormat: VideoFormat = .mp4
     ) {
         let lines = rawURLs
             .components(separatedBy: .newlines)
@@ -199,7 +200,8 @@ final class DownloadManager {
                 destinationFolder: destination,
                 stageLocally: stageLocally,
                 saveMetadata: saveMetadata,
-                politeRateLimit: politeRateLimit
+                politeRateLimit: politeRateLimit,
+                videoFormat: videoFormat
             )
             jobs.insert(job, at: 0)
             startJob(job.id)
@@ -265,6 +267,10 @@ final class DownloadManager {
         var args: [String] = []
         if job.resolvedEngine == .ytDlp {
             args.append(contentsOf: ["--newline", "--progress", "-P", workDir.path, "-o", "%(title)s.%(ext)s"])
+            args.append(contentsOf: job.videoFormat.ytDlpArgs)
+            if let ffmpeg = ffmpegPath {
+                args.append(contentsOf: ["--ffmpeg-location", URL(fileURLWithPath: ffmpeg).deletingLastPathComponent().path])
+            }
             if job.politeRateLimit {
                 args.append(contentsOf: ["--retries", "5", "--sleep-requests", "1"])
             }

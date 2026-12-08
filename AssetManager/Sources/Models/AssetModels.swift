@@ -170,6 +170,45 @@ enum DownloadEngine: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum VideoFormat: String, CaseIterable, Identifiable, Sendable {
+    case mp4
+    case mkv
+    case webm
+    case mp3
+    case wav
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        rawValue.uppercased()
+    }
+
+    var menuLabel: String {
+        switch self {
+        case .mp4:  return "MP4 (Default · Best Compatibility)"
+        case .mkv:  return "MKV (Highest Quality)"
+        case .webm: return "WebM (Native YouTube)"
+        case .mp3:  return "MP3 (Audio Only)"
+        case .wav:  return "WAV (Lossless Audio)"
+        }
+    }
+
+    var ytDlpArgs: [String] {
+        switch self {
+        case .mp4:
+            return ["-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "--merge-output-format", "mp4"]
+        case .mkv:
+            return ["-f", "bv*+ba/b", "--merge-output-format", "mkv"]
+        case .webm:
+            return ["-f", "bv*[ext=webm]+ba[ext=webm]/bv*+ba/b", "--merge-output-format", "webm"]
+        case .mp3:
+            return ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
+        case .wav:
+            return ["-x", "--audio-format", "wav"]
+        }
+    }
+}
+
 enum DownloadJobStatus: String, Sendable {
     case queued
     case downloading
@@ -188,6 +227,7 @@ struct DownloadJob: Identifiable, Sendable {
     let stageLocally: Bool
     let saveMetadata: Bool
     let politeRateLimit: Bool
+    let videoFormat: VideoFormat
     var title: String
     var status: DownloadJobStatus
     var progress: Double
@@ -205,7 +245,8 @@ struct DownloadJob: Identifiable, Sendable {
         destinationFolder: URL,
         stageLocally: Bool,
         saveMetadata: Bool,
-        politeRateLimit: Bool = true
+        politeRateLimit: Bool = true,
+        videoFormat: VideoFormat = .mp4
     ) {
         self.id = id
         self.sourceURL = sourceURL
@@ -215,6 +256,7 @@ struct DownloadJob: Identifiable, Sendable {
         self.stageLocally = stageLocally
         self.saveMetadata = saveMetadata
         self.politeRateLimit = politeRateLimit
+        self.videoFormat = videoFormat
         self.title = URL(string: sourceURL)?.host.map { host in
             let path = URL(string: sourceURL)?.lastPathComponent ?? ""
             return path.isEmpty || path == "/" ? host : "\(host)/\(path)"

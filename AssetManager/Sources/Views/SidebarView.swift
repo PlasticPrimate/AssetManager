@@ -5,6 +5,7 @@ struct SidebarView: View {
     @Bindable var downloads: DownloadManager
     @FocusState private var isSearchFocused: Bool
 
+    @ViewState private var isSearchActive: Bool = false
     @ViewState private var isLibraryExpanded: Bool = true
     @ViewState private var isSourcesExpanded: Bool = true
 
@@ -180,14 +181,27 @@ struct SidebarView: View {
         }
         .background {
             Button("") {
-                if library.selection == .downloads {
-                    library.selection = .allAssets
-                }
-                isSearchFocused = true
+                activateSearch()
             }
             .keyboardShortcut("k", modifiers: .command)
             .hidden()
         }
+    }
+
+    private func activateSearch() {
+        if library.selection == .downloads {
+            library.selection = .allAssets
+        }
+        isSearchActive = true
+        DispatchQueue.main.async {
+            isSearchFocused = true
+        }
+    }
+
+    private func deactivateSearch() {
+        isSearchFocused = false
+        isSearchActive = false
+        NSApp.keyWindow?.makeFirstResponder(nil)
     }
 
     // MARK: - Sidebar Search Tab
@@ -196,30 +210,50 @@ struct SidebarView: View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(isSearchFocused || !library.searchQuery.isEmpty ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .foregroundStyle(isSearchActive || !library.searchQuery.isEmpty ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                 .frame(width: 16, alignment: .center)
 
-            TextField("Search", text: $library.searchQuery)
-                .textFieldStyle(.plain)
-                .font(StudioTheme.ui(12.5))
-                .foregroundStyle(StudioTheme.textPrimary)
-                .focused($isSearchFocused)
-                .onChange(of: library.searchQuery) { _, newValue in
-                    if !newValue.isEmpty && library.selection == .downloads {
-                        library.selection = .allAssets
+            if isSearchActive {
+                TextField("Search", text: $library.searchQuery)
+                    .textFieldStyle(.plain)
+                    .font(StudioTheme.ui(12.5))
+                    .foregroundStyle(StudioTheme.textPrimary)
+                    .focused($isSearchFocused)
+                    .onChange(of: library.searchQuery) { _, newValue in
+                        if !newValue.isEmpty && library.selection == .downloads {
+                            library.selection = .allAssets
+                        }
                     }
-                }
+                    .onChange(of: isSearchFocused) { _, focused in
+                        if !focused {
+                            isSearchActive = false
+                        }
+                    }
+                    .onExitCommand {
+                        deactivateSearch()
+                    }
+                    .onSubmit {
+                        deactivateSearch()
+                    }
+            } else {
+                Text(library.searchQuery.isEmpty ? "Search" : library.searchQuery)
+                    .font(StudioTheme.ui(12.5))
+                    .foregroundStyle(library.searchQuery.isEmpty ? StudioTheme.textSecondary : StudioTheme.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
 
             if !library.searchQuery.isEmpty {
                 Button {
                     library.searchQuery = ""
+                    deactivateSearch()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(StudioTheme.textMuted)
                 }
                 .buttonStyle(.plain)
-            } else {
+            } else if !isSearchActive {
                 Text("⌘K")
                     .font(StudioTheme.mono(9.5, weight: .medium))
                     .foregroundStyle(StudioTheme.textMuted)
@@ -229,18 +263,17 @@ struct SidebarView: View {
         .padding(.vertical, 7)
         .background(
             RoundedRectangle(cornerRadius: 7)
-                .fill(isSearchFocused ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
+                .fill(isSearchActive ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
                 .overlay(
                     RoundedRectangle(cornerRadius: 7)
-                        .stroke(isSearchFocused ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
+                        .stroke(isSearchActive ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
                 )
         )
         .contentShape(Rectangle())
         .onTapGesture {
-            if library.selection == .downloads {
-                library.selection = .allAssets
+            if !isSearchActive {
+                activateSearch()
             }
-            isSearchFocused = true
         }
     }
 

@@ -112,7 +112,7 @@ struct LightboxView: View {
                 } else {
                     videoUnsupported = true
                     if previewImage == nil {
-                        previewImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1200)?.nsImage
+                        previewImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1200, lane: .viewer)?.nsImage
                     }
                 }
             } else if asset.mediaType == .image {
@@ -144,7 +144,7 @@ struct LightboxView: View {
                             fullImage = decoded
                         }
                     } else if previewImage == nil {
-                        fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1800)?.nsImage
+                        fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1800, lane: .viewer)?.nsImage
                     }
                 }
             } else {
@@ -155,7 +155,7 @@ struct LightboxView: View {
                 }
                 fullImage = nil
                 loadedAssetID = targetID
-                let rendered = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1600)?.nsImage
+                let rendered = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1600, lane: .viewer)?.nsImage
                 guard !Task.isCancelled else { return }
                 withAnimation(.easeOut(duration: 0.14)) {
                     fullImage = rendered
@@ -651,7 +651,7 @@ struct LightboxView: View {
         Task.detached(priority: .utility) {
             // Decode immediate neighbors first so ← / → feels instant
             for item in fullNeighbors where item.mediaType == .image {
-                _ = await ThumbnailCache.shared.fullImage(for: item)
+                _ = await ThumbnailCache.shared.fullImage(for: item, lane: .grid)
             }
             for item in thumbSlice {
                 _ = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: 180)

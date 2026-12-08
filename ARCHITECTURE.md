@@ -85,6 +85,11 @@ Each entry says what we chose, why, and what we decided against. If you want to 
   - **Two sizes is what Apple Photos does,** and it's the sweet spot. Apps with many sizes, like Lightroom, end up with huge preview folders that users complain about.
   - **Wiping copies to save space makes browsing slow again,** which is the main complaint about Adobe Bridge. A small copy is only about 40 KB, so keeping it permanently is cheap.
   - **Keeping copies on the Mac is the standard fix for slow network drives.** That's also the advice of the digiKam developers.
+- **Loading (v0.5.62):** memory and the Mac's saved copies are checked straight away. Only making a new copy from the original file (slow on a NAS) waits its turn, in `PreviewLoader`:
+  - **3 at a time for grid cards.** That's the usual sweet spot for network drives; more at once makes each one slower.
+  - **A separate lane (2 at a time) for the picture you opened** in full screen or the Inspector, so a click never waits behind a screenful of cards.
+  - **Shared loads:** two screens asking for the same picture load it once.
+  - **Cancelling:** a card that scrolls away stops waiting at once; its load is dropped if nobody else wants it and it hasn't started.
 - **Space estimate:** about 380 KB per picture for both copies, so roughly 380 MB per 1,000 pictures. Atelier's single PNG copy is about 2–3 MB per picture.
 - **Known gaps:**
   - Several parts of the app still ask for their own sizes: the Inspector uses 640 pixels, and the viewer uses 1,200, 1,600 and 1,800. They should move to the shared two.

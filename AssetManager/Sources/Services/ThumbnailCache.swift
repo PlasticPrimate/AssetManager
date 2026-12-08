@@ -33,7 +33,11 @@ private final class SendableImageCache: @unchecked Sendable {
     }
 }
 
-/// High-performance local memory + disk thumbnail cache so browsing ZimaOS SMB shares feels instant.
+/// Memory + disk cache of picture previews, so browsing NAS shares feels instant.
+///
+/// Memory and the Mac's saved copies are checked straight away, outside any queue. Only slow work
+/// (reading the original file) goes through `PreviewLoader`, a few at a time, so one slow NAS file
+/// never holds up pictures that are already saved on the Mac.
 actor ThumbnailCache {
     static let shared = ThumbnailCache()
 
@@ -59,7 +63,7 @@ actor ThumbnailCache {
         return nil
     }
     private nonisolated let fullImageCache = SendableImageCache(countLimit: 14, totalCostLimit: 180 * 1024 * 1024)
-    private let diskCacheDir: URL
+    private nonisolated let diskCacheDir: URL
     private let paletteCache = NSCache<NSString, NSArray>()
 
     init() {
@@ -89,7 +93,7 @@ actor ThumbnailCache {
     }
 
     /// Returns the best already-cached preview image (memory first, then local disk cache) for instant Lightbox blur-up.
-    func cachedPreview(for item: AssetItem) -> SendableImage? {
+    nonisolated func cachedPreview(for item: AssetItem) async -> SendableImage? {
         if let mem = syncPreviewImage(for: item) {
             return SendableImage(nsImage: mem)
         }
@@ -104,35 +108,44 @@ actor ThumbnailCache {
         return nil
     }
 
-    /// Eagerly decodes and caches a crisp Lightbox-resolution image off the main thread.
-    func fullImage(for item: AssetItem, maxPixelSize: Int = 3200) -> SendableImage? {
+    /// Decodes a crisp full-screen image off the main thread and keeps it in memory.
+    nonisolated func fullImage(
+        for item: AssetItem,
+        maxPixelSize: Int = 3200,
+        lane: PreviewLoader.Lane = .viewer
+    ) async -> SendableImage? {
         let key = cacheKey(for: item, size: maxPixelSize)
         if let mem = fullImageCache.object(forKey: key) {
             return SendableImage(nsImage: mem)
         }
-
-        // Eagerly decode with EXIF orientation applied so rendering on main thread never stutters.
-        if let decoded = generateImageThumbnail(url: item.url, maxPixelSize: CGFloat(maxPixelSize)) {
-            let cost = Int(decoded.size.width * decoded.size.height * 4)
-            fullImageCache.setObject(decoded, forKey: key, cost: max(1, cost))
-            return SendableImage(nsImage: decoded)
+        return await PreviewLoader.shared.load(key: "full|" + key, lane: lane) { [self] in
+            if let mem = fullImageCache.object(forKey: key) { return SendableImage(nsImage: mem) }
+            // Decode with EXIF orientation applied so drawing on the main thread never stutters.
+            if let decoded = Self.generateImageThumbnail(url: item.url, maxPixelSize: CGFloat(maxPixelSize)) {
+                fullImageCache.setObject(decoded, forKey: key, cost: Self.cost(of: decoded))
+                return SendableImage(nsImage: decoded)
+            }
+            if let fallback = NSImage(contentsOf: item.url) {
+                fullImageCache.setObject(fallback, forKey: key)
+                return SendableImage(nsImage: fallback)
+            }
+            return nil
         }
-
-        if let fallback = NSImage(contentsOf: item.url) {
-            fullImageCache.setObject(fallback, forKey: key)
-            return SendableImage(nsImage: fallback)
-        }
-        return nil
     }
 
-    func fullImage(for url: URL) -> SendableImage? {
+    nonisolated func fullImage(for url: URL) async -> SendableImage? {
         guard let img = NSImage(contentsOf: url) else { return nil }
         return SendableImage(nsImage: img)
     }
 
-    func thumbnail(for item: AssetItem, maxPixelSize: CGFloat = 560) async -> SendableImage? {
+    /// A preview of `item` whose longest side is `maxPixelSize`: from memory, then the Mac's saved
+    /// copy, then (in `lane`, a few at a time) made from the original file and saved for next time.
+    nonisolated func thumbnail(
+        for item: AssetItem,
+        maxPixelSize: CGFloat = 560,
+        lane: PreviewLoader.Lane = .grid
+    ) async -> SendableImage? {
         let key = cacheKey(for: item, size: Int(maxPixelSize))
-
         if let mem = memoryCache.object(forKey: key) {
             return SendableImage(nsImage: mem)
         }
@@ -142,23 +155,25 @@ actor ThumbnailCache {
             memoryCache.setObject(diskImage, forKey: key, cost: Self.cost(of: diskImage))
             return SendableImage(nsImage: diskImage)
         }
+        if Task.isCancelled { return nil }
 
-        let generated: NSImage?
-        switch item.mediaType {
-        case .image:
-            generated = generateImageThumbnail(url: item.url, maxPixelSize: maxPixelSize)
-        case .video:
-            generated = await generateVideoThumbnail(url: item.url, maxPixelSize: maxPixelSize)
-        case .design, .other:
-            generated = await generateQuickLookThumbnail(url: item.url, maxPixelSize: maxPixelSize)
-        }
-
-        if let generated {
+        return await PreviewLoader.shared.load(key: key, lane: lane) { [self] in
+            // Another load may have finished while this one waited.
+            if let mem = memoryCache.object(forKey: key) { return SendableImage(nsImage: mem) }
+            let generated: NSImage?
+            switch item.mediaType {
+            case .image:
+                generated = Self.generateImageThumbnail(url: item.url, maxPixelSize: maxPixelSize)
+            case .video:
+                generated = await Self.generateVideoThumbnail(url: item.url, maxPixelSize: maxPixelSize)
+            case .design, .other:
+                generated = await Self.generateQuickLookThumbnail(url: item.url, maxPixelSize: maxPixelSize)
+            }
+            guard let generated else { return nil }
             memoryCache.setObject(generated, forKey: key, cost: Self.cost(of: generated))
-            saveToDisk(image: generated, at: diskURL)
+            Self.saveToDisk(image: generated, at: diskURL)
             return SendableImage(nsImage: generated)
         }
-        return nil
     }
 
     func dominantPalette(for item: AssetItem) async -> [Color] {
@@ -183,7 +198,7 @@ actor ThumbnailCache {
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func generateImageThumbnail(url: URL, maxPixelSize: CGFloat) -> NSImage? {
+    private nonisolated static func generateImageThumbnail(url: URL, maxPixelSize: CGFloat) -> NSImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -197,7 +212,7 @@ actor ThumbnailCache {
         return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 
-    private func generateVideoThumbnail(url: URL, maxPixelSize: CGFloat) async -> NSImage? {
+    private nonisolated static func generateVideoThumbnail(url: URL, maxPixelSize: CGFloat) async -> NSImage? {
         let asset = AVURLAsset(url: url)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
@@ -211,12 +226,12 @@ actor ThumbnailCache {
                 let (cgImage, _) = try await generator.image(at: .zero)
                 return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
             } catch {
-                return await generateQuickLookThumbnail(url: url, maxPixelSize: maxPixelSize)
+                return await Self.generateQuickLookThumbnail(url: url, maxPixelSize: maxPixelSize)
             }
         }
     }
 
-    private func generateQuickLookThumbnail(url: URL, maxPixelSize: CGFloat) async -> NSImage? {
+    private nonisolated static func generateQuickLookThumbnail(url: URL, maxPixelSize: CGFloat) async -> NSImage? {
         let request = QLThumbnailGenerator.Request(
             fileAt: url,
             size: CGSize(width: maxPixelSize, height: maxPixelSize),
@@ -250,7 +265,7 @@ actor ThumbnailCache {
 
     /// Encodes the copy straight to JPEG with ImageIO (Apple's standard image writer), instead of first
     /// making a full-size uncompressed TIFF in memory just to convert it.
-    private func saveToDisk(image: NSImage, at url: URL) {
+    private nonisolated static func saveToDisk(image: NSImage, at url: URL) {
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return }

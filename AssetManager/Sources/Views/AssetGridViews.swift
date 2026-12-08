@@ -56,13 +56,104 @@ final class GridDragController {
     private var snapshotWidth: CGFloat = 1000
     private var sourceIndex: Int?
 
+    // MARK: Edge scrolling (like Atelier): near the grid's top/bottom edge the grid scrolls, after a short hold.
+    /// Scroll offset and its maximum, kept current by the grid. Not observed.
+    @ObservationIgnored var scrollOffsetY: CGFloat = 0
+    @ObservationIgnored var maxScrollOffsetY: CGFloat = 0
+    /// Scrolls the grid to a y offset (set by the grid).
+    @ObservationIgnored var scrollToY: ((CGFloat) -> Void)?
+    @ObservationIgnored private var grabPoint: CGPoint = .zero
+    @ObservationIgnored private var edgeTimer: Timer?
+    @ObservationIgnored private var edgeEnteredAt: TimeInterval?
+    @ObservationIgnored private var edgeLastTick: TimeInterval = 0
+    @ObservationIgnored private var edgeDirection: CGFloat = 0
+
+    private static let edgeZone: CGFloat = 56        // points from the grid's top/bottom edge
+    private static let edgeHold: TimeInterval = 0.22 // wait before scrolling starts
+    private static let edgeRamp: TimeInterval = 0.3  // ease up to full speed
+    private static let edgeMaxSpeed: CGFloat = 1100  // points per second at the very edge
+
+    /// Pointer position (global), from where the tile was grabbed plus how far it has travelled.
+    private var pointerGlobal: CGPoint {
+        CGPoint(x: liftStartOrigin.x + grabPoint.x + dragDelta.width,
+                y: liftStartOrigin.y + grabPoint.y + dragDelta.height)
+    }
+
+    private func startEdgeScrolling() {
+        edgeTimer?.invalidate()
+        edgeEnteredAt = nil
+        edgeDirection = 0
+        // Common run-loop modes: the system drag runs its own tracking loop.
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.edgeScrollTick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        edgeTimer = timer
+    }
+
+    private func stopEdgeScrolling() {
+        edgeTimer?.invalidate()
+        edgeTimer = nil
+        edgeEnteredAt = nil
+        edgeDirection = 0
+    }
+
+    private func edgeScrollTick() {
+        guard draggingID != nil, settleTarget == nil, !isOutsideWindow, gridViewport != .zero else {
+            edgeEnteredAt = nil
+            return
+        }
+        let p = pointerGlobal
+        let vp = gridViewport
+        var direction: CGFloat = 0
+        var depth: CGFloat = 0
+        if p.x >= vp.minX, p.x <= vp.maxX {
+            if p.y < vp.minY + Self.edgeZone, scrollOffsetY > 0 {
+                direction = -1
+                depth = (vp.minY + Self.edgeZone - p.y) / Self.edgeZone
+            } else if p.y > vp.maxY - Self.edgeZone, scrollOffsetY < maxScrollOffsetY {
+                direction = 1
+                depth = (p.y - (vp.maxY - Self.edgeZone)) / Self.edgeZone
+            }
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard direction != 0 else {
+            edgeEnteredAt = nil
+            edgeDirection = 0
+            return
+        }
+        if edgeDirection != direction || edgeEnteredAt == nil {
+            edgeDirection = direction
+            edgeEnteredAt = now
+            edgeLastTick = now
+            return
+        }
+        let elapsed = now - (edgeEnteredAt ?? now)
+        let dt = min(1.0 / 30.0, now - edgeLastTick)
+        edgeLastTick = now
+        guard elapsed >= Self.edgeHold else { return }
+
+        let ramp = min(1, (elapsed - Self.edgeHold) / Self.edgeRamp)
+        let easedRamp = ramp * ramp * (3 - 2 * ramp)
+        let d = min(1, max(0, depth))
+        let speed = Self.edgeMaxSpeed * (0.15 + 0.85 * d * d) * CGFloat(easedRamp)
+        let next = min(maxScrollOffsetY, max(0, scrollOffsetY + direction * speed * CGFloat(dt)))
+        guard next != scrollOffsetY else { return }
+        scrollOffsetY = next
+        scrollToY?(next)
+        // The grid moved under a still pointer: keep the drop target current.
+        let layoutPoint = CGPoint(x: p.x - layoutOrigin.x, y: p.y - layoutOrigin.y + direction * speed * CGFloat(dt))
+        updateDrop(at: layoutPoint)
+    }
+
     func beginDrag(
         itemID: String,
         items: [AssetItem],
         columns: Int,
         isUniform: Bool,
         width: CGFloat,
-        image: NSImage?
+        image: NSImage?,
+        grab: CGPoint
     ) {
         let ids = items.map(\.id)
         let ratios = items.map(\.aspectRatio)
@@ -99,6 +190,8 @@ final class GridDragController {
         liftImage = image
         liftStartOrigin = CGPoint(x: layoutOrigin.x + frames[idx].minX, y: layoutOrigin.y + frames[idx].minY)
         hiddenID = itemID
+        grabPoint = grab
+        startEdgeScrolling()
     }
 
     /// Successful drop on the grid: the lifted tile flies into its new slot while the rest glide.
@@ -139,6 +232,7 @@ final class GridDragController {
     }
 
     private func settle(into layoutFrame: CGRect) {
+        stopEdgeScrolling()
         sourceFrame = nil
         landingFrame = nil
         targetIndex = nil
@@ -209,6 +303,7 @@ final class GridDragController {
     }
 
     func endDrag() {
+        stopEdgeScrolling()
         settleToken = UUID()
         didCommit = false
         hiddenID = nil
@@ -232,6 +327,7 @@ struct AssetGridContainer: View {
     @Bindable var library: LibraryStore
     @ViewState private var renderedColumns: Int = 4
     @ViewState private var columnCommitTask: Task<Void, Never>?
+    @ViewState private var scrollPosition = ScrollPosition()
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
@@ -255,14 +351,15 @@ struct AssetGridContainer: View {
                             AssetTileView(
                                 item: item,
                                 library: library,
-                                onDragStart: { image in
+                                onDragStart: { image, grab in
                                     dragController.beginDrag(
                                         itemID: item.id,
                                         items: items,
                                         columns: renderedColumns,
                                         isUniform: isUniform,
                                         width: library.gridLayoutWidth,
-                                        image: image
+                                        image: image,
+                                        grab: grab
                                     )
                                 },
                                 onDragMoved: { delta, outside in
@@ -314,6 +411,16 @@ struct AssetGridContainer: View {
                     geo.frame(in: .global)
                 } action: { rect in
                     dragController.gridViewport = rect
+                }
+                .scrollPosition($scrollPosition)
+                .onScrollGeometryChange(for: CGPoint.self) { geo in
+                    CGPoint(x: geo.contentOffset.y, y: max(0, geo.contentSize.height - geo.containerSize.height))
+                } action: { _, value in
+                    dragController.scrollOffsetY = value.x
+                    dragController.maxScrollOffsetY = value.y
+                }
+                .onAppear {
+                    dragController.scrollToY = { y in scrollPosition.scrollTo(y: y) }
                 }
                 .onChange(of: library.keyboardNavTrigger) { _, _ in
                     if let targetID = library.selectedAssetID {
@@ -499,7 +606,7 @@ struct AssetGalleryLayout: Layout {
 struct AssetTileView: View {
     let item: AssetItem
     @Bindable var library: LibraryStore
-    let onDragStart: (NSImage?) -> Void
+    let onDragStart: (NSImage?, CGPoint) -> Void
     let onDragMoved: (CGSize, Bool) -> Void
     let onDragEnd: (NSDragOperation) -> Void
 
@@ -677,7 +784,7 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
     let onSelect: () -> Void
     let onClickRelease: () -> Void
     let onDoubleClick: () -> Void
-    let onDragStart: (NSImage?) -> Void
+    let onDragStart: (NSImage?, CGPoint) -> Void
     let onDragMoved: (CGSize, Bool) -> Void
     let onDragEnd: (NSDragOperation) -> Void
 
@@ -706,7 +813,7 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
         var onSelect: () -> Void = {}
         var onDoubleClick: () -> Void = {}
         var onClickRelease: () -> Void = {}
-        var onDragStart: (NSImage?) -> Void = { _ in }
+        var onDragStart: (NSImage?, CGPoint) -> Void = { _, _ in }
         var onDragMoved: (CGSize, Bool) -> Void = { _, _ in }
         var onDragEnd: (NSDragOperation) -> Void = { _ in }
 
@@ -756,7 +863,9 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
                 cornerRadius: 6
             )
 
-            onDragStart(rawThumb)
+            let localGrab = convert(startPt, from: nil)
+            let grab = CGPoint(x: localGrab.x, y: isFlipped ? localGrab.y : bounds.height - localGrab.y)
+            onDragStart(rawThumb, grab)
             onDragMoved(CGSize(width: dx, height: -dy), false)
 
             let pbItem = NSPasteboardItem()

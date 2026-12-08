@@ -275,7 +275,8 @@ struct AssetTileView: View {
                     lineWidth: isSelected ? 2 : 1
                 )
         )
-        .opacity(library.draggingAssetID == item.id ? 0.45 : 1.0)
+        .opacity(library.draggingAssetID == item.id ? 0.88 : 1.0)
+        .scaleEffect(library.draggingAssetID == item.id ? 0.97 : 1.0)
         .overlay {
             TileDragInteractionOverlay(
                 item: item,
@@ -379,6 +380,11 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
 
         private var mouseDownEvent: NSEvent?
         private var didStartDrag = false
+        private var showingExternalPreview = false
+        private var cachedExternalPreview: NSImage?
+        private var externalPreviewSize: NSSize = NSSize(width: 110, height: 110)
+
+        private static let transparentPixel = NSImage(size: NSSize(width: 1, height: 1))
 
         override var mouseDownCanMoveWindow: Bool { false }
 
@@ -398,26 +404,54 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
             guard hypot(dx, dy) >= 5 else { return }
 
             didStartDrag = true
+            showingExternalPreview = false
             onDragStart()
 
+            cachedExternalPreview = ThumbnailCache.shared.syncPreviewImage(for: item)
+            let previewW: CGFloat = min(130, max(76, bounds.width * 0.55))
+            let previewH: CGFloat = previewW / max(0.45, min(2.2, item.aspectRatio))
+            externalPreviewSize = NSSize(width: previewW, height: previewH)
+
+            // Start with an invisible drag image while inside the window so the grid itself glides cleanly
             let draggingItem = NSDraggingItem(pasteboardWriter: item.url as NSURL)
-            let preview = ThumbnailCache.shared.syncPreviewImage(for: item)
-            let previewW: CGFloat = min(140, max(72, bounds.width * 0.65))
-            let previewH: CGFloat = previewW / max(0.4, min(2.2, item.aspectRatio))
             let localPoint = convert(event.locationInWindow, from: nil)
-            let dragFrame = NSRect(
-                x: localPoint.x - previewW / 2,
-                y: localPoint.y - previewH / 2,
-                width: previewW,
-                height: previewH
+            draggingItem.setDraggingFrame(
+                NSRect(x: localPoint.x, y: localPoint.y, width: 1, height: 1),
+                contents: Self.transparentPixel
             )
-            draggingItem.setDraggingFrame(dragFrame, contents: preview)
             beginDraggingSession(with: [draggingItem], event: downEvent, source: self)
         }
 
         override func mouseUp(with event: NSEvent) {
             mouseDownEvent = nil
             didStartDrag = false
+        }
+
+        func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
+            let isOutsideWindow = !(window?.frame.contains(screenPoint) ?? false)
+            guard isOutsideWindow != showingExternalPreview else { return }
+            showingExternalPreview = isOutsideWindow
+
+            session.enumerateDraggingItems(
+                options: [],
+                for: nil,
+                classes: [NSURL.self],
+                searchOptions: [:]
+            ) { draggingItem, _, _ in
+                if isOutsideWindow, let preview = self.cachedExternalPreview {
+                    let w = self.externalPreviewSize.width
+                    let h = self.externalPreviewSize.height
+                    draggingItem.setDraggingFrame(
+                        NSRect(x: screenPoint.x - w / 2, y: screenPoint.y - h / 2, width: w, height: h),
+                        contents: preview
+                    )
+                } else {
+                    draggingItem.setDraggingFrame(
+                        NSRect(x: screenPoint.x, y: screenPoint.y, width: 1, height: 1),
+                        contents: Self.transparentPixel
+                    )
+                }
+            }
         }
 
         func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
@@ -432,6 +466,8 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
         }
 
         func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+            showingExternalPreview = false
+            cachedExternalPreview = nil
             onDragEnd()
         }
     }

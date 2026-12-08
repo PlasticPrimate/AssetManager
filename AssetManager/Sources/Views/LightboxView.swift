@@ -757,6 +757,8 @@ private struct FilmstripThumb: View {
                         .stroke(isActive ? StudioTheme.accentFocus : Color.white.opacity(0.08), lineWidth: isActive ? 2 : 1)
                 )
                 .opacity(isActive ? 1.0 : 0.62)
+                .frame(height: 68)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .task(id: item.id) {

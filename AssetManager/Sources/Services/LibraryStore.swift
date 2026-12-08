@@ -43,6 +43,10 @@ final class LibraryStore {
     var keyboardNavTrigger: Int = 0
     var gridLayoutWidth: CGFloat = 1000
     var lastSelectionPreservingTap: TimeInterval = 0
+    var draggingAssetID: String?
+    var renamingAsset: AssetItem?
+    var customOrderByView: [String: [String]] = [:]
+    var customNamesByPath: [String: String] = [:]
     var activeToast: ToastNotice?
     private var toastUndoAction: (@MainActor () -> Void)?
     private var toastDismissTask: Task<Void, Never>?
@@ -108,6 +112,8 @@ final class LibraryStore {
     private let inspectorWidthDefaultsKey = "AssetManager.InspectorWidth.v1"
     private var volumeObservers: [NSObjectProtocol] = []
     private let indexFileURL: URL
+    private let customOrderFileURL: URL
+    private let customNamesFileURL: URL
 
     private struct PersistedIndex: Codable, Sendable {
         let assets: [AssetItem]
@@ -119,11 +125,175 @@ final class LibraryStore {
         let dir = appSupport.appendingPathComponent("AssetManager", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.indexFileURL = dir.appendingPathComponent("library_index.json")
+        self.customOrderFileURL = dir.appendingPathComponent("custom_order.json")
+        self.customNamesFileURL = dir.appendingPathComponent("custom_names.json")
 
         loadPersistedState()
         loadCachedIndex()
         setupVolumeMonitoring()
         Task { await refreshAll() }
+    }
+
+    var currentViewKey: String {
+        switch selection {
+        case .allAssets: return "all"
+        case .recent: return "recent"
+        case .favorites: return "favorites"
+        case .downloads: return "downloads"
+        case .root(let id): return "root:\(id.uuidString)"
+        case .folder(let url, _): return "folder:\(url.path)"
+        }
+    }
+
+    func displayName(for item: AssetItem) -> String {
+        customNamesByPath[item.url.path] ?? item.filename
+    }
+
+    func isVirtualName(for item: AssetItem) -> Bool {
+        customNamesByPath[item.url.path] != nil
+    }
+
+    func moveAsset(draggedID: String, before targetID: String) {
+        guard draggedID != targetID else { return }
+        let key = currentViewKey
+        let currentVisibleIDs = filteredAssets.map(\.id)
+        guard currentVisibleIDs.contains(draggedID), currentVisibleIDs.contains(targetID) else { return }
+
+        if sortOrder != .custom {
+            customOrderByView[key] = currentVisibleIDs
+            sortOrder = .custom
+        }
+
+        var order = customOrderByView[key] ?? currentVisibleIDs
+        // Ensure all currently visible items are represented in the order list
+        let existingSet = Set(order)
+        let missing = currentVisibleIDs.filter { !existingSet.contains($0) }
+        if !missing.isEmpty {
+            order = missing + order
+        }
+
+        guard let fromIdx = order.firstIndex(of: draggedID),
+              let toIdx = order.firstIndex(of: targetID) else { return }
+        order.remove(at: fromIdx)
+        order.insert(draggedID, at: toIdx)
+        customOrderByView[key] = order
+        persistCustomOrder()
+    }
+
+    func renameAsset(_ item: AssetItem, to rawInput: String) {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let ext = item.url.pathExtension
+        let finalName: String
+        if !ext.isEmpty && !trimmed.lowercased().hasSuffix(".\(ext.lowercased())") {
+            finalName = "\(trimmed).\(ext)"
+        } else {
+            finalName = trimmed
+        }
+
+        let oldDisplay = displayName(for: item)
+        guard finalName != oldDisplay else { return }
+
+        let isSMB = item.url.path.hasPrefix("/Volumes/")
+        if isSMB {
+            let previousVirtual = customNamesByPath[item.url.path]
+            if finalName == item.filename {
+                customNamesByPath.removeValue(forKey: item.url.path)
+            } else {
+                customNamesByPath[item.url.path] = finalName
+            }
+            persistCustomNames()
+            showToast("Renamed to \(finalName)", icon: "pencil", undoLabel: "Undo") { [weak self] in
+                guard let self else { return }
+                if let previousVirtual {
+                    self.customNamesByPath[item.url.path] = previousVirtual
+                } else {
+                    self.customNamesByPath.removeValue(forKey: item.url.path)
+                }
+                self.persistCustomNames()
+                self.showToast("Restored name", icon: "arrow.uturn.backward")
+            }
+        } else {
+            let oldURL = item.url
+            let newURL = oldURL.deletingLastPathComponent().appendingPathComponent(finalName)
+            guard oldURL != newURL else { return }
+            if FileManager.default.fileExists(atPath: newURL.path) {
+                showToast("A file named \(finalName) already exists", icon: "exclamationmark.triangle", isError: true)
+                return
+            }
+            do {
+                try FileManager.default.moveItem(at: oldURL, to: newURL)
+                replaceAssetURL(from: oldURL, to: newURL)
+                showToast("Renamed to \(finalName)", icon: "pencil", undoLabel: "Undo") { [weak self] in
+                    guard let self else { return }
+                    do {
+                        try FileManager.default.moveItem(at: newURL, to: oldURL)
+                        self.replaceAssetURL(from: newURL, to: oldURL)
+                        self.showToast("Restored \(oldURL.lastPathComponent)", icon: "arrow.uturn.backward")
+                    } catch {
+                        self.showToast("Couldn't undo rename", icon: "exclamationmark.triangle", isError: true)
+                    }
+                }
+            } catch {
+                showToast("Rename failed: \(error.localizedDescription)", icon: "exclamationmark.triangle", isError: true)
+            }
+        }
+    }
+
+    private func replaceAssetURL(from oldURL: URL, to newURL: URL) {
+        let oldPath = oldURL.path
+        let newPath = newURL.path
+        if let idx = allAssets.firstIndex(where: { $0.url.path == oldPath }) {
+            let old = allAssets[idx]
+            allAssets[idx] = AssetItem(
+                url: newURL,
+                rootID: old.rootID,
+                filename: newURL.lastPathComponent,
+                fileExtension: newURL.pathExtension.lowercased(),
+                mediaType: old.mediaType,
+                fileSize: old.fileSize,
+                dateModified: old.dateModified,
+                dateAdded: old.dateAdded,
+                pixelWidth: old.pixelWidth,
+                pixelHeight: old.pixelHeight,
+                durationSeconds: old.durationSeconds,
+                sourceURL: old.sourceURL,
+                sourceTool: old.sourceTool
+            )
+        }
+        if favoritePaths.remove(oldPath) != nil {
+            favoritePaths.insert(newPath)
+            UserDefaults.standard.set(Array(favoritePaths), forKey: favoritesDefaultsKey)
+        }
+        for (viewKey, list) in customOrderByView {
+            if list.contains(oldPath) {
+                customOrderByView[viewKey] = list.map { $0 == oldPath ? newPath : $0 }
+            }
+        }
+        persistCustomOrder()
+        if selectedAssetID == oldPath { selectedAssetID = newPath }
+        if lightboxAssetID == oldPath { lightboxAssetID = newPath }
+    }
+
+    private func persistCustomOrder() {
+        let snapshot = customOrderByView
+        let target = customOrderFileURL
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: target, options: .atomic)
+            }
+        }
+    }
+
+    private func persistCustomNames() {
+        let snapshot = customNamesByPath
+        let target = customNamesFileURL
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: target, options: .atomic)
+            }
+        }
     }
 
     var filteredAssets: [AssetItem] {
@@ -151,7 +321,8 @@ final class LibraryStore {
             matched = base
         } else {
             matched = base.filter { item in
-                item.filename.lowercased().contains(q)
+                displayName(for: item).lowercased().contains(q)
+                || item.filename.lowercased().contains(q)
                 || item.fileExtension.lowercased().contains(q)
                 || (item.sourceURL?.lowercased().contains(q) ?? false)
                 || (item.sourceTool?.lowercased().contains(q) ?? false)
@@ -164,11 +335,30 @@ final class LibraryStore {
         case .dateOldest:
             return matched.sorted { $0.dateModified < $1.dateModified }
         case .nameAsc:
-            return matched.sorted { $0.filename.localizedStandardCompare($1.filename) == .orderedAscending }
+            return matched.sorted {
+                displayName(for: $0).localizedStandardCompare(displayName(for: $1)) == .orderedAscending
+            }
         case .nameDesc:
-            return matched.sorted { $0.filename.localizedStandardCompare($1.filename) == .orderedDescending }
+            return matched.sorted {
+                displayName(for: $0).localizedStandardCompare(displayName(for: $1)) == .orderedDescending
+            }
         case .custom:
-            return matched
+            guard let order = customOrderByView[currentViewKey], !order.isEmpty else {
+                return matched.sorted { $0.dateModified > $1.dateModified }
+            }
+            var rank: [String: Int] = [:]
+            rank.reserveCapacity(order.count)
+            for (i, id) in order.enumerated() {
+                rank[id] = i
+            }
+            return matched.sorted { a, b in
+                switch (rank[a.id], rank[b.id]) {
+                case let (ra?, rb?): return ra < rb
+                case (nil, _?): return true   // Newly added items appear at the top
+                case (_?, nil): return false
+                case (nil, nil): return a.dateModified > b.dateModified
+                }
+            }
         }
     }
 
@@ -516,6 +706,14 @@ final class LibraryStore {
         let savedInspector = UserDefaults.standard.double(forKey: inspectorWidthDefaultsKey)
         if savedInspector >= 240 && savedInspector <= 460 {
             self.inspectorWidth = CGFloat(savedInspector)
+        }
+        if let orderData = try? Data(contentsOf: customOrderFileURL),
+           let decodedOrder = try? JSONDecoder().decode([String: [String]].self, from: orderData) {
+            self.customOrderByView = decodedOrder
+        }
+        if let namesData = try? Data(contentsOf: customNamesFileURL),
+           let decodedNames = try? JSONDecoder().decode([String: String].self, from: namesData) {
+            self.customNamesByPath = decodedNames
         }
     }
 

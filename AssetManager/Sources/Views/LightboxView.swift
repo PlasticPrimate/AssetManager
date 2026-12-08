@@ -25,7 +25,7 @@ struct LightboxView: View {
     private var displayPath: (folder: String, file: String) {
         let parent = asset.url.deletingLastPathComponent().path
             .replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~")
-        return (parent, asset.filename)
+        return (parent, library.displayName(for: asset))
     }
 
     var body: some View {

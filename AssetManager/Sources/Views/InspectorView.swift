@@ -51,10 +51,35 @@ struct InspectorView: View {
 
                         // Filename & Storage Path
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(asset.filename)
-                                .font(StudioTheme.ui(13.5, weight: .medium))
-                                .foregroundStyle(StudioTheme.textPrimary)
-                                .textSelection(.enabled)
+                            HStack(spacing: 6) {
+                                Text(library.displayName(for: asset))
+                                    .font(StudioTheme.ui(13.5, weight: .medium))
+                                    .foregroundStyle(StudioTheme.textPrimary)
+                                    .textSelection(.enabled)
+                                    .lineLimit(2)
+
+                                Spacer(minLength: 4)
+
+                                Button {
+                                    library.renamingAsset = asset
+                                } label: {
+                                    Image(systemName: "pencil")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(StudioTheme.textSecondary)
+                                        .frame(width: 22, height: 22)
+                                        .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: 5))
+                                }
+                                .buttonStyle(.plain)
+                                .help(asset.url.path.hasPrefix("/Volumes/") ? "Rename in AssetManager (keeps ZimaOS file unchanged)" : "Rename File on Disk")
+                            }
+
+                            if library.isVirtualName(for: asset) {
+                                Text("Original: \(asset.filename)")
+                                    .font(StudioTheme.mono(10))
+                                    .foregroundStyle(StudioTheme.textMuted)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
 
                             HStack(spacing: 6) {
                                 Circle()

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct AssetGridContainer: View {
     @Bindable var library: LibraryStore
@@ -42,6 +43,7 @@ struct AssetGridContainer: View {
                     .padding(.vertical, 20)
                     .animation(.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25), value: renderedColumns)
                     .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
+                    .animation(.spring(response: 0.30, dampingFraction: 0.88), value: items.map(\.id))
                 }
                 .onChange(of: library.keyboardNavTrigger) { _, _ in
                     if let targetID = library.selectedAssetID {
@@ -248,7 +250,7 @@ struct AssetTileView: View {
                 VStack {
                     Spacer()
                     HStack(spacing: 8) {
-                        Text(item.filename)
+                        Text(library.displayName(for: item))
                             .font(StudioTheme.ui(11, weight: .medium))
                             .foregroundStyle(StudioTheme.textPrimary)
                             .lineLimit(1)
@@ -273,33 +275,49 @@ struct AssetTileView: View {
                     lineWidth: isSelected ? 2 : 1
                 )
         )
-        .contentShape(Rectangle())
+        .opacity(library.draggingAssetID == item.id ? 0.45 : 1.0)
+        .overlay {
+            TileDragInteractionOverlay(
+                item: item,
+                onSelect: {
+                    library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+                    var t = Transaction()
+                    t.disablesAnimations = true
+                    withTransaction(t) {
+                        library.selectedAssetID = item.id
+                    }
+                },
+                onDoubleClick: {
+                    library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+                    library.selectedAssetID = item.id
+                    library.lightboxAssetID = item.id
+                },
+                onDragStart: {
+                    library.draggingAssetID = item.id
+                },
+                onDragEnd: {
+                    if library.draggingAssetID == item.id {
+                        library.draggingAssetID = nil
+                    }
+                }
+            )
+        }
+        .onDrop(
+            of: [UTType.fileURL],
+            delegate: AssetReorderDropDelegate(targetItem: item, library: library)
+        )
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.12)) {
                 isHovered = hovering
-            }
-        }
-        .onTapGesture {
-            let now = Date()
-            let isDoubleClick = now.timeIntervalSince(lastClickTime) <= NSEvent.doubleClickInterval
-            lastClickTime = now
-
-            // 0ms immediate highlight (no SwiftUI 300ms double-tap wait)
-            library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) {
-                library.selectedAssetID = item.id
-            }
-
-            if isDoubleClick {
-                library.lightboxAssetID = item.id
             }
         }
         .contextMenu {
             Button("Open Lightbox") {
                 library.selectedAssetID = item.id
                 library.lightboxAssetID = item.id
+            }
+            Button("Rename...") {
+                library.renamingAsset = item
             }
             Button(library.isFavorite(item) ? "Remove Favorite" : "Add to Favorites") {
                 library.toggleFavorite(item)
@@ -319,5 +337,124 @@ struct AssetTileView: View {
         .task(id: item.id) {
             thumbnail = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: 560)?.nsImage
         }
+    }
+}
+
+/// Native AppKit drag source & click handler:
+/// - Single click: instant 0ms selection
+/// - Double click: opens Lightbox
+/// - Drag inside app: `.move` for live grid reordering
+/// - Drag outside app (Finder, Desktop, Figma, Slack, etc.): `.copy` ONLY (never moves files out of library)
+private struct TileDragInteractionOverlay: NSViewRepresentable {
+    let item: AssetItem
+    let onSelect: () -> Void
+    let onDoubleClick: () -> Void
+    let onDragStart: () -> Void
+    let onDragEnd: () -> Void
+
+    func makeNSView(context: Context) -> DragSourceNSView {
+        let view = DragSourceNSView()
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: DragSourceNSView, context: Context) {
+        update(nsView)
+    }
+
+    private func update(_ view: DragSourceNSView) {
+        view.item = item
+        view.onSelect = onSelect
+        view.onDoubleClick = onDoubleClick
+        view.onDragStart = onDragStart
+        view.onDragEnd = onDragEnd
+    }
+
+    final class DragSourceNSView: NSView, NSDraggingSource {
+        var item: AssetItem?
+        var onSelect: () -> Void = {}
+        var onDoubleClick: () -> Void = {}
+        var onDragStart: () -> Void = {}
+        var onDragEnd: () -> Void = {}
+
+        private var mouseDownEvent: NSEvent?
+        private var didStartDrag = false
+
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func mouseDown(with event: NSEvent) {
+            mouseDownEvent = event
+            didStartDrag = false
+            onSelect()
+            if event.clickCount >= 2 {
+                onDoubleClick()
+            }
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard !didStartDrag, let downEvent = mouseDownEvent, let item else { return }
+            let dx = event.locationInWindow.x - downEvent.locationInWindow.x
+            let dy = event.locationInWindow.y - downEvent.locationInWindow.y
+            guard hypot(dx, dy) >= 5 else { return }
+
+            didStartDrag = true
+            onDragStart()
+
+            let draggingItem = NSDraggingItem(pasteboardWriter: item.url as NSURL)
+            let preview = ThumbnailCache.shared.syncPreviewImage(for: item)
+            let previewW: CGFloat = min(140, max(72, bounds.width * 0.65))
+            let previewH: CGFloat = previewW / max(0.4, min(2.2, item.aspectRatio))
+            let localPoint = convert(event.locationInWindow, from: nil)
+            let dragFrame = NSRect(
+                x: localPoint.x - previewW / 2,
+                y: localPoint.y - previewH / 2,
+                width: previewW,
+                height: previewH
+            )
+            draggingItem.setDraggingFrame(dragFrame, contents: preview)
+            beginDraggingSession(with: [draggingItem], event: downEvent, source: self)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            mouseDownEvent = nil
+            didStartDrag = false
+        }
+
+        func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+            switch context {
+            case .withinApplication:
+                return .move
+            case .outsideApplication:
+                return .copy
+            @unknown default:
+                return .copy
+            }
+        }
+
+        func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+            onDragEnd()
+        }
+    }
+}
+
+@MainActor
+private struct AssetReorderDropDelegate: DropDelegate {
+    let targetItem: AssetItem
+    let library: LibraryStore
+
+    func dropEntered(info: DropInfo) {
+        guard let draggedID = library.draggingAssetID, draggedID != targetItem.id else { return }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            library.moveAsset(draggedID: draggedID, before: targetItem.id)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: library.draggingAssetID != nil ? .move : .forbidden)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        library.draggingAssetID = nil
+        return true
     }
 }

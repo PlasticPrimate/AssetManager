@@ -125,6 +125,9 @@ struct MainWindowView: View {
             }
             .hidden()
         }
+        .sheet(item: $library.renamingAsset) { asset in
+            RenameAssetSheet(asset: asset, library: library)
+        }
         .onAppear {
             let store = library
             downloads.onDownloadCompleted = { [weak store] in
@@ -396,6 +399,95 @@ private struct NativePaneDivider: NSViewRepresentable {
                 }
             }
         }
+    }
+}
+
+private struct RenameAssetSheet: View {
+    let asset: AssetItem
+    @Bindable var library: LibraryStore
+    @Environment(\.dismiss) private var dismiss
+    @ViewState private var draftName: String = ""
+    @FocusState private var isFocused: Bool
+
+    private var isSMB: Bool {
+        asset.url.path.hasPrefix("/Volumes/")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Rename Asset")
+                .font(StudioTheme.ui(14, weight: .semibold))
+                .foregroundStyle(StudioTheme.textPrimary)
+
+            Text(isSMB
+                 ? "Saved locally in AssetManager — your ZimaOS file stays untouched."
+                 : "Renames the file directly on disk (extension preserved).")
+                .font(StudioTheme.ui(12))
+                .foregroundStyle(StudioTheme.textSecondary)
+
+            TextField("Name", text: $draftName)
+                .textFieldStyle(.plain)
+                .font(StudioTheme.ui(13))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .focused($isFocused)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(StudioTheme.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                        )
+                )
+                .onSubmit {
+                    commitRename()
+                }
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    dismiss()
+                }
+                .buttonStyle(.plain)
+                .font(StudioTheme.ui(12, weight: .medium))
+                .foregroundStyle(StudioTheme.textSecondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+
+                Button("Save") {
+                    commitRename()
+                }
+                .buttonStyle(.plain)
+                .font(StudioTheme.ui(12, weight: .medium))
+                .foregroundStyle(StudioTheme.bgCanvas)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
+                .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 360)
+        .background(StudioTheme.bgSidebar)
+        .preferredColorScheme(.dark)
+        .onAppear {
+            let current = library.displayName(for: asset)
+            let ext = asset.url.pathExtension
+            if !ext.isEmpty && current.lowercased().hasSuffix(".\(ext.lowercased())") {
+                draftName = String(current.dropLast(ext.count + 1))
+            } else {
+                draftName = current
+            }
+            DispatchQueue.main.async {
+                isFocused = true
+            }
+        }
+    }
+
+    private func commitRename() {
+        library.renameAsset(asset, to: draftName)
+        dismiss()
     }
 }
 

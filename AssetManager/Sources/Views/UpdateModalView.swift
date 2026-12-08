@@ -2,7 +2,6 @@ import SwiftUI
 
 struct UpdateModalView: View {
     @Bindable var updater: UpdateChecker
-    @State private var showTokenInput: Bool = false
 
     var body: some View {
         ZStack {
@@ -35,43 +34,7 @@ struct UpdateModalView: View {
                     .keyboardShortcut(.escape, modifiers: [])
                 }
 
-                // State Content
                 statusContent
-
-                // Optional Private Repo Token Input
-                if showTokenInput {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("GITHUB TOKEN (OPTIONAL · PRIVATE REPO)")
-                            .font(StudioTheme.eyebrow(9.5))
-                            .tracking(0.8)
-                            .foregroundStyle(StudioTheme.textMuted)
-                        HStack(spacing: 8) {
-                            SecureField("ghp_... or github_pat_...", text: $updater.githubToken)
-                                .textFieldStyle(.plain)
-                                .font(StudioTheme.mono(11.5))
-                                .foregroundStyle(StudioTheme.textPrimary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .fill(StudioTheme.bgCanvas)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 6)
-                                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                                        )
-                                )
-                            Button("Check") {
-                                Task { await updater.checkForUpdates() }
-                            }
-                            .buttonStyle(.plain)
-                            .font(StudioTheme.ui(11.5, weight: .medium))
-                            .foregroundStyle(StudioTheme.bgCanvas)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
-                        }
-                    }
-                }
             }
             .padding(22)
             .frame(width: 440)
@@ -110,7 +73,7 @@ struct UpdateModalView: View {
                         .foregroundStyle(StudioTheme.textPrimary)
                 }
                 HStack {
-                    Button("Open Releases Page") {
+                    Button("View Releases") {
                         updater.openReleasesInBrowser()
                     }
                     .buttonStyle(.plain)
@@ -131,7 +94,7 @@ struct UpdateModalView: View {
                 }
             }
 
-        case .updateAvailable(let version, let notes, let htmlURL, let dmgAPIURL):
+        case .updateAvailable(let version, let notes, let htmlURL, let dmgURL):
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Circle()
@@ -153,7 +116,7 @@ struct UpdateModalView: View {
                 }
 
                 HStack(spacing: 10) {
-                    Button("View on GitHub") {
+                    Button("Release Notes") {
                         NSWorkspace.shared.open(htmlURL)
                     }
                     .buttonStyle(.plain)
@@ -162,9 +125,9 @@ struct UpdateModalView: View {
 
                     Spacer()
 
-                    if let dmgAPIURL {
+                    if let dmgURL {
                         Button("Download & Open DMG") {
-                            Task { await updater.downloadAndOpenDMG(from: dmgAPIURL, version: version) }
+                            Task { await updater.downloadAndOpenDMG(from: dmgURL, version: version) }
                         }
                         .buttonStyle(.plain)
                         .font(StudioTheme.ui(12, weight: .medium))
@@ -213,35 +176,6 @@ struct UpdateModalView: View {
                     Spacer()
                     Button("Quit to Replace") {
                         NSApplication.shared.terminate(nil)
-                    }
-                    .buttonStyle(.plain)
-                    .font(StudioTheme.ui(12, weight: .medium))
-                    .foregroundStyle(StudioTheme.bgCanvas)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
-                }
-            }
-
-        case .needsAuth:
-            VStack(alignment: .leading, spacing: 12) {
-                Text("PlasticPrimate/AssetManager is a private repository. Open Releases in your browser, or add a read-only GitHub token for in-app checks.")
-                    .font(StudioTheme.ui(12))
-                    .foregroundStyle(StudioTheme.textSecondary)
-
-                HStack(spacing: 10) {
-                    Button(showTokenInput ? "Hide Token" : "Add GitHub Token") {
-                        showTokenInput.toggle()
-                    }
-                    .buttonStyle(.plain)
-                    .font(StudioTheme.ui(11.5, weight: .medium))
-                    .foregroundStyle(StudioTheme.textSecondary)
-
-                    Spacer()
-
-                    Button("Open Releases Page") {
-                        updater.openReleasesInBrowser()
-                        updater.isPresented = false
                     }
                     .buttonStyle(.plain)
                     .font(StudioTheme.ui(12, weight: .medium))

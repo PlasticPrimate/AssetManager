@@ -6,10 +6,9 @@ enum UpdateState: Sendable {
     case idle
     case checking
     case upToDate(latestVersion: String)
-    case updateAvailable(version: String, notes: String, htmlURL: URL, dmgAPIURL: URL?)
-    case downloading(progress: Double)
+    case updateAvailable(version: String, notes: String, htmlURL: URL, dmgURL: URL?)
+    case downloading
     case readyToInstall(dmgURL: URL)
-    case needsAuth
     case error(String)
 }
 
@@ -18,15 +17,9 @@ enum UpdateState: Sendable {
 final class UpdateChecker {
     var isPresented: Bool = false
     var state: UpdateState = .idle
-    var githubToken: String {
-        didSet {
-            UserDefaults.standard.set(githubToken, forKey: tokenDefaultsKey)
-        }
-    }
 
     let repoOwner = "PlasticPrimate"
     let repoName = "AssetManager"
-    private let tokenDefaultsKey = "AssetManager.GitHubUpdateToken.v1"
 
     var releasesPageURL: URL {
         URL(string: "https://github.com/\(repoOwner)/\(repoName)/releases")!
@@ -34,10 +27,6 @@ final class UpdateChecker {
 
     var currentVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
-    }
-
-    init() {
-        self.githubToken = UserDefaults.standard.string(forKey: tokenDefaultsKey) ?? ""
     }
 
     func openAndCheck() {
@@ -53,11 +42,6 @@ final class UpdateChecker {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("AssetManager/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
-        let trimmedToken = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedToken.isEmpty {
-            request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
-        }
-
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else {
@@ -65,14 +49,8 @@ final class UpdateChecker {
                 return
             }
 
-            if http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 404 {
-                // Private repo without a token returns 404 from GitHub API
-                state = .needsAuth
-                return
-            }
-
             guard (200...299).contains(http.statusCode) else {
-                state = .error("GitHub returned HTTP \(http.statusCode).")
+                state = .error("Could not reach GitHub Releases (HTTP \(http.statusCode)).")
                 return
             }
 
@@ -82,13 +60,13 @@ final class UpdateChecker {
 
             if Self.isVersion(latestClean, newerThan: currentClean) {
                 let dmgAsset = release.assets.first { $0.name.lowercased().hasSuffix(".dmg") }
-                let dmgAPIURL = dmgAsset.flatMap { URL(string: $0.url) }
+                let dmgURL = dmgAsset.flatMap { URL(string: $0.browserDownloadURL) }
                 let htmlURL = URL(string: release.htmlURL) ?? releasesPageURL
                 state = .updateAvailable(
                     version: release.tagName,
                     notes: release.body ?? "",
                     htmlURL: htmlURL,
-                    dmgAPIURL: dmgAPIURL
+                    dmgURL: dmgURL
                 )
             } else {
                 state = .upToDate(latestVersion: release.tagName)
@@ -98,19 +76,11 @@ final class UpdateChecker {
         }
     }
 
-    func downloadAndOpenDMG(from apiAssetURL: URL, version: String) async {
-        state = .downloading(progress: 0.25)
-
-        var request = URLRequest(url: apiAssetURL)
-        request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
-        request.setValue("AssetManager/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-        let trimmedToken = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedToken.isEmpty {
-            request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
-        }
+    func downloadAndOpenDMG(from downloadURL: URL, version: String) async {
+        state = .downloading
 
         do {
-            let (tempURL, response) = try await URLSession.shared.download(for: request)
+            let (tempURL, response) = try await URLSession.shared.download(from: downloadURL)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 state = .error("Download failed (HTTP \(http.statusCode)).")
                 return
@@ -169,5 +139,10 @@ private struct GitHubRelease: Decodable {
 
 private struct GitHubAsset: Decodable {
     let name: String
-    let url: String
+    let browserDownloadURL: String
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case browserDownloadURL = "browser_download_url"
+    }
 }

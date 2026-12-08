@@ -29,7 +29,10 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" AssetManager/Info.plist
 
       - name: Build AssetManager.app (Release, Apple Silicon)
         run: |

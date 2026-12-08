@@ -3,6 +3,7 @@ import SwiftUI
 struct MainWindowView: View {
     @Bindable var library: LibraryStore
     @Bindable var downloads: DownloadManager
+    @Bindable var updater: UpdateChecker
     @FocusState private var isSearchFocused: Bool
 
     var body: some View {
@@ -45,10 +46,18 @@ struct MainWindowView: View {
                     .transition(.opacity)
                     .zIndex(30)
             }
+
+            // Software Update Modal (AssetManager -> Check for Updates…)
+            if updater.isPresented {
+                UpdateModalView(updater: updater)
+                    .transition(.opacity)
+                    .zIndex(40)
+            }
         }
         .animation(.easeOut(duration: 0.16), value: library.isInspectorVisible)
         .animation(.easeOut(duration: 0.15), value: downloads.isQueuePopoverPresented)
         .animation(.easeOut(duration: 0.15), value: downloads.isIntakeModalPresented)
+        .animation(.easeOut(duration: 0.15), value: updater.isPresented)
         .animation(.easeOut(duration: 0.15), value: library.lightboxAssetID)
         .preferredColorScheme(.dark)
         .onAppear {

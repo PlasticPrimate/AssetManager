@@ -4,15 +4,22 @@ import SwiftUI
 struct AssetManagerApp: App {
     @State private var library = LibraryStore()
     @State private var downloads = DownloadManager()
+    @State private var updater = UpdateChecker()
 
     var body: some Scene {
         WindowGroup {
-            MainWindowView(library: library, downloads: downloads)
+            MainWindowView(library: library, downloads: downloads, updater: updater)
                 .frame(minWidth: 1080, minHeight: 680)
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1440, height: 900)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    updater.openAndCheck()
+                }
+            }
+
             CommandGroup(after: .newItem) {
                 Button("Download from URL...") {
                     downloads.isIntakeModalPresented = true

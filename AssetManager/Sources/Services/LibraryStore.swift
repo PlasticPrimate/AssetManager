@@ -43,6 +43,8 @@ final class LibraryStore {
     var keyboardNavTrigger: Int = 0
     var gridLayoutWidth: CGFloat = 1000
     var renderedGridColumns: Int = 4
+    /// Shared so the lifted tile can be drawn at window level (above sidebar/inspector), not clipped by the grid.
+    let drag = GridDragController()
     var lastSelectionPreservingTap: TimeInterval = 0
     var renamingAsset: AssetItem?
     var customOrderByView: [String: [String]] = [:]

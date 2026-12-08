@@ -86,6 +86,10 @@ struct MainWindowView: View {
                 .zIndex(10)
             }
 
+            // Carried tile while dragging to reorder (drawn above every pane, never clipped by the grid)
+            LiftedTileLayer(controller: library.drag)
+                .zIndex(15)
+
             // Full-Window Lightbox Darkroom Focus Mode
             if let activeLightbox = library.lightboxAsset {
                 LightboxView(asset: activeLightbox, library: library)

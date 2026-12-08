@@ -19,6 +19,27 @@ final class GridDragController {
     var targetIndex: Int?
     var landingFrame: CGRect?
 
+    // MARK: Atelier-style lifted tile (drawn by the app, not by the system drag image)
+    /// The tile hidden in the grid while its lifted copy is carried.
+    var hiddenID: String?
+    var liftImage: NSImage?
+    var liftSize: CGSize = .zero
+    /// Pointer travel since mouse-down, in SwiftUI points (y down). Changes on every mouse move:
+    /// only `LiftedTileLayer` reads it, so nothing else re-renders.
+    var dragDelta: CGSize = .zero
+    var isOutsideWindow = false
+    /// When set, the lifted tile glides here (global coordinates) and straightens out.
+    var settleTarget: CGRect?
+    /// Global origin of the tile when it was picked up.
+    private(set) var liftStartOrigin: CGPoint = .zero
+    /// Global origin of AssetGalleryLayout, updated on scroll/resize. Not observed.
+    @ObservationIgnored var layoutOrigin: CGPoint = .zero
+    @ObservationIgnored private var didCommit = false
+    @ObservationIgnored private var settleToken = UUID()
+
+    static let settleDuration: Double = 0.48
+    static let settleAnimation = Animation.timingCurve(0.25, 0.9, 0.3, 1, duration: settleDuration)
+
     private(set) var snapshotIDs: [String] = []
     private(set) var snapshotRatios: [CGFloat] = []
     private(set) var snapshotFrames: [CGRect] = []
@@ -32,7 +53,8 @@ final class GridDragController {
         items: [AssetItem],
         columns: Int,
         isUniform: Bool,
-        width: CGFloat
+        width: CGFloat,
+        image: NSImage?
     ) {
         let ids = items.map(\.id)
         let ratios = items.map(\.aspectRatio)
@@ -58,10 +80,68 @@ final class GridDragController {
         sourceFrame = frames[idx]
         targetIndex = nil
         landingFrame = nil
+
+        settleToken = UUID()
+        didCommit = false
+        settleTarget = nil
+        isOutsideWindow = false
+        dragDelta = .zero
+        liftSize = frames[idx].size
+        liftImage = image
+        liftStartOrigin = CGPoint(x: layoutOrigin.x + frames[idx].minX, y: layoutOrigin.y + frames[idx].minY)
+        hiddenID = itemID
+    }
+
+    /// Successful drop on the grid: the lifted tile flies into its new slot while the rest glide.
+    /// Returns the visible IDs and target index to commit, or nil if there is nothing to move.
+    func commitDrop() -> (id: String, index: Int, visibleIDs: [String])? {
+        guard let id = draggingID, let index = targetIndex, let landing = landingFrame else { return nil }
+        let result = (id, index, snapshotIDs)
+        didCommit = true
+        settle(into: landing)
+        return result
+    }
+
+    /// The system drag ended. Commits were already handled in `commitDrop`; anything else flies back home,
+    /// except a successful copy out to another app, where the tile simply reappears in its slot.
+    func dragSessionEnded(operation: NSDragOperation) {
+        guard draggingID != nil, !didCommit else { return }
+        if isOutsideWindow && !operation.isEmpty {
+            endDrag()
+            return
+        }
+        isOutsideWindow = false
+        if let src = sourceFrame {
+            settle(into: src)
+        } else {
+            endDrag()
+        }
+    }
+
+    private func settle(into layoutFrame: CGRect) {
+        sourceFrame = nil
+        landingFrame = nil
+        targetIndex = nil
+        let target = CGRect(
+            x: layoutOrigin.x + layoutFrame.minX,
+            y: layoutOrigin.y + layoutFrame.minY,
+            width: layoutFrame.width,
+            height: layoutFrame.height
+        )
+        withAnimation(Self.settleAnimation) {
+            settleTarget = target
+        }
+        let token = settleToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleDuration) { [weak self] in
+            guard let self, self.settleToken == token else { return }
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { self.endDrag() }
+        }
     }
 
     func updateDrop(at point: CGPoint) {
-        guard let srcIdx = sourceIndex, !snapshotFrames.isEmpty else { return }
+        guard settleTarget == nil, let srcIdx = sourceIndex, !snapshotFrames.isEmpty else { return }
 
         // Direct hit inside a tile frame, else nearest tile center
         let hitIndex: Int
@@ -108,6 +188,13 @@ final class GridDragController {
     }
 
     func endDrag() {
+        settleToken = UUID()
+        didCommit = false
+        hiddenID = nil
+        liftImage = nil
+        settleTarget = nil
+        isOutsideWindow = false
+        dragDelta = .zero
         draggingID = nil
         sourceFrame = nil
         targetIndex = nil
@@ -123,7 +210,7 @@ struct AssetGridContainer: View {
     @Bindable var library: LibraryStore
     @ViewState private var renderedColumns: Int = 4
     @ViewState private var columnCommitTask: Task<Void, Never>?
-    @ViewState private var dragController = GridDragController()
+    private var dragController: GridDragController { library.drag }
 
     var body: some View {
         let items = library.filteredAssets
@@ -146,17 +233,24 @@ struct AssetGridContainer: View {
                             AssetTileView(
                                 item: item,
                                 library: library,
-                                onDragStart: {
+                                onDragStart: { image in
                                     dragController.beginDrag(
                                         itemID: item.id,
                                         items: items,
                                         columns: renderedColumns,
                                         isUniform: isUniform,
-                                        width: library.gridLayoutWidth
+                                        width: library.gridLayoutWidth,
+                                        image: image
                                     )
                                 },
-                                onDragEnd: {
-                                    dragController.endDrag()
+                                onDragMoved: { delta, outside in
+                                    dragController.dragDelta = delta
+                                    if dragController.isOutsideWindow != outside {
+                                        dragController.isOutsideWindow = outside
+                                    }
+                                },
+                                onDragEnd: { operation in
+                                    dragController.dragSessionEnded(operation: operation)
                                 }
                             )
                             .id(item.id)
@@ -172,6 +266,11 @@ struct AssetGridContainer: View {
                             library: library
                         )
                     )
+                    .onGeometryChange(for: CGPoint.self) { geo in
+                        geo.frame(in: .global).origin
+                    } action: { origin in
+                        dragController.layoutOrigin = origin
+                    }
                     .background(
                         GeometryReader { layoutGeo in
                             Color.clear
@@ -349,8 +448,9 @@ struct AssetGalleryLayout: Layout {
 struct AssetTileView: View {
     let item: AssetItem
     @Bindable var library: LibraryStore
-    let onDragStart: () -> Void
-    let onDragEnd: () -> Void
+    let onDragStart: (NSImage?) -> Void
+    let onDragMoved: (CGSize, Bool) -> Void
+    let onDragEnd: (NSDragOperation) -> Void
 
     @ViewState private var thumbnail: NSImage?
     @ViewState private var isHovered: Bool = false
@@ -427,6 +527,7 @@ struct AssetTileView: View {
                     lineWidth: isSelected ? 2 : 1
                 )
         )
+        .opacity(library.drag.hiddenID == item.id ? 0 : 1)
         .overlay {
             TileDragInteractionOverlay(
                 item: item,
@@ -444,6 +545,7 @@ struct AssetTileView: View {
                     library.lightboxAssetID = item.id
                 },
                 onDragStart: onDragStart,
+                onDragMoved: onDragMoved,
                 onDragEnd: onDragEnd
             )
         }
@@ -489,11 +591,7 @@ private struct GridDragOverlay: View {
         ZStack(alignment: .topLeading) {
             if let src = controller.sourceFrame {
                 RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
-                    .fill(StudioTheme.bgCanvas.opacity(0.72))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
-                            .strokeBorder(StudioTheme.borderStrong, style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-                    )
+                    .strokeBorder(StudioTheme.borderStrong, lineWidth: 1)
                     .frame(width: src.width, height: src.height)
                     .offset(x: src.minX, y: src.minY)
             }
@@ -524,8 +622,9 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
     let item: AssetItem
     let onSelect: () -> Void
     let onDoubleClick: () -> Void
-    let onDragStart: () -> Void
-    let onDragEnd: () -> Void
+    let onDragStart: (NSImage?) -> Void
+    let onDragMoved: (CGSize, Bool) -> Void
+    let onDragEnd: (NSDragOperation) -> Void
 
     func makeNSView(context: Context) -> DragSourceNSView {
         let view = DragSourceNSView()
@@ -542,6 +641,7 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
         view.onSelect = onSelect
         view.onDoubleClick = onDoubleClick
         view.onDragStart = onDragStart
+        view.onDragMoved = onDragMoved
         view.onDragEnd = onDragEnd
     }
 
@@ -549,17 +649,20 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
         var item: AssetItem?
         var onSelect: () -> Void = {}
         var onDoubleClick: () -> Void = {}
-        var onDragStart: () -> Void = {}
-        var onDragEnd: () -> Void = {}
+        var onDragStart: (NSImage?) -> Void = { _ in }
+        var onDragMoved: (CGSize, Bool) -> Void = { _, _ in }
+        var onDragEnd: (NSDragOperation) -> Void = { _ in }
 
         private var mouseDownPoint: NSPoint?
+        private var startScreenPoint: NSPoint = .zero
         private var didStartDrag = false
         private var showingExternalPreview = false
-        private var fullSizeSnapshot: NSImage?
-        private var fullSizeBounds: NSSize = .zero
         private var compactSnapshot: NSImage?
         private var compactSize: NSSize = NSSize(width: 112, height: 112)
-        private var grabRatio: CGPoint = CGPoint(x: 0.5, y: 0.5)
+
+        /// Inside the window the system drag image is invisible: the app draws the lifted tile itself
+        /// (full size, tilted, shadowed), exactly like Atelier. The system image only appears outside the window.
+        private static let clearImage = NSImage(size: NSSize(width: 1, height: 1), flipped: false) { _ in true }
 
         override var mouseDownCanMoveWindow: Bool { false }
 
@@ -577,29 +680,16 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
         }
 
         override func mouseDragged(with event: NSEvent) {
-            guard !didStartDrag, let startPt = mouseDownPoint, let item else { return }
+            guard !didStartDrag, let startPt = mouseDownPoint, let item, let window else { return }
             let dx = event.locationInWindow.x - startPt.x
             let dy = event.locationInWindow.y - startPt.y
             guard hypot(dx, dy) >= 5 else { return }
 
             didStartDrag = true
             showingExternalPreview = false
-            onDragStart()
-
-            let localGrab = convert(startPt, from: nil)
-            grabRatio = CGPoint(
-                x: min(max(localGrab.x / max(1, bounds.width), 0.1), 0.9),
-                y: min(max(localGrab.y / max(1, bounds.height), 0.1), 0.9)
-            )
+            startScreenPoint = window.convertPoint(toScreen: startPt)
 
             let rawThumb = ThumbnailCache.shared.syncPreviewImage(for: item)
-            fullSizeBounds = bounds.size
-            fullSizeSnapshot = Self.renderTileSnapshot(
-                image: rawThumb,
-                size: bounds.size,
-                cornerRadius: StudioTheme.radiusCard
-            )
-
             let compactW: CGFloat = min(124, max(80, bounds.width * 0.48))
             let compactH: CGFloat = compactW / max(0.45, min(2.2, item.aspectRatio))
             compactSize = NSSize(width: compactW, height: compactH)
@@ -609,16 +699,21 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
                 cornerRadius: 6
             )
 
+            onDragStart(rawThumb)
+            onDragMoved(CGSize(width: dx, height: -dy), false)
+
             let pbItem = NSPasteboardItem()
             pbItem.setString(item.url.absoluteString, forType: .fileURL)
             pbItem.setString(item.id, forType: .assetManagerID)
 
             let draggingItem = NSDraggingItem(pasteboardWriter: pbItem)
-            draggingItem.setDraggingFrame(bounds, contents: fullSizeSnapshot)
+            let local = convert(event.locationInWindow, from: nil)
+            draggingItem.setDraggingFrame(NSRect(x: local.x, y: local.y, width: 1, height: 1), contents: Self.clearImage)
 
             let session = beginDraggingSession(with: [draggingItem], event: event, source: self)
             session.draggingFormation = .none
-            session.animatesToStartingPositionsOnCancelOrFail = true
+            // The app animates the fly-back itself; the system slide-back would show the thumbnail.
+            session.animatesToStartingPositionsOnCancelOrFail = false
         }
 
         override func mouseUp(with event: NSEvent) {
@@ -628,6 +723,11 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
 
         func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
             let isOutsideWindow = !(window?.frame.contains(screenPoint) ?? false)
+            onDragMoved(
+                CGSize(width: screenPoint.x - startScreenPoint.x, height: -(screenPoint.y - startScreenPoint.y)),
+                isOutsideWindow
+            )
+
             guard isOutsideWindow != showingExternalPreview else { return }
             showingExternalPreview = isOutsideWindow
 
@@ -644,17 +744,10 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
                         NSRect(x: screenPoint.x - w * 0.5, y: screenPoint.y - h * 0.5, width: w, height: h),
                         contents: compact
                     )
-                } else if let full = self.fullSizeSnapshot {
-                    let w = self.fullSizeBounds.width
-                    let h = self.fullSizeBounds.height
+                } else {
                     draggingItem.setDraggingFrame(
-                        NSRect(
-                            x: screenPoint.x - w * self.grabRatio.x,
-                            y: screenPoint.y - h * self.grabRatio.y,
-                            width: w,
-                            height: h
-                        ),
-                        contents: full
+                        NSRect(x: screenPoint.x, y: screenPoint.y, width: 1, height: 1),
+                        contents: Self.clearImage
                     )
                 }
             }
@@ -673,11 +766,10 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
 
         func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
             showingExternalPreview = false
-            fullSizeSnapshot = nil
             compactSnapshot = nil
             mouseDownPoint = nil
             didStartDrag = false
-            onDragEnd()
+            onDragEnd(operation)
         }
 
         /// Renders a crisp aspect-fill rounded tile snapshot at exact 1:1 size for the drag session.
@@ -739,16 +831,72 @@ private struct GridReorderDropDelegate: DropDelegate {
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        guard let draggedID = controller.draggingID,
-              let targetIndex = controller.targetIndex else {
-            controller.endDrag()
-            return false
-        }
-        let visibleIDs = controller.snapshotIDs
-        controller.endDrag()
+        // No target (dropped back on its own slot): the drag session ends as failed and the tile flies home.
+        guard let drop = controller.commitDrop() else { return false }
         withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-            library.moveAsset(id: draggedID, toIndex: targetIndex, visibleIDs: visibleIDs)
+            library.moveAsset(id: drop.id, toIndex: drop.index, visibleIDs: drop.visibleIDs)
         }
         return true
+    }
+}
+
+
+/// Window-level layer that draws the carried tile, Atelier style: full size, lifted with a 1.5° tilt,
+/// 4% scale and a soft shadow, glued to the pointer. On drop it glides into its slot and straightens out.
+/// Only this view reads the per-mouse-move state, so the grid never re-renders while dragging.
+struct LiftedTileLayer: View {
+    let controller: GridDragController
+
+    var body: some View {
+        GeometryReader { geo in
+            if controller.draggingID != nil, controller.liftSize != .zero {
+                let layerOrigin = geo.frame(in: .global).origin
+                LiftedTile(controller: controller, layerOrigin: layerOrigin)
+                    .id(controller.draggingID)
+            }
+        }
+        .allowsHitTesting(false)
+        .ignoresSafeArea()
+    }
+}
+
+private struct LiftedTile: View {
+    let controller: GridDragController
+    let layerOrigin: CGPoint
+    @ViewState private var raised = false
+
+    var body: some View {
+        let settling = controller.settleTarget != nil
+        let size = controller.settleTarget?.size ?? controller.liftSize
+        let globalOrigin = controller.settleTarget?.origin ?? CGPoint(
+            x: controller.liftStartOrigin.x + controller.dragDelta.width,
+            y: controller.liftStartOrigin.y + controller.dragDelta.height
+        )
+        let lifted = raised && !settling
+
+        Group {
+            if let image = controller.liftImage {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                StudioTheme.bgSurface
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
+        .overlay(
+            RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                .stroke(Color.white.opacity(0.10), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(lifted ? 0.45 : 0.0), radius: lifted ? 22 : 4, y: lifted ? 14 : 2)
+        .rotationEffect(.degrees(lifted ? 1.5 : 0))
+        .scaleEffect(lifted ? 1.04 : 1)
+        .offset(x: globalOrigin.x - layerOrigin.x, y: globalOrigin.y - layerOrigin.y)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .opacity(controller.isOutsideWindow ? 0 : 1)
+        .onAppear {
+            withAnimation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.18)) { raised = true }
+        }
     }
 }

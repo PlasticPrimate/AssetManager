@@ -27,6 +27,17 @@ struct AssetGridContainer: View {
                                 .id(item.id)
                         }
                     }
+                    .background(
+                        GeometryReader { layoutGeo in
+                            Color.clear
+                                .onAppear {
+                                    library.gridLayoutWidth = max(100, layoutGeo.size.width)
+                                }
+                                .onChange(of: layoutGeo.size.width) { _, newWidth in
+                                    library.gridLayoutWidth = max(100, newWidth)
+                                }
+                        }
+                    )
                     .padding(.horizontal, 24)
                     .padding(.vertical, 20)
                     .animation(.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25), value: renderedColumns)
@@ -107,7 +118,14 @@ struct AssetGalleryLayout: Layout {
         let totalHeight: CGFloat
     }
 
-    private func computeFrames(containerWidth: CGFloat, count: Int) -> LayoutResult {
+    static func computeFrames(
+        containerWidth: CGFloat,
+        columns: Int,
+        spacing: CGFloat,
+        isUniform: Bool,
+        aspectRatios: [CGFloat],
+        count: Int
+    ) -> LayoutResult {
         guard count > 0, containerWidth > 0 else {
             return LayoutResult(frames: [], totalHeight: 0)
         }
@@ -143,6 +161,17 @@ struct AssetGalleryLayout: Layout {
             let maxH = max(0, (colHeights.max() ?? 0) - spacing)
             return LayoutResult(frames: frames, totalHeight: maxH)
         }
+    }
+
+    private func computeFrames(containerWidth: CGFloat, count: Int) -> LayoutResult {
+        Self.computeFrames(
+            containerWidth: containerWidth,
+            columns: columns,
+            spacing: spacing,
+            isUniform: isUniform,
+            aspectRatios: aspectRatios,
+            count: count
+        )
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {

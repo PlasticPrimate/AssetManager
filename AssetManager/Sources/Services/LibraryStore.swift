@@ -34,6 +34,7 @@ final class LibraryStore {
     var focusSearchTrigger: Int = 0
     var pendingSearchFocus: Bool = false
     var keyboardNavTrigger: Int = 0
+    var gridLayoutWidth: CGFloat = 1000
     var activeToast: ToastNotice?
     private var toastUndoAction: (@MainActor () -> Void)?
     private var toastDismissTask: Task<Void, Never>?
@@ -321,74 +322,68 @@ final class LibraryStore {
             return
         }
 
-        let cols = max(1, gridColumnCount)
+        // Compute pixel-exact tile frames using the exact same layout engine as AssetGalleryLayout
+        let frames = AssetGalleryLayout.computeFrames(
+            containerWidth: gridLayoutWidth,
+            columns: gridColumnCount,
+            spacing: 14,
+            isUniform: viewMode == .uniform,
+            aspectRatios: list.map(\.aspectRatio),
+            count: list.count
+        ).frames
+        guard idx < frames.count else { return }
+
+        let current = frames[idx]
+        let indexed = Array(frames.enumerated())
         let target: Int
 
-        if viewMode == .uniform {
-            switch direction {
-            case .left:
-                target = max(0, idx - 1)
-            case .right:
-                target = min(list.count - 1, idx + 1)
-            case .up:
-                target = idx >= cols ? idx - cols : idx
-            case .down:
-                target = (idx + cols < list.count) ? idx + cols : idx
+        switch direction {
+        case .down:
+            // Literally the next tile directly below in the exact same column
+            target = indexed
+                .filter { abs($0.element.minX - current.minX) < 1 && $0.element.minY > current.minY + 1 }
+                .min(by: { $0.element.minY < $1.element.minY })?
+                .offset ?? idx
+
+        case .up:
+            // Literally the previous tile directly above in the exact same column
+            target = indexed
+                .filter { abs($0.element.minX - current.minX) < 1 && $0.element.minY < current.minY - 1 }
+                .max(by: { $0.element.minY < $1.element.minY })?
+                .offset ?? idx
+
+        case .right:
+            let toRight = indexed.filter { $0.element.minX > current.minX + 1 }
+            if let nearestColX = toRight.map(\.element.minX).min() {
+                target = toRight
+                    .filter { abs($0.element.minX - nearestColX) < 1 }
+                    .min(by: { abs($0.element.midY - current.midY) < abs($1.element.midY - current.midY) })?
+                    .offset ?? idx
+            } else if let leftmostX = frames.map(\.minX).min() {
+                // Wrap from rightmost column to the next tile down in the leftmost column
+                target = indexed
+                    .filter { abs($0.element.minX - leftmostX) < 1 && $0.element.midY > current.midY }
+                    .min(by: { $0.element.midY < $1.element.midY })?
+                    .offset ?? idx
+            } else {
+                target = idx
             }
-        } else {
-            // Spatial Masonry navigation: compute the exact (col, midY) matching AssetGalleryLayout
-            struct Slot {
-                let index: Int
-                let col: Int
-                let midY: CGFloat
-            }
 
-            let spacingRatio: CGFloat = 0.05
-            var colHeights = Array(repeating: CGFloat(0), count: cols)
-            var slots: [Slot] = []
-            slots.reserveCapacity(list.count)
-
-            for (i, item) in list.enumerated() {
-                let col = colHeights.enumerated().min(by: { $0.element < $1.element })?.offset ?? 0
-                let tileH = 1.0 / max(0.35, item.aspectRatio)
-                let y = colHeights[col]
-                slots.append(Slot(index: i, col: col, midY: y + tileH * 0.5))
-                colHeights[col] += tileH + spacingRatio
-            }
-
-            let current = slots[idx]
-            switch direction {
-            case .down:
-                // Next item straight below in the same column
-                target = slots
-                    .first(where: { $0.col == current.col && $0.index > current.index })?
-                    .index ?? idx
-
-            case .up:
-                // Previous item straight above in the same column
-                target = slots
-                    .last(where: { $0.col == current.col && $0.index < current.index })?
-                    .index ?? idx
-
-            case .right:
-                if current.col + 1 < cols {
-                    // Closest visual neighbor in the column directly to the right
-                    let rightCol = slots.filter { $0.col == current.col + 1 }
-                    target = rightCol.min(by: { abs($0.midY - current.midY) < abs($1.midY - current.midY) })?.index ?? idx
-                } else {
-                    // At right edge: wrap to first item below in column 0
-                    target = slots.first(where: { $0.col == 0 && $0.midY > current.midY })?.index ?? idx
-                }
-
-            case .left:
-                if current.col > 0 {
-                    // Closest visual neighbor in the column directly to the left
-                    let leftCol = slots.filter { $0.col == current.col - 1 }
-                    target = leftCol.min(by: { abs($0.midY - current.midY) < abs($1.midY - current.midY) })?.index ?? idx
-                } else {
-                    // At left edge: wrap to closest item above in the rightmost column
-                    target = slots.last(where: { $0.col == cols - 1 && $0.midY < current.midY })?.index ?? idx
-                }
+        case .left:
+            let toLeft = indexed.filter { $0.element.minX < current.minX - 1 }
+            if let nearestColX = toLeft.map(\.element.minX).max() {
+                target = toLeft
+                    .filter { abs($0.element.minX - nearestColX) < 1 }
+                    .min(by: { abs($0.element.midY - current.midY) < abs($1.element.midY - current.midY) })?
+                    .offset ?? idx
+            } else if let rightmostX = frames.map(\.minX).max() {
+                // Wrap from leftmost column to the previous tile up in the rightmost column
+                target = indexed
+                    .filter { abs($0.element.minX - rightmostX) < 1 && $0.element.midY < current.midY }
+                    .max(by: { $0.element.midY < $1.element.midY })?
+                    .offset ?? idx
+            } else {
+                target = idx
             }
         }
 

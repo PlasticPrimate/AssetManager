@@ -673,11 +673,7 @@ struct AssetTileView: View {
                             .foregroundStyle(StudioTheme.textPrimary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        Spacer(minLength: 4)
-                        Text(item.dimensionsText)
-                            .font(StudioTheme.mono(10))
-                            .foregroundStyle(StudioTheme.textSecondary)
-                            .lineLimit(1)
+                        Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)

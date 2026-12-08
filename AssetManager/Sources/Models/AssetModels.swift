@@ -45,7 +45,7 @@ struct StorageRoot: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
-struct FolderNode: Identifiable, Hashable, Sendable {
+struct FolderNode: Identifiable, Hashable, Codable, Sendable {
     var id: String { url.path }
     let name: String
     let url: URL
@@ -75,7 +75,7 @@ enum GridViewMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-enum AssetMediaType: String, Sendable {
+enum AssetMediaType: String, Codable, Sendable {
     case image
     case video
     case design
@@ -100,7 +100,7 @@ enum AssetMediaType: String, Sendable {
     }
 }
 
-struct AssetItem: Identifiable, Hashable, Sendable {
+struct AssetItem: Identifiable, Hashable, Codable, Sendable {
     var id: String { url.path }
     let url: URL
     let rootID: UUID

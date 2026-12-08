@@ -24,9 +24,21 @@ final class LibraryStore {
     private let rootsDefaultsKey = "AssetManager.StorageRoots.v1"
     private let favoritesDefaultsKey = "AssetManager.Favorites.v1"
     private var volumeObservers: [NSObjectProtocol] = []
+    private let indexFileURL: URL
+
+    private struct PersistedIndex: Codable, Sendable {
+        let assets: [AssetItem]
+        let subfolders: [UUID: [FolderNode]]
+    }
 
     init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = appSupport.appendingPathComponent("AssetManager", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.indexFileURL = dir.appendingPathComponent("library_index.json")
+
         loadPersistedState()
+        loadCachedIndex()
         setupVolumeMonitoring()
         Task { await refreshAll() }
     }
@@ -187,12 +199,38 @@ final class LibraryStore {
         defer { isScanning = false }
 
         let currentRoots = roots
+        let existingAssets = allAssets
+        let existingSubfolders = subfoldersByRoot
+
         let scanned = await Task.detached(priority: .userInitiated) {
-            Self.scanRoots(currentRoots)
+            Self.scanRoots(
+                currentRoots,
+                existingAssets: existingAssets,
+                existingSubfolders: existingSubfolders
+            )
         }.value
 
-        self.allAssets = scanned.assets.sorted { $0.dateModified > $1.dateModified }
+        let sortedAssets = scanned.assets.sorted { $0.dateModified > $1.dateModified }
+        self.allAssets = sortedAssets
         self.subfoldersByRoot = scanned.subfolders
+
+        let snapshot = PersistedIndex(assets: sortedAssets, subfolders: scanned.subfolders)
+        let targetURL = indexFileURL
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: targetURL, options: .atomic)
+            }
+        }
+    }
+
+    private func loadCachedIndex() {
+        guard let data = try? Data(contentsOf: indexFileURL),
+              let cached = try? JSONDecoder().decode(PersistedIndex.self, from: data) else {
+            return
+        }
+        let validRootIDs = Set(roots.map(\.id))
+        self.allAssets = cached.assets.filter { validRootIDs.contains($0.rootID) }
+        self.subfoldersByRoot = cached.subfolders.filter { validRootIDs.contains($0.key) }
     }
 
     // MARK: - Persistence & Volume Monitoring
@@ -240,14 +278,21 @@ final class LibraryStore {
         "psd", "psb", "ai", "svg", "pdf", "fig", "sketch", "blend", "usdz"
     ]
 
-    private nonisolated static func scanRoots(_ roots: [StorageRoot]) -> (assets: [AssetItem], subfolders: [UUID: [FolderNode]]) {
+    private nonisolated static func scanRoots(
+        _ roots: [StorageRoot],
+        existingAssets: [AssetItem],
+        existingSubfolders: [UUID: [FolderNode]]
+    ) -> (assets: [AssetItem], subfolders: [UUID: [FolderNode]]) {
         let fm = FileManager.default
+        let existingByPath = Dictionary(uniqueKeysWithValues: existingAssets.map { ($0.url.path, $0) })
         var collectedAssets: [AssetItem] = []
         var foldersMap: [UUID: [FolderNode]] = [:]
 
         for root in roots {
+            // Preserve cached assets if an SMB share is temporarily unmounted/offline
             guard root.isAccessible else {
-                foldersMap[root.id] = []
+                foldersMap[root.id] = existingSubfolders[root.id] ?? []
+                collectedAssets.append(contentsOf: existingAssets.filter { $0.rootID == root.id })
                 continue
             }
 
@@ -267,7 +312,7 @@ final class LibraryStore {
             }
             topFolders.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
-            // Enumerate media files (cap per root at 3000 for snappy initial MVP scan)
+            // Enumerate files in a single pass; track any .json sidecar paths so we never probe missing ones over SMB
             let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey, .addedToDirectoryDateKey]
             guard let enumerator = fm.enumerator(
                 at: root.url,
@@ -278,34 +323,58 @@ final class LibraryStore {
                 continue
             }
 
-            var rootAssets: [AssetItem] = []
+            var candidateFiles: [(url: URL, ext: String, size: Int64, modDate: Date, addDate: Date)] = []
+            var existingJSONPaths = Set<String>()
+
             while let fileURL = enumerator.nextObject() as? URL {
-                if rootAssets.count >= 3000 { break }
                 let ext = fileURL.pathExtension.lowercased()
+                if ext == "json" {
+                    existingJSONPaths.insert(fileURL.path)
+                    continue
+                }
+                if candidateFiles.count >= 3000 { continue }
                 guard supportedExtensions.contains(ext) else { continue }
                 guard let rv = try? fileURL.resourceValues(forKeys: Set(keys)),
                       rv.isRegularFile == true else { continue }
 
-                let mediaType = AssetMediaType.detect(from: fileURL)
+                let size = Int64(rv.fileSize ?? 0)
+                let modDate = rv.contentModificationDate ?? .distantPast
+                let addDate = rv.addedToDirectoryDate ?? modDate
+                candidateFiles.append((fileURL, ext, size, modDate, addDate))
+            }
+
+            var rootAssets: [AssetItem] = []
+            rootAssets.reserveCapacity(candidateFiles.count)
+
+            for entry in candidateFiles {
+                // Fast incremental reuse: skip CGImageSource & sidecar reads if unchanged
+                if let cached = existingByPath[entry.url.path],
+                   cached.fileSize == entry.size,
+                   abs(cached.dateModified.timeIntervalSince(entry.modDate)) < 1.0 {
+                    rootAssets.append(cached)
+                    continue
+                }
+
+                let mediaType = AssetMediaType.detect(from: entry.url)
                 var w: Int?
                 var h: Int?
-                if mediaType == .image, let dims = readImageDimensions(url: fileURL) {
+                if mediaType == .image, let dims = readImageDimensions(url: entry.url) {
                     w = dims.width
                     h = dims.height
                 }
 
-                // Read sidecar .info.json if saved by yt-dlp or gallery-dl
-                let sidecar = readSourceSidecar(for: fileURL)
+                // Only read sidecar .info.json / .json if it actually appeared in the directory listing
+                let sidecar = readSourceSidecar(for: entry.url, knownJSONPaths: existingJSONPaths)
 
                 let item = AssetItem(
-                    url: fileURL,
+                    url: entry.url,
                     rootID: root.id,
-                    filename: fileURL.lastPathComponent,
-                    fileExtension: ext,
+                    filename: entry.url.lastPathComponent,
+                    fileExtension: entry.ext,
                     mediaType: mediaType,
-                    fileSize: Int64(rv.fileSize ?? 0),
-                    dateModified: rv.contentModificationDate ?? .distantPast,
-                    dateAdded: rv.addedToDirectoryDate ?? rv.contentModificationDate ?? .distantPast,
+                    fileSize: entry.size,
+                    dateModified: entry.modDate,
+                    dateAdded: entry.addDate,
                     pixelWidth: w,
                     pixelHeight: h,
                     durationSeconds: nil,
@@ -342,16 +411,17 @@ final class LibraryStore {
         return (pw, ph)
     }
 
-    private nonisolated static func readSourceSidecar(for fileURL: URL) -> (url: String, tool: String)? {
-        let base = fileURL.deletingPathExtension()
-        let ytInfo = base.appendingPathExtension("info.json")
-        if let data = try? Data(contentsOf: ytInfo),
+    private nonisolated static func readSourceSidecar(for fileURL: URL, knownJSONPaths: Set<String>) -> (url: String, tool: String)? {
+        let ytInfoPath = fileURL.deletingPathExtension().appendingPathExtension("info.json").path
+        if knownJSONPaths.contains(ytInfoPath),
+           let data = try? Data(contentsOf: URL(fileURLWithPath: ytInfoPath)),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let webURL = (json["webpage_url"] as? String) ?? (json["original_url"] as? String) {
             return (webURL, "yt-dlp")
         }
-        let gdlInfo = URL(fileURLWithPath: fileURL.path + ".json")
-        if let data = try? Data(contentsOf: gdlInfo),
+        let gdlInfoPath = fileURL.path + ".json"
+        if knownJSONPaths.contains(gdlInfoPath),
+           let data = try? Data(contentsOf: URL(fileURLWithPath: gdlInfoPath)),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let webURL = (json["url"] as? String) ?? (json["post_url"] as? String) {
             return (webURL, "gallery-dl")

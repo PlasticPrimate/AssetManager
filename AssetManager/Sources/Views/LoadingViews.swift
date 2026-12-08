@@ -21,11 +21,9 @@ struct ScanLoadingView: View {
                 .frame(width: 220)
 
             Text(Self.status(progress))
-                .font(StudioTheme.mono(11))
-                .monospacedDigit()
+                .font(StudioTheme.ui(12))
                 .foregroundStyle(StudioTheme.textMuted)
-                .contentTransition(.numericText())
-                .animation(calmEaseOut, value: progress)
+                .animation(calmEaseOut, value: progress?.phase)
         }
         .padding(.bottom, 40) // sits slightly above centre, where the eye rests
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -46,11 +44,11 @@ struct ScanLoadingView: View {
         guard let p else { return " " }
         switch p.phase {
         case .finding:
-            return p.done == 0 ? "Looking for pictures" : "Found \(p.done.formatted())"
+            return "Scanning folder…"
         case .reading:
-            return "Reading \(p.done.formatted()) of \(p.total.formatted())"
+            return "Loading assets…"
         case .preparing:
-            return "Preparing previews · \(p.done.formatted()) of \(p.total.formatted())"
+            return "Preparing previews…"
         }
     }
 }

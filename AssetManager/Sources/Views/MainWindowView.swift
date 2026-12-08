@@ -327,6 +327,8 @@ private struct NativePaneDivider: NSViewRepresentable {
         }
         private var trackingArea: NSTrackingArea?
 
+        override var mouseDownCanMoveWindow: Bool { false }
+
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
             if let trackingArea { removeTrackingArea(trackingArea) }

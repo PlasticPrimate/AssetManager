@@ -413,6 +413,12 @@ struct LightboxView: View {
             .resizable()
             .aspectRatio(contentMode: .fit)
             .frame(width: width, height: height)
+            .id(asset.id)
+            .transaction { tx in
+                if zoomScale == 1.0 && rotationDegrees == 0 {
+                    tx.animation = nil
+                }
+            }
             .blur(radius: isBlurUp ? 2.5 : 0)
             .brightness(brightness)
             .contrast(contrast)

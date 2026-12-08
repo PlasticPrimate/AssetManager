@@ -4,6 +4,10 @@ import Foundation
 import ImageIO
 import Observation
 
+enum GridNavDirection {
+    case left, right, up, down
+}
+
 struct ToastNotice: Identifiable, Equatable {
     let id = UUID()
     let message: String
@@ -29,6 +33,7 @@ final class LibraryStore {
     var isScanning: Bool = false
     var focusSearchTrigger: Int = 0
     var pendingSearchFocus: Bool = false
+    var keyboardNavTrigger: Int = 0
     var activeToast: ToastNotice?
     private var toastUndoAction: (@MainActor () -> Void)?
     private var toastDismissTask: Task<Void, Never>?
@@ -302,6 +307,36 @@ final class LibraryStore {
             }
         } catch {
             showToast("Couldn't move to Trash", icon: "exclamationmark.triangle", isError: true)
+        }
+    }
+
+    func stepGridSelection(_ direction: GridNavDirection) {
+        let list = filteredAssets
+        guard !list.isEmpty else { return }
+
+        guard let currentID = selectedAssetID,
+              let idx = list.firstIndex(where: { $0.id == currentID }) else {
+            selectedAssetID = list[0].id
+            keyboardNavTrigger += 1
+            return
+        }
+
+        let cols = max(1, gridColumnCount)
+        let target: Int
+        switch direction {
+        case .left:
+            target = max(0, idx - 1)
+        case .right:
+            target = min(list.count - 1, idx + 1)
+        case .up:
+            target = max(0, idx - cols)
+        case .down:
+            target = min(list.count - 1, idx + cols)
+        }
+
+        if target != idx {
+            selectedAssetID = list[target].id
+            keyboardNavTrigger += 1
         }
     }
 

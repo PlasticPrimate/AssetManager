@@ -14,21 +14,31 @@ struct AssetGridContainer: View {
             let isUniform = library.viewMode == .uniform
             let ratios = items.map(\.aspectRatio)
 
-            ScrollView(.vertical) {
-                AssetGalleryLayout(
-                    columns: renderedColumns,
-                    spacing: 14,
-                    isUniform: isUniform,
-                    aspectRatios: ratios
-                ) {
-                    ForEach(items) { item in
-                        AssetTileView(item: item, library: library)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    AssetGalleryLayout(
+                        columns: renderedColumns,
+                        spacing: 14,
+                        isUniform: isUniform,
+                        aspectRatios: ratios
+                    ) {
+                        ForEach(items) { item in
+                            AssetTileView(item: item, library: library)
+                                .id(item.id)
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 20)
+                    .animation(.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25), value: renderedColumns)
+                    .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
+                }
+                .onChange(of: library.keyboardNavTrigger) { _, _ in
+                    if let targetID = library.selectedAssetID {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            proxy.scrollTo(targetID)
+                        }
                     }
                 }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 20)
-                .animation(.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25), value: renderedColumns)
-                .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
             }
             .background(StudioTheme.bgCanvas)
             .onAppear {

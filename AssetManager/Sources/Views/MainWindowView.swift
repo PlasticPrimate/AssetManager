@@ -78,10 +78,11 @@ struct MainWindowView: View {
         }
         .animation(.easeOut(duration: 0.18), value: library.isSidebarVisible)
         .animation(.easeOut(duration: 0.16), value: library.isInspectorVisible)
-        .animation(.easeOut(duration: 0.15), value: library.lightboxAssetID)
+        .animation(.easeOut(duration: 0.15), value: library.lightboxAssetID != nil)
         .animation(.spring(response: 0.28, dampingFraction: 0.84), value: library.activeToast)
         .preferredColorScheme(.dark)
         .background(WindowChromeConfigurator(topBarHeight: 48))
+        .background(KeyboardNavigationMonitor(library: library))
         .background {
             Group {
                 Button("") { library.requestSearchFocus() }
@@ -194,6 +195,136 @@ struct MainWindowView: View {
         }
         .buttonStyle(.plain)
         .help(library.viewMode == .masonry ? "Switch to Uniform Grid (⌘⇧G)" : "Switch to Masonry Grid (⌘⇧G)")
+    }
+}
+
+private struct KeyboardNavigationMonitor: NSViewRepresentable {
+    let library: LibraryStore
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(library: library)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        context.coordinator.startMonitoring()
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.library = library
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.stopMonitoring()
+    }
+
+    @MainActor
+    final class Coordinator {
+        var library: LibraryStore
+        private var monitor: Any?
+
+        init(library: LibraryStore) {
+            self.library = library
+        }
+
+        func startMonitoring() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                let consumed = MainActor.assumeIsolated {
+                    self?.handleKeyDown(event) ?? false
+                }
+                return consumed ? nil : event
+            }
+        }
+
+        func stopMonitoring() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+
+        private func handleKeyDown(_ event: NSEvent) -> Bool {
+            // Never hijack keystrokes while typing in Search or Download Center text fields
+            if NSApp.keyWindow?.firstResponder is NSTextView {
+                return false
+            }
+            guard library.selection != .downloads else { return false }
+
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let isInLightbox = library.lightboxAssetID != nil
+
+            // ⌘C — Copy selected asset's path
+            if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "c" {
+                if let asset = library.lightboxAsset ?? library.selectedAsset {
+                    library.copyPath(asset)
+                    return true
+                }
+                return false
+            }
+
+            // Remaining shortcuts are unmodified keys only
+            guard mods.isEmpty || mods == .numericPad || mods == [.numericPad, .function] || mods == .function else {
+                return false
+            }
+
+            // F — Toggle Favorite on active asset
+            if mods.isEmpty, event.charactersIgnoringModifiers?.lowercased() == "f" {
+                if let asset = library.lightboxAsset ?? library.selectedAsset {
+                    library.toggleFavorite(asset)
+                    return true
+                }
+                return false
+            }
+
+            // Space — Quick Look toggle (open Lightbox from grid, close from Lightbox for non-video)
+            if event.keyCode == 49 {
+                if isInLightbox {
+                    if library.lightboxAsset?.mediaType != .video {
+                        library.lightboxAssetID = nil
+                        return true
+                    }
+                    return false
+                } else {
+                    if let selected = library.selectedAsset {
+                        library.lightboxAssetID = selected.id
+                    } else if let first = library.filteredAssets.first {
+                        library.selectedAssetID = first.id
+                        library.lightboxAssetID = first.id
+                    }
+                    return true
+                }
+            }
+
+            // Grid-only navigation (Lightbox handles its own ← / →)
+            guard !isInLightbox else { return false }
+
+            switch event.keyCode {
+            case 123: // Left Arrow
+                library.stepGridSelection(.left)
+                return true
+            case 124: // Right Arrow
+                library.stepGridSelection(.right)
+                return true
+            case 126: // Up Arrow
+                library.stepGridSelection(.up)
+                return true
+            case 125: // Down Arrow
+                library.stepGridSelection(.down)
+                return true
+            case 36, 76: // Return / Enter
+                if let selected = library.selectedAsset {
+                    library.lightboxAssetID = selected.id
+                } else if let first = library.filteredAssets.first {
+                    library.selectedAssetID = first.id
+                    library.lightboxAssetID = first.id
+                }
+                return true
+            default:
+                return false
+            }
+        }
     }
 }
 

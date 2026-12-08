@@ -264,23 +264,23 @@ struct LightboxView: View {
         }
     }
 
-    /// Multiplicative zoom so every key press feels perceptually identical from 50% to 400%.
+    /// Multiplicative zoom so every key press feels perceptually identical from 50% to 1200%.
     private func adjustZoom(stepIn: Bool) {
         let factor = stepIn ? 1.18 : (1.0 / 1.18)
-        let next = min(4.0, max(0.5, zoomScale * factor))
+        let next = min(12.0, max(0.5, zoomScale * factor))
         let snapped = abs(next - 1.0) < 0.05 ? 1.0 : next
         withAnimation(.easeOut(duration: 0.16)) {
             zoomScale = snapped
         }
     }
 
-    /// Logarithmic slider binding so dragging feels uniform across 50%–100%–200%–400%.
+    /// Logarithmic slider binding so dragging feels uniform across 50%–100%–400%–1200%.
     private var logZoomBinding: Binding<Double> {
         Binding(
-            get: { log2(max(0.5, min(4.0, zoomScale))) },
+            get: { log2(max(0.5, min(12.0, zoomScale))) },
             set: { newLog in
                 let raw = pow(2.0, newLog)
-                zoomScale = abs(raw - 1.0) < 0.03 ? 1.0 : min(4.0, max(0.5, raw))
+                zoomScale = abs(raw - 1.0) < 0.03 ? 1.0 : min(12.0, max(0.5, raw))
             }
         )
     }
@@ -326,7 +326,7 @@ struct LightboxView: View {
             // Right Controls: Identical bare icons & spacing to the canvas top bar
             HStack(spacing: 8) {
                 if asset.mediaType == .image {
-                    Slider(value: logZoomBinding, in: -1.0...2.0)
+                    Slider(value: logZoomBinding, in: -1.0...log2(12.0))
                         .controlSize(.mini)
                         .tint(StudioTheme.textSecondary)
                         .frame(width: 88)
@@ -826,7 +826,7 @@ private struct ZoomableImageScrollView: NSViewRepresentable {
         scrollView.hasVerticalScroller = false
         scrollView.allowsMagnification = true
         scrollView.minMagnification = 0.5
-        scrollView.maxMagnification = 4.0
+        scrollView.maxMagnification = 12.0
         scrollView.magnification = CGFloat(zoomScale)
         scrollView.wantsLayer = true
 

@@ -11,6 +11,7 @@ struct LightboxView: View {
     @ViewState private var loadedAssetID: String?
     @ViewState private var showDelayedSpinner: Bool = false
     @ViewState private var player: AVPlayer?
+    @ViewState private var videoUnsupported: Bool = false
     @ViewState private var zoomScale: Double = 1.0
     @ViewState private var isEditBarVisible: Bool = false
     @ViewState private var isCropping: Bool = false
@@ -94,12 +95,26 @@ struct LightboxView: View {
             defer { spinnerTask.cancel() }
 
             if asset.mediaType == .video {
-                previewImage = nil
                 fullImage = nil
+                videoUnsupported = false
+                previewImage = ThumbnailCache.shared.syncPreviewImage(for: asset)
                 loadedAssetID = targetID
-                let avPlayer = AVPlayer(url: asset.url)
-                player = avPlayer
-                avPlayer.play()
+
+                let avAsset = AVURLAsset(url: asset.url)
+                let playable = (try? await avAsset.load(.isPlayable)) ?? false
+                guard !Task.isCancelled else { return }
+
+                if playable {
+                    let item = AVPlayerItem(asset: avAsset)
+                    let avPlayer = AVPlayer(playerItem: item)
+                    player = avPlayer
+                    avPlayer.play()
+                } else {
+                    videoUnsupported = true
+                    if previewImage == nil {
+                        previewImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1200)?.nsImage
+                    }
+                }
             } else if asset.mediaType == .image {
                 // 1. Synchronous 0ms hit if already preloaded in RAM
                 if let hot = ThumbnailCache.shared.syncFullImage(for: asset) {
@@ -355,11 +370,41 @@ struct LightboxView: View {
         switch asset.mediaType {
         case .video:
             if let player {
-                VideoPlayer(player: player)
-                    .frame(maxWidth: availW, maxHeight: availH)
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
-            } else {
+                StudioVideoPlayerView(player: player)
+                    .frame(width: availW, height: availH)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            } else if videoUnsupported {
+                VStack(spacing: 14) {
+                    if let thumb = (loadedAssetID == asset.id ? previewImage : nil) ?? ThumbnailCache.shared.syncPreviewImage(for: asset) {
+                        Image(nsImage: thumb)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: min(availW, 640), maxHeight: min(availH - 90, 380))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                            )
+                    }
+                    Text("This \(asset.fileExtension.uppercased()) codec isn't natively playable in QuickTime.")
+                        .font(StudioTheme.ui(13))
+                        .foregroundStyle(StudioTheme.textSecondary)
+                    Button("Open in Default Player") {
+                        NSWorkspace.shared.open(asset.url)
+                    }
+                    .buttonStyle(.plain)
+                    .font(StudioTheme.ui(12, weight: .medium))
+                    .foregroundStyle(StudioTheme.bgCanvas)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
+                }
+            } else if showDelayedSpinner {
                 ProgressView()
+                    .controlSize(.small)
+                    .tint(StudioTheme.textSecondary)
+            } else {
+                Color.clear
             }
 
         case .image, .design, .other:
@@ -650,6 +695,31 @@ struct LightboxView: View {
                 )
         }
         .buttonStyle(.plain)
+    }
+}
+
+private struct StudioVideoPlayerView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .floating
+        view.showsFullScreenToggleButton = true
+        view.showsSharingServiceButton = false
+        view.videoGravity = .resizeAspect
+        view.player = player
+        return view
+    }
+
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {
+        if nsView.player !== player {
+            nsView.player = player
+        }
+    }
+
+    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: ()) {
+        nsView.player?.pause()
+        nsView.player = nil
     }
 }
 

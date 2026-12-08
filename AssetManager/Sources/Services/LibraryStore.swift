@@ -44,6 +44,7 @@ final class LibraryStore {
     var gridLayoutWidth: CGFloat = 1000
     var lastSelectionPreservingTap: TimeInterval = 0
     var draggingAssetID: String?
+    var dropTargetAssetID: String?
     var renamingAsset: AssetItem?
     var customOrderByView: [String: [String]] = [:]
     var customNamesByPath: [String: String] = [:]

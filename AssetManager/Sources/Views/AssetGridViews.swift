@@ -271,12 +271,22 @@ struct AssetTileView: View {
         .overlay(
             RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
                 .stroke(
-                    isSelected ? StudioTheme.accentFocus : Color.white.opacity(isHovered ? 0.16 : 0.06),
-                    lineWidth: isSelected ? 2 : 1
+                    library.dropTargetAssetID == item.id
+                        ? StudioTheme.accentFocus
+                        : (isSelected ? StudioTheme.accentFocus : Color.white.opacity(isHovered ? 0.16 : 0.06)),
+                    lineWidth: (library.dropTargetAssetID == item.id || isSelected) ? 2 : 1
                 )
         )
-        .opacity(library.draggingAssetID == item.id ? 0.88 : 1.0)
-        .scaleEffect(library.draggingAssetID == item.id ? 0.97 : 1.0)
+        .overlay(alignment: .top) {
+            if library.dropTargetAssetID == item.id {
+                Capsule()
+                    .fill(StudioTheme.accentFocus)
+                    .frame(height: 3)
+                    .padding(.horizontal, 6)
+                    .offset(y: -6)
+            }
+        }
+        .opacity(library.draggingAssetID == item.id ? 0.42 : 1.0)
         .overlay {
             TileDragInteractionOverlay(
                 item: item,
@@ -295,11 +305,13 @@ struct AssetTileView: View {
                 },
                 onDragStart: {
                     library.draggingAssetID = item.id
+                    library.dropTargetAssetID = nil
                 },
                 onDragEnd: {
                     if library.draggingAssetID == item.id {
                         library.draggingAssetID = nil
                     }
+                    library.dropTargetAssetID = nil
                 }
             )
         }
@@ -480,17 +492,33 @@ private struct AssetReorderDropDelegate: DropDelegate {
 
     func dropEntered(info: DropInfo) {
         guard let draggedID = library.draggingAssetID, draggedID != targetItem.id else { return }
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-            library.moveAsset(draggedID: draggedID, before: targetItem.id)
+        library.dropTargetAssetID = targetItem.id
+    }
+
+    func dropExited(info: DropInfo) {
+        if library.dropTargetAssetID == targetItem.id {
+            library.dropTargetAssetID = nil
         }
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: library.draggingAssetID != nil ? .move : .forbidden)
+        guard let draggedID = library.draggingAssetID, draggedID != targetItem.id else {
+            return DropProposal(operation: .cancel)
+        }
+        return DropProposal(operation: .move)
     }
 
     func performDrop(info: DropInfo) -> Bool {
+        guard let draggedID = library.draggingAssetID, draggedID != targetItem.id else {
+            library.draggingAssetID = nil
+            library.dropTargetAssetID = nil
+            return false
+        }
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+            library.moveAsset(draggedID: draggedID, before: targetItem.id)
+        }
         library.draggingAssetID = nil
+        library.dropTargetAssetID = nil
         return true
     }
 }

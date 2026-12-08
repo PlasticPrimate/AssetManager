@@ -10,6 +10,17 @@ struct MainWindowView: View {
             HStack(spacing: 0) {
                 if library.isSidebarVisible {
                     SidebarView(library: library, downloads: downloads)
+                        .overlay(alignment: .trailing) {
+                            PaneResizeHandle(
+                                edge: .trailing,
+                                width: $library.sidebarWidth,
+                                minWidth: 190,
+                                maxWidth: 380,
+                                defaultWidth: 240
+                            ) {
+                                library.persistPaneWidths()
+                            }
+                        }
                         .transition(.move(edge: .leading))
                 }
 
@@ -26,6 +37,17 @@ struct MainWindowView: View {
 
                     if library.isInspectorVisible {
                         InspectorView(library: library)
+                            .overlay(alignment: .leading) {
+                                PaneResizeHandle(
+                                    edge: .leading,
+                                    width: $library.inspectorWidth,
+                                    minWidth: 240,
+                                    maxWidth: 440,
+                                    defaultWidth: 296
+                                ) {
+                                    library.persistPaneWidths()
+                                }
+                            }
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
                 }
@@ -137,10 +159,11 @@ struct MainWindowView: View {
 
             Spacer(minLength: 12)
 
-            // Right Controls: Snapping Scale Slider + Animated Grid Switcher + Info Inspector
-            HStack(spacing: 10) {
+            // Right Controls: Snapping Scale Slider + Layout + Sort + Info Inspector
+            HStack(spacing: 8) {
                 scaleSlider
                 viewModeIconButton
+                sortMenuButton
 
                 Button {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
@@ -183,6 +206,46 @@ struct MainWindowView: View {
             .help("Thumbnail Size · \(library.gridColumnCount) columns (⌘- / ⌘=)")
     }
 
+    private var sortMenuButton: some View {
+        Menu {
+            ForEach(AssetSortOrder.allCases) { option in
+                Button {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
+                        library.sortOrder = option
+                    }
+                } label: {
+                    HStack {
+                        Text(option.menuLabel)
+                        if library.sortOrder == option {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "arrow.up.arrow.down")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(library.sortOrder == .dateNewest ? StudioTheme.textSecondary : StudioTheme.textPrimary)
+                .frame(width: 30, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(StudioTheme.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                        )
+                )
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .studioTooltip(
+            "Sort · \(library.sortOrder.shortLabel)",
+            shortcut: "Click",
+            alignment: .trailing
+        )
+    }
+
     private var viewModeIconButton: some View {
         Button {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
@@ -209,6 +272,57 @@ struct MainWindowView: View {
             shortcut: "⌘⇧G",
             alignment: .trailing
         )
+    }
+}
+
+private struct PaneResizeHandle: View {
+    enum Edge { case leading, trailing }
+
+    let edge: Edge
+    @Binding var width: CGFloat
+    let minWidth: CGFloat
+    let maxWidth: CGFloat
+    let defaultWidth: CGFloat
+    let onEnd: () -> Void
+
+    @ViewState private var isHovering: Bool = false
+    @ViewState private var dragStartWidth: CGFloat?
+
+    var body: some View {
+        Rectangle()
+            .fill(isHovering || dragStartWidth != nil ? StudioTheme.borderStrong : Color.clear)
+            .frame(width: isHovering || dragStartWidth != nil ? 2 : 1)
+            .frame(width: 6, alignment: edge == .trailing ? .trailing : .leading)
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                isHovering = hovering
+                if hovering {
+                    NSCursor.resizeLeftRight.push()
+                } else {
+                    NSCursor.pop()
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .onChanged { value in
+                        if dragStartWidth == nil {
+                            dragStartWidth = width
+                        }
+                        let base = dragStartWidth ?? width
+                        let delta = edge == .trailing ? value.translation.width : -value.translation.width
+                        width = min(max(base + delta, minWidth), maxWidth)
+                    }
+                    .onEnded { _ in
+                        dragStartWidth = nil
+                        onEnd()
+                    }
+            )
+            .onTapGesture(count: 2) {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    width = defaultWidth
+                }
+                onEnd()
+            }
     }
 }
 
@@ -329,8 +443,8 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
                         if let contentView = event.window?.contentView {
                             let bounds = contentView.bounds
                             let pt = event.locationInWindow
-                            let inUpperRightControls = pt.y >= bounds.height - 56 && pt.x >= bounds.width - 260
-                            let inInspectorPanel = self.library.isInspectorVisible && pt.x >= bounds.width - 280
+                            let inUpperRightControls = pt.y >= bounds.height - 56 && pt.x >= bounds.width - 310
+                            let inInspectorPanel = self.library.isInspectorVisible && pt.x >= bounds.width - self.library.inspectorWidth
                             if inUpperRightControls || inInspectorPanel {
                                 return
                             }

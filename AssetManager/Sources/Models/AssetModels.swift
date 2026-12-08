@@ -75,6 +75,36 @@ enum GridViewMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum AssetSortOrder: String, CaseIterable, Identifiable, Sendable {
+    case dateNewest
+    case dateOldest
+    case nameAsc
+    case nameDesc
+    case custom
+
+    var id: String { rawValue }
+
+    var menuLabel: String {
+        switch self {
+        case .dateNewest: return "Date Added (Newest First)"
+        case .dateOldest: return "Date Added (Oldest First)"
+        case .nameAsc: return "Name (A → Z)"
+        case .nameDesc: return "Name (Z → A)"
+        case .custom: return "Custom Order"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .dateNewest: return "Newest"
+        case .dateOldest: return "Oldest"
+        case .nameAsc: return "A → Z"
+        case .nameDesc: return "Z → A"
+        case .custom: return "Custom"
+        }
+    }
+}
+
 enum AssetMediaType: String, Codable, Sendable {
     case image
     case video

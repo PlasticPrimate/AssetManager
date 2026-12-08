@@ -25,6 +25,13 @@ final class LibraryStore {
     var favoritePaths: Set<String> = []
     var selection: SidebarSelection = .allAssets
     var viewMode: GridViewMode = .masonry
+    var sortOrder: AssetSortOrder = .dateNewest {
+        didSet {
+            UserDefaults.standard.set(sortOrder.rawValue, forKey: sortOrderDefaultsKey)
+        }
+    }
+    var sidebarWidth: CGFloat = 240
+    var inspectorWidth: CGFloat = 296
     var searchQuery: String = ""
     var selectedAssetID: String?
     var lightboxAssetID: String?
@@ -96,6 +103,9 @@ final class LibraryStore {
 
     private let rootsDefaultsKey = "AssetManager.StorageRoots.v1"
     private let favoritesDefaultsKey = "AssetManager.Favorites.v1"
+    private let sortOrderDefaultsKey = "AssetManager.SortOrder.v1"
+    private let sidebarWidthDefaultsKey = "AssetManager.SidebarWidth.v1"
+    private let inspectorWidthDefaultsKey = "AssetManager.InspectorWidth.v1"
     private var volumeObservers: [NSObjectProtocol] = []
     private let indexFileURL: URL
 
@@ -136,13 +146,35 @@ final class LibraryStore {
         }
 
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return base }
-        return base.filter { item in
-            item.filename.lowercased().contains(q)
-            || item.fileExtension.lowercased().contains(q)
-            || (item.sourceURL?.lowercased().contains(q) ?? false)
-            || (item.sourceTool?.lowercased().contains(q) ?? false)
+        let matched: [AssetItem]
+        if q.isEmpty {
+            matched = base
+        } else {
+            matched = base.filter { item in
+                item.filename.lowercased().contains(q)
+                || item.fileExtension.lowercased().contains(q)
+                || (item.sourceURL?.lowercased().contains(q) ?? false)
+                || (item.sourceTool?.lowercased().contains(q) ?? false)
+            }
         }
+
+        switch sortOrder {
+        case .dateNewest:
+            return matched.sorted { $0.dateModified > $1.dateModified }
+        case .dateOldest:
+            return matched.sorted { $0.dateModified < $1.dateModified }
+        case .nameAsc:
+            return matched.sorted { $0.filename.localizedStandardCompare($1.filename) == .orderedAscending }
+        case .nameDesc:
+            return matched.sorted { $0.filename.localizedStandardCompare($1.filename) == .orderedDescending }
+        case .custom:
+            return matched
+        }
+    }
+
+    func persistPaneWidths() {
+        UserDefaults.standard.set(Double(sidebarWidth), forKey: sidebarWidthDefaultsKey)
+        UserDefaults.standard.set(Double(inspectorWidth), forKey: inspectorWidthDefaultsKey)
     }
 
     var selectedAsset: AssetItem? {
@@ -472,6 +504,18 @@ final class LibraryStore {
 
         if let favs = UserDefaults.standard.array(forKey: favoritesDefaultsKey) as? [String] {
             self.favoritePaths = Set(favs)
+        }
+        if let rawSort = UserDefaults.standard.string(forKey: sortOrderDefaultsKey),
+           let savedSort = AssetSortOrder(rawValue: rawSort) {
+            self.sortOrder = savedSort
+        }
+        let savedSidebar = UserDefaults.standard.double(forKey: sidebarWidthDefaultsKey)
+        if savedSidebar >= 190 && savedSidebar <= 400 {
+            self.sidebarWidth = CGFloat(savedSidebar)
+        }
+        let savedInspector = UserDefaults.standard.double(forKey: inspectorWidthDefaultsKey)
+        if savedInspector >= 240 && savedInspector <= 460 {
+            self.inspectorWidth = CGFloat(savedInspector)
         }
     }
 

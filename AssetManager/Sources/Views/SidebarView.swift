@@ -172,7 +172,7 @@ struct SidebarView: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 12)
         }
-        .frame(width: 240)
+        .frame(width: library.sidebarWidth)
         .background(StudioTheme.bgSidebar)
         .overlay(alignment: .trailing) {
             Rectangle()

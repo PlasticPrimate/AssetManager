@@ -842,7 +842,7 @@ final class LibraryStore {
             }
         }
         let scanned = await Task.detached(priority: .userInitiated) {
-            Self.scanRoots(
+            await Self.scanRoots(
                 targets,
                 existingAssets: existingAssets,
                 existingSubfolders: existingSubfolders,
@@ -1061,7 +1061,7 @@ final class LibraryStore {
         existingAssets: [AssetItem],
         existingSubfolders: [UUID: [FolderNode]],
         reporter: ScanReporter? = nil
-    ) -> (assets: [AssetItem], subfolders: [UUID: [FolderNode]]) {
+    ) async -> (assets: [AssetItem], subfolders: [UUID: [FolderNode]]) {
         let fm = FileManager.default
         let existingByPath = Dictionary(uniqueKeysWithValues: existingAssets.map { ($0.url.path, $0) })
         var collectedAssets: [AssetItem] = []
@@ -1128,9 +1128,11 @@ final class LibraryStore {
             for (n, entry) in candidateFiles.enumerated() {
                 reporter?.report(ScanProgress(phase: .reading, done: n, total: candidateFiles.count))
                 // Fast incremental reuse: skip CGImageSource & sidecar reads if unchanged
+                // (backfill videos that were indexed before video dimensions were read)
                 if let cached = existingByPath[entry.url.path],
                    cached.fileSize == entry.size,
-                   abs(cached.dateModified.timeIntervalSince(entry.modDate)) < 1.0 {
+                   abs(cached.dateModified.timeIntervalSince(entry.modDate)) < 1.0,
+                   (cached.mediaType != .video || cached.pixelWidth != nil) {
                     rootAssets.append(cached)
                     continue
                 }
@@ -1138,9 +1140,14 @@ final class LibraryStore {
                 let mediaType = AssetMediaType.detect(from: entry.url)
                 var w: Int?
                 var h: Int?
+                var duration: Double?
                 if mediaType == .image, let dims = readImageDimensions(url: entry.url) {
                     w = dims.width
                     h = dims.height
+                } else if mediaType == .video, let meta = await readVideoMetadata(url: entry.url) {
+                    w = meta.width
+                    h = meta.height
+                    duration = meta.duration
                 }
 
                 // Only read sidecar .info.json / .json if it actually appeared in the directory listing
@@ -1157,7 +1164,7 @@ final class LibraryStore {
                     dateAdded: entry.addDate,
                     pixelWidth: w,
                     pixelHeight: h,
-                    durationSeconds: nil,
+                    durationSeconds: duration,
                     sourceURL: sidecar?.url,
                     sourceTool: sidecar?.tool
                 )
@@ -1175,6 +1182,29 @@ final class LibraryStore {
         }
 
         return (collectedAssets, foldersMap)
+    }
+
+    private nonisolated static func readVideoMetadata(url: URL) async -> (width: Int, height: Int, duration: Double?)? {
+        let asset = AVURLAsset(url: url)
+        guard let tracks = try? await asset.loadTracks(withMediaType: .video),
+              let track = tracks.first else {
+            return nil
+        }
+        guard let naturalSize = try? await track.load(.naturalSize),
+              let transform = try? await track.load(.preferredTransform) else {
+            return nil
+        }
+        let transformed = naturalSize.applying(transform)
+        let w = Int(abs(transformed.width).rounded())
+        let h = Int(abs(transformed.height).rounded())
+        guard w > 0, h > 0 else { return nil }
+        let durSeconds: Double?
+        if let dur = try? await asset.load(.duration), dur.isNumeric, dur.seconds.isFinite, dur.seconds > 0 {
+            durSeconds = dur.seconds
+        } else {
+            durSeconds = nil
+        }
+        return (w, h, durSeconds)
     }
 
     private nonisolated static func readImageDimensions(url: URL) -> (width: Int, height: Int)? {

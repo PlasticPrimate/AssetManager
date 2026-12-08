@@ -343,7 +343,7 @@ struct LightboxView: View {
                         .transition(.opacity)
                     }
 
-                    NativeZoomSlider(
+                    StudioSlider(
                         value: logZoomBinding,
                         range: -1.0...log2(12.0),
                         onEditingChanged: { editing in
@@ -357,7 +357,6 @@ struct LightboxView: View {
                             }
                         }
                     )
-                    .frame(width: 88)
                     .padding(.trailing, 8)
                     .help("Zoom (\(Int((zoomScale * 100).rounded()))%) — Double-click to reset to 100%")
 

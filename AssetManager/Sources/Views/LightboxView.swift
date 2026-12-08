@@ -1,3 +1,4 @@
+import AppKit
 import AVKit
 import SwiftUI
 
@@ -7,186 +8,93 @@ struct LightboxView: View {
 
     @ViewState private var fullImage: NSImage?
     @ViewState private var player: AVPlayer?
-    @ViewState private var zoomScale: CGFloat = 1.0
+    @ViewState private var zoomScale: Double = 1.0
+    @ViewState private var isEditBarVisible: Bool = false
+    @ViewState private var isCropping: Bool = false
+    @ViewState private var brightness: Double = 0.0
+    @ViewState private var contrast: Double = 1.0
+    @ViewState private var saturation: Double = 1.0
+    @ViewState private var rotationDegrees: Double = 0.0
+    @ViewState private var cropInsetX: CGFloat = 0.1
+    @ViewState private var cropInsetY: CGFloat = 0.1
+    @ViewState private var statusBanner: String?
+
+    private var displayPath: (folder: String, file: String) {
+        let parent = asset.url.deletingLastPathComponent().path
+            .replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~")
+        return (parent, asset.filename)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top Floating Darkroom Header
-            HStack(spacing: 12) {
-                Button {
-                    library.lightboxAssetID = nil
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(library.breadcrumbTitle.current)
-                            .font(StudioTheme.ui(12, weight: .medium))
-                    }
-                    .foregroundStyle(StudioTheme.textPrimary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(StudioTheme.bgSurface)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                            )
-                    )
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.escape, modifiers: [])
+            topBar
 
-                Spacer()
-
-                HStack(spacing: 10) {
-                    Text(asset.filename)
-                        .font(StudioTheme.ui(13, weight: .medium))
-                        .foregroundStyle(StudioTheme.textPrimary)
-                        .lineLimit(1)
-                    Text("·")
-                        .foregroundStyle(StudioTheme.textMuted)
-                    Text("\(asset.dimensionsText)  ·  \(asset.formattedSize)")
-                        .font(StudioTheme.mono(11.5))
-                        .foregroundStyle(StudioTheme.textSecondary)
-                }
-
-                Spacer()
-
-                HStack(spacing: 8) {
-                    if asset.mediaType == .image {
-                        Button {
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                zoomScale = zoomScale > 1.0 ? 1.0 : 2.0
-                            }
-                        } label: {
-                            Text("\(Int(zoomScale * 100))%")
-                                .font(StudioTheme.mono(11))
-                                .foregroundStyle(StudioTheme.textSecondary)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .fill(StudioTheme.bgSurface)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 6)
-                                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                                        )
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Button {
-                        library.revealInFinder(asset)
-                    } label: {
-                        Text("Finder")
-                            .font(StudioTheme.ui(11.5, weight: .medium))
-                            .foregroundStyle(StudioTheme.textSecondary)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(StudioTheme.bgSurface)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                                    )
-                            )
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            library.isInspectorVisible.toggle()
-                        }
-                    } label: {
-                        Text("Info ⌘I")
-                            .font(StudioTheme.ui(11.5, weight: .medium))
-                            .foregroundStyle(library.isInspectorVisible ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(library.isInspectorVisible ? StudioTheme.bgChip : StudioTheme.bgSurface)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                                    )
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 12)
-            .padding(.bottom, 12)
-            .background(StudioTheme.bgDarkroom.opacity(0.95))
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
+            if isEditBarVisible && asset.mediaType == .image {
+                quickEditBar
             }
 
-            // Center Stage
+            // Main Stage + Optional Inspector
             HStack(spacing: 0) {
-                ZStack {
-                    StudioTheme.bgDarkroom
+                GeometryReader { stageGeo in
+                    ZStack {
+                        StudioTheme.bgDarkroom
 
-                    Group {
-                        switch asset.mediaType {
-                        case .video:
-                            if let player {
-                                VideoPlayer(player: player)
-                                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                                    .padding(32)
-                            } else {
-                                ProgressView()
-                            }
-                        case .image, .design, .other:
-                            if let fullImage {
-                                ScrollView([.horizontal, .vertical], showsIndicators: false) {
-                                    Image(nsImage: fullImage)
-                                        .resizable()
-                                        .aspectRatio(contentMode: .fit)
-                                        .scaleEffect(zoomScale)
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                        .onTapGesture(count: 2) {
-                                            withAnimation(.easeOut(duration: 0.18)) {
-                                                zoomScale = zoomScale > 1.0 ? 1.0 : 2.0
-                                            }
-                                        }
+                        mediaStage(in: stageGeo.size)
+
+                        // Subtle Left / Right Navigation Chevrons
+                        if !isCropping {
+                            HStack {
+                                navButton("chevron.left") {
+                                    library.stepLightbox(by: -1)
                                 }
-                                .padding(28)
-                            } else {
-                                ProgressView()
+                                Spacer()
+                                navButton("chevron.right") {
+                                    library.stepLightbox(by: 1)
+                                }
+                            }
+                            .padding(.horizontal, 18)
+                        }
+
+                        // Subtle toast feedback (e.g. "Saved cropped copy")
+                        if let statusBanner {
+                            VStack {
+                                Spacer()
+                                Text(statusBanner)
+                                    .font(StudioTheme.mono(11, weight: .medium))
+                                    .foregroundStyle(StudioTheme.textPrimary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        Capsule()
+                                            .fill(StudioTheme.bgSurface.opacity(0.95))
+                                            .overlay(Capsule().stroke(StudioTheme.borderStrong, lineWidth: 1))
+                                    )
+                                    .padding(.bottom, 16)
                             }
                         }
                     }
-
-                    // Left / Right Chevrons
-                    HStack {
-                        navButton("chevron.left") {
-                            library.stepLightbox(by: -1)
-                        }
-                        Spacer()
-                        navButton("chevron.right") {
-                            library.stepLightbox(by: 1)
-                        }
-                    }
-                    .padding(.horizontal, 24)
+                    .frame(width: stageGeo.size.width, height: stageGeo.size.height)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if library.isInspectorVisible {
                     InspectorView(library: library)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
 
-            // Bottom Filmstrip Scrubber
+            // Centered, Preloaded Bottom Filmstrip
             filmstripView
         }
         .background(StudioTheme.bgDarkroom)
+        .ignoresSafeArea(.container, edges: .top)
         .task(id: asset.id) {
             zoomScale = 1.0
+            isCropping = false
+            brightness = 0.0
+            contrast = 1.0
+            saturation = 1.0
+            rotationDegrees = 0.0
             player?.pause()
             player = nil
             fullImage = nil
@@ -199,24 +107,480 @@ struct LightboxView: View {
                 if let img = await ThumbnailCache.shared.fullImage(for: asset.url)?.nsImage {
                     fullImage = img
                 } else {
-                    fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1600)?.nsImage
+                    fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1800)?.nsImage
                 }
             } else {
-                fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1400)?.nsImage
+                fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1600)?.nsImage
             }
+
+            // Preload adjacent filmstrip thumbnails + neighboring full-res images in background
+            preloadNeighbors()
         }
         .onDisappear {
             player?.pause()
             player = nil
         }
         .onKeyPress(.leftArrow) {
+            guard !isCropping else { return .ignored }
             library.stepLightbox(by: -1)
             return .handled
         }
         .onKeyPress(.rightArrow) {
+            guard !isCropping else { return .ignored }
             library.stepLightbox(by: 1)
             return .handled
         }
+    }
+
+    // MARK: - Top Bar (Matches Home Screen 46pt Unified Chrome)
+
+    private var topBar: some View {
+        HStack(spacing: 12) {
+            // Leave clean room for macOS traffic lights
+            Spacer().frame(width: 68)
+
+            Button {
+                library.lightboxAssetID = nil
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(StudioTheme.textPrimary)
+                    .frame(width: 28, height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(StudioTheme.bgSurface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                            )
+                    )
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.escape, modifiers: [])
+            .help("Back to Library (Esc)")
+
+            // File Path Breadcrumb
+            HStack(spacing: 6) {
+                Text(displayPath.folder)
+                    .font(StudioTheme.mono(11.5))
+                    .foregroundStyle(StudioTheme.textMuted)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                Text("/")
+                    .font(StudioTheme.mono(11.5))
+                    .foregroundStyle(StudioTheme.textMuted)
+                Text(displayPath.file)
+                    .font(StudioTheme.ui(13, weight: .medium))
+                    .foregroundStyle(StudioTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 16)
+
+            // Right Controls: Icon-Free Zoom Slider + Edit + Crop + Info
+            HStack(spacing: 10) {
+                if asset.mediaType == .image {
+                    Slider(value: $zoomScale, in: 0.5...4.0)
+                        .controlSize(.mini)
+                        .tint(StudioTheme.textSecondary)
+                        .frame(width: 88)
+                        .help("Zoom (\(Int(zoomScale * 100))%) — Double-click image to reset")
+
+                    toolbarIconButton(
+                        "slider.horizontal.3",
+                        isActive: isEditBarVisible,
+                        help: "Quick Edit & Adjustments"
+                    ) {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            isEditBarVisible.toggle()
+                        }
+                    }
+
+                    toolbarIconButton(
+                        "crop",
+                        isActive: isCropping,
+                        help: "Crop Image"
+                    ) {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            isCropping.toggle()
+                            if isCropping {
+                                zoomScale = 1.0
+                                cropInsetX = 0.1
+                                cropInsetY = 0.1
+                            }
+                        }
+                    }
+                }
+
+                toolbarIconButton(
+                    "sidebar.right",
+                    isActive: library.isInspectorVisible,
+                    help: "Toggle Inspector (⌘I)"
+                ) {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        library.isInspectorVisible.toggle()
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 46)
+        .background(StudioTheme.bgCanvas)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
+        }
+    }
+
+    // MARK: - Quick Edit Bar (Non-destructive preview + Rotate / Open in Editor)
+
+    private var quickEditBar: some View {
+        HStack(spacing: 18) {
+            adjustSlider("Brightness", value: $brightness, range: -0.4...0.4)
+            adjustSlider("Contrast", value: $contrast, range: 0.5...1.6)
+            adjustSlider("Saturation", value: $saturation, range: 0.0...2.0)
+
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    rotationDegrees = (rotationDegrees + 90).truncatingRemainder(dividingBy: 360)
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "rotate.right")
+                        .font(.system(size: 11))
+                    Text("Rotate")
+                        .font(StudioTheme.ui(11.5, weight: .medium))
+                }
+                .foregroundStyle(StudioTheme.textPrimary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: 5))
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            Button("Reset") {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    brightness = 0.0
+                    contrast = 1.0
+                    saturation = 1.0
+                    rotationDegrees = 0.0
+                }
+            }
+            .buttonStyle(.plain)
+            .font(StudioTheme.ui(11.5))
+            .foregroundStyle(StudioTheme.textSecondary)
+
+            Button("Open in Default Editor") {
+                NSWorkspace.shared.open(asset.url)
+            }
+            .buttonStyle(.plain)
+            .font(StudioTheme.ui(11.5, weight: .medium))
+            .foregroundStyle(StudioTheme.bgCanvas)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 5))
+        }
+        .padding(.horizontal, 20)
+        .frame(height: 40)
+        .background(StudioTheme.bgSidebar)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
+        }
+    }
+
+    private func adjustSlider(_ label: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(StudioTheme.ui(11))
+                .foregroundStyle(StudioTheme.textSecondary)
+            Slider(value: value, in: range)
+                .controlSize(.mini)
+                .tint(StudioTheme.textSecondary)
+                .frame(width: 78)
+        }
+    }
+
+    // MARK: - Full-Vertical-Fit Media Stage
+
+    @ViewBuilder
+    private func mediaStage(in size: CGSize) -> some View {
+        let padV: CGFloat = 10
+        let padH: CGFloat = 56
+        let availW = max(100, size.width - padH * 2)
+        let availH = max(100, size.height - padV * 2)
+
+        switch asset.mediaType {
+        case .video:
+            if let player {
+                VideoPlayer(player: player)
+                    .frame(maxWidth: availW, maxHeight: availH)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+            } else {
+                ProgressView()
+            }
+
+        case .image, .design, .other:
+            if let fullImage {
+                let imgSize = fullImage.size
+                let aspect = (imgSize.width > 0 && imgSize.height > 0) ? (imgSize.width / imgSize.height) : 1.0
+                // Fit tightly to full vertical height first, clamping only if wider than viewport
+                let fitHeight = min(availH, availW / aspect)
+                let fitWidth = fitHeight * aspect
+                let scaledW = fitWidth * CGFloat(zoomScale)
+                let scaledH = fitHeight * CGFloat(zoomScale)
+
+                if zoomScale > 1.02 {
+                    ScrollView([.horizontal, .vertical], showsIndicators: false) {
+                        imageContent(fullImage, width: scaledW, height: scaledH)
+                            .frame(
+                                minWidth: size.width,
+                                minHeight: size.height,
+                                alignment: .center
+                            )
+                    }
+                } else {
+                    ZStack {
+                        imageContent(fullImage, width: scaledW, height: scaledH)
+
+                        if isCropping {
+                            cropOverlay(imageWidth: scaledW, imageHeight: scaledH, sourceImage: fullImage)
+                        }
+                    }
+                    .frame(width: size.width, height: size.height)
+                }
+            } else {
+                ProgressView()
+            }
+        }
+    }
+
+    private func imageContent(_ nsImage: NSImage, width: CGFloat, height: CGFloat) -> some View {
+        Image(nsImage: nsImage)
+            .resizable()
+            .aspectRatio(contentMode: .fit)
+            .frame(width: width, height: height)
+            .brightness(brightness)
+            .contrast(contrast)
+            .saturation(saturation)
+            .rotationEffect(.degrees(rotationDegrees))
+            .onTapGesture(count: 2) {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    zoomScale = zoomScale > 1.05 ? 1.0 : 2.0
+                }
+            }
+    }
+
+    // MARK: - Interactive Crop Overlay
+
+    private func cropOverlay(imageWidth: CGFloat, imageHeight: CGFloat, sourceImage: NSImage) -> some View {
+        let cropW = imageWidth * (1.0 - cropInsetX * 2)
+        let cropH = imageHeight * (1.0 - cropInsetY * 2)
+
+        return ZStack {
+            // Dimmed outside mask
+            Color.black.opacity(0.45)
+                .frame(width: imageWidth, height: imageHeight)
+                .mask {
+                    ZStack {
+                        Rectangle()
+                        Rectangle()
+                            .frame(width: max(40, cropW), height: max(40, cropH))
+                            .blendMode(.destinationOut)
+                    }
+                    .compositingGroup()
+                }
+
+            // Crisp Crop Frame
+            Rectangle()
+                .stroke(Color.white, lineWidth: 1.5)
+                .frame(width: max(40, cropW), height: max(40, cropH))
+                .overlay {
+                    // Rule of thirds hairlines
+                    ZStack {
+                        HStack {
+                            Spacer()
+                            Rectangle().fill(Color.white.opacity(0.28)).frame(width: 1)
+                            Spacer()
+                            Rectangle().fill(Color.white.opacity(0.28)).frame(width: 1)
+                            Spacer()
+                        }
+                        VStack {
+                            Spacer()
+                            Rectangle().fill(Color.white.opacity(0.28)).frame(height: 1)
+                            Spacer()
+                            Rectangle().fill(Color.white.opacity(0.28)).frame(height: 1)
+                            Spacer()
+                        }
+                    }
+                }
+                .gesture(
+                    DragGesture()
+                        .onChanged { value in
+                            let dx = value.translation.width / max(1, imageWidth)
+                            let dy = value.translation.height / max(1, imageHeight)
+                            cropInsetX = min(max(0.02, 0.1 - dx * 0.5), 0.42)
+                            cropInsetY = min(max(0.02, 0.1 - dy * 0.5), 0.42)
+                        }
+                )
+
+            // Floating Crop Controls at bottom of image
+            VStack {
+                Spacer()
+                HStack(spacing: 10) {
+                    Text("Drag to adjust crop")
+                        .font(StudioTheme.mono(10.5))
+                        .foregroundStyle(StudioTheme.textSecondary)
+
+                    Button("Cancel") {
+                        isCropping = false
+                    }
+                    .buttonStyle(.plain)
+                    .font(StudioTheme.ui(11.5))
+                    .foregroundStyle(StudioTheme.textSecondary)
+
+                    Button("Save Cropped Copy") {
+                        saveCroppedCopy(from: sourceImage)
+                    }
+                    .buttonStyle(.plain)
+                    .font(StudioTheme.ui(11.5, weight: .medium))
+                    .foregroundStyle(StudioTheme.bgCanvas)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 5))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(
+                    Capsule()
+                        .fill(StudioTheme.bgSurface.opacity(0.95))
+                        .overlay(Capsule().stroke(StudioTheme.borderStrong, lineWidth: 1))
+                )
+                .padding(.bottom, 14)
+            }
+            .frame(width: imageWidth, height: imageHeight)
+        }
+    }
+
+    private func saveCroppedCopy(from nsImage: NSImage) {
+        guard let cg = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        let w = CGFloat(cg.width)
+        let h = CGFloat(cg.height)
+        let rect = CGRect(
+            x: w * cropInsetX,
+            y: h * cropInsetY,
+            width: max(10, w * (1 - cropInsetX * 2)),
+            height: max(10, h * (1 - cropInsetY * 2))
+        ).integral
+
+        guard let cropped = cg.cropping(to: rect) else { return }
+        let rep = NSBitmapImageRep(cgImage: cropped)
+        guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92]) else { return }
+
+        let base = asset.url.deletingPathExtension().lastPathComponent
+        let outURL = asset.url.deletingLastPathComponent().appendingPathComponent("\(base)_cropped.jpg")
+        do {
+            try data.write(to: outURL, options: .atomic)
+            isCropping = false
+            showToast("Saved \(outURL.lastPathComponent)")
+            Task { await library.refreshAll() }
+        } catch {
+            showToast("Crop failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func showToast(_ msg: String) {
+        statusBanner = msg
+        Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            if statusBanner == msg {
+                statusBanner = nil
+            }
+        }
+    }
+
+    // MARK: - Centered, Preloaded Bottom Filmstrip
+
+    private var filmstripView: some View {
+        let items = library.filteredAssets
+
+        return GeometryReader { stripGeo in
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 8) {
+                        ForEach(items) { item in
+                            FilmstripThumb(
+                                item: item,
+                                isActive: item.id == asset.id
+                            ) {
+                                library.lightboxAssetID = item.id
+                                library.selectedAssetID = item.id
+                            }
+                            .id(item.id)
+                        }
+                    }
+                    .padding(.horizontal, max(24, (stripGeo.size.width - 72) / 2))
+                    .frame(height: 68, alignment: .center)
+                }
+                .onAppear {
+                    proxy.scrollTo(asset.id, anchor: .center)
+                }
+                .onChange(of: asset.id) { _, newID in
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo(newID, anchor: .center)
+                    }
+                }
+            }
+        }
+        .frame(height: 68)
+        .background(StudioTheme.bgCanvas)
+        .overlay(alignment: .top) {
+            Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
+        }
+    }
+
+    private func preloadNeighbors() {
+        let items = library.filteredAssets
+        guard let idx = items.firstIndex(where: { $0.id == asset.id }) else { return }
+
+        let thumbStart = max(0, idx - 12)
+        let thumbEnd = min(items.count - 1, idx + 12)
+        let thumbSlice = Array(items[thumbStart...thumbEnd])
+
+        let fullStart = max(0, idx - 2)
+        let fullEnd = min(items.count - 1, idx + 2)
+        let fullSlice = Array(items[fullStart...fullEnd])
+
+        Task.detached(priority: .utility) {
+            for item in thumbSlice {
+                _ = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: 180)
+            }
+            for item in fullSlice where item.mediaType == .image {
+                _ = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: 1600)
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func toolbarIconButton(_ systemName: String, isActive: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 13))
+                .foregroundStyle(isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .frame(width: 30, height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(isActive ? StudioTheme.bgChip : StudioTheme.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .help(help)
     }
 
     private func navButton(_ systemName: String, action: @escaping () -> Void) -> some View {
@@ -227,42 +591,13 @@ struct LightboxView: View {
                 .frame(width: 36, height: 36)
                 .background(
                     Circle()
-                        .fill(StudioTheme.bgSurface.opacity(0.9))
+                        .fill(StudioTheme.bgSurface.opacity(0.88))
                         .overlay(
                             Circle().stroke(StudioTheme.borderHairline, lineWidth: 1)
                         )
                 )
         }
         .buttonStyle(.plain)
-    }
-
-    private var filmstripView: some View {
-        let items = library.filteredAssets
-        let currentIdx = items.firstIndex(where: { $0.id == asset.id }) ?? 0
-        let start = max(0, currentIdx - 6)
-        let end = min(items.count, currentIdx + 7)
-        let slice = items.isEmpty ? [] : Array(items[start..<end])
-
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(slice) { item in
-                    FilmstripThumb(
-                        item: item,
-                        isActive: item.id == asset.id
-                    ) {
-                        library.lightboxAssetID = item.id
-                        library.selectedAssetID = item.id
-                    }
-                }
-            }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 12)
-        }
-        .frame(height: 76)
-        .background(StudioTheme.bgDarkroom)
-        .overlay(alignment: .top) {
-            Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
-        }
     }
 }
 
@@ -275,22 +610,27 @@ private struct FilmstripThumb: View {
 
     var body: some View {
         Button(action: action) {
-            Group {
-                if let thumb {
-                    Image(nsImage: thumb)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                } else {
-                    Rectangle().fill(StudioTheme.bgSurface)
+            Color.clear
+                .frame(width: isActive ? 68 : 50, height: isActive ? 48 : 38)
+                .overlay {
+                    GeometryReader { geo in
+                        if let thumb {
+                            Image(nsImage: thumb)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .clipped()
+                        } else {
+                            StudioTheme.bgSurface
+                        }
+                    }
                 }
-            }
-            .frame(width: isActive ? 74 : 56, height: isActive ? 50 : 42)
-            .clipShape(RoundedRectangle(cornerRadius: 4))
-            .overlay(
-                RoundedRectangle(cornerRadius: 4)
-                    .stroke(isActive ? StudioTheme.accentFocus : Color.white.opacity(0.08), lineWidth: isActive ? 2 : 1)
-            )
-            .opacity(isActive ? 1.0 : 0.58)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .stroke(isActive ? StudioTheme.accentFocus : Color.white.opacity(0.08), lineWidth: isActive ? 2 : 1)
+                )
+                .opacity(isActive ? 1.0 : 0.62)
         }
         .buttonStyle(.plain)
         .task(id: item.id) {

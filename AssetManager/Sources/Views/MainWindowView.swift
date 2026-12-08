@@ -177,31 +177,11 @@ struct MainWindowView: View {
     }
 
     private var scaleSlider: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "square.grid.3x3")
-                .font(.system(size: 9))
-                .foregroundStyle(StudioTheme.textMuted)
-
-            Slider(value: $library.thumbnailScale, in: 130...380)
-                .controlSize(.mini)
-                .tint(StudioTheme.textSecondary)
-                .frame(width: 72)
-
-            Image(systemName: "square")
-                .font(.system(size: 9))
-                .foregroundStyle(StudioTheme.textMuted)
-        }
-        .padding(.horizontal, 8)
-        .frame(height: 28)
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(StudioTheme.bgSurface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                )
-        )
-        .help("Thumbnail Size (⌘- / ⌘=)")
+        Slider(value: $library.thumbnailScale, in: 120...380)
+            .controlSize(.mini)
+            .tint(StudioTheme.textSecondary)
+            .frame(width: 88)
+            .help("Thumbnail Size (⌘- / ⌘=)")
     }
 
     private var viewModeIconButton: some View {

@@ -3,12 +3,15 @@ import SwiftUI
 struct AssetGridContainer: View {
     @Bindable var library: LibraryStore
 
-    private func columnCount(for availableWidth: CGFloat) -> Int {
-        let usable = max(200, availableWidth - 48)
-        let target = CGFloat(library.thumbnailScale)
+    private func layoutMetrics(for availableWidth: CGFloat) -> (columns: Int, tileWidth: CGFloat) {
+        let horizontalPadding: CGFloat = 48
         let spacing: CGFloat = 14
-        let raw = Int(((usable + spacing) / (target + spacing)).rounded(.down))
-        return min(max(raw, 2), 9)
+        let usable = max(140, availableWidth - horizontalPadding)
+        let target = CGFloat(library.thumbnailScale)
+        let cols = max(1, Int(((usable + spacing) / (target + spacing)).rounded(.down)))
+        // Smooth continuous pixel-by-pixel width equal to slider value (clamped if 1 col exceeds viewport)
+        let tileWidth = min(target, usable)
+        return (cols, tileWidth)
     }
 
     var body: some View {
@@ -18,34 +21,36 @@ struct AssetGridContainer: View {
             emptyStateView
         } else {
             GeometryReader { geo in
-                let cols = columnCount(for: geo.size.width)
+                let metrics = layoutMetrics(for: geo.size.width)
                 ScrollView(.vertical) {
                     switch library.viewMode {
                     case .masonry:
                         MasonryGridView(
                             items: items,
-                            columns: cols,
+                            columns: metrics.columns,
+                            columnWidth: metrics.tileWidth,
                             library: library
                         )
+                        .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.horizontal, 24)
                         .padding(.vertical, 20)
 
                     case .uniform:
                         let gridColumns = Array(
-                            repeating: GridItem(.flexible(), spacing: 14),
-                            count: cols
+                            repeating: GridItem(.fixed(metrics.tileWidth), spacing: 14),
+                            count: metrics.columns
                         )
                         LazyVGrid(columns: gridColumns, spacing: 14) {
                             ForEach(items) { item in
                                 AssetTileView(item: item, isUniform: true, library: library)
                             }
                         }
+                        .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.horizontal, 24)
                         .padding(.vertical, 20)
                     }
                 }
-                .animation(.easeOut(duration: 0.16), value: cols)
-                .animation(.easeOut(duration: 0.18), value: library.viewMode)
+                .animation(.easeOut(duration: 0.14), value: library.viewMode)
             }
             .background(StudioTheme.bgCanvas)
         }
@@ -91,10 +96,11 @@ struct AssetGridContainer: View {
 struct MasonryGridView: View {
     let items: [AssetItem]
     let columns: Int
+    let columnWidth: CGFloat
     @Bindable var library: LibraryStore
 
     private var distributedColumns: [[AssetItem]] {
-        let colCount = max(2, columns)
+        let colCount = max(1, columns)
         var buckets: [[AssetItem]] = Array(repeating: [], count: colCount)
         var heights: [CGFloat] = Array(repeating: 0, count: colCount)
 
@@ -114,6 +120,7 @@ struct MasonryGridView: View {
                         AssetTileView(item: item, isUniform: false, library: library)
                     }
                 }
+                .frame(width: columnWidth)
             }
         }
     }

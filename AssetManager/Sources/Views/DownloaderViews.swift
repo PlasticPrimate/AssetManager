@@ -356,6 +356,7 @@ struct URLIntakeModal: View {
 /// Bottom-left anchored Active Download Queue Popover matching Figma Screen 04.
 struct DownloadQueuePopover: View {
     @Bindable var downloads: DownloadManager
+    @State private var expandedLogJobID: UUID?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -444,6 +445,28 @@ struct DownloadQueuePopover: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(StudioTheme.bgChip, in: RoundedRectangle(cornerRadius: 4))
+
+                Button {
+                    expandedLogJobID = (expandedLogJobID == job.id) ? nil : job.id
+                } label: {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 10))
+                        .foregroundStyle(expandedLogJobID == job.id ? StudioTheme.textPrimary : StudioTheme.textMuted)
+                }
+                .buttonStyle(.plain)
+                .help("Toggle live logs")
+
+                if job.status == .downloading || job.status == .queued {
+                    Button {
+                        downloads.cancelJob(job.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(StudioTheme.textMuted)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Cancel download")
+                }
             }
 
             HStack {
@@ -467,15 +490,35 @@ struct DownloadQueuePopover: View {
             }
 
             if job.status == .downloading || job.status == .movingToDestination {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(StudioTheme.bgChip).frame(height: 3)
-                        Capsule()
-                            .fill(StudioTheme.accentDownload)
-                            .frame(width: max(8, geo.size.width * job.progress), height: 3)
+                if job.progress > 0 {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(StudioTheme.bgChip).frame(height: 3)
+                            Capsule()
+                                .fill(StudioTheme.accentDownload)
+                                .frame(width: max(8, geo.size.width * job.progress), height: 3)
+                        }
                     }
+                    .frame(height: 3)
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                        .controlSize(.mini)
+                        .tint(StudioTheme.accentDownload)
                 }
-                .frame(height: 3)
+            }
+
+            if expandedLogJobID == job.id {
+                ScrollView(.vertical) {
+                    Text(job.logs.isEmpty ? "Waiting for output..." : job.logs)
+                        .font(StudioTheme.mono(9.5))
+                        .foregroundStyle(StudioTheme.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(maxHeight: 110)
+                .padding(8)
+                .background(StudioTheme.bgDarkroom, in: RoundedRectangle(cornerRadius: 5))
             }
         }
         .padding(.horizontal, 12)

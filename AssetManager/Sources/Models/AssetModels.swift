@@ -190,6 +190,7 @@ struct DownloadJob: Identifiable, Sendable {
     var title: String
     var status: DownloadJobStatus
     var progress: Double
+    var filesDownloaded: Int = 0
     var detailText: String
     var logs: String
     var createdAt: Date

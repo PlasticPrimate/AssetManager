@@ -211,6 +211,7 @@ final class DownloadManager {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
         jobs[idx].status = .queued
         jobs[idx].progress = 0
+        jobs[idx].filesDownloaded = 0
         jobs[idx].detailText = "Retrying..."
         jobs[idx].logs = ""
         startJob(id)
@@ -290,10 +291,12 @@ final class DownloadManager {
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = args
 
-        // Ensure our managed standalone bin dir (+ Homebrew fallback) is in PATH so yt-dlp finds ffmpeg
+        // Ensure our managed standalone bin dir (+ Homebrew fallback) is in PATH
+        // and disable Python stdout buffering so gallery-dl streams live progress immediately.
         var env = ProcessInfo.processInfo.environment
         let extraPaths = "\(managedBinDir.path):/opt/homebrew/bin:/usr/local/bin"
         env["PATH"] = extraPaths + ":" + (env["PATH"] ?? "/usr/bin:/bin")
+        env["PYTHONUNBUFFERED"] = "1"
         process.environment = env
 
         let pipe = Pipe()
@@ -333,20 +336,27 @@ final class DownloadManager {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
         jobs[idx].logs.append(chunk)
 
-        let lines = chunk.components(separatedBy: .newlines).filter { !$0.isEmpty }
-        guard let lastLine = lines.last else { return }
+        let lines = chunk.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return }
 
-        // Parse yt-dlp percentage: e.g. "[download]  64.2% of 142.3MiB at 8.42MiB/s ETA 00:12"
-        if let range = lastLine.range(of: #"(\d+(?:\.\d+)?)%"#, options: .regularExpression) {
-            let numStr = lastLine[range].replacingOccurrences(of: "%", with: "")
-            if let pct = Double(numStr) {
-                jobs[idx].progress = min(max(pct / 100.0, 0), 1)
-            }
-            jobs[idx].detailText = lastLine.replacingOccurrences(of: "[download]", with: "").trimmingCharacters(in: .whitespaces)
-        } else {
-            let trimmed = lastLine.trimmingCharacters(in: .whitespaces)
-            if !trimmed.isEmpty {
-                jobs[idx].detailText = String(trimmed.prefix(64))
+        for line in lines {
+            // yt-dlp percentage: e.g. "[download]  64.2% of 142.3MiB at 8.42MiB/s ETA 00:12"
+            if let range = line.range(of: #"(\d+(?:\.\d+)?)%"#, options: .regularExpression) {
+                let numStr = line[range].replacingOccurrences(of: "%", with: "")
+                if let pct = Double(numStr) {
+                    jobs[idx].progress = min(max(pct / 100.0, 0), 1)
+                }
+                jobs[idx].detailText = line.replacingOccurrences(of: "[download]", with: "").trimmingCharacters(in: .whitespaces)
+            } else if line.localizedCaseInsensitiveContains("429") || line.localizedCaseInsensitiveContains("waiting") {
+                jobs[idx].detailText = String(line.prefix(72))
+            } else if jobs[idx].resolvedEngine == .galleryDl, line.contains("/") {
+                jobs[idx].filesDownloaded += 1
+                let filename = URL(fileURLWithPath: line.replacingOccurrences(of: "# ", with: "")).lastPathComponent
+                jobs[idx].detailText = "\(jobs[idx].filesDownloaded) files · \(filename)"
+            } else {
+                jobs[idx].detailText = String(line.prefix(72))
             }
         }
     }

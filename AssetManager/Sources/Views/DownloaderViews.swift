@@ -158,7 +158,7 @@ struct DownloadCenterView: View {
             }
         }
         .padding(.horizontal, 16)
-        .frame(height: 38)
+        .frame(height: 48)
         .background(StudioTheme.bgCanvas)
         .overlay(alignment: .bottom) {
             Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)

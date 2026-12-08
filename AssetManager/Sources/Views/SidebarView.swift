@@ -25,7 +25,7 @@ struct SidebarView: View {
                 Spacer()
             }
             .padding(.horizontal, 10)
-            .frame(height: 38)
+            .frame(height: 48)
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 20) {

@@ -44,6 +44,7 @@ struct MainWindowView: View {
         .animation(.easeOut(duration: 0.16), value: library.isInspectorVisible)
         .animation(.easeOut(duration: 0.15), value: library.lightboxAssetID)
         .preferredColorScheme(.dark)
+        .background(WindowChromeConfigurator(topBarHeight: 48))
         .onAppear {
             downloads.onDownloadCompleted = { [weak library] in
                 Task { @MainActor in
@@ -184,7 +185,7 @@ struct MainWindowView: View {
             }
         }
         .padding(.horizontal, 16)
-        .frame(height: 38)
+        .frame(height: 48)
         .background(StudioTheme.bgCanvas)
         .overlay(alignment: .bottom) {
             Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)

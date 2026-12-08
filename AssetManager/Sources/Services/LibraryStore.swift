@@ -94,10 +94,10 @@ final class LibraryStore {
         case .favorites: return ("Library", "Favorites")
         case .downloads: return ("Downloads", "Download Center")
         case .root(let id):
-            let name = roots.first(where: { $0.id == id })?.name ?? "Storage"
-            return ("Storage", name)
+            let name = roots.first(where: { $0.id == id })?.name ?? "Sources"
+            return ("Sources", name)
         case .folder(let url, let rootID):
-            let rootName = roots.first(where: { $0.id == rootID })?.name ?? "Storage"
+            let rootName = roots.first(where: { $0.id == rootID })?.name ?? "Sources"
             return (rootName, url.lastPathComponent)
         }
     }

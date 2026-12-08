@@ -58,10 +58,10 @@ struct SidebarView: View {
                         }
                     }
 
-                    // STORAGE (Local + ZimaOS SMB)
+                    // SOURCES (Local + ZimaOS SMB)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
-                            sectionHeader("STORAGE")
+                            sectionHeader("SOURCES")
                             Spacer()
                             Button {
                                 library.addStorageRootViaPanel()

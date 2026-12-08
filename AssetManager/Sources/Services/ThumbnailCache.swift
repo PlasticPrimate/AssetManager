@@ -73,24 +73,16 @@ actor ThumbnailCache {
         return fullImageCache.object(forKey: key)
     }
 
-    /// Synchronous 0ms RAM lookup for the best already-cached preview thumbnail (grid 560px, 520px, or filmstrip 180px).
+    /// Synchronous 0ms RAM lookup for the best already-cached preview thumbnail (grid sizes, largest first, then the 180px filmstrip).
     nonisolated func syncPreviewImage(for item: AssetItem) -> NSImage? {
         if let full = syncFullImage(for: item) {
             return full
         }
-        for size in Self.gridTiers.reversed() + [520, 180] {
+        for size in Self.gridTiers.reversed() + [180] {
             let key = cacheKey(for: item, size: size)
             if let mem = memoryCache.object(forKey: key) {
                 return mem
             }
-        }
-        return nil
-    }
-
-    /// Returns an already-cached full-res image from RAM (0ms, no disk/SMB I/O).
-    func cachedFullImage(for item: AssetItem) -> SendableImage? {
-        if let mem = syncFullImage(for: item) {
-            return SendableImage(nsImage: mem)
         }
         return nil
     }
@@ -100,7 +92,7 @@ actor ThumbnailCache {
         if let mem = syncPreviewImage(for: item) {
             return SendableImage(nsImage: mem)
         }
-        for size in Self.gridTiers.reversed() + [520, 180] {
+        for size in Self.gridTiers.reversed() + [180] {
             let key = cacheKey(for: item, size: size)
             let diskURL = diskCacheDir.appendingPathComponent("\(key).jpg")
             if let diskImage = NSImage(contentsOf: diskURL) {
@@ -137,7 +129,7 @@ actor ThumbnailCache {
         return SendableImage(nsImage: img)
     }
 
-    func thumbnail(for item: AssetItem, maxPixelSize: CGFloat = 520) async -> SendableImage? {
+    func thumbnail(for item: AssetItem, maxPixelSize: CGFloat = 560) async -> SendableImage? {
         let key = cacheKey(for: item, size: Int(maxPixelSize))
 
         if let mem = memoryCache.object(forKey: key) {

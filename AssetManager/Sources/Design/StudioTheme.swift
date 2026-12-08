@@ -33,10 +33,8 @@ enum StudioTheme {
     static let accentFocus    = Color(hex: 0xE8E8EE)
 
     // Radii
-    static let radiusWindow: CGFloat  = 12
     static let radiusCard: CGFloat    = 6
     static let radiusControl: CGFloat = 6
-    static let radiusModal: CGFloat   = 12
 
     // Typography helpers (macOS native SF Pro + SF Mono tabular figures)
     static func eyebrow(_ size: CGFloat = 10) -> Font {

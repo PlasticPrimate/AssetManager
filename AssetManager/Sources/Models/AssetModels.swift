@@ -105,16 +105,6 @@ enum AssetSortOrder: String, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
-    var menuLabel: String {
-        switch self {
-        case .dateNewest: return "Date Added (Newest First)"
-        case .dateOldest: return "Date Added (Oldest First)"
-        case .nameAsc: return "Name (A → Z)"
-        case .nameDesc: return "Name (Z → A)"
-        case .custom: return "Custom Order"
-        }
-    }
-
     var kind: SortKind {
         switch self {
         case .nameAsc, .nameDesc: return .alphabetical
@@ -155,10 +145,6 @@ enum AssetMediaType: String, Codable, Sendable {
         default:
             return .other
         }
-    }
-
-    var badgeLabel: String? {
-        nil
     }
 }
 

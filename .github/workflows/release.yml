@@ -4,9 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag (e.g. v0.3.3)"
+        description: "Release tag (e.g. v0.5.50). Normally use ./scripts/release.sh instead."
         required: true
-        default: "v0.3.3"
 
 permissions:
   contents: write

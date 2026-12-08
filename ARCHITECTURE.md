@@ -54,8 +54,8 @@ All code is in `AssetManager/Sources/`.
 
 ## How a picture gets on screen
 
-1. **Scan.** When you add a folder, the app lists the files in it and reads each new picture's width and height. Only that drive is scanned (also after a download or a saved crop); **Refresh Library** and a drive reconnecting scan every drive. A newly added folder shows a loading screen with progress while this happens.
-2. **Make a copy.** Right after a scan, the app makes the small copy (560 pixels) of every picture that doesn't have one yet, in the background, with a slim progress line at the top of the grid. Each copy is only ever made once. Cards on screen don't wait for this: they make their own copy first if needed.
+1. **Scan & upfront previews.** When you add a folder, the app shows a calm loading screen with **one continuous progress bar** and plain-English status labels (no ticking numbers): *Scanning folder…* → *Loading assets…* (10%–45%) → *Preparing previews…* (45%–100%). It lists the files, reads each picture's shape, and makes the small copy (560 pixels) of every new picture right away (keeping the first screenful hot in memory and saving the rest to your Mac's drive) so the grid opens completely filled in and scrolls instantaneously.
+2. **Background updates.** On later refreshes (after a download, crop, or drive reconnect), the loading screen never interrupts you: new small copies are made quietly in the background with a slim progress line at the top of the grid. Each copy is only ever made once.
 3. **Save the copy.** The copy is kept in memory for speed and saved as a file on your Mac. Next time it loads from your Mac's own drive in milliseconds, instead of fetching from the NAS again.
 4. **Full screen** opens the real file, so you see full quality.
 
@@ -80,7 +80,7 @@ Each entry says what we chose, why, and what we decided against. If you want to 
   - a **large** one (about 1,600 pixels, JPEG) for everything else
   - the **real file** for full-screen view
 
-  Keep both copies on your Mac permanently, and make the small one as soon as a file is added (when you add a folder, or when a refresh finds new files). **The small copy part is built (v0.5.67):** `LibraryStore.prepareSmallCopies`, in its own background lane (2 at a time) so it never slows what's on screen.
+  Keep both copies on your Mac permanently, and make the small one as soon as a file is added (when you add a folder, or when a refresh finds new files). **Built (v0.5.67–v0.5.74):** when adding a new folder, all missing small copies are prepared upfront on the loading screen on one continuous progress bar (the owner tested both and strongly prefers one calm wait upfront so the grid opens 100% filled in with instant scrolling, rather than empty boxes popping in). Subsequent background refreshes still use `LibraryStore.prepareSmallCopies` in the background lane (2 at a time) so browsing is never interrupted.
 - **Why:**
   - **Two sizes is what Apple Photos does,** and it's the sweet spot. Apps with many sizes, like Lightroom, end up with huge preview folders that users complain about.
   - **Wiping copies to save space makes browsing slow again,** which is the main complaint about Adobe Bridge. A small copy is only about 40 KB, so keeping it permanently is cheap.

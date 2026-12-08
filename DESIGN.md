@@ -40,5 +40,9 @@ Inspired by **Cosmos**, **Are.na**, **Creative Reference Library (CRL®)**, **Li
 - Hover shows only the tooltip, with no visual change to the button.
 - The Sort menu matches the app's surfaces (`bgSurface` + `borderStrong`, 10pt radius). The active row uses `bgChip`; hovered rows use `bgSurfaceHover`.
 
+## Loading Screen
+- Uses **one continuous 0% → 100% progress bar** across all phases (never resets to 0% between steps): indeterminate sweep during *Scanning folder…*, `10%–45%` during *Loading assets…*, and `45%–100%` during *Preparing previews…*.
+- Status text is a calm, plain-English phrase (`12pt` UI font, `textMuted`) with **no rolling/ticking numbers**.
+
 ## Radii
 - `radiusCard` / `radiusControl`: `6pt` for cards and controls.

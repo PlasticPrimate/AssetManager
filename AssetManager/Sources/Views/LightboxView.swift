@@ -85,9 +85,7 @@ struct LightboxView: View {
             // Quiet X button in the exact top-right slot where Info sat during Total Full Screen
             if isChromeless {
                 Button {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        isChromeless = false
-                    }
+                    setChromeless(false)
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 13, weight: .medium))
@@ -99,7 +97,6 @@ struct LightboxView: View {
                 .help("Exit Full Screen (Esc)")
                 .padding(.top, 11)
                 .padding(.trailing, 16)
-                .transition(.opacity)
                 .zIndex(5)
             }
         }
@@ -210,9 +207,7 @@ struct LightboxView: View {
             Group {
                 Button("") {
                     if isChromeless {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            isChromeless = false
-                        }
+                        setChromeless(false)
                     } else {
                         library.lightboxAssetID = nil
                     }
@@ -258,6 +253,14 @@ struct LightboxView: View {
                 .keyboardShortcut("0", modifiers: .control)
             }
             .hidden()
+        }
+    }
+
+    private func setChromeless(_ active: Bool) {
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            isChromeless = active
         }
     }
 
@@ -528,9 +531,7 @@ struct LightboxView: View {
                         saturation: saturation,
                         rotationDegrees: rotationDegrees,
                         onToggleChromeless: {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                isChromeless.toggle()
-                            }
+                            setChromeless(!isChromeless)
                         }
                     )
                     .frame(width: size.width, height: size.height)
@@ -559,9 +560,7 @@ struct LightboxView: View {
             .rotationEffect(.degrees(rotationDegrees))
             .onTapGesture {
                 guard !isCropping else { return }
-                withAnimation(.easeOut(duration: 0.2)) {
-                    isChromeless.toggle()
-                }
+                setChromeless(!isChromeless)
             }
     }
 

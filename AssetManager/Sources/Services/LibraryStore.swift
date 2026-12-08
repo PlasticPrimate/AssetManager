@@ -13,6 +13,7 @@ struct ScanProgress: Equatable, Sendable {
     enum Phase: Equatable, Sendable {
         case finding   // listing the files (total not known yet)
         case reading   // reading each new picture's size
+        case preparing // making the first screenful of previews so the grid opens filled in
     }
     var phase: Phase
     var done: Int
@@ -451,22 +452,26 @@ final class LibraryStore {
     }
 
     private func buildFilteredAssets() -> [AssetItem] {
+        filterAndSort(allAssets)
+    }
+
+    private func filterAndSort(_ source: [AssetItem]) -> [AssetItem] {
         let base: [AssetItem]
         switch selection {
         case .allAssets:
-            base = allAssets
+            base = source
         case .recent:
             let cutoff = Date().addingTimeInterval(-7 * 24 * 3600)
-            base = allAssets.filter { $0.dateModified >= cutoff }
+            base = source.filter { $0.dateModified >= cutoff }
         case .favorites:
-            base = allAssets.filter { favoritePaths.contains($0.url.path) }
+            base = source.filter { favoritePaths.contains($0.url.path) }
         case .downloads:
             base = []
         case .root(let rootID):
-            base = allAssets.filter { $0.rootID == rootID }
+            base = source.filter { $0.rootID == rootID }
         case .folder(let folderURL, _):
             let prefix = folderURL.path.hasSuffix("/") ? folderURL.path : folderURL.path + "/"
-            base = allAssets.filter { $0.url.path.hasPrefix(prefix) }
+            base = source.filter { $0.url.path.hasPrefix(prefix) }
         }
 
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -850,6 +855,53 @@ final class LibraryStore {
         let kept = allAssets.filter { !targetIDs.contains($0.rootID) }
         let fresh = scanned.assets.filter { liveRootIDs.contains($0.rootID) }
         let merged = (kept + fresh).sorted { $0.dateModified > $1.dateModified }
+
+        // If the user is waiting on the loading screen (empty view), warm the first screenful (~24 cards)
+        // before revealing the grid so it opens completely filled in — everything else finishes in the background.
+        if wasEmpty {
+            let firstScreen = Array(filterAndSort(merged).prefix(24))
+            let size = ThumbnailCache.gridTiers[0]
+            let missingFirst = await Task.detached(priority: .userInitiated) {
+                firstScreen.filter { !ThumbnailCache.shared.hasSavedCopy(for: $0, size: size) }
+            }.value
+
+            if !missingFirst.isEmpty {
+                if scanToken == token {
+                    scanProgress = ScanProgress(phase: .preparing, done: 0, total: missingFirst.count)
+                }
+                var done = 0
+                await withTaskGroup(of: Void.self) { group in
+                    var next = 0
+                    for _ in 0..<min(3, missingFirst.count) {
+                        let item = missingFirst[next]; next += 1
+                        group.addTask {
+                            _ = await ThumbnailCache.shared.thumbnail(
+                                for: item,
+                                maxPixelSize: CGFloat(size),
+                                lane: .grid
+                            )
+                        }
+                    }
+                    while await group.next() != nil {
+                        done += 1
+                        if self.scanToken == token {
+                            self.scanProgress = ScanProgress(phase: .preparing, done: done, total: missingFirst.count)
+                        }
+                        if next < missingFirst.count {
+                            let item = missingFirst[next]; next += 1
+                            group.addTask {
+                                _ = await ThumbnailCache.shared.thumbnail(
+                                    for: item,
+                                    maxPixelSize: CGFloat(size),
+                                    lane: .grid
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         allAssets = merged
         for id in targetIDs where liveRootIDs.contains(id) {
             subfoldersByRoot[id] = scanned.subfolders[id] ?? []

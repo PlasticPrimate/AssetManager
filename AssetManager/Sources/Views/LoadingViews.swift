@@ -38,7 +38,7 @@ struct ScanLoadingView: View {
     }
 
     private static func fraction(_ p: ScanProgress) -> Double? {
-        guard p.phase == .reading, p.total > 0 else { return nil }
+        guard (p.phase == .reading || p.phase == .preparing), p.total > 0 else { return nil }
         return Double(p.done) / Double(p.total)
     }
 
@@ -49,6 +49,8 @@ struct ScanLoadingView: View {
             return p.done == 0 ? "Looking for pictures" : "Found \(p.done.formatted())"
         case .reading:
             return "Reading \(p.done.formatted()) of \(p.total.formatted())"
+        case .preparing:
+            return "Preparing previews · \(p.done.formatted()) of \(p.total.formatted())"
         }
     }
 }

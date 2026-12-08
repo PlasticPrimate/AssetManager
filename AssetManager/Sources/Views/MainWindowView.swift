@@ -35,31 +35,36 @@ struct MainWindowView: View {
                     DownloadCenterView(downloads: downloads, library: library)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
+                    // The top bar spans the grid AND the Inspector, so opening the Inspector never
+                    // moves the top bar's controls (the Inspector button stays under the cursor).
                     VStack(spacing: 0) {
                         topToolbar
                             .zIndex(5)
-                        AssetGridContainer(library: library)
+                        HStack(spacing: 0) {
+                            AssetGridContainer(library: library)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                            if library.isInspectorVisible {
+                                InspectorView(library: library)
+                                    .overlay(alignment: .leading) {
+                                        NativePaneDivider(
+                                            isLeadingPane: false,
+                                            currentWidth: { library.inspectorWidth },
+                                            minWidth: 240,
+                                            maxWidth: 440,
+                                            defaultWidth: 296,
+                                            onResize: { library.inspectorWidth = $0 },
+                                            onEnd: { library.persistPaneWidths() }
+                                        )
+                                        .frame(width: 8)
+                                        .offset(x: -4)
+                                    }
+                                    .zIndex(2)
+                                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                            }
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    if library.isInspectorVisible {
-                        InspectorView(library: library)
-                            .overlay(alignment: .leading) {
-                                NativePaneDivider(
-                                    isLeadingPane: false,
-                                    currentWidth: { library.inspectorWidth },
-                                    minWidth: 240,
-                                    maxWidth: 440,
-                                    defaultWidth: 296,
-                                    onResize: { library.inspectorWidth = $0 },
-                                    onEnd: { library.persistPaneWidths() }
-                                )
-                                .frame(width: 8)
-                                .offset(x: -4)
-                            }
-                            .zIndex(2)
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
-                    }
                 }
             }
             .background(StudioTheme.bgCanvas)

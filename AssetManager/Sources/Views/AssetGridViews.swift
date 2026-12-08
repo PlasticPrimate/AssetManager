@@ -1109,8 +1109,8 @@ private final class EdgeScrollLinkTarget: NSObject {
 }
 
 
-/// How a tile arrives when a folder opens or the sort changes: it fades in while rising 8pt,
-/// row by row from the top (35ms apart, capped so lower rows don't wait). Strong ease-out, 280ms.
+/// How a tile arrives when a folder opens or the sort changes: it fades in while rising 12pt,
+/// row by row from the top (50ms apart, capped so lower rows don't wait). Soft ease-out, 500ms.
 /// With Reduce Motion it only fades.
 /// The tile itself is kept (its image stays loaded); only its look is reset and replayed.
 private struct TileEntrance: ViewModifier {
@@ -1123,14 +1123,15 @@ private struct TileEntrance: ViewModifier {
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         content
             .opacity(shown ? 1 : 0)
-            .offset(y: shown || reduce ? 0 : 8)
+            .offset(y: shown || reduce ? 0 : 12)
             .onAppear { reveal() }
             .onChange(of: token) { _, _ in reveal() }
     }
 
     private func reveal() {
         guard revealedToken != token else { return }
-        withAnimation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.28).delay(Double(min(row, 6)) * 0.035)) {
+        // Softer ease-out (easeOutCubic), half a second, rows 50ms apart.
+        withAnimation(.timingCurve(0.33, 1, 0.68, 1, duration: 0.5).delay(Double(min(row, 8)) * 0.05)) {
             revealedToken = token
         }
     }

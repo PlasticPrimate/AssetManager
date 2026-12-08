@@ -138,6 +138,7 @@ struct MainWindowView: View {
                 viewModeIconButton
 
                 Button {
+                    library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
                     library.isInspectorVisible.toggle()
                 } label: {
                     Image(systemName: "info.circle")
@@ -222,26 +223,55 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
     @MainActor
     final class Coordinator {
         var library: LibraryStore
-        private var monitor: Any?
+        private var keyMonitor: Any?
+        private var mouseMonitor: Any?
 
         init(library: LibraryStore) {
             self.library = library
         }
 
         func startMonitoring() {
-            guard monitor == nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                let consumed = MainActor.assumeIsolated {
-                    self?.handleKeyDown(event) ?? false
+            if keyMonitor == nil {
+                keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                    let consumed = MainActor.assumeIsolated {
+                        self?.handleKeyDown(event) ?? false
+                    }
+                    return consumed ? nil : event
                 }
-                return consumed ? nil : event
+            }
+            if mouseMonitor == nil {
+                mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { [weak self] event in
+                    MainActor.assumeIsolated {
+                        guard let self,
+                              self.library.lightboxAssetID == nil,
+                              self.library.selectedAssetID != nil else { return }
+                        // Run right after SwiftUI processes any tile or Inspector-toggle tap on this mouseUp
+                        DispatchQueue.main.async {
+                            guard self.library.lightboxAssetID == nil,
+                                  self.library.selectedAssetID != nil else { return }
+                            let elapsed = ProcessInfo.processInfo.systemUptime - self.library.lastSelectionPreservingTap
+                            if elapsed > 0.08 {
+                                var t = Transaction()
+                                t.disablesAnimations = true
+                                withTransaction(t) {
+                                    self.library.selectedAssetID = nil
+                                }
+                            }
+                        }
+                    }
+                    return event
+                }
             }
         }
 
         func stopMonitoring() {
-            if let monitor {
-                NSEvent.removeMonitor(monitor)
-                self.monitor = nil
+            if let keyMonitor {
+                NSEvent.removeMonitor(keyMonitor)
+                self.keyMonitor = nil
+            }
+            if let mouseMonitor {
+                NSEvent.removeMonitor(mouseMonitor)
+                self.mouseMonitor = nil
             }
         }
 

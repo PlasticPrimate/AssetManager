@@ -35,6 +35,7 @@ final class LibraryStore {
     var pendingSearchFocus: Bool = false
     var keyboardNavTrigger: Int = 0
     var gridLayoutWidth: CGFloat = 1000
+    var lastSelectionPreservingTap: TimeInterval = 0
     var activeToast: ToastNotice?
     private var toastUndoAction: (@MainActor () -> Void)?
     private var toastDismissTask: Task<Void, Never>?

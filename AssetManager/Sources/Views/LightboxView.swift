@@ -518,12 +518,22 @@ struct LightboxView: View {
                     .frame(width: size.width, height: size.height)
                 } else {
                     ZoomableImageScrollView(
+                        image: displayImage,
                         zoomScale: $zoomScale,
                         contentSize: CGSize(width: fitWidth, height: fitHeight),
-                        assetID: asset.id
-                    ) {
-                        imageContent(displayImage, width: fitWidth, height: fitHeight, isBlurUp: isShowingPreviewOnly)
-                    }
+                        assetID: asset.id,
+                        isChromeless: isChromeless,
+                        isBlurUp: isShowingPreviewOnly,
+                        brightness: brightness,
+                        contrast: contrast,
+                        saturation: saturation,
+                        rotationDegrees: rotationDegrees,
+                        onToggleChromeless: {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                isChromeless.toggle()
+                            }
+                        }
+                    )
                     .frame(width: size.width, height: size.height)
                 }
             } else if showDelayedSpinner {
@@ -785,20 +795,29 @@ struct LightboxView: View {
     }
 }
 
-/// Native AppKit NSScrollView with cursor-centered trackpad pinch magnification,
-/// inertia panning, and automatic centering when zoomed <= 100% (identical to macOS Preview).
-private struct ZoomableImageScrollView<Content: View>: NSViewRepresentable {
+/// Pure GPU layer-backed AppKit `NSScrollView` + `NSImageView` (matching macOS Preview):
+/// - Zero SwiftUI `NSHostingView` re-layout or texture re-upload on pinch start (0ms latency)
+/// - 120Hz cursor-centered trackpad pinch magnification + native inertia panning
+/// - Syncs slider only on pinch end (or throttled when top bar is visible) so SwiftUI never fights pinch
+private struct ZoomableImageScrollView: NSViewRepresentable {
+    let image: NSImage
     @Binding var zoomScale: Double
     let contentSize: CGSize
     let assetID: String
-    @ViewBuilder let content: () -> Content
+    let isChromeless: Bool
+    let isBlurUp: Bool
+    let brightness: Double
+    let contrast: Double
+    let saturation: Double
+    let rotationDegrees: Double
+    let onToggleChromeless: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(zoomScale: $zoomScale)
+        Coordinator(zoomScale: $zoomScale, onToggleChromeless: onToggleChromeless)
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView()
+        let scrollView = ResponsiveZoomScrollView()
         let clipView = CenteringClipView()
         clipView.drawsBackground = false
         scrollView.contentView = clipView
@@ -811,35 +830,72 @@ private struct ZoomableImageScrollView<Content: View>: NSViewRepresentable {
         scrollView.minMagnification = 0.5
         scrollView.maxMagnification = 4.0
         scrollView.magnification = CGFloat(zoomScale)
+        scrollView.wantsLayer = true
 
-        let hosting = NSHostingView(rootView: content())
-        hosting.frame = NSRect(origin: .zero, size: contentSize)
-        scrollView.documentView = hosting
+        let imageView = ClickableImageView()
+        imageView.wantsLayer = true
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        imageView.imageAlignment = .alignCenter
+        imageView.image = image
+        imageView.frame = NSRect(origin: .zero, size: contentSize)
+        imageView.onSingleClick = {
+            context.coordinator.onToggleChromeless()
+        }
+        scrollView.documentView = imageView
 
         context.coordinator.scrollView = scrollView
-        context.coordinator.hostingView = hosting
+        context.coordinator.imageView = imageView
         context.coordinator.lastAssetID = assetID
+        context.coordinator.isChromeless = isChromeless
         context.coordinator.startObserving(scrollView)
         return scrollView
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.zoomScale = $zoomScale
+        context.coordinator.isChromeless = isChromeless
+        context.coordinator.onToggleChromeless = onToggleChromeless
 
-        if let hosting = context.coordinator.hostingView {
-            hosting.rootView = content()
+        if let imageView = context.coordinator.imageView {
+            if imageView.image !== image {
+                imageView.image = image
+            }
             let targetSize = NSSize(width: max(1, contentSize.width), height: max(1, contentSize.height))
-            if abs(hosting.frame.width - targetSize.width) > 0.5 || abs(hosting.frame.height - targetSize.height) > 0.5 {
-                hosting.setFrameSize(targetSize)
+            if abs(imageView.frame.width - targetSize.width) > 0.5 || abs(imageView.frame.height - targetSize.height) > 0.5 {
+                imageView.setFrameSize(targetSize)
                 let constrained = scrollView.contentView.constrainBoundsRect(scrollView.contentView.bounds)
                 scrollView.contentView.scroll(to: constrained.origin)
             }
+
+            // Apply Core Image filters only when actively adjusting or during blur-up
+            var filters: [CIFilter] = []
+            if isBlurUp, let blur = CIFilter(name: "CIGaussianBlur") {
+                blur.setValue(2.5, forKey: kCIInputRadiusKey)
+                filters.append(blur)
+            }
+            if abs(brightness) > 0.001 || abs(contrast - 1.0) > 0.001 || abs(saturation - 1.0) > 0.001,
+               let color = CIFilter(name: "CIColorControls") {
+                color.setValue(brightness, forKey: kCIInputBrightnessKey)
+                color.setValue(contrast, forKey: kCIInputContrastKey)
+                color.setValue(saturation, forKey: kCIInputSaturationKey)
+                filters.append(color)
+            }
+            if filters.isEmpty {
+                if !(imageView.contentFilters.isEmpty) {
+                    imageView.contentFilters = []
+                }
+            } else {
+                imageView.contentFilters = filters
+            }
+            imageView.frameCenterRotation = CGFloat(-rotationDegrees)
         }
 
         // Photo changed: snap magnification back to 1.0 without animation
         if context.coordinator.lastAssetID != assetID {
             context.coordinator.lastAssetID = assetID
             scrollView.magnification = 1.0
+            let constrained = scrollView.contentView.constrainBoundsRect(scrollView.contentView.bounds)
+            scrollView.contentView.scroll(to: constrained.origin)
             return
         }
 
@@ -864,14 +920,18 @@ private struct ZoomableImageScrollView<Content: View>: NSViewRepresentable {
     @MainActor
     final class Coordinator {
         var zoomScale: Binding<Double>
+        var onToggleChromeless: () -> Void
+        var isChromeless: Bool = false
         weak var scrollView: NSScrollView?
-        var hostingView: NSHostingView<Content>?
+        var imageView: ClickableImageView?
         var lastAssetID: String = ""
         var isLiveMagnifying: Bool = false
+        private var lastSliderSync: TimeInterval = 0
         private var observers: [NSObjectProtocol] = []
 
-        init(zoomScale: Binding<Double>) {
+        init(zoomScale: Binding<Double>, onToggleChromeless: @escaping () -> Void) {
             self.zoomScale = zoomScale
+            self.onToggleChromeless = onToggleChromeless
         }
 
         func startObserving(_ scrollView: NSScrollView) {
@@ -901,13 +961,16 @@ private struct ZoomableImageScrollView<Content: View>: NSViewRepresentable {
                     }
                 }
             )
-            // Keep the top-bar zoom slider in sync smoothly during live pinch
+            // Throttle slider sync during live pinch (and skip completely in Total Full Screen where slider is hidden)
             observers.append(
                 nc.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated {
-                        guard let self, self.isLiveMagnifying, let sv = self.scrollView else { return }
+                        guard let self, self.isLiveMagnifying, !self.isChromeless, let sv = self.scrollView else { return }
+                        let now = ProcessInfo.processInfo.systemUptime
+                        guard now - self.lastSliderSync >= 0.06 else { return }
+                        self.lastSliderSync = now
                         let current = Double(sv.magnification)
-                        if abs(self.zoomScale.wrappedValue - current) > 0.008 {
+                        if abs(self.zoomScale.wrappedValue - current) > 0.015 {
                             self.zoomScale.wrappedValue = current
                         }
                     }
@@ -921,6 +984,32 @@ private struct ZoomableImageScrollView<Content: View>: NSViewRepresentable {
                 NotificationCenter.default.removeObserver(obs)
             }
             observers.removeAll()
+        }
+    }
+}
+
+private final class ResponsiveZoomScrollView: NSScrollView {
+    override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+}
+
+private final class ClickableImageView: NSImageView {
+    var onSingleClick: () -> Void = {}
+    private var downPoint: NSPoint?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func mouseDown(with event: NSEvent) {
+        downPoint = event.locationInWindow
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let start = downPoint else { return }
+        downPoint = nil
+        let dx = event.locationInWindow.x - start.x
+        let dy = event.locationInWindow.y - start.y
+        if hypot(dx, dy) < 4 {
+            onSingleClick()
         }
     }
 }

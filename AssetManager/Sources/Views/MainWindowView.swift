@@ -139,30 +139,10 @@ struct MainWindowView: View {
 
             Spacer(minLength: 8)
 
-            // Right Controls: Compact Scale Slider + Single Animated View Switcher + URL CTA + Inspector Toggle
+            // Right Controls: Compact Scale Slider + Single Animated View Switcher + Inspector Toggle
             HStack(spacing: 10) {
                 scaleSlider
                 viewModeIconButton
-
-                Button {
-                    library.selection = .downloads
-                    downloads.focusURLInputTrigger += 1
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .bold))
-                        Text("URL")
-                            .font(StudioTheme.ui(12, weight: .medium))
-                        Text("⌘D")
-                            .font(StudioTheme.mono(10, weight: .medium))
-                            .foregroundStyle(StudioTheme.textMuted)
-                    }
-                    .foregroundStyle(StudioTheme.bgCanvas)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
-                }
-                .buttonStyle(.plain)
 
                 Button {
                     library.isInspectorVisible.toggle()

@@ -1,6 +1,10 @@
 # Handoff: open work
 
-Only work that isn't finished. Delete an entry when it ships. Lasting lessons go in ARCHITECTURE.md.
+**This file holds unfinished work only. Every agent keeps it that way:**
+- **Before finishing a task:** delete any entry it shipped or answered, in the same commit. Git history keeps the old text.
+- **Failed attempts** may sit under their open item. When the item ships, move them and any lessons to ARCHITECTURE.md (the why) or AGENTS.md (a rule).
+- **No conversation:** no replies, review threads or status logs. Commit messages are the log.
+- **Budget:** about 30 lines. If it's longer, clean it up before adding anything.
 
 **Updated:** 2026-12-08 by Claude, at v0.5.94. One release each; the owner picks the order.
 

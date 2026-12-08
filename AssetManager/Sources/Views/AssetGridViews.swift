@@ -356,126 +356,13 @@ struct AssetGridContainer: View {
     @Bindable var library: LibraryStore
     @ViewState private var renderedColumns: Int = 4
     @ViewState private var columnCommitTask: Task<Void, Never>?
-    @ViewState private var scrollPosition = ScrollPosition()
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
-        let items = library.filteredAssets
-
-        if items.isEmpty {
+        if library.filteredAssets.isEmpty {
             emptyStateView
         } else {
-            let isUniform = library.viewMode == .uniform
-            let ratios = items.map(\.aspectRatio)
-            let cols = max(1, renderedColumns)
-            let colWidth = max(40, (library.gridLayoutWidth - 14 * CGFloat(cols - 1)) / CGFloat(cols))
-            let screenScale = NSScreen.main?.backingScaleFactor ?? 2
-            let rowByID = Dictionary(items.enumerated().map { ($1.id, $0 / cols) }, uniquingKeysWith: { a, _ in a })
-
-            ScrollViewReader { proxy in
-                ScrollView(.vertical) {
-                    AssetGalleryLayout(
-                        columns: renderedColumns,
-                        spacing: 14,
-                        isUniform: isUniform,
-                        aspectRatios: ratios
-                    ) {
-                        ForEach(items) { item in
-                            AssetTileView(
-                                item: item,
-                                library: library,
-                                previewTier: ThumbnailCache.gridTier(
-                                    forCard: CGSize(
-                                        width: colWidth,
-                                        height: isUniform ? colWidth : colWidth / max(0.05, item.aspectRatio)
-                                    ),
-                                    aspectRatio: item.aspectRatio,
-                                    scale: screenScale
-                                ),
-                                onDragStart: { image, grab in
-                                    dragController.beginDrag(
-                                        itemID: item.id,
-                                        items: items,
-                                        columns: renderedColumns,
-                                        isUniform: isUniform,
-                                        width: library.gridLayoutWidth,
-                                        image: image,
-                                        grab: grab
-                                    )
-                                },
-                                onDragMoved: { delta, outside in
-                                    dragController.dragDelta = delta
-                                    if dragController.isOutsideWindow != outside {
-                                        dragController.isOutsideWindow = outside
-                                    }
-                                },
-                                onDragEnd: { operation in
-                                    dragController.dragSessionEnded(operation: operation)
-                                }
-                            )
-                            .modifier(TileEntrance(row: rowByID[item.id] ?? 0, token: library.gridRevealToken))
-                            .id(item.id)
-                        }
-                    }
-                    .overlay(alignment: .topLeading) {
-                        GridDragOverlay(controller: dragController)
-                    }
-                    .onDrop(
-                        of: [.assetManagerID],
-                        delegate: GridReorderDropDelegate(
-                            controller: dragController,
-                            library: library
-                        )
-                    )
-                    .onGeometryChange(for: CGPoint.self) { geo in
-                        geo.frame(in: .global).origin
-                    } action: { origin in
-                        dragController.layoutMoved(to: origin)
-                    }
-                    .background(
-                        GeometryReader { layoutGeo in
-                            Color.clear
-                                .onAppear {
-                                    library.gridLayoutWidth = max(100, layoutGeo.size.width)
-                                }
-                                .onChange(of: layoutGeo.size.width) { _, newWidth in
-                                    library.gridLayoutWidth = max(100, newWidth)
-                                }
-                        }
-                    )
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 20)
-                    .animation(.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25), value: renderedColumns)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
-                }
-                .onGeometryChange(for: CGRect.self) { geo in
-                    geo.frame(in: .global)
-                } action: { rect in
-                    dragController.gridViewport = rect
-                }
-                .scrollPosition($scrollPosition)
-                .onScrollGeometryChange(for: CGPoint.self) { geo in
-                    CGPoint(x: geo.contentOffset.y, y: max(0, geo.contentSize.height - geo.containerSize.height))
-                } action: { _, value in
-                    dragController.scrollOffsetY = value.x
-                    dragController.maxScrollOffsetY = value.y
-                }
-                .onAppear {
-                    dragController.scrollToY = { y in scrollPosition.scrollTo(y: y) }
-                }
-                .onChange(of: library.currentViewKey) { _, _ in
-                    var t = Transaction()
-                    t.disablesAnimations = true
-                    withTransaction(t) { scrollPosition.scrollTo(edge: .top) }
-                }
-                .onChange(of: library.keyboardNavTrigger) { _, _ in
-                    if let targetID = library.selectedAssetID {
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            proxy.scrollTo(targetID)
-                        }
-                    }
-                }
-            }
+            GridScroller(library: library, columns: renderedColumns)
             .background(StudioTheme.bgCanvas)
             .onAppear {
                 renderedColumns = library.gridColumnCount
@@ -533,6 +420,143 @@ struct AssetGridContainer: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(StudioTheme.bgCanvas)
+    }
+}
+
+/// The scrolling part of the grid. It owns the scroll position, which edge scrolling changes on every
+/// frame; the cards live in `GridContent`, whose inputs don't change while scrolling, so scrolling never
+/// rebuilds the cards (that made edge scrolling with a picture in hand stutter).
+private struct GridScroller: View {
+    let library: LibraryStore
+    let columns: Int
+    @ViewState private var scrollPosition = ScrollPosition()
+    private var dragController: GridDragController { library.drag }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                GridContent(library: library, columns: columns)
+            }
+            .onGeometryChange(for: CGRect.self) { geo in
+                geo.frame(in: .global)
+            } action: { rect in
+                dragController.gridViewport = rect
+            }
+            .scrollPosition($scrollPosition)
+            .onScrollGeometryChange(for: CGPoint.self) { geo in
+                CGPoint(x: geo.contentOffset.y, y: max(0, geo.contentSize.height - geo.containerSize.height))
+            } action: { _, value in
+                dragController.scrollOffsetY = value.x
+                dragController.maxScrollOffsetY = value.y
+            }
+            .onAppear {
+                dragController.scrollToY = { y in scrollPosition.scrollTo(y: y) }
+            }
+            .onChange(of: library.currentViewKey) { _, _ in
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) { scrollPosition.scrollTo(edge: .top) }
+            }
+            .onChange(of: library.keyboardNavTrigger) { _, _ in
+                if let targetID = library.selectedAssetID {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        proxy.scrollTo(targetID)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// All the cards. Only rebuilt when the library or column count changes, never by scrolling.
+private struct GridContent: View {
+    let library: LibraryStore
+    let columns: Int
+    private var dragController: GridDragController { library.drag }
+
+    var body: some View {
+        let items = library.filteredAssets
+        let renderedColumns = columns
+        let isUniform = library.viewMode == .uniform
+        let ratios = items.map(\.aspectRatio)
+        let cols = max(1, renderedColumns)
+        let colWidth = max(40, (library.gridLayoutWidth - 14 * CGFloat(cols - 1)) / CGFloat(cols))
+        let screenScale = NSScreen.main?.backingScaleFactor ?? 2
+        let rowByID = Dictionary(items.enumerated().map { ($1.id, $0 / cols) }, uniquingKeysWith: { a, _ in a })
+
+        AssetGalleryLayout(
+            columns: renderedColumns,
+            spacing: 14,
+            isUniform: isUniform,
+            aspectRatios: ratios
+        ) {
+            ForEach(items) { item in
+                AssetTileView(
+                    item: item,
+                    library: library,
+                    previewTier: ThumbnailCache.gridTier(
+                        forCard: CGSize(
+                            width: colWidth,
+                            height: isUniform ? colWidth : colWidth / max(0.05, item.aspectRatio)
+                        ),
+                        aspectRatio: item.aspectRatio,
+                        scale: screenScale
+                    ),
+                    onDragStart: { image, grab in
+                        dragController.beginDrag(
+                            itemID: item.id,
+                            items: items,
+                            columns: renderedColumns,
+                            isUniform: isUniform,
+                            width: library.gridLayoutWidth,
+                            image: image,
+                            grab: grab
+                        )
+                    },
+                    onDragMoved: { delta, outside in
+                        dragController.dragDelta = delta
+                        if dragController.isOutsideWindow != outside {
+                            dragController.isOutsideWindow = outside
+                        }
+                    },
+                    onDragEnd: { operation in
+                        dragController.dragSessionEnded(operation: operation)
+                    }
+                )
+                .modifier(TileEntrance(row: rowByID[item.id] ?? 0, token: library.gridRevealToken))
+                .id(item.id)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            GridDragOverlay(controller: dragController)
+        }
+        .onDrop(
+            of: [.assetManagerID],
+            delegate: GridReorderDropDelegate(
+                controller: dragController,
+                library: library
+            )
+        )
+        .onGeometryChange(for: CGPoint.self) { geo in
+            geo.frame(in: .global).origin
+        } action: { origin in
+            dragController.layoutMoved(to: origin)
+        }
+        .background(
+            GeometryReader { layoutGeo in
+                Color.clear
+                    .onAppear {
+                        library.gridLayoutWidth = max(100, layoutGeo.size.width)
+                    }
+                    .onChange(of: layoutGeo.size.width) { _, newWidth in
+                        library.gridLayoutWidth = max(100, newWidth)
+                    }
+            }
+        )
+        .padding(.horizontal, 24)
+        .padding(.vertical, 20)
+        .animation(.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25), value: renderedColumns)
+        .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
     }
 }
 

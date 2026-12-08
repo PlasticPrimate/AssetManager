@@ -926,7 +926,6 @@ final class LibraryStore {
                     existingJSONPaths.insert(fileURL.path)
                     continue
                 }
-                if candidateFiles.count >= 3000 { continue }
                 guard supportedExtensions.contains(ext) else { continue }
                 guard let rv = try? fileURL.resourceValues(forKeys: Set(keys)),
                       rv.isRegularFile == true else { continue }

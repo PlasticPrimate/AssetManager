@@ -42,13 +42,13 @@ final class LibraryStore {
     var pendingSearchFocus: Bool = false
     var keyboardNavTrigger: Int = 0
     var gridLayoutWidth: CGFloat = 1000
+    var renderedGridColumns: Int = 4
     var lastSelectionPreservingTap: TimeInterval = 0
-    var draggingAssetID: String?
-    var dropTargetAssetID: String?
     var renamingAsset: AssetItem?
     var customOrderByView: [String: [String]] = [:]
     var customNamesByPath: [String: String] = [:]
     var activeToast: ToastNotice?
+    private var orderSaveTask: Task<Void, Never>?
     private var toastUndoAction: (@MainActor () -> Void)?
     private var toastDismissTask: Task<Void, Never>?
     /// Discrete thumbnail size step (1 = 8 columns smallest ... 7 = 2 columns largest).
@@ -154,11 +154,10 @@ final class LibraryStore {
         customNamesByPath[item.url.path] != nil
     }
 
-    func moveAsset(draggedID: String, before targetID: String) {
-        guard draggedID != targetID else { return }
+    func moveAsset(id draggedID: String, toIndex targetIndex: Int, visibleIDs: [String]? = nil) {
         let key = currentViewKey
-        let currentVisibleIDs = filteredAssets.map(\.id)
-        guard currentVisibleIDs.contains(draggedID), currentVisibleIDs.contains(targetID) else { return }
+        let currentVisibleIDs = visibleIDs ?? filteredAssets.map(\.id)
+        guard currentVisibleIDs.contains(draggedID), !currentVisibleIDs.isEmpty else { return }
 
         if sortOrder != .custom {
             customOrderByView[key] = currentVisibleIDs
@@ -166,15 +165,18 @@ final class LibraryStore {
         }
 
         var order = customOrderByView[key] ?? currentVisibleIDs
-        // Ensure all currently visible items are represented in the order list
         let existingSet = Set(order)
         let missing = currentVisibleIDs.filter { !existingSet.contains($0) }
         if !missing.isEmpty {
             order = missing + order
         }
 
-        guard let fromIdx = order.firstIndex(of: draggedID),
-              let toIdx = order.firstIndex(of: targetID) else { return }
+        let clampedVisibleIdx = min(max(0, targetIndex), currentVisibleIDs.count - 1)
+        let targetVisibleID = currentVisibleIDs[clampedVisibleIdx]
+        guard draggedID != targetVisibleID,
+              let fromIdx = order.firstIndex(of: draggedID),
+              let toIdx = order.firstIndex(of: targetVisibleID) else { return }
+
         order.remove(at: fromIdx)
         order.insert(draggedID, at: toIdx)
         customOrderByView[key] = order
@@ -278,12 +280,17 @@ final class LibraryStore {
     }
 
     private func persistCustomOrder() {
+        orderSaveTask?.cancel()
         let snapshot = customOrderByView
         let target = customOrderFileURL
-        Task.detached(priority: .utility) {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: target, options: .atomic)
-            }
+        orderSaveTask = Task {
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            await Task.detached(priority: .utility) {
+                if let data = try? JSONEncoder().encode(snapshot) {
+                    try? data.write(to: target, options: .atomic)
+                }
+            }.value
         }
     }
 
@@ -562,7 +569,7 @@ final class LibraryStore {
         // Compute pixel-exact tile frames using the exact same layout engine as AssetGalleryLayout
         let frames = AssetGalleryLayout.computeFrames(
             containerWidth: gridLayoutWidth,
-            columns: gridColumnCount,
+            columns: renderedGridColumns,
             spacing: 14,
             isUniform: viewMode == .uniform,
             aspectRatios: list.map(\.aspectRatio),

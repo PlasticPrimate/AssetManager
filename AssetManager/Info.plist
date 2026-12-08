@@ -32,5 +32,18 @@
     <string>L0gb308q1E742SKuZvXHFICHj/hkP6nyX7+hFW31CZI=</string>
     <key>SUEnableAutomaticChecks</key>
     <true/>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.atelier.assetmanager.asset-id</string>
+            <key>UTTypeDescription</key>
+            <string>AssetManager Asset Identifier</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.utf8-plain-text</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>

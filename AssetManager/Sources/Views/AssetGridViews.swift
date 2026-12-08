@@ -1,10 +1,129 @@
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
+
+extension UTType {
+    static let assetManagerID = UTType(exportedAs: "com.atelier.assetmanager.asset-id", conformingTo: .utf8PlainText)
+}
+
+private extension NSPasteboard.PasteboardType {
+    static let assetManagerID = NSPasteboard.PasteboardType("com.atelier.assetmanager.asset-id")
+}
+
+/// Isolated drag state controller so individual AssetTileViews never re-render when drag hover targets change.
+@MainActor
+@Observable
+final class GridDragController {
+    var draggingID: String?
+    var sourceFrame: CGRect?
+    var targetIndex: Int?
+    var landingFrame: CGRect?
+
+    private(set) var snapshotIDs: [String] = []
+    private(set) var snapshotRatios: [CGFloat] = []
+    private(set) var snapshotFrames: [CGRect] = []
+    private var snapshotColumns: Int = 4
+    private var snapshotIsUniform: Bool = false
+    private var snapshotWidth: CGFloat = 1000
+    private var sourceIndex: Int?
+
+    func beginDrag(
+        itemID: String,
+        items: [AssetItem],
+        columns: Int,
+        isUniform: Bool,
+        width: CGFloat
+    ) {
+        let ids = items.map(\.id)
+        let ratios = items.map(\.aspectRatio)
+        let frames = AssetGalleryLayout.computeFrames(
+            containerWidth: width,
+            columns: columns,
+            spacing: 14,
+            isUniform: isUniform,
+            aspectRatios: ratios,
+            count: items.count
+        ).frames
+
+        guard let idx = ids.firstIndex(of: itemID), idx < frames.count else { return }
+
+        draggingID = itemID
+        snapshotIDs = ids
+        snapshotRatios = ratios
+        snapshotFrames = frames
+        snapshotColumns = columns
+        snapshotIsUniform = isUniform
+        snapshotWidth = width
+        sourceIndex = idx
+        sourceFrame = frames[idx]
+        targetIndex = nil
+        landingFrame = nil
+    }
+
+    func updateDrop(at point: CGPoint) {
+        guard let srcIdx = sourceIndex, !snapshotFrames.isEmpty else { return }
+
+        // Direct hit inside a tile frame, else nearest tile center
+        let hitIndex: Int
+        if let direct = snapshotFrames.firstIndex(where: { $0.contains(point) }) {
+            hitIndex = direct
+        } else if let maxY = snapshotFrames.map(\.maxY).max(), point.y > maxY {
+            hitIndex = snapshotFrames.count - 1
+        } else {
+            hitIndex = snapshotFrames.enumerated().min(by: { a, b in
+                let da = hypot(a.element.midX - point.x, a.element.midY - point.y)
+                let db = hypot(b.element.midX - point.x, b.element.midY - point.y)
+                return da < db
+            })?.offset ?? srcIdx
+        }
+
+        if hitIndex == srcIdx {
+            targetIndex = nil
+            landingFrame = nil
+            return
+        }
+
+        if targetIndex == hitIndex { return }
+        targetIndex = hitIndex
+
+        // Compute the honest landing-slot frame for the hypothetical new order
+        var hypotheticalRatios = snapshotRatios
+        let movedRatio = hypotheticalRatios.remove(at: srcIdx)
+        hypotheticalRatios.insert(movedRatio, at: hitIndex)
+        let newFrames = AssetGalleryLayout.computeFrames(
+            containerWidth: snapshotWidth,
+            columns: snapshotColumns,
+            spacing: 14,
+            isUniform: snapshotIsUniform,
+            aspectRatios: hypotheticalRatios,
+            count: hypotheticalRatios.count
+        ).frames
+
+        landingFrame = hitIndex < newFrames.count ? newFrames[hitIndex] : snapshotFrames[hitIndex]
+    }
+
+    func clearTarget() {
+        targetIndex = nil
+        landingFrame = nil
+    }
+
+    func endDrag() {
+        draggingID = nil
+        sourceFrame = nil
+        targetIndex = nil
+        landingFrame = nil
+        sourceIndex = nil
+        snapshotIDs = []
+        snapshotRatios = []
+        snapshotFrames = []
+    }
+}
 
 struct AssetGridContainer: View {
     @Bindable var library: LibraryStore
     @ViewState private var renderedColumns: Int = 4
     @ViewState private var columnCommitTask: Task<Void, Never>?
+    @ViewState private var dragController = GridDragController()
 
     var body: some View {
         let items = library.filteredAssets
@@ -24,10 +143,35 @@ struct AssetGridContainer: View {
                         aspectRatios: ratios
                     ) {
                         ForEach(items) { item in
-                            AssetTileView(item: item, library: library)
-                                .id(item.id)
+                            AssetTileView(
+                                item: item,
+                                library: library,
+                                onDragStart: {
+                                    dragController.beginDrag(
+                                        itemID: item.id,
+                                        items: items,
+                                        columns: renderedColumns,
+                                        isUniform: isUniform,
+                                        width: library.gridLayoutWidth
+                                    )
+                                },
+                                onDragEnd: {
+                                    dragController.endDrag()
+                                }
+                            )
+                            .id(item.id)
                         }
                     }
+                    .overlay(alignment: .topLeading) {
+                        GridDragOverlay(controller: dragController)
+                    }
+                    .onDrop(
+                        of: [.assetManagerID],
+                        delegate: GridReorderDropDelegate(
+                            controller: dragController,
+                            library: library
+                        )
+                    )
                     .background(
                         GeometryReader { layoutGeo in
                             Color.clear
@@ -56,6 +200,7 @@ struct AssetGridContainer: View {
             .background(StudioTheme.bgCanvas)
             .onAppear {
                 renderedColumns = library.gridColumnCount
+                library.renderedGridColumns = library.gridColumnCount
             }
             .onChange(of: library.gridColumnCount) { _, targetCols in
                 // Tiny 55ms coalesce: single clicks/slow drags feel instant, while fast drags
@@ -65,6 +210,12 @@ struct AssetGridContainer: View {
                     try? await Task.sleep(for: .milliseconds(55))
                     guard !Task.isCancelled else { return }
                     renderedColumns = targetCols
+                    library.renderedGridColumns = targetCols
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                if dragController.draggingID != nil {
+                    dragController.endDrag()
                 }
             }
         }
@@ -198,10 +349,11 @@ struct AssetGalleryLayout: Layout {
 struct AssetTileView: View {
     let item: AssetItem
     @Bindable var library: LibraryStore
+    let onDragStart: () -> Void
+    let onDragEnd: () -> Void
 
     @ViewState private var thumbnail: NSImage?
     @ViewState private var isHovered: Bool = false
-    @ViewState private var lastClickTime: Date = .distantPast
 
     private var isSelected: Bool {
         library.selectedAssetID == item.id
@@ -271,22 +423,10 @@ struct AssetTileView: View {
         .overlay(
             RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
                 .stroke(
-                    library.dropTargetAssetID == item.id
-                        ? StudioTheme.accentFocus
-                        : (isSelected ? StudioTheme.accentFocus : Color.white.opacity(isHovered ? 0.16 : 0.06)),
-                    lineWidth: (library.dropTargetAssetID == item.id || isSelected) ? 2 : 1
+                    isSelected ? StudioTheme.accentFocus : Color.white.opacity(isHovered ? 0.16 : 0.06),
+                    lineWidth: isSelected ? 2 : 1
                 )
         )
-        .overlay(alignment: .top) {
-            if library.dropTargetAssetID == item.id {
-                Capsule()
-                    .fill(StudioTheme.accentFocus)
-                    .frame(height: 3)
-                    .padding(.horizontal, 6)
-                    .offset(y: -6)
-            }
-        }
-        .opacity(library.draggingAssetID == item.id ? 0.42 : 1.0)
         .overlay {
             TileDragInteractionOverlay(
                 item: item,
@@ -303,22 +443,10 @@ struct AssetTileView: View {
                     library.selectedAssetID = item.id
                     library.lightboxAssetID = item.id
                 },
-                onDragStart: {
-                    library.draggingAssetID = item.id
-                    library.dropTargetAssetID = nil
-                },
-                onDragEnd: {
-                    if library.draggingAssetID == item.id {
-                        library.draggingAssetID = nil
-                    }
-                    library.dropTargetAssetID = nil
-                }
+                onDragStart: onDragStart,
+                onDragEnd: onDragEnd
             )
         }
-        .onDrop(
-            of: [UTType.fileURL],
-            delegate: AssetReorderDropDelegate(targetItem: item, library: library)
-        )
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.12)) {
                 isHovered = hovering
@@ -353,11 +481,45 @@ struct AssetTileView: View {
     }
 }
 
+/// Single overlay over AssetGalleryLayout drawing the recessed source placeholder and honest landing-slot outline.
+private struct GridDragOverlay: View {
+    let controller: GridDragController
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if let src = controller.sourceFrame {
+                RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                    .fill(StudioTheme.bgCanvas.opacity(0.72))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                            .strokeBorder(StudioTheme.borderStrong, style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                    )
+                    .frame(width: src.width, height: src.height)
+                    .offset(x: src.minX, y: src.minY)
+            }
+
+            if let landing = controller.landingFrame {
+                RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                    .fill(Color.white.opacity(0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                            .stroke(StudioTheme.accentFocus, lineWidth: 2)
+                    )
+                    .frame(width: landing.width, height: landing.height)
+                    .offset(x: landing.minX, y: landing.minY)
+                    .animation(.easeOut(duration: 0.12), value: landing)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
 /// Native AppKit drag source & click handler:
 /// - Single click: instant 0ms selection
 /// - Double click: opens Lightbox
-/// - Drag inside app: `.move` for live grid reordering
-/// - Drag outside app (Finder, Desktop, Figma, Slack, etc.): `.copy` ONLY (never moves files out of library)
+/// - Control-click: passes through to context menu
+/// - Drag inside window: 1:1 full-size tile snapshot at exact tile bounds
+/// - Drag outside window (Finder, Desktop, Figma, Slack, etc.): swaps to compact thumbnail preview with `.copy` ONLY
 private struct TileDragInteractionOverlay: NSViewRepresentable {
     let item: AssetItem
     let onSelect: () -> Void
@@ -390,18 +552,23 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
         var onDragStart: () -> Void = {}
         var onDragEnd: () -> Void = {}
 
-        private var mouseDownEvent: NSEvent?
+        private var mouseDownPoint: NSPoint?
         private var didStartDrag = false
         private var showingExternalPreview = false
-        private var cachedExternalPreview: NSImage?
-        private var externalPreviewSize: NSSize = NSSize(width: 110, height: 110)
-
-        private static let transparentPixel = NSImage(size: NSSize(width: 1, height: 1))
+        private var fullSizeSnapshot: NSImage?
+        private var fullSizeBounds: NSSize = .zero
+        private var compactSnapshot: NSImage?
+        private var compactSize: NSSize = NSSize(width: 112, height: 112)
+        private var grabRatio: CGPoint = CGPoint(x: 0.5, y: 0.5)
 
         override var mouseDownCanMoveWindow: Bool { false }
 
         override func mouseDown(with event: NSEvent) {
-            mouseDownEvent = event
+            if event.modifierFlags.contains(.control) {
+                super.mouseDown(with: event)
+                return
+            }
+            mouseDownPoint = event.locationInWindow
             didStartDrag = false
             onSelect()
             if event.clickCount >= 2 {
@@ -410,32 +577,52 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
         }
 
         override func mouseDragged(with event: NSEvent) {
-            guard !didStartDrag, let downEvent = mouseDownEvent, let item else { return }
-            let dx = event.locationInWindow.x - downEvent.locationInWindow.x
-            let dy = event.locationInWindow.y - downEvent.locationInWindow.y
+            guard !didStartDrag, let startPt = mouseDownPoint, let item else { return }
+            let dx = event.locationInWindow.x - startPt.x
+            let dy = event.locationInWindow.y - startPt.y
             guard hypot(dx, dy) >= 5 else { return }
 
             didStartDrag = true
             showingExternalPreview = false
             onDragStart()
 
-            cachedExternalPreview = ThumbnailCache.shared.syncPreviewImage(for: item)
-            let previewW: CGFloat = min(130, max(76, bounds.width * 0.55))
-            let previewH: CGFloat = previewW / max(0.45, min(2.2, item.aspectRatio))
-            externalPreviewSize = NSSize(width: previewW, height: previewH)
-
-            // Start with an invisible drag image while inside the window so the grid itself glides cleanly
-            let draggingItem = NSDraggingItem(pasteboardWriter: item.url as NSURL)
-            let localPoint = convert(event.locationInWindow, from: nil)
-            draggingItem.setDraggingFrame(
-                NSRect(x: localPoint.x, y: localPoint.y, width: 1, height: 1),
-                contents: Self.transparentPixel
+            let localGrab = convert(startPt, from: nil)
+            grabRatio = CGPoint(
+                x: min(max(localGrab.x / max(1, bounds.width), 0.1), 0.9),
+                y: min(max(localGrab.y / max(1, bounds.height), 0.1), 0.9)
             )
-            beginDraggingSession(with: [draggingItem], event: downEvent, source: self)
+
+            let rawThumb = ThumbnailCache.shared.syncPreviewImage(for: item)
+            fullSizeBounds = bounds.size
+            fullSizeSnapshot = Self.renderTileSnapshot(
+                image: rawThumb,
+                size: bounds.size,
+                cornerRadius: StudioTheme.radiusCard
+            )
+
+            let compactW: CGFloat = min(124, max(80, bounds.width * 0.48))
+            let compactH: CGFloat = compactW / max(0.45, min(2.2, item.aspectRatio))
+            compactSize = NSSize(width: compactW, height: compactH)
+            compactSnapshot = Self.renderTileSnapshot(
+                image: rawThumb,
+                size: compactSize,
+                cornerRadius: 6
+            )
+
+            let pbItem = NSPasteboardItem()
+            pbItem.setString(item.url.absoluteString, forType: .fileURL)
+            pbItem.setString(item.id, forType: .assetManagerID)
+
+            let draggingItem = NSDraggingItem(pasteboardWriter: pbItem)
+            draggingItem.setDraggingFrame(bounds, contents: fullSizeSnapshot)
+
+            let session = beginDraggingSession(with: [draggingItem], event: event, source: self)
+            session.draggingFormation = .none
+            session.animatesToStartingPositionsOnCancelOrFail = true
         }
 
         override func mouseUp(with event: NSEvent) {
-            mouseDownEvent = nil
+            mouseDownPoint = nil
             didStartDrag = false
         }
 
@@ -447,20 +634,27 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
             session.enumerateDraggingItems(
                 options: [],
                 for: nil,
-                classes: [NSURL.self],
+                classes: [NSPasteboardItem.self],
                 searchOptions: [:]
             ) { draggingItem, _, _ in
-                if isOutsideWindow, let preview = self.cachedExternalPreview {
-                    let w = self.externalPreviewSize.width
-                    let h = self.externalPreviewSize.height
+                if isOutsideWindow, let compact = self.compactSnapshot {
+                    let w = self.compactSize.width
+                    let h = self.compactSize.height
                     draggingItem.setDraggingFrame(
-                        NSRect(x: screenPoint.x - w / 2, y: screenPoint.y - h / 2, width: w, height: h),
-                        contents: preview
+                        NSRect(x: screenPoint.x - w * 0.5, y: screenPoint.y - h * 0.5, width: w, height: h),
+                        contents: compact
                     )
-                } else {
+                } else if let full = self.fullSizeSnapshot {
+                    let w = self.fullSizeBounds.width
+                    let h = self.fullSizeBounds.height
                     draggingItem.setDraggingFrame(
-                        NSRect(x: screenPoint.x, y: screenPoint.y, width: 1, height: 1),
-                        contents: Self.transparentPixel
+                        NSRect(
+                            x: screenPoint.x - w * self.grabRatio.x,
+                            y: screenPoint.y - h * self.grabRatio.y,
+                            width: w,
+                            height: h
+                        ),
+                        contents: full
                     )
                 }
             }
@@ -479,46 +673,82 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
 
         func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
             showingExternalPreview = false
-            cachedExternalPreview = nil
+            fullSizeSnapshot = nil
+            compactSnapshot = nil
+            mouseDownPoint = nil
+            didStartDrag = false
             onDragEnd()
+        }
+
+        /// Renders a crisp aspect-fill rounded tile snapshot at exact 1:1 size for the drag session.
+        private static func renderTileSnapshot(image: NSImage?, size: NSSize, cornerRadius: CGFloat) -> NSImage {
+            let safeW = max(24, size.width)
+            let safeH = max(24, size.height)
+            let targetSize = NSSize(width: safeW, height: safeH)
+            let rendered = NSImage(size: targetSize)
+            rendered.lockFocus()
+            defer { rendered.unlockFocus() }
+
+            let rect = NSRect(origin: .zero, size: targetSize)
+            let path = NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius)
+            path.addClip()
+
+            NSColor(red: 0.094, green: 0.094, blue: 0.11, alpha: 1.0).setFill()
+            rect.fill()
+
+            if let image, image.size.width > 0, image.size.height > 0 {
+                let scale = max(safeW / image.size.width, safeH / image.size.height)
+                let drawW = image.size.width * scale
+                let drawH = image.size.height * scale
+                let drawRect = NSRect(
+                    x: (safeW - drawW) / 2,
+                    y: (safeH - drawH) / 2,
+                    width: drawW,
+                    height: drawH
+                )
+                image.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            }
+
+            NSColor(white: 1.0, alpha: 0.35).setStroke()
+            path.lineWidth = 2
+            path.stroke()
+            return rendered
         }
     }
 }
 
 @MainActor
-private struct AssetReorderDropDelegate: DropDelegate {
-    let targetItem: AssetItem
+private struct GridReorderDropDelegate: DropDelegate {
+    let controller: GridDragController
     let library: LibraryStore
 
     func dropEntered(info: DropInfo) {
-        guard let draggedID = library.draggingAssetID, draggedID != targetItem.id else { return }
-        library.dropTargetAssetID = targetItem.id
-    }
-
-    func dropExited(info: DropInfo) {
-        if library.dropTargetAssetID == targetItem.id {
-            library.dropTargetAssetID = nil
-        }
+        controller.updateDrop(at: info.location)
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        guard let draggedID = library.draggingAssetID, draggedID != targetItem.id else {
-            return DropProposal(operation: .cancel)
+        guard controller.draggingID != nil else {
+            return DropProposal(operation: .forbidden)
         }
+        controller.updateDrop(at: info.location)
         return DropProposal(operation: .move)
     }
 
+    func dropExited(info: DropInfo) {
+        controller.clearTarget()
+    }
+
     func performDrop(info: DropInfo) -> Bool {
-        guard let draggedID = library.draggingAssetID, draggedID != targetItem.id else {
-            library.draggingAssetID = nil
-            library.dropTargetAssetID = nil
+        guard let draggedID = controller.draggingID,
+              let targetIndex = controller.targetIndex else {
+            controller.endDrag()
             return false
         }
+        let visibleIDs = controller.snapshotIDs
+        controller.endDrag()
         withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-            library.moveAsset(draggedID: draggedID, before: targetItem.id)
+            library.moveAsset(id: draggedID, toIndex: targetIndex, visibleIDs: visibleIDs)
         }
-        library.draggingAssetID = nil
-        library.dropTargetAssetID = nil
         return true
     }
 }

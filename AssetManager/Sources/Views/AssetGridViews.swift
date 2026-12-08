@@ -451,8 +451,7 @@ private struct GridScroller: View {
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical) {
+        ScrollView(.vertical) {
                 GridContent(library: library, columns: columns, window: window)
             }
             .onGeometryChange(for: CGRect.self) { geo in
@@ -484,12 +483,41 @@ private struct GridScroller: View {
                 withTransaction(t) { scrollPosition.scrollTo(edge: .top) }
             }
             .onChange(of: library.keyboardNavTrigger) { _, _ in
-                if let targetID = library.selectedAssetID {
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        proxy.scrollTo(targetID)
-                    }
-                }
+                scrollSelectionIntoView()
             }
+    }
+
+    /// Arrow keys: scroll just enough to show the selected card. Its position comes from the same maths
+    /// as the layout, not from the card itself, which may only just have been built (asking the card
+    /// made the scroll jump now and then).
+    private func scrollSelectionIntoView() {
+        let items = library.filteredAssets
+        guard let id = library.selectedAssetID,
+              let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        let frames = AssetGalleryLayout.computeFrames(
+            containerWidth: library.gridLayoutWidth,
+            columns: columns,
+            spacing: 14,
+            isUniform: library.viewMode == .uniform,
+            aspectRatios: items.map(\.aspectRatio),
+            count: items.count
+        ).frames
+        guard idx < frames.count else { return }
+        let card = frames[idx].offsetBy(dx: 0, dy: 20) // the grid's top padding
+        let viewHeight = dragController.gridViewport.height
+        guard viewHeight > 0 else { return }
+        let top = dragController.scrollOffsetY
+        let gap: CGFloat = 14
+        var target = top
+        if card.minY - gap < top || card.height + gap * 2 > viewHeight {
+            target = card.minY - gap
+        } else if card.maxY + gap > top + viewHeight {
+            target = card.maxY + gap - viewHeight
+        }
+        target = min(max(0, target), dragController.maxScrollOffsetY)
+        guard abs(target - top) > 0.5 else { return }
+        withAnimation(.easeOut(duration: 0.14)) {
+            scrollPosition.scrollTo(y: target)
         }
     }
 }
@@ -529,8 +557,8 @@ private struct GridContent: View {
         let screenScale = NSScreen.main?.backingScaleFactor ?? 2
         let revealDate = library.gridRevealDate
 
-        // Which cards to build: those near the view, plus the selected and dragged ones, which must
-        // always exist (arrow keys scroll to the selection; the dragged card runs the drag).
+        // Which cards to build: those near the view, plus the dragged one, which must always exist
+        // (it runs the drag, including flying home).
         let frames = AssetGalleryLayout.computeFrames(
             containerWidth: library.previewLayoutWidth,
             columns: renderedColumns,
@@ -542,7 +570,7 @@ private struct GridContent: View {
         let margin = window.height * 1.5
         let low = window.top - margin
         let high = window.top + window.height * 1.5 + margin
-        let pinned = Set([library.selectedAssetID, dragController.draggingID, dragController.hiddenID].compactMap { $0 })
+        let pinned = Set([dragController.draggingID, dragController.hiddenID].compactMap { $0 })
         let built: [Int] = items.indices.filter { i in
             (i < frames.count && frames[i].maxY >= low && frames[i].minY <= high) || pinned.contains(items[i].id)
         }

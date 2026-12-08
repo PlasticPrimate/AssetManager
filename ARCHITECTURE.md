@@ -157,7 +157,8 @@ Each entry says what we chose, why, and what we decided against. If you want to 
 - **What happened:** the grid built every card in a folder at once. With thousands (All Assets, or a big NAS folder), every scroll frame checked every card, frames ran long and scrolling crawled and jittered.
 - **Now:** `GridContent` still works out every card's position (cheap maths, so the scroll height and Masonry order are unchanged), but only builds cards within about 1½ screens above and below the view. `AssetGalleryLayout` places those at their spots among all the pictures (`builtIndices`).
 - **The scroll position isn't watched every frame:** `GridScroller` turns it into a `GridWindow` that only changes every half screen, so the cards are rebuilt then, not on every frame (see Smoothness rules).
-- **Always built:** the selected card (the arrow keys scroll to it) and the dragged card (it runs the drag, including flying home).
+- **Always built:** the dragged card (it runs the drag, including flying home).
+- **Arrow keys** scroll using the card's position from the layout maths, not by asking the card, which may only just have been built (v0.5.66; asking the card made the scroll jump now and then).
 - **Fade-in:** only plays when you sort or open a folder. Cards built later, as you scroll, just appear (`gridRevealDate`).
 - **Why not Apple's collection view?** It would mean rewriting the Masonry layout, dragging and the fade-in. This keeps all of them as they are.
 
@@ -171,7 +172,9 @@ The cards are rebuilt whenever something they watch changes. A few values change
 2. **Before adding work to each card, ask:** does this depend on anything that changes while scrolling, dragging, resizing or animating? If yes, base it on a settled value.
 3. **Check grid changes in motion, not just on a still screen.** Every "what to check" note for a grid change should include edge scrolling with a picture in hand, sliding the sidebar and Inspector, and moving the size slider.
 4. **Treat "slightly less smooth" as an early warning.** It's usually this pattern starting, and it's easiest to fix while small.
-5. **Don't redo the same work on every read.** The sorted, filtered picture list (`filteredAssets`) and the ID and per-drive count lookups are saved in `LibraryStore` and rebuilt only when one of their inputs changes: each input bumps a change counter. If you add something new that affects which pictures show or their order, bump `listVersion` when it changes, and read it in the `filteredAssets` getter.
+5. **Cost must grow with what's on screen, not with the size of the folder.** Anything done per card (watching, tracking, loading) is multiplied by every card that exists. Only cards near the screen are built (decision 8); keep it that way, and never make every picture in a folder load, track or rebuild at once. Test changes in a folder of thousands, such as All Assets, not just a small one.
+6. **Don't ask a card where it is.** Cards come and go as you scroll. Positions come from `AssetGalleryLayout.computeFrames`, the same maths the layout uses.
+7. **Don't redo the same work on every read.** The sorted, filtered picture list (`filteredAssets`) and the ID and per-drive count lookups are saved in `LibraryStore` and rebuilt only when one of their inputs changes: each input bumps a change counter. If you add something new that affects which pictures show or their order, bump `listVersion` when it changes, and read it in the `filteredAssets` getter.
 
 ---
 

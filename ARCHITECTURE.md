@@ -117,6 +117,7 @@ Each entry says what we chose, why, and what we decided against. If you want to 
 - **Delicate parts:**
   - If you scroll while a dropped card is still springing into place, the app hands over to the real card at once. Otherwise the copy would stay stuck to the screen for a moment.
   - Near the top or bottom edge, the grid scrolls smoothly on its own: a short pause, then it speeds up gradually.
+  - Edge scrolling changes the scroll position on every frame. That position is kept in a separate piece (`GridScroller`) from the cards (`GridContent`), so scrolling never rebuilds the cards. Keep it that way: putting per-frame values next to the cards made dragging stutter (v0.5.49–v0.5.54).
 
 ### 5. Sort menu and the fade-in
 

@@ -144,10 +144,15 @@ struct SidebarView: View {
 
             Spacer(minLength: 8)
 
-            // Bottom-Pinned Download Status Pill
-            DownloadStatusPill(downloads: downloads)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 12)
+            // Bottom-Pinned Download Status Pill (opens Full-Page Download Center)
+            DownloadStatusPill(
+                downloads: downloads,
+                isActive: library.selection == .downloads
+            ) {
+                library.selection = .downloads
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
         }
         .frame(width: 240)
         .background(StudioTheme.bgSidebar)
@@ -217,11 +222,11 @@ struct SidebarView: View {
 
 struct DownloadStatusPill: View {
     @Bindable var downloads: DownloadManager
+    let isActive: Bool
+    let action: () -> Void
 
     var body: some View {
-        Button {
-            downloads.isQueuePopoverPresented.toggle()
-        } label: {
+        Button(action: action) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
                     Circle()
@@ -229,15 +234,17 @@ struct DownloadStatusPill: View {
                         .frame(width: 6, height: 6)
 
                     Text(downloads.activeJobCount > 0
-                         ? "\(downloads.activeJobCount) Active"
-                         : (downloads.jobs.isEmpty ? "Downloads" : "\(downloads.jobs.count) Jobs"))
+                         ? "\(downloads.activeJobCount) Downloading"
+                         : "Downloads")
                         .font(StudioTheme.ui(12, weight: .medium))
                         .foregroundStyle(StudioTheme.textPrimary)
 
                     Spacer()
 
                     if downloads.activeJobCount > 0 {
-                        Text("\(Int(downloads.overallProgress * 100))%")
+                        Text(downloads.overallProgress > 0
+                             ? "\(Int(downloads.overallProgress * 100))%"
+                             : "Active")
                             .font(StudioTheme.mono(10.5))
                             .foregroundStyle(StudioTheme.textSecondary)
                     } else {
@@ -247,31 +254,35 @@ struct DownloadStatusPill: View {
                     }
                 }
 
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(StudioTheme.bgChip)
-                            .frame(height: 3)
-                        Capsule()
-                            .fill(StudioTheme.accentDownload)
-                            .frame(
-                                width: downloads.activeJobCount > 0
-                                    ? max(10, geo.size.width * downloads.overallProgress)
-                                    : 0,
-                                height: 3
-                            )
+                if downloads.activeJobCount > 0 {
+                    if downloads.overallProgress > 0 {
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(StudioTheme.bgChip)
+                                    .frame(height: 3)
+                                Capsule()
+                                    .fill(StudioTheme.accentDownload)
+                                    .frame(width: max(10, geo.size.width * downloads.overallProgress), height: 3)
+                            }
+                        }
+                        .frame(height: 3)
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .controlSize(.mini)
+                            .tint(StudioTheme.accentDownload)
                     }
                 }
-                .frame(height: 3)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .background(
                 RoundedRectangle(cornerRadius: 8)
-                    .fill(StudioTheme.bgSurface)
+                    .fill(isActive ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
-                            .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                            .stroke(isActive ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
                     )
             )
         }

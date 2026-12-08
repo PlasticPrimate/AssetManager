@@ -11,26 +11,23 @@ struct MainWindowView: View {
             HStack(spacing: 0) {
                 SidebarView(library: library, downloads: downloads)
 
-                VStack(spacing: 0) {
-                    topToolbar
-                    AssetGridContainer(library: library)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if library.selection == .downloads {
+                    DownloadCenterView(downloads: downloads, library: library)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    VStack(spacing: 0) {
+                        topToolbar
+                        AssetGridContainer(library: library)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if library.isInspectorVisible {
-                    InspectorView(library: library)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                    if library.isInspectorVisible {
+                        InspectorView(library: library)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
                 }
             }
             .background(StudioTheme.bgCanvas)
-
-            // Anchored Bottom-Left Download Queue Popover
-            if downloads.isQueuePopoverPresented {
-                DownloadQueuePopover(downloads: downloads)
-                    .padding(.leading, 14)
-                    .padding(.bottom, 76)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
 
             // Full-Window Lightbox Darkroom Focus Mode
             if let activeLightbox = library.lightboxAsset {
@@ -38,17 +35,8 @@ struct MainWindowView: View {
                     .transition(.opacity)
                     .zIndex(20)
             }
-
-            // Spotlight-Style ⌘D URL Intake Modal
-            if downloads.isIntakeModalPresented {
-                URLIntakeModal(downloads: downloads, library: library)
-                    .transition(.opacity)
-                    .zIndex(30)
-            }
         }
         .animation(.easeOut(duration: 0.16), value: library.isInspectorVisible)
-        .animation(.easeOut(duration: 0.15), value: downloads.isQueuePopoverPresented)
-        .animation(.easeOut(duration: 0.15), value: downloads.isIntakeModalPresented)
         .animation(.easeOut(duration: 0.15), value: library.lightboxAssetID)
         .preferredColorScheme(.dark)
         .onAppear {
@@ -134,7 +122,8 @@ struct MainWindowView: View {
                 viewModeIconButton
 
                 Button {
-                    downloads.isIntakeModalPresented = true
+                    library.selection = .downloads
+                    downloads.focusURLInputTrigger += 1
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "plus")

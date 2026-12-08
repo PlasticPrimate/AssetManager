@@ -57,6 +57,7 @@ enum SidebarSelection: Hashable, Sendable {
     case allAssets
     case recent
     case favorites
+    case downloads
     case root(UUID)
     case folder(URL, rootID: UUID)
 }
@@ -191,6 +192,7 @@ struct DownloadJob: Identifiable, Sendable {
     var status: DownloadJobStatus
     var progress: Double
     var filesDownloaded: Int = 0
+    var totalFiles: Int? = nil
     var detailText: String
     var logs: String
     var createdAt: Date

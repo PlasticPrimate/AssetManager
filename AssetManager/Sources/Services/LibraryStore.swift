@@ -41,6 +41,8 @@ final class LibraryStore {
             base = allAssets.filter { $0.dateModified >= cutoff }
         case .favorites:
             base = allAssets.filter { favoritePaths.contains($0.url.path) }
+        case .downloads:
+            base = []
         case .root(let rootID):
             base = allAssets.filter { $0.rootID == rootID }
         case .folder(let folderURL, _):
@@ -73,6 +75,7 @@ final class LibraryStore {
         case .allAssets: return ("Library", "All Assets")
         case .recent: return ("Library", "Recent")
         case .favorites: return ("Library", "Favorites")
+        case .downloads: return ("Downloads", "Download Center")
         case .root(let id):
             let name = roots.first(where: { $0.id == id })?.name ?? "Storage"
             return ("Storage", name)

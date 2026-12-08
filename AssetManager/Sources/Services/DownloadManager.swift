@@ -5,9 +5,7 @@ import Observation
 @Observable
 final class DownloadManager {
     var jobs: [DownloadJob] = []
-    var isIntakeModalPresented: Bool = false
-    var isQueuePopoverPresented: Bool = false
-    var selectedLogJobID: UUID?
+    var focusURLInputTrigger: Int = 0
 
     // Standalone tool management (zero Homebrew required on MacBook Air)
     var isInstallingTools: Bool = false
@@ -212,6 +210,7 @@ final class DownloadManager {
         jobs[idx].status = .queued
         jobs[idx].progress = 0
         jobs[idx].filesDownloaded = 0
+        jobs[idx].totalFiles = nil
         jobs[idx].detailText = "Retrying..."
         jobs[idx].logs = ""
         startJob(id)
@@ -287,6 +286,35 @@ final class DownloadManager {
             args.append(job.sourceURL)
         }
 
+        jobs[idx].status = .downloading
+        jobs[idx].detailText = job.resolvedEngine == .galleryDl
+            ? "Inspecting album metadata..."
+            : "Starting \(job.resolvedEngine.label)..."
+
+        if job.resolvedEngine == .galleryDl {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let meta = await Self.probeGalleryMetadata(executable: executable, url: job.sourceURL, binDir: self.managedBinDir.path)
+                if let currentIdx = self.jobs.firstIndex(where: { $0.id == id }),
+                   self.jobs[currentIdx].status == .downloading {
+                    if let total = meta.totalCount, total > 0 {
+                        self.jobs[currentIdx].totalFiles = total
+                    }
+                    if let title = meta.title, !title.isEmpty {
+                        self.jobs[currentIdx].title = title
+                    }
+                    self.jobs[currentIdx].detailText = meta.totalCount.map { "0 / \($0) · Starting..." } ?? "Starting gallery-dl..."
+                    self.launchProcess(id: id, executable: executable, args: args, workDir: workDir)
+                }
+            }
+        } else {
+            launchProcess(id: id, executable: executable, args: args, workDir: workDir)
+        }
+    }
+
+    private func launchProcess(id: UUID, executable: String, args: [String], workDir: URL) {
+        guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = args
@@ -302,9 +330,6 @@ final class DownloadManager {
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
-
-        jobs[idx].status = .downloading
-        jobs[idx].detailText = "Starting \(job.resolvedEngine.label)..."
         activeProcesses[id] = process
 
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -332,6 +357,92 @@ final class DownloadManager {
         }
     }
 
+    /// Runs a single-item gallery-dl metadata probe (`--range 1 --dump-json`) to read album title
+    /// and total photo count (e.g. Flickr `album.count` / `count`) for a real determinate progress bar.
+    private nonisolated static func probeGalleryMetadata(executable: String, url: String, binDir: String) async -> (totalCount: Int?, title: String?) {
+        await Task.detached(priority: .userInitiated) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: executable)
+            proc.arguments = ["--range", "1", "--dump-json", url]
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = "\(binDir):/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+            proc.environment = env
+
+            let outPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = Pipe()
+
+            do {
+                try proc.run()
+            } catch {
+                return (nil, nil)
+            }
+
+            // Cap probe at 8 seconds so slow sites never stall a download
+            let deadline = Date().addingTimeInterval(8)
+            while proc.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            if proc.isRunning {
+                proc.terminate()
+                return (nil, nil)
+            }
+
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            guard !data.isEmpty,
+                  let root = try? JSONSerialization.jsonObject(with: data) else {
+                return (nil, nil)
+            }
+
+            var totalCount: Int?
+            var title: String?
+
+            func walk(_ obj: Any) {
+                if let dict = obj as? [String: Any] {
+                    // Check Flickr album / photoset metadata first
+                    if let album = dict["album"] as? [String: Any] {
+                        if title == nil, let t = album["title"] as? String, !t.isEmpty { title = t }
+                        if totalCount == nil, let c = Self.extractInt(album["count"]) ?? Self.extractInt(album["photos"]) {
+                            totalCount = c
+                        }
+                    }
+                    if totalCount == nil {
+                        for key in ["count", "total", "photos", "num_posts", "item_count", "length"] {
+                            if let val = Self.extractInt(dict[key]), val > 1 {
+                                totalCount = val
+                                break
+                            }
+                        }
+                    }
+                    if title == nil {
+                        for key in ["album_name", "gallery_title", "title"] {
+                            if let t = dict[key] as? String, !t.isEmpty {
+                                title = t
+                                break
+                            }
+                        }
+                    }
+                    for value in dict.values {
+                        walk(value)
+                    }
+                } else if let arr = obj as? [Any] {
+                    for item in arr {
+                        walk(item)
+                    }
+                }
+            }
+
+            walk(root)
+            return (totalCount, title)
+        }.value
+    }
+
+    private nonisolated static func extractInt(_ value: Any?) -> Int? {
+        if let n = value as? Int { return n }
+        if let s = value as? String { return Int(s) }
+        return nil
+    }
+
     private func handleOutput(_ chunk: String, for id: UUID) {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
         jobs[idx].logs.append(chunk)
@@ -354,7 +465,13 @@ final class DownloadManager {
             } else if jobs[idx].resolvedEngine == .galleryDl, line.contains("/") {
                 jobs[idx].filesDownloaded += 1
                 let filename = URL(fileURLWithPath: line.replacingOccurrences(of: "# ", with: "")).lastPathComponent
-                jobs[idx].detailText = "\(jobs[idx].filesDownloaded) files · \(filename)"
+                if let total = jobs[idx].totalFiles, total > 0 {
+                    let pct = min(1.0, Double(jobs[idx].filesDownloaded) / Double(total))
+                    jobs[idx].progress = pct
+                    jobs[idx].detailText = "\(jobs[idx].filesDownloaded) / \(total) · \(Int(pct * 100))% · \(filename)"
+                } else {
+                    jobs[idx].detailText = "\(jobs[idx].filesDownloaded) files · \(filename)"
+                }
             } else {
                 jobs[idx].detailText = String(line.prefix(72))
             }

@@ -29,7 +29,8 @@ struct AssetManagerApp: App {
 
             CommandGroup(after: .newItem) {
                 Button("Download from URL...") {
-                    downloads.isIntakeModalPresented = true
+                    library.selection = .downloads
+                    downloads.focusURLInputTrigger += 1
                 }
                 .keyboardShortcut("d", modifiers: .command)
 

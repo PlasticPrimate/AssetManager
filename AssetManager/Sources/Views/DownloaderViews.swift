@@ -1,8 +1,18 @@
 import AppKit
 import SwiftUI
 
-/// Spotlight-style ⌘D URL Intake Modal matching Figma Screen 04.
-struct URLIntakeModal: View {
+enum DownloadFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case active = "Active"
+    case completed = "Completed"
+    case failed = "Failed"
+
+    var id: String { rawValue }
+}
+
+/// Full-page, minimalist Studio Dark Download Center (Linear / Transmit / Downie inspired).
+/// Eliminates redundant popovers and modals: one calm workspace for URL intake, live progress, and logs.
+struct DownloadCenterView: View {
     @Bindable var downloads: DownloadManager
     @Bindable var library: LibraryStore
 
@@ -12,6 +22,8 @@ struct URLIntakeModal: View {
     @State private var stageLocally: Bool = true
     @State private var saveMetadata: Bool = true
     @State private var politeRateLimit: Bool = true
+    @State private var filter: DownloadFilter = .all
+    @State private var expandedLogJobID: UUID?
     @FocusState private var isURLFocused: Bool
 
     private var detectedEngine: DownloadEngine {
@@ -24,265 +36,608 @@ struct URLIntakeModal: View {
             ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
     }
 
+    private var filteredJobs: [DownloadJob] {
+        switch filter {
+        case .all:
+            return downloads.jobs
+        case .active:
+            return downloads.jobs.filter {
+                $0.status == .downloading || $0.status == .movingToDestination || $0.status == .queued
+            }
+        case .completed:
+            return downloads.jobs.filter { $0.status == .completed }
+        case .failed:
+            return downloads.jobs.filter { $0.status == .failed || $0.status == .cancelled }
+        }
+    }
+
+    private func count(for f: DownloadFilter) -> Int {
+        switch f {
+        case .all: return downloads.jobs.count
+        case .active: return downloads.activeJobCount
+        case .completed: return downloads.jobs.filter { $0.status == .completed }.count
+        case .failed: return downloads.jobs.filter { $0.status == .failed || $0.status == .cancelled }.count
+        }
+    }
+
     var body: some View {
-        ZStack {
-            Color.black.opacity(0.58)
-                .ignoresSafeArea()
-                .onTapGesture {
-                    downloads.isIntakeModalPresented = false
-                }
+        VStack(spacing: 0) {
+            headerBar
 
-            VStack(alignment: .leading, spacing: 18) {
-                // Header
-                HStack {
-                    Text("Download from URL")
-                        .font(StudioTheme.ui(14, weight: .medium))
-                        .foregroundStyle(StudioTheme.textPrimary)
-                    Spacer()
-                    Text("ESC to close")
-                        .font(StudioTheme.mono(10.5))
-                        .foregroundStyle(StudioTheme.textMuted)
-                }
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 24) {
+                    composerSection
 
-                // URL Input + Auto-detect Pill
-                HStack(spacing: 10) {
-                    Image(systemName: "link")
-                        .font(.system(size: 13))
-                        .foregroundStyle(StudioTheme.textSecondary)
-
-                    TextField("Paste URL (YouTube, Vimeo, Are.na, Cosmos, Instagram...)", text: $urlInput)
-                        .textFieldStyle(.plain)
-                        .font(StudioTheme.mono(12.5))
-                        .foregroundStyle(StudioTheme.textPrimary)
-                        .focused($isURLFocused)
-                        .onSubmit { submitDownload() }
-
-                    if !urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text("Auto: \(detectedEngine.label)")
-                            .font(StudioTheme.mono(10.5, weight: .medium))
-                            .foregroundStyle(StudioTheme.accentDownload)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(
-                                Capsule()
-                                    .fill(StudioTheme.accentDownload.opacity(0.14))
-                                    .overlay(
-                                        Capsule().stroke(StudioTheme.accentDownload.opacity(0.35), lineWidth: 1)
-                                    )
-                            )
+                    if !downloads.allToolsInstalled || downloads.isInstallingTools || downloads.toolInstallError != nil {
+                        toolInstallerBanner
                     }
+
+                    queueSection
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.horizontal, 32)
+                .padding(.vertical, 24)
+                .frame(maxWidth: 980, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .center)
+            }
+        }
+        .background(StudioTheme.bgCanvas)
+        .onAppear {
+            if destinationURL == nil {
+                destinationURL = library.defaultDownloadFolder
+            }
+            isURLFocused = true
+        }
+        .onChange(of: downloads.focusURLInputTrigger) { _, _ in
+            isURLFocused = true
+        }
+    }
+
+    // MARK: - Top Minimal Header
+
+    private var headerBar: some View {
+        HStack(spacing: 12) {
+            Text("Downloads")
+                .font(StudioTheme.ui(14, weight: .medium))
+                .foregroundStyle(StudioTheme.textPrimary)
+
+            if downloads.activeJobCount > 0 {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(StudioTheme.accentDownload)
+                        .frame(width: 6, height: 6)
+                    Text("\(downloads.activeJobCount) active")
+                        .font(StudioTheme.mono(11))
+                        .foregroundStyle(StudioTheme.textSecondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(StudioTheme.bgSurface, in: Capsule())
+            }
+
+            Spacer()
+
+            if count(for: .completed) > 0 || count(for: .failed) > 0 {
+                Button("Clear Finished") {
+                    downloads.clearCompleted()
+                }
+                .buttonStyle(.plain)
+                .font(StudioTheme.ui(12, weight: .medium))
+                .foregroundStyle(StudioTheme.textSecondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
                 .background(
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(StudioTheme.bgCanvas)
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(StudioTheme.bgSurface)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
                         )
                 )
+            }
+        }
+        .padding(.horizontal, 24)
+        .frame(height: 54)
+        .background(StudioTheme.bgCanvas)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
+        }
+    }
 
-                // Engine & Destination Row
-                HStack(alignment: .top, spacing: 12) {
-                    // Engine Selector
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("ENGINE")
-                            .font(StudioTheme.eyebrow(10))
-                            .tracking(0.8)
-                            .foregroundStyle(StudioTheme.textMuted)
+    // MARK: - Unified URL Composer (Single Place for Intake — Zero Modal Redundancy)
 
-                        HStack(spacing: 2) {
-                            ForEach(DownloadEngine.allCases) { eng in
-                                let active = selectedEngine == eng
-                                Button {
-                                    selectedEngine = eng
-                                } label: {
-                                    Text(eng.label)
-                                        .font(StudioTheme.mono(11.5, weight: active ? .medium : .regular))
-                                        .foregroundStyle(active ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 5)
-                                                .fill(active ? StudioTheme.bgChip : Color.clear)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(3)
+    private var composerSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Primary Input Strip
+            HStack(spacing: 10) {
+                Image(systemName: "link")
+                    .font(.system(size: 13))
+                    .foregroundStyle(StudioTheme.textMuted)
+
+                TextField("Paste URL — Flickr, YouTube, Vimeo, Are.na, Cosmos, Instagram...", text: $urlInput)
+                    .textFieldStyle(.plain)
+                    .font(StudioTheme.mono(12.5))
+                    .foregroundStyle(StudioTheme.textPrimary)
+                    .focused($isURLFocused)
+                    .onSubmit { submitDownload() }
+
+                if !urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(detectedEngine.label)
+                        .font(StudioTheme.mono(10.5, weight: .medium))
+                        .foregroundStyle(StudioTheme.accentDownload)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
                         .background(
-                            RoundedRectangle(cornerRadius: 7)
-                                .fill(StudioTheme.bgCanvas)
+                            Capsule()
+                                .fill(StudioTheme.accentDownload.opacity(0.14))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 7)
-                                        .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                                    Capsule().stroke(StudioTheme.accentDownload.opacity(0.32), lineWidth: 1)
                                 )
                         )
+                }
+
+                // Destination Folder Selector
+                Button {
+                    pickDestinationFolder()
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(resolvedDestination.path.hasPrefix("/Volumes/") ? StudioTheme.accentOnline : StudioTheme.textSecondary)
+                            .frame(width: 6, height: 6)
+                        Text(resolvedDestination.lastPathComponent)
+                            .font(StudioTheme.ui(12, weight: .medium))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                            .lineLimit(1)
                     }
-
-                    // Destination Folder Picker
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("DESTINATION FOLDER")
-                            .font(StudioTheme.eyebrow(10))
-                            .tracking(0.8)
-                            .foregroundStyle(StudioTheme.textMuted)
-
-                        Button {
-                            pickDestinationFolder()
-                        } label: {
-                            HStack(spacing: 7) {
-                                Circle()
-                                    .fill(resolvedDestination.path.hasPrefix("/Volumes/") ? StudioTheme.accentOnline : StudioTheme.textSecondary)
-                                    .frame(width: 6, height: 6)
-                                Text(resolvedDestination.lastPathComponent)
-                                    .font(StudioTheme.ui(12, weight: .medium))
-                                    .foregroundStyle(StudioTheme.textPrimary)
-                                    .lineLimit(1)
-                                Spacer()
-                                Text(resolvedDestination.path.hasPrefix("/Volumes/") ? "SMB" : "Local")
-                                    .font(StudioTheme.mono(10))
-                                    .foregroundStyle(StudioTheme.textMuted)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .fill(StudioTheme.bgCanvas)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 7)
-                                            .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                                    )
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(StudioTheme.bgSurface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(StudioTheme.borderHairline, lineWidth: 1)
                             )
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Choose destination folder (Local or ZimaOS SMB)")
+
+                // Primary Submit CTA
+                Button {
+                    submitDownload()
+                } label: {
+                    HStack(spacing: 5) {
+                        Text("Download")
+                            .font(StudioTheme.ui(12, weight: .medium))
+                        Text("↵")
+                            .font(StudioTheme.mono(10.5))
+                            .foregroundStyle(StudioTheme.textMuted)
+                    }
+                    .foregroundStyle(StudioTheme.bgCanvas)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                  ? StudioTheme.textSecondary.opacity(0.6)
+                                  : StudioTheme.textPrimary)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(StudioTheme.bgSidebar)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9)
+                            .stroke(isURLFocused ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
+                    )
+            )
+
+            // Quiet Options Strip
+            HStack(spacing: 16) {
+                // Engine Switcher
+                HStack(spacing: 2) {
+                    ForEach(DownloadEngine.allCases) { eng in
+                        let active = selectedEngine == eng
+                        Button {
+                            selectedEngine = eng
+                        } label: {
+                            Text(eng.label)
+                                .font(StudioTheme.mono(10.5, weight: active ? .medium : .regular))
+                                .foregroundStyle(active ? StudioTheme.textPrimary : StudioTheme.textMuted)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .fill(active ? StudioTheme.bgChip : Color.clear)
+                                )
                         }
                         .buttonStyle(.plain)
                     }
-                    .frame(maxWidth: .infinity)
                 }
+                .padding(2)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(StudioTheme.bgSidebar)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                        )
+                )
 
-                // Options Strip
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 16) {
-                        optionToggle("Stage locally → Move to SMB on finish", isOn: $stageLocally)
-                        optionToggle("Save source metadata (.info.json)", isOn: $saveMetadata)
-                    }
-                    optionToggle("Rate-limit pacing & 429 backoff (recommended for Flickr / albums)", isOn: $politeRateLimit)
+                optionToggle("Stage locally → SMB", isOn: $stageLocally)
+                optionToggle("Save metadata", isOn: $saveMetadata)
+                optionToggle("Anti-429 pacing", isOn: $politeRateLimit)
+
+                Spacer()
+            }
+        }
+    }
+
+    // MARK: - Tool Installer Banner (Shown Only When Missing Tools)
+
+    private var toolInstallerBanner: some View {
+        HStack(spacing: 12) {
+            toolStatusPill("yt-dlp", installed: downloads.ytDlpPath != nil)
+            toolStatusPill("gallery-dl", installed: downloads.galleryDlPath != nil)
+            toolStatusPill("ffmpeg", installed: downloads.ffmpegPath != nil)
+
+            if let err = downloads.toolInstallError {
+                Text(err)
+                    .font(StudioTheme.mono(10.5))
+                    .foregroundStyle(StudioTheme.accentError)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            if downloads.isInstallingTools {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(downloads.toolInstallStatus ?? "Installing...")
+                        .font(StudioTheme.mono(11))
+                        .foregroundStyle(StudioTheme.textSecondary)
                 }
+            } else {
+                Button("Install Standalone Tools") {
+                    Task { await downloads.installStandaloneTools() }
+                }
+                .buttonStyle(.plain)
+                .font(StudioTheme.ui(11.5, weight: .medium))
+                .foregroundStyle(StudioTheme.bgCanvas)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(StudioTheme.bgSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                )
+        )
+    }
 
-                // Standalone Tool Status & One-Click Installer (No Homebrew needed)
-                if !downloads.allToolsInstalled || downloads.isInstallingTools || downloads.toolInstallError != nil {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 10) {
-                            toolStatusPill("yt-dlp", installed: downloads.ytDlpPath != nil)
-                            toolStatusPill("gallery-dl", installed: downloads.galleryDlPath != nil)
-                            toolStatusPill("ffmpeg", installed: downloads.ffmpegPath != nil)
+    // MARK: - Filter Bar & Border-Centric Transfer Queue
 
-                            Spacer()
-
-                            if downloads.isInstallingTools {
-                                HStack(spacing: 6) {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                    Text(downloads.toolInstallStatus ?? "Installing...")
-                                        .font(StudioTheme.mono(10.5))
-                                        .foregroundStyle(StudioTheme.textSecondary)
-                                }
-                            } else {
-                                Button {
-                                    Task { await downloads.installStandaloneTools() }
-                                } label: {
-                                    Text("Install Tools")
-                                        .font(StudioTheme.ui(11.5, weight: .medium))
-                                        .foregroundStyle(StudioTheme.bgCanvas)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 5))
-                                }
-                                .buttonStyle(.plain)
+    private var queueSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Minimal Filter Tabs
+            HStack(spacing: 4) {
+                ForEach(DownloadFilter.allCases) { tab in
+                    let active = filter == tab
+                    let c = count(for: tab)
+                    Button {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            filter = tab
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(tab.rawValue)
+                                .font(StudioTheme.ui(12, weight: active ? .medium : .regular))
+                                .foregroundStyle(active ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                            if c > 0 {
+                                Text("\(c)")
+                                    .font(StudioTheme.mono(10))
+                                    .foregroundStyle(active ? StudioTheme.textSecondary : StudioTheme.textMuted)
                             }
                         }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(active ? StudioTheme.bgSurface : Color.clear)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer()
+            }
+            .padding(.bottom, 12)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
+            }
 
-                        if let err = downloads.toolInstallError {
-                            Text(err)
-                                .font(StudioTheme.mono(10))
-                                .foregroundStyle(StudioTheme.accentError)
-                        } else if !downloads.isInstallingTools {
-                            Text("Downloads standalone macOS binaries into Application Support — no Homebrew required.")
-                                .font(StudioTheme.ui(11))
-                                .foregroundStyle(StudioTheme.textMuted)
+            if filteredJobs.isEmpty {
+                emptyQueueView
+            } else {
+                LazyVStack(spacing: 0) {
+                    ForEach(filteredJobs) { job in
+                        transferRow(job)
+                            .overlay(alignment: .bottom) {
+                                Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
+                            }
+                    }
+                }
+            }
+        }
+    }
+
+    private func transferRow(_ job: DownloadJob) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 14) {
+                // Left minimal glyph tile
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(StudioTheme.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                        )
+                        .frame(width: 34, height: 34)
+                    statusIcon(for: job.status)
+                }
+
+                // Title + Progress Stack
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text(job.title)
+                            .font(StudioTheme.ui(13, weight: .medium))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                        Text(job.resolvedEngine.label)
+                            .font(StudioTheme.mono(10, weight: .medium))
+                            .foregroundStyle(StudioTheme.textSecondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: 4))
+
+                        Text("→ \(job.destinationFolder.lastPathComponent)")
+                            .font(StudioTheme.mono(10.5))
+                            .foregroundStyle(StudioTheme.textMuted)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 8)
+
+                        // Right-aligned tabular progress summary
+                        if let total = job.totalFiles, total > 0, job.status == .downloading {
+                            Text("\(job.filesDownloaded) / \(total) · \(Int(job.progress * 100))%")
+                                .font(StudioTheme.mono(11, weight: .medium))
+                                .foregroundStyle(StudioTheme.textPrimary)
+                        } else if job.status == .downloading && job.progress > 0 {
+                            Text("\(Int(job.progress * 100))%")
+                                .font(StudioTheme.mono(11, weight: .medium))
+                                .foregroundStyle(StudioTheme.textPrimary)
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+
+                    // Progress Bar (Determinate when percentage/total known, smooth linear indeterminate otherwise)
+                    if job.status == .downloading || job.status == .movingToDestination {
+                        if job.progress > 0 {
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(StudioTheme.bgChip).frame(height: 3)
+                                    Capsule()
+                                        .fill(StudioTheme.accentDownload)
+                                        .frame(width: max(8, geo.size.width * job.progress), height: 3)
+                                        .animation(.easeOut(duration: 0.2), value: job.progress)
+                                }
+                            }
+                            .frame(height: 3)
+                        } else {
+                            ProgressView()
+                                .progressViewStyle(.linear)
+                                .controlSize(.mini)
+                                .tint(StudioTheme.accentDownload)
+                        }
+                    }
+
+                    // Subtle single-line telemetry
+                    Text(job.detailText)
+                        .font(StudioTheme.mono(11))
+                        .foregroundStyle(job.status == .failed ? StudioTheme.accentError : StudioTheme.textMuted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                // Right Contextual Actions (Zero Clutter)
+                HStack(spacing: 6) {
+                    if job.status == .completed {
+                        rowActionButton("Folder", icon: "folder") {
+                            NSWorkspace.shared.open(job.destinationFolder)
+                        }
+                    }
+
+                    if job.status == .failed || job.status == .cancelled {
+                        rowActionButton("Retry", icon: "arrow.clockwise") {
+                            downloads.retryJob(job.id)
+                        }
+                    }
+
+                    Button {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            expandedLogJobID = (expandedLogJobID == job.id) ? nil : job.id
+                        }
+                    } label: {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 11))
+                            .foregroundStyle(expandedLogJobID == job.id ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                            .frame(width: 28, height: 26)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(expandedLogJobID == job.id ? StudioTheme.bgChip : StudioTheme.bgSurface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Toggle live logs")
+
+                    if job.status == .downloading || job.status == .queued {
+                        Button {
+                            downloads.cancelJob(job.id)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(StudioTheme.textSecondary)
+                                .frame(width: 28, height: 26)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(StudioTheme.bgSurface)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 6)
+                                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Cancel download")
+                    }
+                }
+            }
+
+            // Expandable Auto-Scrolling Monospace Log Drawer
+            if expandedLogJobID == job.id {
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(job.logs.isEmpty ? "Waiting for output..." : job.logs)
+                                .font(StudioTheme.mono(10.5))
+                                .foregroundStyle(StudioTheme.textSecondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                            Color.clear.frame(height: 1).id("log-bottom")
+                        }
+                    }
+                    .frame(height: 140)
+                    .padding(12)
                     .background(
                         RoundedRectangle(cornerRadius: 7)
-                            .fill(StudioTheme.bgCanvas)
+                            .fill(StudioTheme.bgDarkroom)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 7)
                                     .stroke(StudioTheme.borderHairline, lineWidth: 1)
                             )
                     )
-                }
-
-                // Footer
-                HStack {
-                    Text("Auto-ingests into Library on completion")
-                        .font(StudioTheme.ui(11.5))
-                        .foregroundStyle(StudioTheme.textMuted)
-                    Spacer()
-                    Button {
-                        submitDownload()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text("Add to Queue")
-                                .font(StudioTheme.ui(12.5, weight: .medium))
-                            Text("↵")
-                                .font(StudioTheme.mono(11, weight: .medium))
-                                .foregroundStyle(StudioTheme.textMuted)
-                        }
-                        .foregroundStyle(StudioTheme.bgCanvas)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7)
-                                .fill(urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                      ? StudioTheme.textSecondary
-                                      : StudioTheme.textPrimary)
-                        )
+                    .onChange(of: job.logs.count) { _, _ in
+                        proxy.scrollTo("log-bottom", anchor: .bottom)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                .padding(.top, 8)
-                .overlay(alignment: .top) {
-                    Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
-                }
-            }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 22)
-            .frame(width: 640)
-            .background(
-                RoundedRectangle(cornerRadius: StudioTheme.radiusModal)
-                    .fill(StudioTheme.bgSurface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: StudioTheme.radiusModal)
-                            .stroke(StudioTheme.borderStrong, lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(0.55), radius: 44, y: 20)
-            )
-            .onAppear {
-                destinationURL = library.defaultDownloadFolder
-                if let clip = NSPasteboard.general.string(forType: .string),
-                   clip.hasPrefix("http://") || clip.hasPrefix("https://") {
-                    urlInput = clip
-                }
-                isURLFocused = true
-            }
-            .onExitCommand {
-                downloads.isIntakeModalPresented = false
+                .padding(.leading, 48)
             }
         }
+        .padding(.vertical, 14)
+        .contextMenu {
+            Button("Copy Source URL") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(job.sourceURL, forType: .string)
+            }
+            Button("Copy Raw Logs") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(job.logs, forType: .string)
+            }
+            Button("Reveal Destination in Finder") {
+                NSWorkspace.shared.open(job.destinationFolder)
+            }
+        }
+    }
+
+    private var emptyQueueView: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "arrow.down.to.line.compact")
+                .font(.system(size: 24, weight: .light))
+                .foregroundStyle(StudioTheme.textMuted)
+            Text(filter == .all ? "No downloads yet" : "No \(filter.rawValue.lowercased()) downloads")
+                .font(StudioTheme.ui(13.5, weight: .medium))
+                .foregroundStyle(StudioTheme.textSecondary)
+            Text("Paste any gallery or video URL above. Completed assets automatically appear in your library.")
+                .font(StudioTheme.ui(12))
+                .foregroundStyle(StudioTheme.textMuted)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 380)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 56)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [5, 5]))
+                .foregroundStyle(StudioTheme.borderHairline)
+        )
+        .padding(.top, 16)
+    }
+
+    // MARK: - Helpers
+
+    private func rowActionButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5))
+                Text(title)
+                    .font(StudioTheme.ui(11.5, weight: .medium))
+            }
+            .foregroundStyle(StudioTheme.textPrimary)
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(StudioTheme.bgSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func optionToggle(_ label: String, isOn: Binding<Bool>) -> some View {
+        Button {
+            isOn.wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(isOn.wrappedValue ? StudioTheme.accentOnline.opacity(0.14) : StudioTheme.bgSidebar)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(isOn.wrappedValue ? StudioTheme.accentOnline.opacity(0.45) : StudioTheme.borderHairline, lineWidth: 1)
+                        )
+                        .frame(width: 14, height: 14)
+                    if isOn.wrappedValue {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(StudioTheme.accentOnline)
+                    }
+                }
+                Text(label)
+                    .font(StudioTheme.ui(11.5))
+                    .foregroundStyle(StudioTheme.textSecondary)
+            }
+        }
+        .buttonStyle(.plain)
     }
 
     private func toolStatusPill(_ name: String, installed: Bool) -> some View {
@@ -296,34 +651,29 @@ struct URLIntakeModal: View {
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
-        .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: 5))
+        .background(StudioTheme.bgCanvas, in: RoundedRectangle(cornerRadius: 5))
     }
 
-    private func optionToggle(_ label: String, isOn: Binding<Bool>) -> some View {
-        Button {
-            isOn.wrappedValue.toggle()
-        } label: {
-            HStack(spacing: 6) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(isOn.wrappedValue ? StudioTheme.accentOnline.opacity(0.14) : StudioTheme.bgCanvas)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4)
-                                .stroke(isOn.wrappedValue ? StudioTheme.accentOnline.opacity(0.45) : StudioTheme.borderHairline, lineWidth: 1)
-                        )
-                        .frame(width: 15, height: 15)
-                    if isOn.wrappedValue {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(StudioTheme.accentOnline)
-                    }
-                }
-                Text(label)
-                    .font(StudioTheme.ui(11.5))
-                    .foregroundStyle(StudioTheme.textSecondary)
-            }
+    @ViewBuilder
+    private func statusIcon(for status: DownloadJobStatus) -> some View {
+        switch status {
+        case .completed:
+            Image(systemName: "checkmark")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(StudioTheme.accentOnline)
+        case .failed:
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(StudioTheme.accentError)
+        case .cancelled:
+            Image(systemName: "xmark")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(StudioTheme.textMuted)
+        default:
+            Image(systemName: "arrow.down")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(StudioTheme.accentDownload)
         }
-        .buttonStyle(.plain)
     }
 
     private func pickDestinationFolder() {
@@ -348,221 +698,6 @@ struct URLIntakeModal: View {
             saveMetadata: saveMetadata,
             politeRateLimit: politeRateLimit
         )
-        downloads.isIntakeModalPresented = false
-        downloads.isQueuePopoverPresented = true
-    }
-}
-
-/// Bottom-left anchored Active Download Queue Popover matching Figma Screen 04.
-struct DownloadQueuePopover: View {
-    @Bindable var downloads: DownloadManager
-    @State private var expandedLogJobID: UUID?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("DOWNLOAD QUEUE")
-                    .font(StudioTheme.eyebrow(10.5))
-                    .tracking(0.8)
-                    .foregroundStyle(StudioTheme.textSecondary)
-                Spacer()
-                Text("\(downloads.activeJobCount) active · \(downloads.jobs.count) total")
-                    .font(StudioTheme.mono(10.5))
-                    .foregroundStyle(StudioTheme.textMuted)
-            }
-
-            if downloads.jobs.isEmpty {
-                VStack(spacing: 6) {
-                    Text("No active downloads")
-                        .font(StudioTheme.ui(12.5, weight: .medium))
-                        .foregroundStyle(StudioTheme.textSecondary)
-                    Text("Press ⌘D to download via yt-dlp or gallery-dl.")
-                        .font(StudioTheme.ui(11.5))
-                        .foregroundStyle(StudioTheme.textMuted)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 24)
-            } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 10) {
-                        ForEach(downloads.jobs) { job in
-                            jobCard(job)
-                        }
-                    }
-                }
-                .frame(maxHeight: 280)
-            }
-
-            HStack {
-                Button("Add URL (⌘D)") {
-                    downloads.isQueuePopoverPresented = false
-                    downloads.isIntakeModalPresented = true
-                }
-                .buttonStyle(.plain)
-                .font(StudioTheme.ui(11.5, weight: .medium))
-                .foregroundStyle(StudioTheme.textSecondary)
-
-                Spacer()
-
-                Button("Clear Done") {
-                    downloads.clearCompleted()
-                }
-                .buttonStyle(.plain)
-                .font(StudioTheme.ui(11.5, weight: .medium))
-                .foregroundStyle(StudioTheme.textMuted)
-            }
-            .padding(.top, 4)
-        }
-        .padding(16)
-        .frame(width: 388)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(StudioTheme.bgSurface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(StudioTheme.borderStrong, lineWidth: 1)
-                )
-                .shadow(color: .black.opacity(0.45), radius: 32, y: 12)
-        )
-    }
-
-    private func jobCard(_ job: DownloadJob) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 7) {
-                statusIcon(for: job.status)
-
-                Text(job.title)
-                    .font(StudioTheme.ui(12, weight: .medium))
-                    .foregroundStyle(StudioTheme.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                Spacer(minLength: 6)
-
-                Text(job.resolvedEngine.label)
-                    .font(StudioTheme.mono(9.5, weight: .medium))
-                    .foregroundStyle(StudioTheme.textSecondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(StudioTheme.bgChip, in: RoundedRectangle(cornerRadius: 4))
-
-                Button {
-                    expandedLogJobID = (expandedLogJobID == job.id) ? nil : job.id
-                } label: {
-                    Image(systemName: "terminal")
-                        .font(.system(size: 10))
-                        .foregroundStyle(expandedLogJobID == job.id ? StudioTheme.textPrimary : StudioTheme.textMuted)
-                }
-                .buttonStyle(.plain)
-                .help("Toggle live logs")
-
-                if job.status == .downloading || job.status == .queued {
-                    Button {
-                        downloads.cancelJob(job.id)
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(StudioTheme.textMuted)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Cancel download")
-                }
-            }
-
-            HStack {
-                Text(job.detailText)
-                    .font(StudioTheme.mono(10.5))
-                    .foregroundStyle(job.status == .failed ? StudioTheme.accentError : StudioTheme.textMuted)
-                    .lineLimit(2)
-
-                if job.status == .failed {
-                    Spacer(minLength: 6)
-                    Button("Retry") {
-                        downloads.retryJob(job.id)
-                    }
-                    .buttonStyle(.plain)
-                    .font(StudioTheme.mono(10, weight: .medium))
-                    .foregroundStyle(StudioTheme.textPrimary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(StudioTheme.bgChip, in: RoundedRectangle(cornerRadius: 4))
-                }
-            }
-
-            if job.status == .downloading || job.status == .movingToDestination {
-                if job.progress > 0 {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(StudioTheme.bgChip).frame(height: 3)
-                            Capsule()
-                                .fill(StudioTheme.accentDownload)
-                                .frame(width: max(8, geo.size.width * job.progress), height: 3)
-                        }
-                    }
-                    .frame(height: 3)
-                } else {
-                    ProgressView()
-                        .progressViewStyle(.linear)
-                        .controlSize(.mini)
-                        .tint(StudioTheme.accentDownload)
-                }
-            }
-
-            if expandedLogJobID == job.id {
-                ScrollView(.vertical) {
-                    Text(job.logs.isEmpty ? "Waiting for output..." : job.logs)
-                        .font(StudioTheme.mono(9.5))
-                        .foregroundStyle(StudioTheme.textSecondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                }
-                .frame(maxHeight: 110)
-                .padding(8)
-                .background(StudioTheme.bgDarkroom, in: RoundedRectangle(cornerRadius: 5))
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 7)
-                .fill(StudioTheme.bgCanvas)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7)
-                        .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                )
-        )
-        .contextMenu {
-            if job.status == .downloading {
-                Button("Cancel Download", role: .destructive) {
-                    downloads.cancelJob(job.id)
-                }
-            }
-            Button("Copy Raw Logs") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(job.logs, forType: .string)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func statusIcon(for status: DownloadJobStatus) -> some View {
-        switch status {
-        case .completed:
-            Image(systemName: "checkmark")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(StudioTheme.accentOnline)
-        case .failed:
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(StudioTheme.accentError)
-        case .cancelled:
-            Image(systemName: "xmark")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(StudioTheme.textMuted)
-        default:
-            Image(systemName: "arrow.down.circle")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(StudioTheme.accentDownload)
-        }
+        urlInput = ""
     }
 }

@@ -245,7 +245,20 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
                         guard let self,
                               self.library.lightboxAssetID == nil,
                               self.library.selectedAssetID != nil else { return }
-                        // Run right after SwiftUI processes any tile or Inspector-toggle tap on this mouseUp
+
+                        // Preserve selection when clicking upper-right controls (slider, grid mode, inspector)
+                        // or anywhere inside the open Inspector panel
+                        if let contentView = event.window?.contentView {
+                            let bounds = contentView.bounds
+                            let pt = event.locationInWindow
+                            let inUpperRightControls = pt.y >= bounds.height - 56 && pt.x >= bounds.width - 260
+                            let inInspectorPanel = self.library.isInspectorVisible && pt.x >= bounds.width - 280
+                            if inUpperRightControls || inInspectorPanel {
+                                return
+                            }
+                        }
+
+                        // Run right after SwiftUI processes any tile tap on this mouseUp
                         DispatchQueue.main.async {
                             guard self.library.lightboxAssetID == nil,
                                   self.library.selectedAssetID != nil else { return }

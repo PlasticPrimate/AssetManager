@@ -17,7 +17,7 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
@@ -26,5 +26,11 @@
     <string>NSApplication</string>
     <key>NSAppearanceName</key>
     <string>NSAppearanceNameDarkAqua</string>
+    <key>SUFeedURL</key>
+    <string>https://github.com/PlasticPrimate/AssetManager/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>q16yylVI8kWc+fiewkajb4rjbZ8QcvZAuT2+cfbXzZ0=</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
 </dict>
 </plist>

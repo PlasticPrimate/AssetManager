@@ -1,23 +1,30 @@
+import Sparkle
 import SwiftUI
 
 @main
 struct AssetManagerApp: App {
     @State private var library = LibraryStore()
     @State private var downloads = DownloadManager()
-    @State private var updater = UpdateChecker()
+    private let updaterController: SPUStandardUpdaterController
+
+    init() {
+        updaterController = SPUStandardUpdaterController(
+            startingUpdater: true,
+            updaterDelegate: nil,
+            userDriverDelegate: nil
+        )
+    }
 
     var body: some Scene {
         WindowGroup {
-            MainWindowView(library: library, downloads: downloads, updater: updater)
+            MainWindowView(library: library, downloads: downloads)
                 .frame(minWidth: 1080, minHeight: 680)
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1440, height: 900)
         .commands {
             CommandGroup(after: .appInfo) {
-                Button("Check for Updates…") {
-                    updater.openAndCheck()
-                }
+                CheckForUpdatesMenuItem(updater: updaterController.updater)
             }
 
             CommandGroup(after: .newItem) {

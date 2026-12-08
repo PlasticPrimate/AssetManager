@@ -1,4 +1,4 @@
-name: Build & Release DMG
+name: Build & Release DMG (Sparkle)
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.2.0)"
         required: true
-        default: "v0.1.0"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -21,7 +21,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve release tag
+      - name: Resolve release tag & build version
         id: meta
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -30,9 +30,12 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           VERSION="${TAG#v}"
+          BUILD_NUM="${{ github.run_number }}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_num=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" AssetManager/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUM}" AssetManager/Info.plist
 
       - name: Build AssetManager.app (Release, Apple Silicon)
         run: |
@@ -64,15 +67,68 @@ jobs:
             build/Build/Products/Release/AssetManager.app \
             AssetManager.app.zip
 
+      - name: Sign update & generate Sparkle appcast.xml
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUM: ${{ steps.meta.outputs.build_num }}
+        run: |
+          LENGTH=$(stat -f%z AssetManager.app.zip)
+          PUB_DATE=$(LC_ALL=C date -u "+%a, %d %b %Y %H:%M:%S +0000")
+          SIGN_BIN=$(find build/SourcePackages -name "sign_update" -type f | head -n 1 || true)
+
+          if [ -n "$SIGN_BIN" ]; then
+            RAW_SIG=$(printf "%s" "$SPARKLE_PRIVATE_KEY" | "$SIGN_BIN" --ed-key-file - -p AssetManager.app.zip)
+            ED_SIG=$(echo "$RAW_SIG" | tr -d '\n\r ')
+          else
+            ED_SIG=$(swift -e '
+            import CryptoKit
+            import Foundation
+            let keyB64 = ProcessInfo.processInfo.environment["SPARKLE_PRIVATE_KEY"]!.trimmingCharacters(in: .whitespacesAndNewlines)
+            let keyData = Data(base64Encoded: keyB64)!
+            let priv = try Curve25519.Signing.PrivateKey(rawRepresentation: keyData)
+            let zipData = try Data(contentsOf: URL(fileURLWithPath: "AssetManager.app.zip"))
+            let sig = try priv.signature(for: zipData)
+            print(sig.base64EncodedString())
+            ')
+          fi
+
+          cat > appcast.xml <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <channel>
+              <title>AssetManager Updates</title>
+              <link>https://github.com/PlasticPrimate/AssetManager</link>
+              <description>Most recent releases of AssetManager for macOS.</description>
+              <language>en</language>
+              <item>
+                <title>Version ${VERSION}</title>
+                <pubDate>${PUB_DATE}</pubDate>
+                <sparkle:version>${BUILD_NUM}</sparkle:version>
+                <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
+                <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+                <enclosure
+                  url="https://github.com/PlasticPrimate/AssetManager/releases/download/${TAG}/AssetManager.app.zip"
+                  length="${LENGTH}"
+                  type="application/octet-stream"
+                  sparkle:edSignature="${ED_SIG}"
+                />
+              </item>
+            </channel>
+          </rss>
+          EOF
+          cat appcast.xml
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" AssetManager.dmg AssetManager.app.zip --clobber
+            gh release upload "$TAG" AssetManager.dmg AssetManager.app.zip appcast.xml --clobber
           else
-            gh release create "$TAG" AssetManager.dmg AssetManager.app.zip \
+            gh release create "$TAG" AssetManager.dmg AssetManager.app.zip appcast.xml \
               --title "AssetManager $TAG" \
-              --notes "Native macOS Studio Dark AssetManager build (Apple Silicon)."
+              --notes "Native macOS Studio Dark AssetManager build (Apple Silicon) with Sparkle auto-updates."
           fi

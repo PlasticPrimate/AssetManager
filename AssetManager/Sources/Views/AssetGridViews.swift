@@ -112,6 +112,12 @@ final class GridDragController {
     /// missing at the start and made late ones pop in instead of gliding; at the top nothing scrolls, so
     /// it never happened there.
     @ObservationIgnored var glideKeepBuilt: Set<String> = []
+    /// The glide in progress (see GridScroller.glideScroll): where the scroll started and should land, until
+    /// when, and whether the landing spot has been asked for again after the page grew.
+    @ObservationIgnored var glideFromY: CGFloat = 0
+    @ObservationIgnored var glideToY: CGFloat = 0
+    @ObservationIgnored var glideUntil: Date = .distantPast
+    @ObservationIgnored var glideRetried = false
 
     func cardIdentity(_ id: String) -> String {
         guard let gen = cardGeneration[id] else { return id }
@@ -651,6 +657,7 @@ private struct GridScroller: View {
                     library.endHeroZoomNow()
                 }
                 dragController.maxScrollOffsetY = value.y
+                followGlideScroll(offset: value.x, maxOffset: value.y)
             }
             // Coarse version of the scroll position: changes every half screen, not every frame.
             // It's given in terms of the settled-width layout that `GridContent` picks cards from. While the
@@ -838,6 +845,10 @@ private struct GridScroller: View {
         var t = Transaction()
         t.disablesAnimations = true
         let next = glideTarget + 1
+        dragController.glideFromY = dragController.scrollOffsetY
+        dragController.glideToY = to
+        dragController.glideUntil = Date().addingTimeInterval(0.8)
+        dragController.glideRetried = false
         withTransaction(t) {
             scrollPosition.scrollTo(y: to)
             glideDelta = delta
@@ -848,6 +859,34 @@ private struct GridScroller: View {
         // change" and flashed (v0.5.125); clearing it a tick later put the two glides a frame out of step,
         // and the top card wobbled (v0.5.126).
         withAnimation(animation) { glidePhase = next }
+    }
+
+    /// During a glide, keeps the shift equal to how far the scroll view really moved. The scroll view may
+    /// take the new spot a frame late, or stop at the old page's bottom when the new page is taller (it
+    /// hasn't learned the new height yet); a shift sized for the intended jump then pushed the whole grid
+    /// down, showing empty space above it and pouring cards in from above (large sizes, v0.5.130). Once the
+    /// page is tall enough, the landing spot is asked for once more.
+    private func followGlideScroll(offset: CGFloat, maxOffset: CGFloat) {
+        guard Date() < dragController.glideUntil else { return }
+        let real = offset - dragController.glideFromY
+        if abs(real - glideDelta) > 0.5 {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { glideDelta = real }
+            dragController.switchGlideDelta = real
+        }
+        let to = dragController.glideToY
+        // Landed: stop following, so scrolling by hand straight after isn't cancelled out by the shift.
+        if abs(offset - to) <= 0.5 {
+            dragController.glideUntil = .distantPast
+            return
+        }
+        if !dragController.glideRetried, maxOffset >= to - 0.5 {
+            dragController.glideRetried = true
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { scrollPosition.scrollTo(y: to) }
+        }
     }
 
     /// The grid's full height right now, with its top and bottom padding.

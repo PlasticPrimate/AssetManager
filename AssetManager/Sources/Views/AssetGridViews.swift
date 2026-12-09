@@ -88,6 +88,13 @@ final class GridDragController {
     /// Scrolls the grid, without animating, so a picture's whole card shows; false if it already did
     /// (set by the grid).
     @ObservationIgnored var revealPicture: ((String) -> Bool)?
+    /// Keeps the top card in place while the grid's width or column count changes (set by the grid):
+    /// from width, to width, from columns, to columns, animation (nil = instant).
+    @ObservationIgnored var keepTopCard: ((CGFloat, CGFloat, Int, Int, Animation?) -> Void)?
+    /// The card held in place during a resize, and how far down its own height the view's top edge sits
+    /// (negative: the card starts below the edge). Kept until the resizing stops, so it can't drift.
+    @ObservationIgnored var resizeAnchor: (id: String, ratio: CGFloat)?
+    @ObservationIgnored var resizeAnchorClear: Task<Void, Never>?
     @ObservationIgnored private(set) var grabPoint: CGPoint = .zero
     @ObservationIgnored private var edgeLink: CADisplayLink?
     @ObservationIgnored private var edgeLinkTarget: EdgeScrollLinkTarget?
@@ -484,6 +491,11 @@ struct AssetGridContainer: View {
                 columnCommitTask = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(55))
                     guard !Task.isCancelled else { return }
+                    // Same spring as the cards' glide, so the top card holds still while the rest move.
+                    dragController.keepTopCard?(
+                        library.gridLayoutWidth, library.gridLayoutWidth, renderedColumns, targetCols,
+                        GridContent.columnSpring
+                    )
                     renderedColumns = targetCols
                     library.renderedGridColumns = targetCols
                 }
@@ -582,6 +594,10 @@ private struct GridScroller: View {
             .onAppear {
                 dragController.scrollToY = { y in scrollPosition.scrollTo(y: y) }
                 dragController.revealPicture = { id in reveal(id, animated: false) }
+                dragController.keepTopCard = { fromWidth, toWidth, fromColumns, toColumns, animation in
+                    keepTopCard(fromWidth: fromWidth, toWidth: toWidth,
+                                fromColumns: fromColumns, toColumns: toColumns, animation: animation)
+                }
                 dragController.followPicture = { id, change in
                     let before = layoutFrame(of: id)
                     withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
@@ -606,6 +622,59 @@ private struct GridScroller: View {
                 guard old != nil, let new else { return }
                 reveal(new, animated: false)
             }
+    }
+
+    /// Every card's place at a given width and column count, using the same maths as the layout.
+    private func layoutFrames(width: CGFloat, columns: Int, items: [AssetItem]) -> [CGRect] {
+        AssetGalleryLayout.computeFrames(
+            containerWidth: width,
+            columns: columns,
+            spacing: 14,
+            mode: library.viewMode,
+            aspectRatios: items.map(\.aspectRatio),
+            pixelSizes: items.map(\.pixelSize),
+            sizeSeeds: items.map(\.layoutSeed),
+            sizeRoles: library.mosaicRoleOverrides(for: items),
+            columnHints: library.viewMode == .masonry ? library.columnHints(for: items, columns: columns) : [],
+            count: items.count
+        ).frames
+    }
+
+    /// Window, side panel or size slider: the cards reflow, and the grid scrolls so the top card (the
+    /// first in order showing at the top edge) stays where it was, cut off by the same share if it was.
+    /// Before, the scroll distance stayed the same, so different cards slid into view.
+    private func keepTopCard(fromWidth: CGFloat, toWidth: CGFloat, fromColumns: Int, toColumns: Int,
+                             animation: Animation?) {
+        guard fromWidth > 150, toWidth > 150, dragController.draggingID == nil, library.heroZoom == nil,
+              abs(fromWidth - toWidth) > 0.25 || fromColumns != toColumns else { return }
+        let items = library.filteredAssets
+        guard !items.isEmpty else { return }
+        let pad: CGFloat = 20 // the grid's top padding
+        if dragController.resizeAnchor == nil {
+            let old = layoutFrames(width: fromWidth, columns: fromColumns, items: items)
+            let top = dragController.scrollOffsetY - pad
+            guard top > 0, let i = old.firstIndex(where: { $0.maxY > top }) else { return }
+            dragController.resizeAnchor = (items[i].id, (top - old[i].minY) / max(old[i].height, 1))
+        }
+        dragController.resizeAnchorClear?.cancel()
+        dragController.resizeAnchorClear = Task { @MainActor [dragController] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled else { return }
+            dragController.resizeAnchor = nil
+        }
+        guard let anchor = dragController.resizeAnchor,
+              let idx = items.firstIndex(where: { $0.id == anchor.id }) else { return }
+        let new = layoutFrames(width: toWidth, columns: toColumns, items: items)
+        guard idx < new.count else { return }
+        let target = max(0, new[idx].minY + anchor.ratio * new[idx].height + pad)
+        guard abs(target - dragController.scrollOffsetY) > 0.5 else { return }
+        if let animation {
+            withAnimation(animation) { scrollPosition.scrollTo(y: target) }
+        } else {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { scrollPosition.scrollTo(y: target) }
+        }
     }
 
     /// Where a picture sits in the grid's layout right now (nil if it isn't shown).
@@ -811,16 +880,22 @@ private struct GridContent: View {
                     .onAppear {
                         library.gridLayoutWidth = max(100, layoutGeo.size.width)
                     }
-                    .onChange(of: layoutGeo.size.width) { _, newWidth in
+                    .onChange(of: layoutGeo.size.width) { oldWidth, newWidth in
+                        dragController.keepTopCard?(
+                            max(100, oldWidth), max(100, newWidth), renderedColumns, renderedColumns, nil
+                        )
                         library.gridLayoutWidth = max(100, newWidth)
                     }
             }
         )
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
-        .animation(.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25), value: renderedColumns)
+        .animation(Self.columnSpring, value: renderedColumns)
         .animation(.spring(response: 0.35, dampingFraction: 0.94), value: mode)
     }
+
+    /// How cards glide to a new column count (the grid scrolls with the same spring, see keepTopCard).
+    static let columnSpring = Animation.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25)
 
     private func recordSettledHeight(_ height: CGFloat) {
         if dragController.settledContentHeight != height {

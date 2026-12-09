@@ -763,7 +763,10 @@ private struct GridScroller: View {
             scrollPosition.scrollTo(y: to)
             glideShift = delta
         }
-        withAnimation(animation) { glideShift = 0 }
+        // On the next tick, after the shifted grid has been drawn: written in the same moment, SwiftUI
+        // sometimes merged both writes into "no change", so nothing glided and the grid flashed to its new
+        // place (v0.5.125).
+        DispatchQueue.main.async { withAnimation(animation) { glideShift = 0 } }
     }
 
     /// The grid's full height right now, with its top and bottom padding.

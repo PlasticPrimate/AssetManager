@@ -67,7 +67,7 @@ struct AssetManagerApp: App {
                 }
                 .keyboardShortcut("i", modifiers: .command)
 
-                Button("Next Layout") {
+                Button("Next Layout (Masonry, Mosaic, Uniform)") {
                     library.viewMode = library.viewMode.next
                 }
                 .keyboardShortcut("g", modifiers: [.command, .shift])

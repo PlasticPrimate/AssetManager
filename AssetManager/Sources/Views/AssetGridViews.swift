@@ -581,7 +581,7 @@ private struct GridContent: View {
         let renderedColumns = columns
         let mode = library.viewMode
         let ratios = items.map(\.aspectRatio)
-        let sizes = mode.sizesByPixels ? items.map(\.pixelSize) : []
+        let sizes = mode == .mosaic ? items.map(\.pixelSize) : []
         let cols = max(1, renderedColumns)
         // Settled width, not the live one: while the sidebar/Inspector slide, the layout resizes the cards
         // itself, and nothing here rebuilds or reloads until the width stops changing.
@@ -627,7 +627,7 @@ private struct GridContent: View {
                     item: item,
                     library: library,
                     previewTier: ThumbnailCache.gridTier(
-                        forCard: mode.sizesByPixels && index < frames.count
+                        forCard: mode == .mosaic && index < frames.count
                             ? frames[index].size
                             : CGSize(
                                 width: colWidth,
@@ -738,12 +738,7 @@ struct AssetGalleryLayout: Layout {
         var frames: [CGRect] = []
         frames.reserveCapacity(count)
 
-        if mode == .pinboard {
-            return pinboardFrames(
-                containerWidth: containerWidth, unit: colWidth, spacing: spacing,
-                aspectRatios: aspectRatios, pixelSizes: pixelSizes, count: count
-            )
-        } else if mode == .mosaic {
+        if mode == .mosaic {
             return mosaicFrames(
                 containerWidth: containerWidth, unit: colWidth, spacing: spacing,
                 aspectRatios: aspectRatios, pixelSizes: pixelSizes, count: count
@@ -811,6 +806,104 @@ struct AssetGalleryLayout: Layout {
         )
     }
 
+    /// Mosaic, a collage: every picture is shown whole and the tiles interlock with no gaps. Rows fill the
+    /// width exactly (like Flickr); within a row, big pictures stand alone at full row height, mid-sized
+    /// ones stack two to a column and small ones three, so size follows real pixel size as far as
+    /// interlocking allows. Size is compared within the folder on a log scale (5th–95th percentile).
+    /// Order reads left to right, top to bottom within each stacked column.
+    private static func mosaicFrames(
+        containerWidth: CGFloat,
+        unit: CGFloat,
+        spacing: CGFloat,
+        aspectRatios: [CGFloat],
+        pixelSizes: [CGSize],
+        count: Int
+    ) -> LayoutResult {
+        var logs = [CGFloat?](repeating: nil, count: count)
+        for i in 0..<min(count, pixelSizes.count) where pixelSizes[i].width > 0 && pixelSizes[i].height > 0 {
+            logs[i] = log(sqrt(pixelSizes[i].width * pixelSizes[i].height))
+        }
+        let known = logs.compactMap { $0 }.sorted()
+        let lo: CGFloat = known.isEmpty ? 0 : known[Int(Double(known.count - 1) * 0.05)]
+        let hi: CGFloat = known.isEmpty ? 0 : known[Int(Double(known.count - 1) * 0.95)]
+        func ratio(_ i: Int) -> CGFloat {
+            let s = i < pixelSizes.count ? pixelSizes[i] : .zero
+            if s.width > 0 && s.height > 0 { return min(max(s.width / s.height, 0.25), 4) }
+            return i < aspectRatios.count ? aspectRatios[i] : 1
+        }
+        /// How many pictures share a column: 1 for big, 2 for mid-sized, 3 for small.
+        func stackSize(_ i: Int) -> Int {
+            guard let l = logs[i], hi - lo > 0.01 else { return 2 }
+            let t = (l - lo) / (hi - lo)
+            return t > 0.66 ? 1 : (t > 0.33 ? 2 : 3)
+        }
+
+        // Group pictures into columns. A column's shape is width ÷ height with its pictures stacked.
+        // A mid-sized or small picture looks up to three places ahead for partners, so one sitting next
+        // to big pictures isn't left alone at full row height; the big ones it skips follow its column.
+        // Stacking stops early if the column would get too thin.
+        var groups: [[Int]] = []
+        var used = [Bool](repeating: false, count: count)
+        for i in 0..<count where !used[i] {
+            used[i] = true
+            let want = stackSize(i)
+            var group = [i]
+            var inverse = 1 / ratio(i)
+            var j = i + 1
+            while group.count < want, j < count, j <= group.last! + 3 {
+                if !used[j], stackSize(j) > 1, 1 / (inverse + 1 / ratio(j)) >= 0.3 {
+                    group.append(j)
+                    used[j] = true
+                    inverse += 1 / ratio(j)
+                }
+                j += 1
+            }
+            groups.append(group)
+        }
+
+        // A column of height H is a·H + b wide (b takes off the gaps between its stacked pictures).
+        func widthTerms(_ g: [Int]) -> (a: CGFloat, b: CGFloat) {
+            let a = 1 / g.reduce(CGFloat(0)) { $0 + 1 / ratio($1) }
+            return (a, -CGFloat(g.count - 1) * spacing * a)
+        }
+        // Rows: add columns while that brings the row height closer to the target, then solve the
+        // height that fills the width exactly. The last row keeps the target height instead of stretching.
+        let target = unit * 1.7
+        var frames = [CGRect](repeating: .zero, count: count)
+        var y: CGFloat = 0
+        var g = 0
+        while g < groups.count {
+            var sumA: CGFloat = 0, sumB: CGFloat = 0
+            var end = g
+            var height = CGFloat.infinity
+            while end < groups.count {
+                let t = widthTerms(groups[end])
+                let n = CGFloat(end - g + 1)
+                let h = (containerWidth - (n - 1) * spacing - sumB - t.b) / (sumA + t.a)
+                if end > g, abs(h - target) > abs(height - target) { break }
+                sumA += t.a; sumB += t.b
+                height = h
+                end += 1
+            }
+            let isLast = end >= groups.count
+            if isLast, height > target { height = target }
+            var x: CGFloat = 0
+            for k in g..<end {
+                let t = widthTerms(groups[k])
+                let w = t.a * height + t.b
+                var cy = y
+                for idx in groups[k] {
+                    let h = w / ratio(idx)
+                    frames[idx] = CGRect(x: x, y: cy, width: w, height: h)
+                    cy += h + spacing
+                }
+                x += w + spacing
+            }
+            y += height + spacing
+            g = end
+        }
+        return LayoutResult(frames: frames, totalHeight: max(0, y - spacing))
+    }
 
     /// Positions for the last width, so sizing and placing in one layout pass share the work.
     /// (SwiftUI rebuilds the cache whenever the layout's inputs change.)

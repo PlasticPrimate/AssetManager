@@ -764,9 +764,9 @@ final class LibraryStore {
         let indexed = Array(frames.enumerated())
         let target: Int
 
-        // Mosaic and Pinboard tiles have no columns, so there are no clean columns to follow: left/right step
+        // Mosaic tiles span several columns, so there are no clean columns to follow: left/right step
         // through the reading order, up/down go to the nearest tile under or over the card's centre.
-        if viewMode.sizesByPixels {
+        if viewMode == .mosaic {
             switch direction {
             case .right: target = min(idx + 1, list.count - 1)
             case .left: target = max(idx - 1, 0)

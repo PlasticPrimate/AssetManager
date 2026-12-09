@@ -63,6 +63,7 @@ Every picture whole, sized by real pixel size (compared within the folder on a l
 ### Dragging
 - **Picking up:** the app draws its own tilted, enlarged copy with a shadow. Other cards slide aside, with no landing highlight.
 - **The carried picture is the card's own:** looking it up in the shared picture store failed once the store (about 600 pictures) had let go of it, and some drags showed an empty dark box.
+- **Where a drop lands:** Masonry: the column under the pointer, above the first card whose middle is below it (a gap means between those two cards; a card's top half means above it). Mosaic and Uniform: the card under the pointer, its left half means before it. Nearest-centre-takes-its-place sent drops clearly between two cards into the next column or past the card.
 - **Dropping outside the grid:** the copy flies home, sliding under the grid edge if home has scrolled away.
 - **Dragging out of the window:** always copies, never moves. Near the left, right or top edge the picture shrinks into exactly macOS's own drag preview, so the swap is invisible.
 - **Rejected:**

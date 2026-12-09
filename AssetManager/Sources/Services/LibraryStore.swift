@@ -316,37 +316,25 @@ final class LibraryStore {
         return false
     }
 
-    func moveAsset(
-        id draggedID: String,
-        toIndex targetIndex: Int,
-        visibleIDs: [String]? = nil,
-        columns: [String: Int]? = nil,
-        columnCount: Int = 0
-    ) {
+    /// Saves a new order for the pictures on screen (from a drag). Pictures saved in this view's order
+    /// but not on screen keep their slots; on-screen ones take the new sequence.
+    func applyOrder(_ newVisibleOrder: [String], columns: [String: Int]? = nil, columnCount: Int = 0) {
         let key = currentViewKey
-        let currentVisibleIDs = visibleIDs ?? filteredAssets.map(\.id)
-        guard currentVisibleIDs.contains(draggedID), !currentVisibleIDs.isEmpty else { return }
+        let currentVisibleIDs = filteredAssets.map(\.id)
+        guard !newVisibleOrder.isEmpty else { return }
 
         if sortOrder != .custom {
             customOrderByView[key] = currentVisibleIDs
             sortOrder = .custom
         }
-
         var order = customOrderByView[key] ?? currentVisibleIDs
-        let existingSet = Set(order)
-        let missing = currentVisibleIDs.filter { !existingSet.contains($0) }
-        if !missing.isEmpty {
-            order = missing + order
-        }
+        let existing = Set(order)
+        let missing = currentVisibleIDs.filter { !existing.contains($0) }
+        if !missing.isEmpty { order = missing + order }
 
-        let clampedVisibleIdx = min(max(0, targetIndex), currentVisibleIDs.count - 1)
-        let targetVisibleID = currentVisibleIDs[clampedVisibleIdx]
-        guard draggedID != targetVisibleID,
-              let fromIdx = order.firstIndex(of: draggedID),
-              let toIdx = order.firstIndex(of: targetVisibleID) else { return }
-
-        order.remove(at: fromIdx)
-        order.insert(draggedID, at: toIdx)
+        let visible = Set(newVisibleOrder)
+        var next = newVisibleOrder.makeIterator()
+        order = order.map { visible.contains($0) ? (next.next() ?? $0) : $0 }
         customOrderByView[key] = order
         persistCustomOrder()
         if let columns {

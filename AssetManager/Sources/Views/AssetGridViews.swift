@@ -17,6 +17,7 @@ final class GridDragController {
     var draggingID: String?
     var sourceFrame: CGRect?
     var targetIndex: Int?
+    var targetColumn: Int?
     var landingFrame: CGRect?
 
     // MARK: Atelier-style lifted tile (drawn by the app, not by the system drag image)
@@ -213,6 +214,7 @@ final class GridDragController {
         sourceIndex = idx
         sourceFrame = frames[idx]
         targetIndex = nil
+        targetColumn = nil
         landingFrame = nil
 
         settleToken = UUID()
@@ -237,16 +239,21 @@ final class GridDragController {
 
     /// Successful drop on the grid: the lifted tile flies into its new slot while the rest glide.
     /// Returns the visible IDs and target index to commit, or nil if there is nothing to move.
-    /// `columns`: Masonry only, every picture's column after the move (the moved one joins its target's).
-    func commitDrop() -> (id: String, index: Int, visibleIDs: [String], columns: [String: Int]?, columnCount: Int)? {
-        guard let id = draggingID, let index = targetIndex, let landing = landingFrame else { return nil }
+    /// The new order of the pictures on screen, and in Masonry every picture's column after the move
+    /// (only the moved one changes).
+    func commitDrop() -> (newOrder: [String], columns: [String: Int]?, columnCount: Int)? {
+        guard let id = draggingID, let src = sourceIndex, let position = targetIndex,
+              let landing = landingFrame else { return nil }
+        var newOrder = snapshotIDs
+        newOrder.remove(at: src)
+        newOrder.insert(id, at: min(position, newOrder.count))
         var columns: [String: Int]? = nil
-        if snapshotHints.count == snapshotIDs.count, index < snapshotHints.count {
+        if snapshotHints.count == snapshotIDs.count {
             var map = Dictionary(snapshotIDs.indices.map { (snapshotIDs[$0], snapshotHints[$0]) }, uniquingKeysWith: { a, _ in a })
-            map[id] = snapshotHints[index]
+            if let targetColumn { map[id] = targetColumn }
             columns = map
         }
-        let result = (id, index, snapshotIDs, columns, snapshotColumns)
+        let result = (newOrder, columns, snapshotColumns)
         didCommit = true
         settle(into: landing, clip: .grid)
         return result
@@ -324,62 +331,85 @@ final class GridDragController {
         }
     }
 
+    /// Where the dragged picture would land: its position in the order with it taken out (`targetIndex`),
+    /// and in Masonry the column it joins (`targetColumn`).
+    /// - Masonry: the column under the pointer; above the first card in it whose middle is below the
+    ///   pointer. A gap between two cards means between those two; a card's top half means above it.
+    /// - Mosaic and Uniform: the card under (or nearest) the pointer; its left half means before it.
+    /// Before this, the nearest card's centre won and the picture took that card's place, so a drop
+    /// clearly between two cards could land in the next column or on the far side of a card.
     func updateDrop(at point: CGPoint) {
         guard settleTarget == nil, let srcIdx = sourceIndex, !snapshotFrames.isEmpty else { return }
+        let others = snapshotFrames.indices.filter { $0 != srcIdx }
+        guard !others.isEmpty else { return }
 
-        // Direct hit inside a tile frame, else nearest tile center
-        let hitIndex: Int
-        if let direct = snapshotFrames.firstIndex(where: { $0.contains(point) }) {
-            hitIndex = direct
-        } else if let maxY = snapshotFrames.map(\.maxY).max(), point.y > maxY {
-            hitIndex = snapshotFrames.count - 1
+        var position: Int          // index into `others` to insert before (others.count = at the end)
+        var column: Int? = nil
+        if snapshotMode == .masonry, snapshotHints.count == snapshotFrames.count {
+            let colWidth = snapshotFrames[srcIdx].width
+            let step = colWidth + 14
+            let col = min(max(0, Int(((point.x + 7) / step).rounded(.down))), max(0, snapshotColumns - 1))
+            column = col
+            let inColumn = others.enumerated().filter { snapshotHints[$0.element] == col }
+            if let below = inColumn.first(where: { snapshotFrames[$0.element].midY > point.y }) {
+                position = below.offset
+            } else if let last = inColumn.last {
+                position = last.offset + 1
+            } else {
+                // Empty column: after the last picture that sits above the pointer anywhere.
+                position = (others.lastIndex { snapshotFrames[$0].minY <= point.y } ?? -1) + 1
+            }
         } else {
-            hitIndex = snapshotFrames.enumerated().min(by: { a, b in
-                let da = hypot(a.element.midX - point.x, a.element.midY - point.y)
-                let db = hypot(b.element.midX - point.x, b.element.midY - point.y)
-                return da < db
-            })?.offset ?? srcIdx
+            let hit: Int
+            if let direct = others.first(where: { snapshotFrames[$0].contains(point) }) {
+                hit = direct
+            } else if let maxY = snapshotFrames.map(\.maxY).max(), point.y > maxY {
+                hit = others.last!
+            } else {
+                hit = others.min(by: { a, b in
+                    hypot(snapshotFrames[a].midX - point.x, snapshotFrames[a].midY - point.y)
+                        < hypot(snapshotFrames[b].midX - point.x, snapshotFrames[b].midY - point.y)
+                })!
+            }
+            let hitPos = others.firstIndex(of: hit)!
+            position = point.x < snapshotFrames[hit].midX ? hitPos : hitPos + 1
         }
 
-        if hitIndex == srcIdx {
+        var order = others
+        order.insert(srcIdx, at: position)
+        let unchanged = order == Array(snapshotFrames.indices)
+            && (column == nil || column == snapshotHints[srcIdx])
+        if unchanged {
             targetIndex = nil
+            targetColumn = nil
             landingFrame = nil
             return
         }
+        if targetIndex == position, targetColumn == column { return }
+        targetIndex = position
+        targetColumn = column
 
-        if targetIndex == hitIndex { return }
-        targetIndex = hitIndex
-
-        // Compute the honest landing-slot frame for the hypothetical new order
-        var hypotheticalSizes = snapshotSizes
-        if srcIdx < hypotheticalSizes.count, hitIndex <= hypotheticalSizes.count - 1 {
-            hypotheticalSizes.insert(hypotheticalSizes.remove(at: srcIdx), at: hitIndex)
+        // The honest landing slot: lay out the new order (only the moved picture changes column).
+        var hints: [Int] = []
+        if !snapshotHints.isEmpty {
+            hints = order.map { $0 == srcIdx ? (column ?? snapshotHints[srcIdx]) : snapshotHints[$0] }
         }
-        var hypotheticalHints = snapshotHints
-        if srcIdx < hypotheticalHints.count, hitIndex < hypotheticalHints.count {
-            let targetColumn = hypotheticalHints[hitIndex]
-            hypotheticalHints.remove(at: srcIdx)
-            hypotheticalHints.insert(targetColumn, at: hitIndex)
-        }
-        var hypotheticalRatios = snapshotRatios
-        let movedRatio = hypotheticalRatios.remove(at: srcIdx)
-        hypotheticalRatios.insert(movedRatio, at: hitIndex)
         let newFrames = AssetGalleryLayout.computeFrames(
             containerWidth: snapshotWidth,
             columns: snapshotColumns,
             spacing: 14,
             mode: snapshotMode,
-            aspectRatios: hypotheticalRatios,
-            pixelSizes: hypotheticalSizes,
-            columnHints: hypotheticalHints,
-            count: hypotheticalRatios.count
+            aspectRatios: order.map { snapshotRatios[$0] },
+            pixelSizes: snapshotSizes.count == order.count ? order.map { snapshotSizes[$0] } : [],
+            columnHints: hints,
+            count: order.count
         ).frames
-
-        landingFrame = hitIndex < newFrames.count ? newFrames[hitIndex] : snapshotFrames[hitIndex]
+        landingFrame = position < newFrames.count ? newFrames[position] : nil
     }
 
     func clearTarget() {
         targetIndex = nil
+        targetColumn = nil
         landingFrame = nil
     }
 
@@ -396,6 +426,7 @@ final class GridDragController {
         draggingID = nil
         sourceFrame = nil
         targetIndex = nil
+        targetColumn = nil
         landingFrame = nil
         sourceIndex = nil
         snapshotIDs = []
@@ -1317,10 +1348,7 @@ private struct GridReorderDropDelegate: DropDelegate {
         // No target (dropped back on its own slot): the drag session ends as failed and the tile flies home.
         guard let drop = controller.commitDrop() else { return false }
         withAnimation(GridDragController.reorderMotion) {
-            library.moveAsset(
-                id: drop.id, toIndex: drop.index, visibleIDs: drop.visibleIDs,
-                columns: drop.columns, columnCount: drop.columnCount
-            )
+            library.applyOrder(drop.newOrder, columns: drop.columns, columnCount: drop.columnCount)
         }
         return true
     }

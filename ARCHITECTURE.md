@@ -50,6 +50,7 @@ The app's own data lives in `~/Library/Application Support/AssetManager/`. Pictu
 ### Masonry: shortest column first, columns remembered in Custom sort
 Each picture goes into the column that currently ends highest, like Pinterest and Eagle. In Custom sort, the first move remembers every picture's column (per view and column count, `column_memory.json`): the moved picture joins its target's column, and nothing else changes column. New pictures go in the shortest column; another column count deals out afresh; View › Tidy Columns forgets the memory.
 - **Why:** row by row let columns drift apart, so side-by-side pictures were 15+ places apart in the order and a one-spot move sent pictures across the screen jumping columns (v0.5.103). Shortest column first alone fixed that but reshuffled whole columns after every move (v0.5.104). Remembering columns (like Trello lists) keeps a move to the two columns involved; columns can drift uneven, hence Tidy Columns.
+- **Full circle:** remembered columns is close to where the project started. The owner first disliked the uneven columns, then, after trying the reflowing layouts, preferred them to pictures jumping columns. Don't switch Masonry to a reflowing order again without asking the owner.
 - **Rejected:** row by row with a bottom tidy-up; swapping only two pictures.
 
 ### Mosaic (`FreeSizeLayouts.swift`)

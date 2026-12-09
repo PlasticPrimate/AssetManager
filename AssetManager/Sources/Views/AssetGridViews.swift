@@ -1532,8 +1532,8 @@ struct AssetGalleryLayout: Layout {
             let totalH = CGFloat(rows) * colWidth + CGFloat(max(0, rows - 1)) * spacing
             return LayoutResult(frames: frames, totalHeight: totalH)
         } else {
-            // Shortest column first (Pinterest, Eagle): each picture goes into the column that currently
-            // ends highest (leftmost on a tie). Pictures side by side are then always close in the order,
+            // Shortest column first (Pinterest, Eagle), softened below: each picture goes into the column
+            // that currently ends highest (leftmost on a tie). Pictures side by side are then always close in the order,
             // so moving one only reflows the pictures after it, like text. Dealing strictly row by row
             // let columns drift apart, until side-by-side pictures were 15+ places apart in the order and
             // a one-spot move sent pictures all over the screen jumping columns.
@@ -1547,6 +1547,13 @@ struct AssetGalleryLayout: Layout {
             for idx in 0..<count {
                 var col = 0
                 for c in 1..<colCount where refHeights[c] < refHeights[col] - 0.5 { col = c }
+                // Middle way (owner's idea, v0.5.140): a picture keeps Uniform's column (its place in the
+                // order, column by column) unless that column has fallen more than one picture behind the
+                // shortest. ~9 in 10 keep it, so Uniform <-> Masonry mostly slides cards up and down in place,
+                // while the bottom stays even and side-by-side pictures stay ~4 places apart in the order.
+                // Strictly keeping the column drifted: 11 screens of blank and 34 places apart at 3,000.
+                let home = idx % colCount
+                if refHeights[home] <= refHeights[col] + refWidth { col = home }
                 if idx < columnHints.count, columnHints[idx] >= 0, columnHints[idx] < colCount { col = columnHints[idx] }
                 let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
                 let tileH = colWidth / max(0.35, ratio)

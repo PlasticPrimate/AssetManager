@@ -13,7 +13,18 @@ extension AssetGalleryLayout {
     /// big one, so nothing is blown up past its pixels.
     /// Tried first: sizing by pixel size alone (about 3× range) left runs of similar cards; nudging each
     /// picture a step up or down (v0.5.112) made lots of big cards that still looked alike.
-    static func targetSides(pixelSizes: [CGSize], seeds: [UInt64] = [], count: Int, unit: CGFloat) -> [CGFloat] {
+    static func targetSides(
+        pixelSizes: [CGSize], seeds: [UInt64] = [], roles overrides: [Int] = [], count: Int, unit: CGFloat
+    ) -> [CGFloat] {
+        let roleSides: [CGFloat] = [0.62, 1.05, 1.9]
+        return mosaicRoles(pixelSizes: pixelSizes, seeds: seeds, overrides: overrides, count: count)
+            .map { unit * roleSides[$0] }
+    }
+
+    /// Each picture's Mosaic role: 0 small, 1 medium, 2 big. `overrides` holds the sizes chosen with the
+    /// card's − and + buttons (-1 = automatic). A chosen big takes the group's big spot and a chosen
+    /// medium one of its two medium spots; the automatic pictures share what's left.
+    static func mosaicRoles(pixelSizes: [CGSize], seeds: [UInt64] = [], overrides: [Int] = [], count: Int) -> [Int] {
         var logs = [CGFloat?](repeating: nil, count: count)
         for i in 0..<min(count, pixelSizes.count) where pixelSizes[i].width > 0 && pixelSizes[i].height > 0 {
             logs[i] = log(sqrt(pixelSizes[i].width * pixelSizes[i].height))
@@ -26,23 +37,44 @@ extension AssetGalleryLayout {
             return min(max((l - lo) / (hi - lo), 0), 1)
         }
         func seed(_ i: Int) -> UInt64 { i < seeds.count ? seeds[i] : UInt64(i) &* 0x9E37_79B9_7F4A_7C15 }
-        var sides = [CGFloat](repeating: unit, count: count)
+        func chosen(_ i: Int) -> Int? {
+            guard i < overrides.count, (0...2).contains(overrides[i]) else { return nil }
+            return overrides[i]
+        }
+        var roles = [Int](repeating: 0, count: count)
         let lengths = [7, 6, 8]
         var start = 0, group = 0
         while start < count {
             let end = min(count, start + lengths[group % lengths.count])
             group += 1
-            let ranked = (start..<end).sorted { a, b in
+            var bigFree = true
+            var mediumFree = 2
+            for i in start..<end {
+                guard let role = chosen(i) else { continue }
+                roles[i] = role
+                if role == 2 { bigFree = false }
+                if role == 1 { mediumFree -= 1 }
+            }
+            let ranked = (start..<end).filter { chosen($0) == nil }.sorted { a, b in
                 if abs(sharpness[a] - sharpness[b]) > 0.05 { return sharpness[a] > sharpness[b] }
                 return (seed(a) >> 21) > (seed(b) >> 21)
             }
-            for (rank, i) in ranked.enumerated() {
-                let big = rank == 0 && sharpness[i] >= 0.25
-                sides[i] = unit * (big ? 1.9 : rank <= 2 ? 1.05 : 0.62)
+            for i in ranked {
+                if bigFree, sharpness[i] >= 0.25 {
+                    roles[i] = 2
+                    bigFree = false
+                } else if mediumFree > 0 {
+                    roles[i] = 1
+                    mediumFree -= 1
+                } else {
+                    roles[i] = 0
+                }
+                // Only the sharpest automatic picture may take the big spot.
+                bigFree = false
             }
             start = end
         }
-        return sides
+        return roles
     }
 
     /// The picture's true shape (width ÷ height), kept within reason so a panorama stays usable.
@@ -112,6 +144,7 @@ extension AssetGalleryLayout {
         aspectRatios: [CGFloat],
         pixelSizes: [CGSize],
         sizeSeeds: [UInt64] = [],
+        sizeRoles: [Int] = [],
         count: Int
     ) -> LayoutResult {
         let ratios = trueRatios(pixelSizes: pixelSizes, aspectRatios: aspectRatios, count: count)
@@ -123,13 +156,16 @@ extension AssetGalleryLayout {
         for r in ratios { hasher.combine(Int(r * 1000)) }
         for s in pixelSizes { hasher.combine(Int(s.width)); hasher.combine(Int(s.height)) }
         for s in sizeSeeds { hasher.combine(s) }
+        for r in sizeRoles { hasher.combine(r) }
         let key = hasher.finalize()
 
         let sections: [SliceTree]
         if let cached = MosaicCache.shared.trees(for: key) {
             sections = cached
         } else {
-            let targets = targetSides(pixelSizes: pixelSizes, seeds: sizeSeeds, count: count, unit: unit)
+            let targets = targetSides(
+                pixelSizes: pixelSizes, seeds: sizeSeeds, roles: sizeRoles, count: count, unit: unit
+            )
             sections = chooseSections(
                 ratios: ratios, targets: targets, width: containerWidth, unit: unit, spacing: spacing
             )

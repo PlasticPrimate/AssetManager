@@ -64,6 +64,7 @@ final class GridDragController {
     private(set) var snapshotRatios: [CGFloat] = []
     private var snapshotSizes: [CGSize] = []
     private var snapshotSeeds: [UInt64] = []
+    private var snapshotRoles: [Int] = []
     /// Masonry: each picture's column when the drag began. A move changes only the moved picture's.
     private var snapshotHints: [Int] = []
     private(set) var snapshotFrames: [CGRect] = []
@@ -81,6 +82,9 @@ final class GridDragController {
     @ObservationIgnored var maxScrollOffsetY: CGFloat = 0
     /// Scrolls the grid to a y offset (set by the grid).
     @ObservationIgnored var scrollToY: ((CGFloat) -> Void)?
+    /// Runs a change that re-cuts the grid (Mosaic − and +) and scrolls along with the picture, so it
+    /// keeps its height on screen and you never lose sight of it (set by the grid).
+    @ObservationIgnored var followPicture: ((String, () -> Void) -> Void)?
     @ObservationIgnored private(set) var grabPoint: CGPoint = .zero
     @ObservationIgnored private var edgeLink: CADisplayLink?
     @ObservationIgnored private var edgeLinkTarget: EdgeScrollLinkTarget?
@@ -179,6 +183,7 @@ final class GridDragController {
         columns: Int,
         mode: GridViewMode,
         columnHints: [Int],
+        sizeRoles: [Int],
         width: CGFloat,
         image: NSImage?,
         grab: CGPoint
@@ -193,6 +198,7 @@ final class GridDragController {
             aspectRatios: ratios,
             pixelSizes: items.map(\.pixelSize),
             sizeSeeds: items.map(\.layoutSeed),
+            sizeRoles: sizeRoles,
             columnHints: columnHints,
             count: items.count
         ).frames
@@ -204,6 +210,7 @@ final class GridDragController {
         snapshotRatios = ratios
         snapshotSizes = items.map(\.pixelSize)
         snapshotSeeds = items.map(\.layoutSeed)
+        snapshotRoles = sizeRoles
         if mode == .masonry, let first = frames.first {
             let step = first.width + 14
             snapshotHints = frames.map { Int(($0.minX / step).rounded()) }
@@ -405,6 +412,7 @@ final class GridDragController {
             aspectRatios: order.map { snapshotRatios[$0] },
             pixelSizes: snapshotSizes.count == order.count ? order.map { snapshotSizes[$0] } : [],
             sizeSeeds: snapshotSeeds.count == order.count ? order.map { snapshotSeeds[$0] } : [],
+            sizeRoles: snapshotRoles.count == order.count ? order.map { snapshotRoles[$0] } : [],
             columnHints: hints,
             count: order.count
         ).frames
@@ -437,6 +445,7 @@ final class GridDragController {
         snapshotRatios = []
         snapshotSizes = []
         snapshotSeeds = []
+        snapshotRoles = []
         snapshotHints = []
         snapshotFrames = []
     }
@@ -564,6 +573,15 @@ private struct GridScroller: View {
             }
             .onAppear {
                 dragController.scrollToY = { y in scrollPosition.scrollTo(y: y) }
+                dragController.followPicture = { id, change in
+                    let before = layoutFrame(of: id)
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
+                        change()
+                        guard let before, let after = layoutFrame(of: id) else { return }
+                        let target = max(0, dragController.scrollOffsetY + after.minY - before.minY)
+                        if abs(target - dragController.scrollOffsetY) > 0.5 { scrollPosition.scrollTo(y: target) }
+                    }
+                }
             }
             .onChange(of: library.currentViewKey) { _, _ in
                 var t = Transaction()
@@ -578,6 +596,25 @@ private struct GridScroller: View {
     /// Arrow keys: scroll just enough to show the selected card. Its position comes from the same maths
     /// as the layout, not from the card itself, which may only just have been built (asking the card
     /// made the scroll jump now and then).
+    /// Where a picture sits in the grid's layout right now (nil if it isn't shown).
+    private func layoutFrame(of id: String) -> CGRect? {
+        let items = library.filteredAssets
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return nil }
+        let frames = AssetGalleryLayout.computeFrames(
+            containerWidth: library.gridLayoutWidth,
+            columns: columns,
+            spacing: 14,
+            mode: library.viewMode,
+            aspectRatios: items.map(\.aspectRatio),
+            pixelSizes: items.map(\.pixelSize),
+            sizeSeeds: items.map(\.layoutSeed),
+            sizeRoles: library.mosaicRoleOverrides(for: items),
+            columnHints: library.viewMode == .masonry ? library.columnHints(for: items, columns: columns) : [],
+            count: items.count
+        ).frames
+        return idx < frames.count ? frames[idx] : nil
+    }
+
     private func scrollSelectionIntoView() {
         let items = library.filteredAssets
         guard let id = library.selectedAssetID,
@@ -590,6 +627,7 @@ private struct GridScroller: View {
             aspectRatios: items.map(\.aspectRatio),
             pixelSizes: items.map(\.pixelSize),
             sizeSeeds: items.map(\.layoutSeed),
+            sizeRoles: library.mosaicRoleOverrides(for: items),
             columnHints: library.viewMode == .masonry ? library.columnHints(for: items, columns: columns) : [],
             count: items.count
         ).frames
@@ -646,6 +684,11 @@ private struct GridContent: View {
         let ratios = items.map(\.aspectRatio)
         let sizes = mode.wholePictures ? items.map(\.pixelSize) : []
         let seeds = mode == .mosaic ? items.map(\.layoutSeed) : []
+        let roles = library.mosaicRoleOverrides(for: items)
+        // Each card's current size (for its − and + buttons); Mosaic only.
+        let tileRoles = mode == .mosaic
+            ? AssetGalleryLayout.mosaicRoles(pixelSizes: sizes, seeds: seeds, overrides: roles, count: items.count)
+            : []
         let hints = mode == .masonry ? library.columnHints(for: items, columns: renderedColumns) : []
         let cols = max(1, renderedColumns)
         // Settled width, not the live one: while the sidebar/Inspector slide, the layout resizes the cards
@@ -664,6 +707,7 @@ private struct GridContent: View {
             aspectRatios: ratios,
             pixelSizes: sizes,
             sizeSeeds: seeds,
+            sizeRoles: roles,
             columnHints: hints,
             count: items.count
         )
@@ -686,6 +730,7 @@ private struct GridContent: View {
             aspectRatios: ratios,
             pixelSizes: sizes,
             sizeSeeds: seeds,
+            sizeRoles: roles,
             columnHints: hints,
             builtIndices: built
         ) {
@@ -695,6 +740,7 @@ private struct GridContent: View {
                 AssetTileView(
                     item: item,
                     library: library,
+                    mosaicRole: index < tileRoles.count ? tileRoles[index] : nil,
                     previewTier: ThumbnailCache.gridTier(
                         forCard: mode.wholePictures && index < frames.count
                             ? frames[index].size
@@ -712,6 +758,7 @@ private struct GridContent: View {
                             columns: renderedColumns,
                             mode: mode,
                             columnHints: hints,
+                            sizeRoles: roles,
                             width: library.gridLayoutWidth,
                             image: image,
                             grab: grab
@@ -783,6 +830,8 @@ struct AssetGalleryLayout: Layout {
     var pixelSizes: [CGSize] = []
     /// Mosaic: each picture's fixed nudge seed (AssetItem.layoutSeed); empty otherwise.
     var sizeSeeds: [UInt64] = []
+    /// Mosaic: sizes chosen with − and + per picture (-1 = automatic); empty when none.
+    var sizeRoles: [Int] = []
     /// Remembered Masonry column per picture (-1 = none; empty when not remembering).
     var columnHints: [Int] = []
     /// Which pictures the subviews are (in order). nil = every picture is built.
@@ -801,6 +850,7 @@ struct AssetGalleryLayout: Layout {
         aspectRatios: [CGFloat],
         pixelSizes: [CGSize] = [],
         sizeSeeds: [UInt64] = [],
+        sizeRoles: [Int] = [],
         columnHints: [Int] = [],
         count: Int
     ) -> LayoutResult {
@@ -821,7 +871,7 @@ struct AssetGalleryLayout: Layout {
             let fallback: CGFloat = 1000
             return computeFrames(
                 containerWidth: fallback, columns: columns, spacing: spacing, mode: mode,
-                aspectRatios: aspectRatios, pixelSizes: pixelSizes, sizeSeeds: sizeSeeds,
+                aspectRatios: aspectRatios, pixelSizes: pixelSizes, sizeSeeds: sizeSeeds, sizeRoles: sizeRoles,
                 columnHints: columnHints, count: count
             )
         }
@@ -834,7 +884,8 @@ struct AssetGalleryLayout: Layout {
         if mode == .mosaic {
             return mosaicFrames(
                 containerWidth: containerWidth, unit: colWidth, spacing: spacing,
-                aspectRatios: aspectRatios, pixelSizes: pixelSizes, sizeSeeds: sizeSeeds, count: count
+                aspectRatios: aspectRatios, pixelSizes: pixelSizes, sizeSeeds: sizeSeeds,
+                sizeRoles: sizeRoles, count: count
             )
         } else if mode == .uniform {
             for idx in 0..<count {
@@ -879,6 +930,7 @@ struct AssetGalleryLayout: Layout {
             aspectRatios: aspectRatios,
             pixelSizes: pixelSizes,
             sizeSeeds: sizeSeeds,
+            sizeRoles: sizeRoles,
             columnHints: columnHints,
             count: count
         )
@@ -925,6 +977,8 @@ struct AssetGalleryLayout: Layout {
 struct AssetTileView: View {
     let item: AssetItem
     @Bindable var library: LibraryStore
+    /// Mosaic: this card's size (0 small, 1 medium, 2 big), shown with − and + in its name bar on hover.
+    var mosaicRole: Int? = nil
     /// Grid preview size this card needs to look sharp (see ThumbnailCache.gridTier).
     let previewTier: Int
     let onDragStart: (NSImage?, CGPoint) -> Void
@@ -933,6 +987,26 @@ struct AssetTileView: View {
 
     @ViewState private var thumbnail: NSImage?
     @ViewState private var isHovered: Bool = false
+    /// Which of the − (-1) and + (1) buttons the pointer is over, for its highlight.
+    @ViewState private var hoveredStep: Int? = nil
+    @ViewState private var currentCardSize: CGSize = .zero
+
+    private var showsSizeButtons: Bool {
+        mosaicRole != nil && isHovered && library.drag.draggingID == nil
+    }
+
+    /// − or +: the picture becomes smaller or bigger, and the view follows it so it stays in sight.
+    private func stepSize(_ step: Int) {
+        guard let role = mosaicRole else { return }
+        let next = role + step
+        guard (0...2).contains(next) else { return }
+        let change = { library.setMosaicRole(item, to: next) }
+        if let follow = library.drag.followPicture {
+            follow(item.id, change)
+        } else {
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) { change() }
+        }
+    }
     /// Only on-screen cards fetch new previews (so they never wait behind ones you can't see) or hold
     /// sharp ones; cards built just off screen use the small copy if it's already saved on the Mac.
     @ViewState private var isOnScreen = false
@@ -997,6 +1071,7 @@ struct AssetTileView: View {
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 10)
+                    .padding(.trailing, showsSizeButtons ? SizeStepMetrics.totalWidth : 0)
                     .padding(.vertical, 7)
                     .background(Color.black.opacity(0.74))
                 }
@@ -1024,6 +1099,8 @@ struct AssetTileView: View {
                         library.selectedAssetID = item.id
                     }
                 },
+                sizeStepEnabled: showsSizeButtons,
+                onSizeStep: { step in stepSize(step) },
                 onClickRelease: {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
                 },
@@ -1037,6 +1114,30 @@ struct AssetTileView: View {
                 onDragEnd: onDragEnd
             )
         }
+        .overlay(alignment: .bottomTrailing) {
+            if showsSizeButtons, let role = mosaicRole {
+                // Drawn only: the clicks are caught by the card's drag view, which knows these spots.
+                HStack(spacing: SizeStepMetrics.spacing) {
+                    SizeStepButton(symbol: "minus", enabled: role > 0, hovered: hoveredStep == -1)
+                    SizeStepButton(symbol: "plus", enabled: role < 2, hovered: hoveredStep == 1)
+                }
+                .padding(.trailing, SizeStepMetrics.trailing)
+                .padding(.bottom, SizeStepMetrics.bottom)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+        }
+        .onContinuousHover { phase in
+            guard mosaicRole != nil else { return }
+            switch phase {
+            case .active(let point):
+                let step = SizeStepMetrics.step(at: point, cardSize: currentCardSize)
+                if step != hoveredStep { hoveredStep = step }
+            case .ended:
+                if hoveredStep != nil { hoveredStep = nil }
+            }
+        }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { currentCardSize = $0 }
         .onHover { hovering in
             if let frozen = library.hoverFrozenAt {
                 if NSEvent.mouseLocation == frozen {
@@ -1053,6 +1154,12 @@ struct AssetTileView: View {
         .contextMenu {
             Button("Open Lightbox") {
                 library.openLightboxZooming(item, cardImage: thumbnail)
+            }
+            if library.viewMode == .mosaic, library.hasChosenMosaicRole(item) {
+                Button("Automatic Size") {
+                    let change = { library.resetMosaicRole(item) }
+                    if let follow = library.drag.followPicture { follow(item.id, change) } else { change() }
+                }
             }
             Button("Rename...") {
                 library.renamingAsset = item
@@ -1139,9 +1246,51 @@ private struct GridDragOverlay: View {
 /// - Control-click: passes through to context menu
 /// - Drag inside window: 1:1 full-size tile snapshot at exact tile bounds
 /// - Drag outside window (Finder, Desktop, Figma, Slack, etc.): swaps to compact thumbnail preview with `.copy` ONLY
+/// Where the Mosaic − and + buttons sit in a card's name bar (bottom-right). Shared by the drawing and
+/// the card's click handling, so a click lands on exactly the button you see.
+enum SizeStepMetrics {
+    static let size: CGFloat = 20
+    static let spacing: CGFloat = 3
+    static let trailing: CGFloat = 5
+    static let bottom: CGFloat = 4
+    static var totalWidth: CGFloat { size * 2 + spacing + trailing }
+
+    /// -1 for −, 1 for +, nil elsewhere. `point` is measured from the card's top-left. The hit area is a
+    /// little larger than the drawn circle.
+    static func step(at point: CGPoint, cardSize: CGSize) -> Int? {
+        let slop: CGFloat = 2
+        let top = cardSize.height - bottom - size - slop
+        guard point.y >= top, point.y <= cardSize.height else { return nil }
+        let plusLeft = cardSize.width - trailing - size
+        let minusLeft = plusLeft - spacing - size
+        if point.x >= plusLeft - slop, point.x <= cardSize.width { return 1 }
+        if point.x >= minusLeft - slop, point.x < plusLeft - slop { return -1 }
+        return nil
+    }
+}
+
+/// One of the Mosaic − and + buttons: a small circle in the name bar.
+struct SizeStepButton: View {
+    let symbol: String
+    let enabled: Bool
+    let hovered: Bool
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(enabled ? StudioTheme.textPrimary : StudioTheme.textMuted.opacity(0.45))
+            .frame(width: SizeStepMetrics.size, height: SizeStepMetrics.size)
+            .background(Circle().fill(Color.white.opacity(enabled && hovered ? 0.26 : 0.12)))
+            .animation(.easeOut(duration: 0.1), value: hovered)
+    }
+}
+
 private struct TileDragInteractionOverlay: NSViewRepresentable {
     let item: AssetItem
     let onSelect: () -> Void
+    /// Mosaic: the − and + spots in the name bar (see SizeStepMetrics) step the size instead of selecting.
+    let sizeStepEnabled: Bool
+    let onSizeStep: (Int) -> Void
     let onClickRelease: () -> Void
     let onDoubleClick: () -> Void
     /// The picture the card is showing. Dragging uses it, because the shared picture store may already
@@ -1168,6 +1317,8 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
         view.onSelect = onSelect
         view.onDoubleClick = onDoubleClick
         view.onClickRelease = onClickRelease
+        view.sizeStepEnabled = sizeStepEnabled
+        view.onSizeStep = onSizeStep
         view.onDragStart = onDragStart
         view.onDragMoved = onDragMoved
         view.onDragEnd = onDragEnd
@@ -1180,6 +1331,8 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
         var onSelect: () -> Void = {}
         var onDoubleClick: () -> Void = {}
         var onClickRelease: () -> Void = {}
+        var sizeStepEnabled = false
+        var onSizeStep: (Int) -> Void = { _ in }
         var onDragStart: (NSImage?, CGPoint) -> Void = { _, _ in }
         var onDragMoved: (CGSize, Bool) -> Void = { _, _ in }
         var onDragEnd: (NSDragOperation) -> Void = { _ in }
@@ -1201,6 +1354,15 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
             if event.modifierFlags.contains(.control) {
                 super.mouseDown(with: event)
                 return
+            }
+            if sizeStepEnabled {
+                let local = convert(event.locationInWindow, from: nil)
+                let fromTop = CGPoint(x: local.x, y: isFlipped ? local.y : bounds.height - local.y)
+                if let step = SizeStepMetrics.step(at: fromTop, cardSize: bounds.size) {
+                    mouseDownPoint = nil
+                    onSizeStep(step)
+                    return
+                }
             }
             mouseDownPoint = event.locationInWindow
             didStartDrag = false

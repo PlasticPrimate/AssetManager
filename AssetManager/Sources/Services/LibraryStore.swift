@@ -243,6 +243,7 @@ final class LibraryStore {
     private let indexFileURL: URL
     private let customOrderFileURL: URL
     private let columnMemoryFileURL: URL
+    private let mosaicRolesFileURL: URL
     private let customNamesFileURL: URL
 
     private struct PersistedIndex: Codable, Sendable {
@@ -257,6 +258,7 @@ final class LibraryStore {
         self.indexFileURL = dir.appendingPathComponent("library_index.json")
         self.customOrderFileURL = dir.appendingPathComponent("custom_order.json")
         self.columnMemoryFileURL = dir.appendingPathComponent("column_memory.json")
+        self.mosaicRolesFileURL = dir.appendingPathComponent("mosaic_roles.json")
         self.customNamesFileURL = dir.appendingPathComponent("custom_names.json")
 
         loadPersistedState()
@@ -350,6 +352,42 @@ final class LibraryStore {
     /// reshuffled whole columns after every move. New pictures go in the shortest column. Another
     /// column count deals pictures out afresh; Tidy Columns forgets the memory for this view.
     var columnMemory: [String: [String: Int]] = [:]
+
+    // MARK: Mosaic sizes chosen with − and +
+
+    /// Mosaic: sizes chosen with the card's − and + buttons (0 small, 1 medium, 2 big), per view like the
+    /// custom order. The size stays with the picture wherever it's moved.
+    var mosaicRoles: [String: [String: Int]] = [:]
+
+    /// One per picture (-1 = automatic); empty when none is chosen or not in Mosaic.
+    func mosaicRoleOverrides(for items: [AssetItem]) -> [Int] {
+        guard viewMode == .mosaic, let chosen = mosaicRoles[currentViewKey], !chosen.isEmpty else { return [] }
+        return items.map { chosen[$0.id] ?? -1 }
+    }
+
+    func setMosaicRole(_ item: AssetItem, to role: Int) {
+        mosaicRoles[currentViewKey, default: [:]][item.id] = min(max(role, 0), 2)
+        persistMosaicRoles()
+    }
+
+    func hasChosenMosaicRole(_ item: AssetItem) -> Bool {
+        mosaicRoles[currentViewKey]?[item.id] != nil
+    }
+
+    func resetMosaicRole(_ item: AssetItem) {
+        guard mosaicRoles[currentViewKey]?.removeValue(forKey: item.id) != nil else { return }
+        persistMosaicRoles()
+    }
+
+    private func persistMosaicRoles() {
+        let snapshot = mosaicRoles
+        let target = mosaicRolesFileURL
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: target, options: .atomic)
+            }
+        }
+    }
 
     func columnHints(for items: [AssetItem], columns: Int) -> [Int] {
         guard viewMode == .masonry, sortOrder == .custom,
@@ -473,6 +511,15 @@ final class LibraryStore {
             }
         }
         if movedColumns { persistColumnMemory() }
+        var movedRoles = false
+        for (key, chosen) in mosaicRoles {
+            if let role = chosen[oldPath] {
+                mosaicRoles[key]?[oldPath] = nil
+                mosaicRoles[key]?[newPath] = role
+                movedRoles = true
+            }
+        }
+        if movedRoles { persistMosaicRoles() }
         if selectedAssetID == oldPath { selectedAssetID = newPath }
         if lightboxAssetID == oldPath { lightboxAssetID = newPath }
     }
@@ -795,6 +842,7 @@ final class LibraryStore {
             aspectRatios: list.map(\.aspectRatio),
             pixelSizes: list.map(\.pixelSize),
             sizeSeeds: list.map(\.layoutSeed),
+            sizeRoles: mosaicRoleOverrides(for: list),
             columnHints: columnHints(for: list, columns: renderedGridColumns),
             count: list.count
         ).frames
@@ -1116,6 +1164,10 @@ final class LibraryStore {
         if let columnData = try? Data(contentsOf: columnMemoryFileURL),
            let decodedColumns = try? JSONDecoder().decode([String: [String: Int]].self, from: columnData) {
             self.columnMemory = decodedColumns
+        }
+        if let roleData = try? Data(contentsOf: mosaicRolesFileURL),
+           let decodedRoles = try? JSONDecoder().decode([String: [String: Int]].self, from: roleData) {
+            self.mosaicRoles = decodedRoles
         }
         if let namesData = try? Data(contentsOf: customNamesFileURL),
            let decodedNames = try? JSONDecoder().decode([String: String].self, from: namesData) {

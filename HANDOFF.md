@@ -6,8 +6,9 @@
 - **No conversation:** no replies, review threads or status logs. Commit messages are the log.
 - **Budget:** about 30 lines. If it's longer, clean it up before adding anything.
 
-**Updated:** 2026-12-09 by Claude, at v0.5.124. One release each; the owner picks the order.
+**Updated:** 2026-12-09 by Claude, at v0.5.141. One release each; the owner picks the order.
 
+00. **The app freezes, clicks do nothing** (owner, around v0.5.140; force quit needed). Cause unknown: no report on this Mac. Waiting for an Activity Monitor › Sample Process file from the owner; don't guess a fix.
 0. **Cards near the top or bottom edge flash while the window resizes** (owner, v0.5.123). Suspects: the window picks cards from the settled-width layout, or SwiftUI applies the per-frame scroll a pass after the content. Not yet tested.
 1. **Double NAS reads** *(found by Antigravity)*.
    - **Problem:** background preparation (`"prep|"+key`) and a grid card can read the same file at once.

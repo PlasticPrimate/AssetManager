@@ -98,6 +98,9 @@ final class GridDragController {
     /// A new column count: crossfades to it around the top card (set by the grid). From columns, to
     /// columns, and the change itself, which the grid runs at the right moment.
     @ObservationIgnored var crossfadeColumns: ((Int, Int, () -> Void) -> Void)?
+    /// During a layout switch's crossfade: each new card's starting size relative to its final one
+    /// (observed, so the grid picks it up in the same update as the new layout).
+    var switchGrow: [String: CGFloat] = [:]
 
     /// Cards hidden in the grid during a rearrange because they fade instead of gliding: a copy pinned
     /// to the screen fades in their place (see GridScroller.glideRearrange). Changes twice per rearrange.
@@ -639,7 +642,8 @@ private struct GridScroller: View {
 
     var body: some View {
         ScrollView(.vertical) {
-                GridContent(library: library, columns: columns, window: window)
+                GridContent(library: library, columns: columns, window: window,
+                            fadePhase: fadePhase, fadeTarget: fadeTarget)
                     .modifier(GlideShift(phase: glidePhase, target: glideTarget, delta: glideDelta))
                     .modifier(GridFadeIn(phase: fadePhase, target: fadeTarget,
                                          scale: crossfade?.scale ?? 1, pivot: crossfade?.contentPivot ?? .zero,
@@ -958,13 +962,9 @@ private struct GridScroller: View {
             if abs(1 - k) <= 0.01 { return withTransaction(t0) { change() } }
             pivot = CGPoint(x: (n.minX - k * o.minX) / (1 - k), y: (n.minY - k * o.minY) / (1 - k))
         } else {
-            // A new layout resizes gently around the top card as it fades (owner: a plain fade looked
-            // lifeless, v0.5.141): by how much that card's area changes, kept between a just-visible 4%
-            // and 15%, so cards that change shape but not size still breathe and big changes don't swing.
-            let area = sqrt((n.width * n.height) / max(1, o.width * o.height))
-            k = min(max(area, 0.87), 1.15)
-            if abs(1 - k) < 0.04 { k = k >= 1 ? 1.04 : 0.96 }
-            pivot = CGPoint(x: n.midX, y: n.minY)
+            // A new layout: no whole-grid zoom (v0.5.142 looked bad); each card resizes on its own spot.
+            k = 1
+            pivot = .zero
         }
         // The copies: every card showing now, with whatever picture is already in memory.
         var copies: [GhostCard] = []
@@ -975,8 +975,20 @@ private struct GridScroller: View {
             copies.append(GhostCard(
                 id: item.id, rect: r,
                 image: ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: 4096),
-                fadesIn: false, selected: library.selectedAssetID == item.id
+                fadesIn: false, selected: library.selectedAssetID == item.id,
+                toSize: zoom ? nil : new[idx].size
             ))
+        }
+        // Layout switches: each new card starts at its old size (the same area, so its picture isn't
+        // stretched) on its new spot, and settles to its new size as it fades in.
+        var grow: [String: CGFloat] = [:]
+        if !zoom {
+            for idx in items.indices {
+                let y = new[idx].minY + padY - landed
+                guard new[idx].maxY + padY - landed > -60, y < view.height + 60 else { continue }
+                let s = sqrt((old[idx].width * old[idx].height) / max(1, new[idx].width * new[idx].height))
+                if abs(1 - s) > 0.01 { grow[items[idx].id] = min(max(s, 0.5), 2) }
+            }
         }
         let fade = GridCrossfade(cards: copies, scale: k, pivot: pivot,
                                  contentPivot: CGPoint(x: pivot.x, y: pivot.y + landed))
@@ -1003,6 +1015,7 @@ private struct GridScroller: View {
             change()
             scrollPosition.scrollTo(y: landed)
             crossfade = fade
+            dragController.switchGrow = grow
             fadeTarget = next
         }
         // Counts up, so it's always a real change (see glideScroll).
@@ -1012,7 +1025,10 @@ private struct GridScroller: View {
             guard fadeTarget == next else { return }
             var t = Transaction()
             t.disablesAnimations = true
-            withTransaction(t) { crossfade = nil }
+            withTransaction(t) {
+                crossfade = nil
+                dragController.switchGrow = [:]
+            }
         }
     }
 
@@ -1163,6 +1179,9 @@ private struct GridContent: View {
     let library: LibraryStore
     let columns: Int
     let window: GridWindow
+    /// A layout switch's crossfade progress, for each new card settling to its size (TileSettle).
+    var fadePhase: Double = 0
+    var fadeTarget: Double = 0
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
@@ -1268,6 +1287,7 @@ private struct GridContent: View {
                     }
                 )
                 .modifier(TileEntrance(row: index / cols, token: library.gridRevealToken, revealDate: revealDate))
+                .modifier(TileSettle(phase: fadePhase, target: fadeTarget, from: dragController.switchGrow[item.id] ?? 1))
                 .id(item.id)
             }
         }
@@ -1321,6 +1341,8 @@ struct GhostCard: Identifiable {
     let image: NSImage?
     let fadesIn: Bool
     let selected: Bool
+    /// Layout switches: the size the card resizes toward as it fades out, about its own centre.
+    var toSize: CGSize? = nil
 }
 
 /// The copies, pinned to the screen so the grid's scrolling and shifting can't move them: outgoing
@@ -1416,6 +1438,22 @@ private struct GridFadeIn: ViewModifier, @preconcurrency Animatable {
     }
 }
 
+/// A layout switch: a new card starts at its old size (uniformly, so the picture isn't stretched) about its
+/// own centre and settles to its new size as the crossfade runs.
+private struct TileSettle: ViewModifier, @preconcurrency Animatable {
+    var phase: Double
+    let target: Double
+    let from: CGFloat
+    var animatableData: Double {
+        get { phase }
+        set { phase = newValue }
+    }
+    func body(content: Content) -> some View {
+        let t = crossfadeProgress(phase: phase, target: target)
+        content.scaleEffect(from == 1 ? 1 : from + (1 - from) * t)
+    }
+}
+
 /// The copy of the old grid, pinned over the screen: grows by the same amount and fades out.
 private struct GhostGrid: View, @preconcurrency Animatable {
     let fade: GridCrossfade
@@ -1424,6 +1462,12 @@ private struct GhostGrid: View, @preconcurrency Animatable {
     var animatableData: Double {
         get { phase }
         set { phase = newValue }
+    }
+    /// A card's size part-way through: resizing toward its new size (layout switches) about its centre.
+    private func size(_ card: GhostCard, _ t: CGFloat) -> CGSize {
+        guard let to = card.toSize else { return card.rect.size }
+        return CGSize(width: card.rect.width + (to.width - card.rect.width) * t,
+                      height: card.rect.height + (to.height - card.rect.height) * t)
     }
     var body: some View {
         let t = crossfadeProgress(phase: phase, target: target)
@@ -1436,13 +1480,15 @@ private struct GhostGrid: View, @preconcurrency Animatable {
                         StudioTheme.bgSurface
                     }
                 }
-                .frame(width: card.rect.width, height: card.rect.height)
+                .frame(width: size(card, t).width, height: size(card, t).height)
                 .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
                 .overlay(
                     RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
                         .stroke(card.selected ? StudioTheme.accentFocus : Color.white.opacity(0.06),
                                 lineWidth: card.selected ? 2 : 1)
                 )
+                .offset(x: (card.rect.width - size(card, t).width) / 2,
+                        y: (card.rect.height - size(card, t).height) / 2)
                 .offset(x: card.rect.minX, y: card.rect.minY)
             }
         }

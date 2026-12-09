@@ -185,6 +185,8 @@ final class LibraryStore {
     private var toastDismissTask: Task<Void, Never>?
     /// Discrete thumbnail size step (1 = 8 columns smallest ... 7 = 2 columns largest).
     var gridSizeStep: Double = 5
+    /// True while the size slider is held: the grid rearranges only when it pauses or is let go.
+    var isSizeSliderDragging = false
 
     func showToast(
         _ message: String,

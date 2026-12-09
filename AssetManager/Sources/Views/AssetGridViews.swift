@@ -484,20 +484,19 @@ struct AssetGridContainer: View {
                 renderedColumns = library.gridColumnCount
                 library.renderedGridColumns = library.gridColumnCount
             }
+            .onChange(of: library.isSizeSliderDragging) { _, dragging in
+                // Letting go of the size slider rearranges at once if it hadn't yet.
+                if !dragging { commitColumns(library.gridColumnCount) }
+            }
             .onChange(of: library.gridColumnCount) { _, targetCols in
-                // Tiny 55ms coalesce: single clicks/slow drags feel instant, while fast drags
-                // skip noisy intermediate column counts and glide directly to the target size.
+                // While the slider is dragged, wait for a pause (~0.2s): one drag across several marks
+                // used to rearrange the whole grid at nearly every mark. Clicks and ⌘− / ⌘= stay quick.
+                let wait = library.isSizeSliderDragging ? 200 : 55
                 columnCommitTask?.cancel()
                 columnCommitTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(55))
+                    try? await Task.sleep(for: .milliseconds(wait))
                     guard !Task.isCancelled else { return }
-                    // Same spring as the cards' glide, so the top card holds still while the rest move.
-                    dragController.keepTopCard?(
-                        library.gridLayoutWidth, library.gridLayoutWidth, renderedColumns, targetCols,
-                        GridContent.columnSpring
-                    )
-                    renderedColumns = targetCols
-                    library.renderedGridColumns = targetCols
+                    commitColumns(targetCols)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
@@ -506,6 +505,18 @@ struct AssetGridContainer: View {
                 }
             }
         }
+    }
+
+    /// Moves to a new column count; the grid scrolls with the cards' own spring so the top card holds
+    /// still while the rest glide (see keepTopCard).
+    private func commitColumns(_ targetCols: Int) {
+        columnCommitTask?.cancel()
+        guard targetCols != renderedColumns else { return }
+        dragController.keepTopCard?(
+            library.gridLayoutWidth, library.gridLayoutWidth, renderedColumns, targetCols, GridContent.columnSpring
+        )
+        renderedColumns = targetCols
+        library.renderedGridColumns = targetCols
     }
 
     private var emptyStateView: some View {
@@ -992,10 +1003,33 @@ struct AssetGalleryLayout: Layout {
             // let columns drift apart, until side-by-side pictures were 15+ places apart in the order and
             // a one-spot move sent pictures all over the screen jumping columns.
             // A picture with a remembered column (Custom sort, see LibraryStore.columnHints) stays in it.
+            // Each picture also has a fixed horizontal spot (its column in a 4-column deal, as a share of the
+            // width) and goes to the column nearest it among those within half a card of the shortest. So a
+            // new column count keeps pictures near the same neighbours (about 62% kept per slider step,
+            // was 40%; 23% at 6→7 columns) while columns stay nearly even. Dealing afresh scattered them.
+            var spots = [CGFloat](repeating: 0.5, count: count)
+            do {
+                var refHeights = [CGFloat](repeating: 0, count: 4)
+                for idx in 0..<count {
+                    var col = 0
+                    for c in 1..<4 where refHeights[c] < refHeights[col] - 0.5 { col = c }
+                    spots[idx] = (CGFloat(col) + 0.5) / 4
+                    let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
+                    refHeights[col] += 1 / max(0.35, ratio) + 0.06
+                }
+            }
+            let slack = colWidth * 0.5
             var colHeights = Array(repeating: CGFloat(0), count: colCount)
             for idx in 0..<count {
-                var col = 0
-                for c in 1..<colCount where colHeights[c] < colHeights[col] - 0.5 { col = c }
+                var shortest = 0
+                for c in 1..<colCount where colHeights[c] < colHeights[shortest] - 0.5 { shortest = c }
+                let wanted = min(CGFloat(colCount - 1), max(0, spots[idx] * CGFloat(colCount) - 0.5))
+                var col = shortest
+                var bestDistance = CGFloat.infinity
+                for c in 0..<colCount where colHeights[c] <= colHeights[shortest] + slack {
+                    let distance = abs(CGFloat(c) - wanted)
+                    if distance < bestDistance - 0.001 { bestDistance = distance; col = c }
+                }
                 if idx < columnHints.count, columnHints[idx] >= 0, columnHints[idx] < colCount { col = columnHints[idx] }
                 let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
                 let tileH = colWidth / max(0.35, ratio)

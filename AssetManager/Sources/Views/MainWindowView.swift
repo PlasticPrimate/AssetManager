@@ -263,7 +263,9 @@ struct MainWindowView: View {
     }
 
     private var scaleSlider: some View {
-        Slider(value: $library.gridSizeStep, in: 1...7, step: 1)
+        Slider(value: $library.gridSizeStep, in: 1...7, step: 1) { editing in
+            library.isSizeSliderDragging = editing
+        }
             .controlSize(.mini)
             .tint(StudioTheme.textSecondary)
             .frame(width: 88)

@@ -7,8 +7,9 @@ extension AssetGalleryLayout {
 
     /// How wide a square version of each picture should be. Sizes are compared within the folder on a
     /// log scale (5th–95th percentile), so the biggest is about 3× the smallest; true proportion made
-    /// icons specks. A folder where every picture has the same pixel size comes out even.
-    static func targetSides(pixelSizes: [CGSize], count: Int, unit: CGFloat) -> [CGFloat] {
+    /// icons specks. Each picture is then nudged a fixed step bigger or smaller (by its seed), so fewer
+    /// cards sit at the typical size (40% → about 27% within 20% of it) and same-camera photos differ.
+    static func targetSides(pixelSizes: [CGSize], seeds: [UInt64] = [], count: Int, unit: CGFloat) -> [CGFloat] {
         var logs = [CGFloat?](repeating: nil, count: count)
         for i in 0..<min(count, pixelSizes.count) where pixelSizes[i].width > 0 && pixelSizes[i].height > 0 {
             logs[i] = log(sqrt(pixelSizes[i].width * pixelSizes[i].height))
@@ -16,9 +17,14 @@ extension AssetGalleryLayout {
         let known = logs.compactMap { $0 }.sorted()
         let lo: CGFloat = known.isEmpty ? 0 : known[Int(Double(known.count - 1) * 0.05)]
         let hi: CGFloat = known.isEmpty ? 0 : known[Int(Double(known.count - 1) * 0.95)]
-        return logs.map { l in
+        return logs.enumerated().map { i, l in
             var t: CGFloat = 0.5
             if let l, hi - lo > 0.01 { t = min(max((l - lo) / (hi - lo), 0), 1) }
+            if i < seeds.count {
+                // Spreading by rank, small random variations and stretching away from the middle each
+                // left ~35% of cards at the typical size; a fixed step either way gets it to ~27%.
+                t = min(max(t + ((seeds[i] >> 29) & 1 == 0 ? -0.35 : 0.35), 0), 1)
+            }
             return unit * (0.55 + 1.1 * t)
         }
     }
@@ -89,6 +95,7 @@ extension AssetGalleryLayout {
         spacing: CGFloat,
         aspectRatios: [CGFloat],
         pixelSizes: [CGSize],
+        sizeSeeds: [UInt64] = [],
         count: Int
     ) -> LayoutResult {
         let ratios = trueRatios(pixelSizes: pixelSizes, aspectRatios: aspectRatios, count: count)
@@ -99,13 +106,14 @@ extension AssetGalleryLayout {
         hasher.combine(Int((containerWidth / max(unit, 1)).rounded()))
         for r in ratios { hasher.combine(Int(r * 1000)) }
         for s in pixelSizes { hasher.combine(Int(s.width)); hasher.combine(Int(s.height)) }
+        for s in sizeSeeds { hasher.combine(s) }
         let key = hasher.finalize()
 
         let sections: [SliceTree]
         if let cached = MosaicCache.shared.trees(for: key) {
             sections = cached
         } else {
-            let targets = targetSides(pixelSizes: pixelSizes, count: count, unit: unit)
+            let targets = targetSides(pixelSizes: pixelSizes, seeds: sizeSeeds, count: count, unit: unit)
             sections = chooseSections(
                 ratios: ratios, targets: targets, width: containerWidth, unit: unit, spacing: spacing
             )

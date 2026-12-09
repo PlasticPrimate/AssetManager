@@ -63,6 +63,7 @@ final class GridDragController {
     private(set) var snapshotIDs: [String] = []
     private(set) var snapshotRatios: [CGFloat] = []
     private var snapshotSizes: [CGSize] = []
+    private var snapshotSeeds: [UInt64] = []
     /// Masonry: each picture's column when the drag began. A move changes only the moved picture's.
     private var snapshotHints: [Int] = []
     private(set) var snapshotFrames: [CGRect] = []
@@ -191,6 +192,7 @@ final class GridDragController {
             mode: mode,
             aspectRatios: ratios,
             pixelSizes: items.map(\.pixelSize),
+            sizeSeeds: items.map(\.layoutSeed),
             columnHints: columnHints,
             count: items.count
         ).frames
@@ -201,6 +203,7 @@ final class GridDragController {
         snapshotIDs = ids
         snapshotRatios = ratios
         snapshotSizes = items.map(\.pixelSize)
+        snapshotSeeds = items.map(\.layoutSeed)
         if mode == .masonry, let first = frames.first {
             let step = first.width + 14
             snapshotHints = frames.map { Int(($0.minX / step).rounded()) }
@@ -401,6 +404,7 @@ final class GridDragController {
             mode: snapshotMode,
             aspectRatios: order.map { snapshotRatios[$0] },
             pixelSizes: snapshotSizes.count == order.count ? order.map { snapshotSizes[$0] } : [],
+            sizeSeeds: snapshotSeeds.count == order.count ? order.map { snapshotSeeds[$0] } : [],
             columnHints: hints,
             count: order.count
         ).frames
@@ -432,6 +436,7 @@ final class GridDragController {
         snapshotIDs = []
         snapshotRatios = []
         snapshotSizes = []
+        snapshotSeeds = []
         snapshotHints = []
         snapshotFrames = []
     }
@@ -584,6 +589,7 @@ private struct GridScroller: View {
             mode: library.viewMode,
             aspectRatios: items.map(\.aspectRatio),
             pixelSizes: items.map(\.pixelSize),
+            sizeSeeds: items.map(\.layoutSeed),
             columnHints: library.viewMode == .masonry ? library.columnHints(for: items, columns: columns) : [],
             count: items.count
         ).frames
@@ -639,6 +645,7 @@ private struct GridContent: View {
         let mode = library.viewMode
         let ratios = items.map(\.aspectRatio)
         let sizes = mode.wholePictures ? items.map(\.pixelSize) : []
+        let seeds = mode == .mosaic ? items.map(\.layoutSeed) : []
         let hints = mode == .masonry ? library.columnHints(for: items, columns: renderedColumns) : []
         let cols = max(1, renderedColumns)
         // Settled width, not the live one: while the sidebar/Inspector slide, the layout resizes the cards
@@ -656,6 +663,7 @@ private struct GridContent: View {
             mode: mode,
             aspectRatios: ratios,
             pixelSizes: sizes,
+            sizeSeeds: seeds,
             columnHints: hints,
             count: items.count
         )
@@ -677,6 +685,7 @@ private struct GridContent: View {
             mode: mode,
             aspectRatios: ratios,
             pixelSizes: sizes,
+            sizeSeeds: seeds,
             columnHints: hints,
             builtIndices: built
         ) {
@@ -772,6 +781,8 @@ struct AssetGalleryLayout: Layout {
     let aspectRatios: [CGFloat]
     /// Real pixel sizes, one per picture (Mosaic only; empty otherwise).
     var pixelSizes: [CGSize] = []
+    /// Mosaic: each picture's fixed nudge seed (AssetItem.layoutSeed); empty otherwise.
+    var sizeSeeds: [UInt64] = []
     /// Remembered Masonry column per picture (-1 = none; empty when not remembering).
     var columnHints: [Int] = []
     /// Which pictures the subviews are (in order). nil = every picture is built.
@@ -789,6 +800,7 @@ struct AssetGalleryLayout: Layout {
         mode: GridViewMode,
         aspectRatios: [CGFloat],
         pixelSizes: [CGSize] = [],
+        sizeSeeds: [UInt64] = [],
         columnHints: [Int] = [],
         count: Int
     ) -> LayoutResult {
@@ -809,7 +821,8 @@ struct AssetGalleryLayout: Layout {
             let fallback: CGFloat = 1000
             return computeFrames(
                 containerWidth: fallback, columns: columns, spacing: spacing, mode: mode,
-                aspectRatios: aspectRatios, pixelSizes: pixelSizes, columnHints: columnHints, count: count
+                aspectRatios: aspectRatios, pixelSizes: pixelSizes, sizeSeeds: sizeSeeds,
+                columnHints: columnHints, count: count
             )
         }
         if mode == .justified {
@@ -821,7 +834,7 @@ struct AssetGalleryLayout: Layout {
         if mode == .mosaic {
             return mosaicFrames(
                 containerWidth: containerWidth, unit: colWidth, spacing: spacing,
-                aspectRatios: aspectRatios, pixelSizes: pixelSizes, count: count
+                aspectRatios: aspectRatios, pixelSizes: pixelSizes, sizeSeeds: sizeSeeds, count: count
             )
         } else if mode == .uniform {
             for idx in 0..<count {
@@ -865,6 +878,7 @@ struct AssetGalleryLayout: Layout {
             mode: mode,
             aspectRatios: aspectRatios,
             pixelSizes: pixelSizes,
+            sizeSeeds: sizeSeeds,
             columnHints: columnHints,
             count: count
         )

@@ -58,6 +58,7 @@ Rows fill the width exactly, every picture whole at its true shape, one height p
 
 ### Mosaic (`FreeSizeLayouts.swift`)
 Every picture whole, sized by real pixel size (compared within the folder on a log scale, 5th–95th percentile, about 3× from smallest to biggest), interlocking with no gaps.
+- **Variety:** the owner wants fewer cards at the typical size (not a wider range). Each picture is nudged a fixed step bigger or smaller, from a seed made of its date added and file size (a rename keeps both), so cards within 20% of the typical size fell from 40% to ~27% and same-camera photos differ. Spreading by rank, small random variations and stretching away from the middle each left ~35%.
 - **How:** a slicing tree (HP's BRIC collages). Each section of 5–10 pictures is the full width, cut side-by-side or top-to-bottom until each picture has a slice, so there are never gaps. About 80 random cut patterns per length; the closest to target sizes wins. Seeded, so the same pictures always give the same layout. Choosing cuts takes ~0.1 s per 3,000 pictures, so it's cached per picture set and column count; a new width is instant.
 - **Endless width:** SwiftUI sometimes asks the grid about an endless width; Mosaic turned it into a whole number and crashed (v0.5.99). It now answers for a normal width instead. Any new layout must handle that question.
 - **Why:** the owner wants whole pictures, true sizes and interlocking; they compete, and interlocking wins.

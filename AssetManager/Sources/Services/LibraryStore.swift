@@ -794,6 +794,7 @@ final class LibraryStore {
             mode: viewMode,
             aspectRatios: list.map(\.aspectRatio),
             pixelSizes: list.map(\.pixelSize),
+            sizeSeeds: list.map(\.layoutSeed),
             columnHints: columnHints(for: list, columns: renderedGridColumns),
             count: list.count
         ).frames

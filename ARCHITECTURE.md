@@ -61,6 +61,7 @@ Every picture whole, sized by real pixel size (compared within the folder on a l
 
 ### Dragging
 - **Picking up:** the app draws its own tilted, enlarged copy with a shadow. Other cards slide aside, with no landing highlight.
+- **The carried picture is the card's own:** looking it up in the shared picture store failed once the store (about 600 pictures) had let go of it, and some drags showed an empty dark box.
 - **Dropping outside the grid:** the copy flies home, sliding under the grid edge if home has scrolled away.
 - **Dragging out of the window:** always copies, never moves. Near the left, right or top edge the picture shrinks into exactly macOS's own drag preview, so the swap is invisible.
 - **Rejected:**

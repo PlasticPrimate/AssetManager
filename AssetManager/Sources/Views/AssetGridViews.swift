@@ -963,6 +963,7 @@ struct AssetTileView: View {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
                     library.openLightboxZooming(item, cardImage: thumbnail)
                 },
+                cardImage: thumbnail,
                 onDragStart: onDragStart,
                 onDragMoved: onDragMoved,
                 onDragEnd: onDragEnd
@@ -1075,6 +1076,9 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
     let onSelect: () -> Void
     let onClickRelease: () -> Void
     let onDoubleClick: () -> Void
+    /// The picture the card is showing. Dragging uses it, because the shared picture store may already
+    /// have let go of it (it keeps ~600), which drew the dragged card as an empty dark box.
+    let cardImage: NSImage?
     let onDragStart: (NSImage?, CGPoint) -> Void
     let onDragMoved: (CGSize, Bool) -> Void
     let onDragEnd: (NSDragOperation) -> Void
@@ -1092,6 +1096,7 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
     private func update(_ view: DragSourceNSView) {
         if view.item?.id != item.id { TileFrames.register(view, for: item.id) }
         view.item = item
+        view.cardImage = cardImage
         view.onSelect = onSelect
         view.onDoubleClick = onDoubleClick
         view.onClickRelease = onClickRelease
@@ -1102,6 +1107,7 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
 
     final class DragSourceNSView: NSView, NSDraggingSource, TileIdentifying {
         var item: AssetItem?
+        var cardImage: NSImage?
         var tileID: String? { item?.id }
         var onSelect: () -> Void = {}
         var onDoubleClick: () -> Void = {}
@@ -1146,7 +1152,7 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
             showingExternalPreview = false
             startScreenPoint = window.convertPoint(toScreen: startPt)
 
-            let rawThumb = ThumbnailCache.shared.syncPreviewImage(for: item)
+            let rawThumb = cardImage ?? ThumbnailCache.shared.syncPreviewImage(for: item)
             compactSize = GridDragController.compactPreviewSize(tileWidth: bounds.width, aspectRatio: item.aspectRatio)
             compactSnapshot = Self.renderTileSnapshot(
                 image: rawThumb,

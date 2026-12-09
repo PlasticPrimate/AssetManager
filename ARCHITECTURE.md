@@ -47,10 +47,10 @@ The app's own data lives in `~/Library/Application Support/AssetManager/`. Pictu
 
 ## Grid
 
-### Masonry: shortest column first
-Each picture goes into the column that currently ends highest, like Pinterest and Eagle. Pictures side by side are always close in the order, so a move only reflows the pictures after it.
-- **Why:** row by row (picture 1 in column 1, 2 in column 2…) let columns drift apart; far down a folder, side-by-side pictures were 15+ places apart in the order, so a one-spot move sent pictures across the screen jumping columns. The owner chose this knowing pictures further down can change columns after a move.
-- **Rejected:** row by row with a bottom tidy-up; pinning pictures to columns; swapping only two pictures; Trello-style lists.
+### Masonry: shortest column first, columns remembered in Custom sort
+Each picture goes into the column that currently ends highest, like Pinterest and Eagle. In Custom sort, the first move remembers every picture's column (per view and column count, `column_memory.json`): the moved picture joins its target's column, and nothing else changes column. New pictures go in the shortest column; another column count deals out afresh; View › Tidy Columns forgets the memory.
+- **Why:** row by row let columns drift apart, so side-by-side pictures were 15+ places apart in the order and a one-spot move sent pictures across the screen jumping columns (v0.5.103). Shortest column first alone fixed that but reshuffled whole columns after every move (v0.5.104). Remembering columns (like Trello lists) keeps a move to the two columns involved; columns can drift uneven, hence Tidy Columns.
+- **Rejected:** row by row with a bottom tidy-up; swapping only two pictures.
 
 ### Mosaic (`FreeSizeLayouts.swift`)
 Every picture whole, sized by real pixel size (compared within the folder on a log scale, 5th–95th percentile, about 3× from smallest to biggest), interlocking with no gaps.

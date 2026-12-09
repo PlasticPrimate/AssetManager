@@ -242,6 +242,7 @@ final class LibraryStore {
     private var volumeObservers: [NSObjectProtocol] = []
     private let indexFileURL: URL
     private let customOrderFileURL: URL
+    private let columnMemoryFileURL: URL
     private let customNamesFileURL: URL
 
     private struct PersistedIndex: Codable, Sendable {
@@ -255,6 +256,7 @@ final class LibraryStore {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.indexFileURL = dir.appendingPathComponent("library_index.json")
         self.customOrderFileURL = dir.appendingPathComponent("custom_order.json")
+        self.columnMemoryFileURL = dir.appendingPathComponent("column_memory.json")
         self.customNamesFileURL = dir.appendingPathComponent("custom_names.json")
 
         loadPersistedState()
@@ -314,7 +316,13 @@ final class LibraryStore {
         return false
     }
 
-    func moveAsset(id draggedID: String, toIndex targetIndex: Int, visibleIDs: [String]? = nil) {
+    func moveAsset(
+        id draggedID: String,
+        toIndex targetIndex: Int,
+        visibleIDs: [String]? = nil,
+        columns: [String: Int]? = nil,
+        columnCount: Int = 0
+    ) {
         let key = currentViewKey
         let currentVisibleIDs = visibleIDs ?? filteredAssets.map(\.id)
         guard currentVisibleIDs.contains(draggedID), !currentVisibleIDs.isEmpty else { return }
@@ -341,6 +349,39 @@ final class LibraryStore {
         order.insert(draggedID, at: toIdx)
         customOrderByView[key] = order
         persistCustomOrder()
+        if let columns {
+            columnMemory["\(key)|\(columnCount)"] = columns
+            persistColumnMemory()
+        }
+    }
+
+    // MARK: Remembered Masonry columns
+
+    /// Masonry with Custom sort remembers each picture's column (per view and column count), so moving
+    /// a picture only changes the column it left and the one it joined; shortest-column-first alone
+    /// reshuffled whole columns after every move. New pictures go in the shortest column. Another
+    /// column count deals pictures out afresh; Tidy Columns forgets the memory for this view.
+    var columnMemory: [String: [String: Int]] = [:]
+
+    func columnHints(for items: [AssetItem], columns: Int) -> [Int] {
+        guard viewMode == .masonry, sortOrder == .custom,
+              let memory = columnMemory["\(currentViewKey)|\(columns)"], !memory.isEmpty else { return [] }
+        return items.map { memory[$0.id] ?? -1 }
+    }
+
+    func tidyColumns() {
+        guard columnMemory.removeValue(forKey: "\(currentViewKey)|\(renderedGridColumns)") != nil else { return }
+        persistColumnMemory()
+    }
+
+    private func persistColumnMemory() {
+        let snapshot = columnMemory
+        let target = columnMemoryFileURL
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: target, options: .atomic)
+            }
+        }
     }
 
     func renameAsset(_ item: AssetItem, to rawInput: String) {
@@ -435,6 +476,15 @@ final class LibraryStore {
             }
         }
         persistCustomOrder()
+        var movedColumns = false
+        for (key, memory) in columnMemory {
+            if let column = memory[oldPath] {
+                columnMemory[key]?[oldPath] = nil
+                columnMemory[key]?[newPath] = column
+                movedColumns = true
+            }
+        }
+        if movedColumns { persistColumnMemory() }
         if selectedAssetID == oldPath { selectedAssetID = newPath }
         if lightboxAssetID == oldPath { lightboxAssetID = newPath }
     }
@@ -756,6 +806,7 @@ final class LibraryStore {
             mode: viewMode,
             aspectRatios: list.map(\.aspectRatio),
             pixelSizes: list.map(\.pixelSize),
+            columnHints: columnHints(for: list, columns: renderedGridColumns),
             count: list.count
         ).frames
         guard idx < frames.count else { return }
@@ -1072,6 +1123,10 @@ final class LibraryStore {
         if let orderData = try? Data(contentsOf: customOrderFileURL),
            let decodedOrder = try? JSONDecoder().decode([String: [String]].self, from: orderData) {
             self.customOrderByView = decodedOrder
+        }
+        if let columnData = try? Data(contentsOf: columnMemoryFileURL),
+           let decodedColumns = try? JSONDecoder().decode([String: [String: Int]].self, from: columnData) {
+            self.columnMemory = decodedColumns
         }
         if let namesData = try? Data(contentsOf: customNamesFileURL),
            let decodedNames = try? JSONDecoder().decode([String: String].self, from: namesData) {

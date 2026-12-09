@@ -72,6 +72,11 @@ struct AssetManagerApp: App {
                 }
                 .keyboardShortcut("g", modifiers: [.command, .shift])
 
+                Button("Tidy Columns") {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.94)) { library.tidyColumns() }
+                }
+                .disabled(library.viewMode != .masonry || library.sortOrder != .custom)
+
                 Button("Smaller Thumbnails") {
                     if library.lightboxAssetID != nil {
                         library.pendingLightboxZoomDelta = -0.25

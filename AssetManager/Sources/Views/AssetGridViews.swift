@@ -62,6 +62,8 @@ final class GridDragController {
     private(set) var snapshotIDs: [String] = []
     private(set) var snapshotRatios: [CGFloat] = []
     private var snapshotSizes: [CGSize] = []
+    /// Masonry: each picture's column when the drag began. A move changes only the moved picture's.
+    private var snapshotHints: [Int] = []
     private(set) var snapshotFrames: [CGRect] = []
     private var snapshotColumns: Int = 4
     private var snapshotMode: GridViewMode = .masonry
@@ -174,6 +176,7 @@ final class GridDragController {
         items: [AssetItem],
         columns: Int,
         mode: GridViewMode,
+        columnHints: [Int],
         width: CGFloat,
         image: NSImage?,
         grab: CGPoint
@@ -187,6 +190,7 @@ final class GridDragController {
             mode: mode,
             aspectRatios: ratios,
             pixelSizes: items.map(\.pixelSize),
+            columnHints: columnHints,
             count: items.count
         ).frames
 
@@ -196,6 +200,12 @@ final class GridDragController {
         snapshotIDs = ids
         snapshotRatios = ratios
         snapshotSizes = items.map(\.pixelSize)
+        if mode == .masonry, let first = frames.first {
+            let step = first.width + 14
+            snapshotHints = frames.map { Int(($0.minX / step).rounded()) }
+        } else {
+            snapshotHints = []
+        }
         snapshotFrames = frames
         snapshotColumns = columns
         snapshotMode = mode
@@ -227,9 +237,16 @@ final class GridDragController {
 
     /// Successful drop on the grid: the lifted tile flies into its new slot while the rest glide.
     /// Returns the visible IDs and target index to commit, or nil if there is nothing to move.
-    func commitDrop() -> (id: String, index: Int, visibleIDs: [String])? {
+    /// `columns`: Masonry only, every picture's column after the move (the moved one joins its target's).
+    func commitDrop() -> (id: String, index: Int, visibleIDs: [String], columns: [String: Int]?, columnCount: Int)? {
         guard let id = draggingID, let index = targetIndex, let landing = landingFrame else { return nil }
-        let result = (id, index, snapshotIDs)
+        var columns: [String: Int]? = nil
+        if snapshotHints.count == snapshotIDs.count, index < snapshotHints.count {
+            var map = Dictionary(snapshotIDs.indices.map { (snapshotIDs[$0], snapshotHints[$0]) }, uniquingKeysWith: { a, _ in a })
+            map[id] = snapshotHints[index]
+            columns = map
+        }
+        let result = (id, index, snapshotIDs, columns, snapshotColumns)
         didCommit = true
         settle(into: landing, clip: .grid)
         return result
@@ -338,6 +355,12 @@ final class GridDragController {
         if srcIdx < hypotheticalSizes.count, hitIndex <= hypotheticalSizes.count - 1 {
             hypotheticalSizes.insert(hypotheticalSizes.remove(at: srcIdx), at: hitIndex)
         }
+        var hypotheticalHints = snapshotHints
+        if srcIdx < hypotheticalHints.count, hitIndex < hypotheticalHints.count {
+            let targetColumn = hypotheticalHints[hitIndex]
+            hypotheticalHints.remove(at: srcIdx)
+            hypotheticalHints.insert(targetColumn, at: hitIndex)
+        }
         var hypotheticalRatios = snapshotRatios
         let movedRatio = hypotheticalRatios.remove(at: srcIdx)
         hypotheticalRatios.insert(movedRatio, at: hitIndex)
@@ -348,6 +371,7 @@ final class GridDragController {
             mode: snapshotMode,
             aspectRatios: hypotheticalRatios,
             pixelSizes: hypotheticalSizes,
+            columnHints: hypotheticalHints,
             count: hypotheticalRatios.count
         ).frames
 
@@ -377,6 +401,7 @@ final class GridDragController {
         snapshotIDs = []
         snapshotRatios = []
         snapshotSizes = []
+        snapshotHints = []
         snapshotFrames = []
     }
 }
@@ -528,6 +553,7 @@ private struct GridScroller: View {
             mode: library.viewMode,
             aspectRatios: items.map(\.aspectRatio),
             pixelSizes: items.map(\.pixelSize),
+            columnHints: library.viewMode == .masonry ? library.columnHints(for: items, columns: columns) : [],
             count: items.count
         ).frames
         guard idx < frames.count else { return }
@@ -582,6 +608,7 @@ private struct GridContent: View {
         let mode = library.viewMode
         let ratios = items.map(\.aspectRatio)
         let sizes = mode.sizesByPixels ? items.map(\.pixelSize) : []
+        let hints = mode == .masonry ? library.columnHints(for: items, columns: renderedColumns) : []
         let cols = max(1, renderedColumns)
         // Settled width, not the live one: while the sidebar/Inspector slide, the layout resizes the cards
         // itself, and nothing here rebuilds or reloads until the width stops changing.
@@ -598,6 +625,7 @@ private struct GridContent: View {
             mode: mode,
             aspectRatios: ratios,
             pixelSizes: sizes,
+            columnHints: hints,
             count: items.count
         )
         let frames = layout.frames
@@ -618,6 +646,7 @@ private struct GridContent: View {
             mode: mode,
             aspectRatios: ratios,
             pixelSizes: sizes,
+            columnHints: hints,
             builtIndices: built
         ) {
             ForEach(built.map { BuiltTile(index: $0, item: items[$0]) }) { tile in
@@ -642,6 +671,7 @@ private struct GridContent: View {
                             items: items,
                             columns: renderedColumns,
                             mode: mode,
+                            columnHints: hints,
                             width: library.gridLayoutWidth,
                             image: image,
                             grab: grab
@@ -711,6 +741,8 @@ struct AssetGalleryLayout: Layout {
     let aspectRatios: [CGFloat]
     /// Real pixel sizes, one per picture (Mosaic only; empty otherwise).
     var pixelSizes: [CGSize] = []
+    /// Remembered Masonry column per picture (-1 = none; empty when not remembering).
+    var columnHints: [Int] = []
     /// Which pictures the subviews are (in order). nil = every picture is built.
     var builtIndices: [Int]? = nil
 
@@ -726,6 +758,7 @@ struct AssetGalleryLayout: Layout {
         mode: GridViewMode,
         aspectRatios: [CGFloat],
         pixelSizes: [CGSize] = [],
+        columnHints: [Int] = [],
         count: Int
     ) -> LayoutResult {
         guard count > 0, containerWidth > 0 else {
@@ -745,7 +778,7 @@ struct AssetGalleryLayout: Layout {
             let fallback: CGFloat = 1000
             return computeFrames(
                 containerWidth: fallback, columns: columns, spacing: spacing, mode: mode,
-                aspectRatios: aspectRatios, pixelSizes: pixelSizes, count: count
+                aspectRatios: aspectRatios, pixelSizes: pixelSizes, columnHints: columnHints, count: count
             )
         }
         if mode == .mosaic {
@@ -770,10 +803,12 @@ struct AssetGalleryLayout: Layout {
             // so moving one only reflows the pictures after it, like text. Dealing strictly row by row
             // let columns drift apart, until side-by-side pictures were 15+ places apart in the order and
             // a one-spot move sent pictures all over the screen jumping columns.
+            // A picture with a remembered column (Custom sort, see LibraryStore.columnHints) stays in it.
             var colHeights = Array(repeating: CGFloat(0), count: colCount)
             for idx in 0..<count {
                 var col = 0
                 for c in 1..<colCount where colHeights[c] < colHeights[col] - 0.5 { col = c }
+                if idx < columnHints.count, columnHints[idx] >= 0, columnHints[idx] < colCount { col = columnHints[idx] }
                 let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
                 let tileH = colWidth / max(0.35, ratio)
                 let x = CGFloat(col) * (colWidth + spacing)
@@ -793,6 +828,7 @@ struct AssetGalleryLayout: Layout {
             mode: mode,
             aspectRatios: aspectRatios,
             pixelSizes: pixelSizes,
+            columnHints: columnHints,
             count: count
         )
     }
@@ -1281,7 +1317,10 @@ private struct GridReorderDropDelegate: DropDelegate {
         // No target (dropped back on its own slot): the drag session ends as failed and the tile flies home.
         guard let drop = controller.commitDrop() else { return false }
         withAnimation(GridDragController.reorderMotion) {
-            library.moveAsset(id: drop.id, toIndex: drop.index, visibleIDs: drop.visibleIDs)
+            library.moveAsset(
+                id: drop.id, toIndex: drop.index, visibleIDs: drop.visibleIDs,
+                columns: drop.columns, columnCount: drop.columnCount
+            )
         }
         return true
     }

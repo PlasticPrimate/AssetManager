@@ -1,6 +1,6 @@
 # AssetManager: rules for agents
 
-**First read the owner's global rules in `~/.claude/CLAUDE.md`.** They cover the owner, this machine and keeping docs clean; this file adds what's specific to AssetManager. Claude and Antigravity both work here. The why behind the code is in [ARCHITECTURE.md](ARCHITECTURE.md), the look in [DESIGN.md](DESIGN.md), and open work in [HANDOFF.md](HANDOFF.md).
+**First read the owner's global rules in `~/.claude/CLAUDE.md`.** They cover the owner and this machine; this file adds what's specific to AssetManager, including how to keep docs clean. Cloud agents can't read that file, so nothing they need may live only there. Claude and Antigravity both work here. The why behind the code is in [ARCHITECTURE.md](ARCHITECTURE.md), the look in [DESIGN.md](DESIGN.md), and open work in [HANDOFF.md](HANDOFF.md).
 
 ## The owner
 - Compare options with Apple Photos, Finder, Eagle or Lightroom.
@@ -34,9 +34,12 @@
 - **Sliders:** see "Sliders".
 
 ## Keeping docs clean
-- HANDOFF.md holds open work only. When an item ships, delete it in the same commit, and move any lasting lesson into ARCHITECTURE.md.
-- AGENTS.md stays under about 60 lines, and HANDOFF under about 30. Trim before adding.
-- A warn-only check runs on every commit and flags docs over budget. In a fresh clone, turn it on with `git config core.hooksPath .githooks`.
+- **Each fact lives in one place.** AGENTS.md: lasting rules, short. ARCHITECTURE.md or DESIGN.md: the why. HANDOFF.md: open work only.
+- **Reinforce:** in the same task, write down every correction from the owner and every lesson (a failed fix, a cause found) as one line with its why, in the right file. If a rule was broken, make it clearer instead of adding a second copy.
+- **Before finishing any task:** delete finished or answered HANDOFF entries (git keeps them), move lasting lessons into ARCHITECTURE.md or AGENTS.md, and fix or delete anything stale, including docs the code has outgrown.
+- No conversation logs in docs. Commit messages and git history are the log.
+- **Budget:** AGENTS.md under about 60 lines, HANDOFF under about 30. Trim before adding.
+- A warn-only check flags docs over budget on every commit; act on it. In a fresh clone, turn it on with `git config core.hooksPath .githooks`.
 
 ## Sessions
 - Start sessions in `~/AssetManager` so this file loads.

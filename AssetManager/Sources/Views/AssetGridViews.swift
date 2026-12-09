@@ -1433,17 +1433,17 @@ private struct GhostGrid: View, @preconcurrency Animatable {
 
 /// Motion shared by everything that changes the layout (menu, shortcut, the grid's own glide and scroll).
 enum GridMotion {
-    /// A layout switch (Emil Kowalski's animate skill): cards moving across the screen take his strong
-    /// ease-in-out, a soft start and soft landing, over 0.5s (the upper end he allows, for a large change
-    /// seen occasionally; the owner asked for gentler and slightly slower, v0.5.137). No bounce: the
-    /// menu's springy animation (damping 0.78) once overshot by tens of points (v0.5.122), and a
-    /// critically damped spring started at full speed. With Reduce Motion on, the switch is instant.
+    /// A layout switch glides: cards ease in briefly, then decelerate over a long, soft landing (CSS's
+    /// standard "ease" curve, 0.55s). Not a strong ease-in-out: it holds still, then whips through the
+    /// middle at ~3× average speed and brakes, which the owner felt as "a bungee cord snapping" (v0.5.137).
+    /// No bounce: the menu's springy animation (damping 0.78) once overshot by tens of points (v0.5.122),
+    /// and a critically damped spring started at full speed. With Reduce Motion on, the switch is instant.
     static var layoutChange: Animation {
-        reduceMotion ? .linear(duration: 0) : .timingCurve(0.77, 0, 0.175, 1, duration: 0.5)
+        reduceMotion ? .linear(duration: 0) : .timingCurve(0.25, 0.1, 0.25, 1, duration: 0.55)
     }
-    /// Cards that fade during a layout switch: entering and leaving take his strong ease-out, same length.
+    /// Cards that fade during a layout switch: entering and leaving take a strong ease-out, same length.
     static var layoutFade: Animation {
-        reduceMotion ? .linear(duration: 0) : .timingCurve(0.23, 1, 0.32, 1, duration: 0.5)
+        reduceMotion ? .linear(duration: 0) : .timingCurve(0.23, 1, 0.32, 1, duration: 0.55)
     }
     private static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     /// A column change's scale and crossfade: quick and calm, no overshoot (iPhone Photos' is about 0.3s).

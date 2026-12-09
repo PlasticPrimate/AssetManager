@@ -52,12 +52,11 @@ Picture 1 goes in column 1, picture 2 in column 2, and so on, like reading a pag
 - **Why:** "shortest column first" made faraway pictures swap columns when you dragged one.
 - **Rejected:** pinning pictures to columns, swapping only two pictures, Trello-style lists.
 
-### Mosaic is a pinboard
-Every picture is shown whole, sized by its real pixel size, and packed as high as it fits. Arrow keys left/right follow the order, because there are no columns.
-- **Size:** compared within the folder on a log scale (5th–95th percentile), so the biggest is about 3× the width of the smallest; a picture may flex −15% to +25% to fill a gap exactly.
-- **Why:** the owner defines Mosaic as whole pictures whose size comes from their real size, "not so uniform". A folder of same-size photos therefore looks even.
-- **Rejected:** square cells with wide, tall and big tiles (v0.5.97: cropped, and sizes too uniform); true proportion (icons became specks); columns with 2–3 column spans (sizes in steps).
-- **Cost:** packing checks every free stretch for every picture, still only milliseconds for thousands of pictures.
+### Mosaic is an interlocking collage
+Every picture is shown whole and tiles interlock with no gaps. Rows fill the width exactly; big pictures stand alone at full row height, mid-sized ones stack two to a column, small ones three. Arrow keys left/right follow the order.
+- **Size:** compared within the folder on a log scale (5th–95th percentile), so tiles span about 3× in width. A mid or small picture looks up to three places ahead for a stacking partner; when none is free it stands alone, full height.
+- **Why:** the owner wants whole pictures sized by real pixel size, *and* interlocking with no gaps. Those compete; interlocking wins, and size is followed as far as it allows. A folder of same-size photos therefore looks even.
+- **Rejected:** square cells with wide/tall/big tiles (v0.5.97: cropped, sizes too uniform); a free pinboard (true sizes, but gaps); true proportion (icons became specks).
 
 ### Dragging
 - **Picking up:** the app draws its own tilted, enlarged copy with a shadow. Other cards slide aside, with no landing highlight.

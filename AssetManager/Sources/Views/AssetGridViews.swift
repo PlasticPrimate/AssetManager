@@ -95,6 +95,9 @@ final class GridDragController {
     /// moment the layout changes, so the scroll starts in the same frame and on the same spring as the
     /// cards' glide).
     @ObservationIgnored var keepTopCardAcrossMode: ((GridViewMode) -> Void)?
+    /// A new column count: crossfades to it around the top card (set by the grid). From columns, to
+    /// columns, and the change itself, which the grid runs at the right moment.
+    @ObservationIgnored var crossfadeColumns: ((Int, Int, () -> Void) -> Void)?
 
     // Layout switches: cards on screen before and after glide; every other card fades out where it was
     // and fades in where it lands, so nothing streaks across the screen (like Apple Photos' zoom).
@@ -569,11 +572,16 @@ struct AssetGridContainer: View {
     private func commitColumns(_ targetCols: Int) {
         columnCommitTask?.cancel()
         guard targetCols != renderedColumns else { return }
-        dragController.keepTopCard?(
-            library.gridLayoutWidth, library.gridLayoutWidth, renderedColumns, targetCols, GridContent.columnSpring
-        )
-        renderedColumns = targetCols
-        library.renderedGridColumns = targetCols
+        let from = renderedColumns
+        let change = {
+            renderedColumns = targetCols
+            library.renderedGridColumns = targetCols
+        }
+        if let crossfade = dragController.crossfadeColumns {
+            crossfade(from, targetCols, change)
+        } else {
+            change()
+        }
     }
 
     private var emptyStateView: some View {
@@ -625,12 +633,24 @@ private struct GridScroller: View {
     @ViewState private var glidePhase: Double = 0
     @ViewState private var glideTarget: Double = 0
     @ViewState private var glideDelta: CGFloat = 0
+    /// A column change's crossfade (see crossfadeColumns): `fadePhase` animates up to `fadeTarget`.
+    @ViewState private var crossfade: GridCrossfade?
+    @ViewState private var fadePhase: Double = 0
+    @ViewState private var fadeTarget: Double = 0
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
         ScrollView(.vertical) {
                 GridContent(library: library, columns: columns, window: window)
                     .modifier(GlideShift(phase: glidePhase, target: glideTarget, delta: glideDelta))
+                    .modifier(GridFadeIn(phase: fadePhase, target: fadeTarget,
+                                         scale: crossfade?.scale ?? 1, pivot: crossfade?.contentPivot ?? .zero))
+            }
+            .overlay(alignment: .topLeading) {
+                if let crossfade {
+                    GhostGrid(fade: crossfade, phase: fadePhase, target: fadeTarget)
+                        .allowsHitTesting(false)
+                }
             }
             .onGeometryChange(for: CGRect.self) { geo in
                 geo.frame(in: .global)
@@ -673,6 +693,9 @@ private struct GridScroller: View {
                                 fromColumns: fromColumns, toColumns: toColumns, animation: animation)
                 }
                 dragController.keepTopCardAcrossMode = { oldMode in keepTopCard(fromMode: oldMode) }
+                dragController.crossfadeColumns = { from, to, change in
+                    crossfadeColumns(from: from, to: to, change: change)
+                }
                 dragController.followPicture = { id, change in
                     let before = layoutFrame(of: id)
                     let spring = Animation.spring(response: 0.4, dampingFraction: 0.9)
@@ -791,6 +814,76 @@ private struct GridScroller: View {
         dragController.switchUntil = Date().addingTimeInterval(0.7)
         dragController.switchLandingRange = (to - pad - viewHeight * 0.5)...(to - pad + viewHeight * 1.5)
         glideScroll(to: to, contentHeight: contentHeight, animation: GridContent.modeSpring)
+    }
+
+    /// A new column count, like iPhone Photos' zoom: no card travels. The cards on screen are copied into a
+    /// layer pinned over the grid; underneath, the grid takes the new layout at once (the top card keeps
+    /// its place, as in keepTopCard), starting scaled so the top card lines up with its copy. Both then
+    /// scale together around that point while the copy fades out and the grid fades in. Gliding every card
+    /// sent dozens across the screen in different directions (a quarter wrapped from one side to the other,
+    /// see ARCHITECTURE "Audit of rearranging"), which read as chaos.
+    private func crossfadeColumns(from: Int, to: Int, change: () -> Void) {
+        let items = library.filteredAssets
+        let width = library.gridLayoutWidth
+        let view = dragController.gridViewport
+        var t0 = Transaction()
+        t0.disablesAnimations = true
+        guard from != to, !items.isEmpty, width > 150, view.height > 50, dragController.draggingID == nil,
+              library.heroZoom == nil else { return withTransaction(t0) { change() } }
+        let padX: CGFloat = 24, padY: CGFloat = 20
+        let old = layoutFrames(width: width, columns: from, items: items)
+        let new = layoutFrames(width: width, columns: to, items: items)
+        guard old.count == items.count, new.count == items.count else { return withTransaction(t0) { change() } }
+        let scroll = dragController.scrollOffsetY
+        // The top card and how far down its height the top edge cuts it (at the very top: the first card).
+        let top = scroll - padY
+        let i = top > 0 ? (old.firstIndex { $0.maxY > top } ?? 0) : 0
+        let ratio = top > 0 ? (top - old[i].minY) / max(old[i].height, 1) : 0
+        let contentHeight = (new.map(\.maxY).max() ?? 0) + 2 * padY
+        let target = top > 0 ? new[i].minY + ratio * new[i].height + padY : 0
+        let landed = min(max(0, target), max(0, contentHeight - view.height))
+        // The top card on screen before and after; the scale and the fixed point that map one onto the other.
+        let o = old[i].offsetBy(dx: padX, dy: padY - scroll)
+        let n = new[i].offsetBy(dx: padX, dy: padY - landed)
+        let k = n.width / max(o.width, 1)
+        guard abs(1 - k) > 0.01 else { return withTransaction(t0) { change() } }
+        let pivot = CGPoint(x: (n.minX - k * o.minX) / (1 - k), y: (n.minY - k * o.minY) / (1 - k))
+        // The copies: every card showing now, with whatever picture is already in memory.
+        var ghosts: [GhostCard] = []
+        for (idx, f) in old.enumerated() {
+            let r = f.offsetBy(dx: padX, dy: padY - scroll)
+            guard r.maxY > 0, r.minY < view.height else { continue }
+            let item = items[idx]
+            ghosts.append(GhostCard(
+                id: item.id, rect: r,
+                image: ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: 4096),
+                selected: library.selectedAssetID == item.id
+            ))
+        }
+        let fade = GridCrossfade(cards: ghosts, scale: k, pivot: pivot,
+                                 contentPivot: CGPoint(x: pivot.x, y: pivot.y + landed))
+        // Cards where the screen lands are built at once (see GridContent), not a frame later.
+        dragController.switchGlideDelta = 0
+        dragController.switchUntil = Date().addingTimeInterval(0.7)
+        dragController.switchLandingRange = (landed - padY - view.height * 0.5)...(landed - padY + view.height * 2.5)
+        let next = fadeTarget + 1
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            change()
+            scrollPosition.scrollTo(y: landed)
+            crossfade = fade
+            fadeTarget = next
+        }
+        // Counts up, so it's always a real change (see glideScroll).
+        withAnimation(GridMotion.crossfade) { fadePhase = next }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(650))
+            guard fadeTarget == next else { return }
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { crossfade = nil }
+        }
     }
 
     /// Keeps the cards still on screen while they rearrange, without ever animating the scroll view.
@@ -1052,7 +1145,6 @@ private struct GridContent: View {
         )
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
-        .animation(Self.columnSpring, value: renderedColumns)
         .animation(Self.modeSpring, value: mode)
     }
 
@@ -1107,12 +1199,96 @@ private struct GlideShift: ViewModifier, @preconcurrency Animatable {
     }
 }
 
+/// One column change's crossfade: the copied cards (screen positions), how much the cards grow (new
+/// width ÷ old), and the point both layers scale around, on screen and in the grid's own coordinates.
+struct GridCrossfade {
+    let cards: [GhostCard]
+    let scale: CGFloat
+    let pivot: CGPoint
+    let contentPivot: CGPoint
+}
+
+struct GhostCard: Identifiable {
+    let id: String
+    let rect: CGRect
+    let image: NSImage?
+    let selected: Bool
+}
+
+/// How far a crossfade has got (0 → 1) from an up-counting phase (see GlideShift).
+private func crossfadeProgress(phase: Double, target: Double) -> CGFloat {
+    CGFloat(1 - min(1, max(0, target - phase)))
+}
+
+private func scaled(about p: CGPoint, by s: CGFloat) -> CGAffineTransform {
+    CGAffineTransform(translationX: p.x, y: p.y).scaledBy(x: s, y: s).translatedBy(x: -p.x, y: -p.y)
+}
+
+/// The real grid during a crossfade: starts scaled by 1 ÷ growth (so the top card matches its copy),
+/// ends at normal size; fades in twice as fast as the copy fades out, so the screen never dips.
+private struct GridFadeIn: ViewModifier, @preconcurrency Animatable {
+    var phase: Double
+    let target: Double
+    let scale: CGFloat
+    let pivot: CGPoint
+    var animatableData: Double {
+        get { phase }
+        set { phase = newValue }
+    }
+    func body(content: Content) -> some View {
+        let t = crossfadeProgress(phase: phase, target: target)
+        let s = (1 + (scale - 1) * t) / scale
+        content
+            .opacity(scale == 1 ? 1 : Double(min(1, 2 * t)))
+            .transformEffect(scale == 1 ? .identity : scaled(about: pivot, by: s))
+    }
+}
+
+/// The copy of the old grid, pinned over the screen: grows by the same amount and fades out.
+private struct GhostGrid: View, @preconcurrency Animatable {
+    let fade: GridCrossfade
+    var phase: Double
+    let target: Double
+    var animatableData: Double {
+        get { phase }
+        set { phase = newValue }
+    }
+    var body: some View {
+        let t = crossfadeProgress(phase: phase, target: target)
+        ZStack(alignment: .topLeading) {
+            ForEach(fade.cards) { card in
+                Group {
+                    if let image = card.image {
+                        Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
+                    } else {
+                        StudioTheme.bgSurface
+                    }
+                }
+                .frame(width: card.rect.width, height: card.rect.height)
+                .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                        .stroke(card.selected ? StudioTheme.accentFocus : Color.white.opacity(0.06),
+                                lineWidth: card.selected ? 2 : 1)
+                )
+                .offset(x: card.rect.minX, y: card.rect.minY)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .transformEffect(scaled(about: fade.pivot, by: 1 + (fade.scale - 1) * t))
+        .opacity(Double(1 - t))
+        .clipped()
+    }
+}
+
 /// Motion shared by everything that changes the layout (menu, shortcut, the grid's own glide and scroll).
 enum GridMotion {
     /// No bounce at all: cards, the scroll and the scroll bar settle without overshooting. The layout
     /// menu's own springy animation (damping 0.78) used to drive the switch; it overshot by tens of points
     /// on a long grid, so cards and the scroll bar bounced (v0.5.122).
     static let layoutChange = Animation.spring(response: 0.38, dampingFraction: 1)
+    /// A column change's scale and crossfade: quick and calm, no overshoot (iPhone Photos' is about 0.3s).
+    static let crossfade = Animation.spring(response: 0.34, dampingFraction: 1)
 }
 
 /// Unified single-identity SwiftUI Layout for Masonry, Mosaic and Uniform.

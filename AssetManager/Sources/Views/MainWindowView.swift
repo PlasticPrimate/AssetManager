@@ -122,7 +122,7 @@ struct MainWindowView: View {
                 }
                 // Always present, only catching clicks while a menu is open. When it was added and removed
                 // with each menu, the next click after closing one often didn't register (the button needed
-                // two clicks, v0.5.148); removing the view that just took a click is the likely cause.
+                // two clicks, v0.5.148): removing the view that just took a click loses the next one (fixed v0.5.149).
                 .allowsHitTesting(library.isSortMenuOpen || library.isLayoutMenuOpen)
                 .zIndex(17)
 

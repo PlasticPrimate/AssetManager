@@ -45,6 +45,9 @@ The app's own data lives in `~/Library/Application Support/AssetManager/`. Pictu
   - A card that scrolls away stops waiting.
   - Cards just off screen only use copies that are already saved.
 
+## Clicks
+- **Never add and remove a view that takes clicks in response to its own click.** The toolbar menus' click-outside layer was inserted with each menu and removed by the click that closed it; SwiftUI then lost the next click, so Sort and Layout needed two clicks (v0.5.148). Keep such a layer in place and toggle `.allowsHitTesting` instead (v0.5.149, confirmed by the owner).
+
 ## Grid
 
 ### Masonry: shortest column first, columns remembered in Custom sort

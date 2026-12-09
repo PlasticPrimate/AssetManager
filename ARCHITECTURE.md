@@ -80,7 +80,7 @@ Every picture whole, sized by real pixel size (compared within the folder on a l
 
 ### Sort and fade-in
 - **The menu:** Alphabetical, Date added or Custom (remembered per folder). Clicking the active option again flips the direction.
-- **A new order fades in row by row** instead of cards flying, which looked chaotic with hundreds of cards (Emil Kowalski's guidance).
+- **A new order fades in row by row** instead of cards flying, which looked chaotic with hundreds of cards (Emil Kowalski's guidance). The fade is a gentle 0.55s ease in and out with a 5pt rise and rows only 25ms apart, so it reads as one smooth crossfade; the earlier 12pt rise and 50ms waves felt busy.
 
 ### Only cards near the screen are built (v0.5.65)
 - **Why:** building every card made scrolling crawl and jitter in big folders.
@@ -92,7 +92,8 @@ Every picture whole, sized by real pixel size (compared within the folder on a l
 - **One rearrange per slider drag:** while the slider is held, the grid waits for a ~0.2s pause or the release; it used to rearrange at nearly every mark of one drag. Clicks and ⌘− / ⌘= still rearrange after 55 ms.
 - **Rejected: size slider zooms, then settles (v0.5.118).** While held, the grid scaled as one piece and rearranged once on release, like pinching in Photos on iPhone. The owner didn't like it and it was reverted; the slider glides straight to each new arrangement.
 - **The top card stays put (owner's choice):** when the window, a side panel or the size slider changes the width or column count, the first card in order showing at the top edge keeps its place, cut off by the same share. `keepTopCard` picks it once per resize (so it can't drift), then scrolls by layout maths: instantly per frame for widths, with the cards' own spring for column changes. Before, the scroll distance stayed the same, so other cards slid into view. Rejected: keeping the selected or middle card (less predictable in Masonry and Mosaic).
-- **Also on a new sort or layout:** `noteLayout` remembers the last layout the grid showed; after a sort or layout change in the same view, the same top card is scrolled back into its place (gliding with the cards for a layout, straight there for a sort, which fades the grid in). Moves in Custom sort and new pictures don't scroll.
+- **Also on a new sort or layout:** the same top card is scrolled back into its place. A sort: `noteLayout` remembers the last layout and jumps straight there (the grid fades in, so no glide shows). A layout: `keepTopCard(fromMode:)` runs from `viewMode`'s didSet, so the scroll starts in the same frame and on the same spring as the cards' glide. Moves in Custom sort and new pictures don't scroll.
+  - **Failed (v0.5.121): scrolling for a new layout from `noteLayout`,** one frame after the glide began and on the scroll view's own curve. The two motions fought and the grid bounced. Rule: a scroll that rides with a glide must start in the same event, as column changes do.
 - **Closures go stale:** the grid hands closures (reveal, follow, keep-top) to the drag controller once, when it appears, so anything they read from the grid's own properties is frozen at that moment. `layoutFrame` used the frozen column count, so after the size slider moved, closing the viewer and Mosaic − / + scrolled to wrong places (v0.5.115–120). Read changing values from the library inside them.
 - **Rejected:** Apple's collection view would have meant rewriting Masonry, dragging and the fade-in.
 

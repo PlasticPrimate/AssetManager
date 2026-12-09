@@ -91,6 +91,10 @@ final class GridDragController {
     /// Keeps the top card in place while the grid's width or column count changes (set by the grid):
     /// from width, to width, from columns, to columns, animation (nil = instant).
     @ObservationIgnored var keepTopCard: ((CGFloat, CGFloat, Int, Int, Animation?) -> Void)?
+    /// Keeps the top card in place across a new layout (set by the grid; called with the old layout the
+    /// moment the layout changes, so the scroll starts in the same frame and on the same spring as the
+    /// cards' glide).
+    @ObservationIgnored var keepTopCardAcrossMode: ((GridViewMode) -> Void)?
     /// The card held in place during a resize, and how far down its own height the view's top edge sits
     /// (negative: the card starts below the edge). Kept until the resizing stops, so it can't drift.
     @ObservationIgnored var resizeAnchor: (id: String, ratio: CGFloat)?
@@ -104,7 +108,7 @@ final class GridDragController {
     /// (see keepTopCard). Moves within Custom sort, new pictures and other changes don't scroll.
     func noteLayout(ids: [String], frames: [CGRect], mode: GridViewMode, sort: AssetSortOrder, view: String) {
         defer { lastLayout = (ids, frames, mode, sort, view) }
-        guard let last = lastLayout, last.view == view, last.mode != mode || last.sort != sort,
+        guard let last = lastLayout, last.view == view, last.mode == mode, last.sort != sort,
               draggingID == nil else { return }
         let pad: CGFloat = 20 // the grid's top padding
         let top = scrollOffsetY - pad
@@ -112,18 +116,14 @@ final class GridDragController {
               let j = ids.firstIndex(of: last.ids[i]), j < frames.count else { return }
         let ratio = (top - last.frames[i].minY) / max(last.frames[i].height, 1)
         let target = max(0, frames[j].minY + ratio * frames[j].height + pad)
-        let modeChanged = last.mode != mode
-        // After this layout pass; a new layout glides with the cards' spring, a new sort (which fades the
-        // grid in again) jumps straight there.
+        // After this layout pass, straight there: a new sort fades the grid in again, so no glide shows.
+        // (A new layout is handled by keepTopCardAcrossMode instead: scrolling here, a frame after the
+        // cards started gliding and on a different curve, made the grid bounce.)
         DispatchQueue.main.async { [weak self] in
             guard let self, let scroll = self.scrollToY else { return }
-            if modeChanged {
-                withAnimation(GridContent.modeSpring) { scroll(target) }
-            } else {
-                var t = Transaction()
-                t.disablesAnimations = true
-                withTransaction(t) { scroll(target) }
-            }
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { scroll(target) }
         }
     }
     @ObservationIgnored var resizeAnchorClear: Task<Void, Never>?
@@ -641,6 +641,7 @@ private struct GridScroller: View {
                     keepTopCard(fromWidth: fromWidth, toWidth: toWidth,
                                 fromColumns: fromColumns, toColumns: toColumns, animation: animation)
                 }
+                dragController.keepTopCardAcrossMode = { oldMode in keepTopCard(fromMode: oldMode) }
                 dragController.followPicture = { id, change in
                     let before = layoutFrame(of: id)
                     withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
@@ -668,17 +669,19 @@ private struct GridScroller: View {
     }
 
     /// Every card's place at a given width and column count, using the same maths as the layout.
-    private func layoutFrames(width: CGFloat, columns: Int, items: [AssetItem]) -> [CGRect] {
-        AssetGalleryLayout.computeFrames(
+    private func layoutFrames(width: CGFloat, columns: Int, items: [AssetItem],
+                              mode: GridViewMode? = nil) -> [CGRect] {
+        let mode = mode ?? library.viewMode
+        return AssetGalleryLayout.computeFrames(
             containerWidth: width,
             columns: columns,
             spacing: 14,
-            mode: library.viewMode,
+            mode: mode,
             aspectRatios: items.map(\.aspectRatio),
             pixelSizes: items.map(\.pixelSize),
             sizeSeeds: items.map(\.layoutSeed),
             sizeRoles: library.mosaicRoleOverrides(for: items),
-            columnHints: library.viewMode == .masonry ? library.columnHints(for: items, columns: columns) : [],
+            columnHints: mode == .masonry ? library.columnHints(for: items, columns: columns) : [],
             count: items.count
         ).frames
     }
@@ -718,6 +721,27 @@ private struct GridScroller: View {
             t.disablesAnimations = true
             withTransaction(t) { scrollPosition.scrollTo(y: target) }
         }
+    }
+
+    /// A new layout: the top card stays where it was. Runs the moment the layout changes (from
+    /// LibraryStore), so the scroll and the cards' glide start together on the same spring, like a
+    /// column change (commitColumns).
+    private func keepTopCard(fromMode oldMode: GridViewMode) {
+        guard oldMode != library.viewMode, dragController.draggingID == nil, library.heroZoom == nil else { return }
+        let items = library.filteredAssets
+        guard !items.isEmpty else { return }
+        let pad: CGFloat = 20 // the grid's top padding
+        let width = library.gridLayoutWidth
+        let cols = library.renderedGridColumns
+        let old = layoutFrames(width: width, columns: cols, items: items, mode: oldMode)
+        let top = dragController.scrollOffsetY - pad
+        guard top > 0, let i = old.firstIndex(where: { $0.maxY > top }) else { return }
+        let new = layoutFrames(width: width, columns: cols, items: items)
+        guard i < new.count else { return }
+        let ratio = (top - old[i].minY) / max(old[i].height, 1)
+        let target = max(0, new[i].minY + ratio * new[i].height + pad)
+        guard abs(target - dragController.scrollOffsetY) > 0.5 else { return }
+        withAnimation(GridContent.modeSpring) { scrollPosition.scrollTo(y: target) }
     }
 
     /// Where a picture sits in the grid's layout right now (nil if it isn't shown).
@@ -946,7 +970,7 @@ private struct GridContent: View {
 
     /// How cards glide to a new column count (the grid scrolls with the same spring, see keepTopCard).
     static let columnSpring = Animation.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25)
-    /// How cards glide to a new layout (the grid scrolls with the same spring, see noteLayout).
+    /// How cards glide to a new layout (the grid scrolls with the same spring, see keepTopCard(fromMode:)).
     static let modeSpring = Animation.spring(response: 0.35, dampingFraction: 0.94)
 
     private func recordSettledHeight(_ height: CGFloat) {
@@ -1818,7 +1842,7 @@ private struct TileEntrance: ViewModifier {
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         content
             .opacity(shown ? 1 : 0)
-            .offset(y: shown || reduce ? 0 : 12)
+            .offset(y: shown || reduce ? 0 : 5)
             .onAppear { reveal() }
             .onChange(of: token) { _, _ in reveal() }
     }
@@ -1831,8 +1855,9 @@ private struct TileEntrance: ViewModifier {
             withTransaction(t) { revealedToken = token }
             return
         }
-        // Softer ease-out (easeOutCubic), half a second, rows 50ms apart.
-        withAnimation(.timingCurve(0.33, 1, 0.68, 1, duration: 0.5).delay(Double(min(row, 8)) * 0.05)) {
+        // A gentle ease in and out (no sudden start), a little over half a second, rows only 25ms apart so
+        // the grid fades in as one piece rather than in waves; the rise is small (see body).
+        withAnimation(.timingCurve(0.4, 0, 0.2, 1, duration: 0.55).delay(Double(min(row, 6)) * 0.025)) {
             revealedToken = token
         }
     }

@@ -51,7 +51,9 @@ final class LibraryStore {
             if oldValue != selection { gridRevealToken += 1 }
         }
     }
-    var viewMode: GridViewMode = .masonry
+    var viewMode: GridViewMode = .masonry {
+        didSet { if oldValue != viewMode { drag.keepTopCardAcrossMode?(oldValue) } }
+    }
     var isSortMenuOpen = false
     var isLayoutMenuOpen = false
     /// Changes whenever the user picks a sort or opens another folder, in the same update as the

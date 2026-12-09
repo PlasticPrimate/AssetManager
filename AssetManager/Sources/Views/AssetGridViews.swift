@@ -735,7 +735,7 @@ private struct GridScroller: View {
             // A column change glides; see glideRearrange.
             glideRearrange(old: layoutFrames(width: fromWidth, columns: fromColumns, items: items),
                            new: layoutFrames(width: toWidth, columns: toColumns, items: items),
-                           items: items, animation: animation, fadeFar: true, glideReach: 0.5)
+                           items: items, animation: animation, fadeFar: true, glideReach: .infinity)
             return
         }
         if dragController.resizeAnchor == nil {
@@ -1220,7 +1220,8 @@ private struct GhostCards: View, @preconcurrency Animatable {
                         .stroke(card.selected ? StudioTheme.accentFocus : Color.white.opacity(0.06),
                                 lineWidth: card.selected ? 2 : 1)
                 )
-                .opacity(card.fadesIn ? t : 1 - t)
+                // In quickly (no hole while it fades in), out at the glide's pace.
+                .opacity(card.fadesIn ? min(1, 1.8 * t) : 1 - t)
                 .offset(x: card.rect.minX, y: card.rect.minY)
             }
         }

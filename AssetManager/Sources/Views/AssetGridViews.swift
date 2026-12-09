@@ -830,8 +830,13 @@ private struct GridScroller: View {
             if before || after { keep.insert(id) }
             guard fadeFar else { continue }
             let travel = hypot(b.midX - a.midX, b.midY - a.midY)
-            let glides = (before && after)
-                || ((before || after) && travel <= glideReach * viewHeight && a.midY > 0 && b.midY > 0)
+            // Column changes: a card that moves more than a quarter of the width sideways (wrapping from
+            // one row's end to the next row's start) dissolves instead: gliding, it crossed the grid and
+            // left both its old and new spots empty halfway (a quarter to a third of the screen was empty
+            // mid-glide when shrinking; ARCHITECTURE "Audit").
+            let wraps = glideReach > 0 && abs(b.midX - a.midX) > dragController.gridViewport.width * 0.25
+            let glides = !wraps && ((before && after)
+                || ((before || after) && travel <= glideReach * viewHeight && a.midY > 0 && b.midY > 0))
             if glides { continue }
             hidden.insert(id)
             guard before || after else { continue }

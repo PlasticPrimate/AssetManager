@@ -52,11 +52,12 @@ Picture 1 goes in column 1, picture 2 in column 2, and so on, like reading a pag
 - **Why:** "shortest column first" made faraway pictures swap columns when you dragged one.
 - **Rejected:** pinning pictures to columns, swapping only two pictures, Trello-style lists.
 
-### Mosaic is an interlocking collage
-Every picture is shown whole and tiles interlock with no gaps. Rows fill the width exactly; big pictures stand alone at full row height, mid-sized ones stack two to a column, small ones three. Arrow keys left/right follow the order.
-- **Size:** compared within the folder on a log scale (5th–95th percentile), so tiles span about 3× in width. A mid or small picture looks up to three places ahead for a stacking partner; when none is free it stands alone, full height.
-- **Why:** the owner wants whole pictures sized by real pixel size, *and* interlocking with no gaps. Those compete; interlocking wins, and size is followed as far as it allows. A folder of same-size photos therefore looks even.
-- **Rejected:** square cells with wide/tall/big tiles (v0.5.97: cropped, sizes too uniform); a free pinboard (true sizes, but gaps); true proportion (icons became specks).
+### Mosaic and Pinboard (`FreeSizeLayouts.swift`)
+Both show every picture whole and size it by real pixel size, compared within the folder on a log scale (5th–95th percentile, about 3× from smallest to biggest). The owner is testing both side by side.
+- **Mosaic, a slicing tree** (HP's BRIC collages): the width is cut side-by-side or top-to-bottom until each picture has a slice, so there are never gaps. Sections of 5–10 pictures; about 80 random cut patterns per length, the closest to target sizes wins. Seeded, so the same pictures always give the same layout. Choosing cuts takes ~0.1 s per 3,000 pictures, so it's cached per picture set and column count; laying out at a new width is instant.
+- **Pinboard, Tetris best-fit** (Burke, Kendall & Whitwell 2004): always fill the lowest gap with whichever of the next 6 pictures fits best, flexed −20% to +25%; a picture passed over 6 times goes next. Sizes truer, rare small gaps, order shuffles locally.
+- **Why both:** the owner wants whole pictures, true sizes and interlocking; they compete. Mosaic favours interlocking, Pinboard size.
+- **Rejected:** square cells with wide/tall/big tiles (v0.5.97: cropped, too uniform); rows with 1–3 stacked pictures (v0.5.98: sizes in three steps, "too much compromise"); a plain pinboard placing pictures in strict order (gaps a Tetris player would have filled); true proportion (icons became specks).
 
 ### Dragging
 - **Picking up:** the app draws its own tilted, enlarged copy with a shadow. Other cards slide aside, with no landing highlight.

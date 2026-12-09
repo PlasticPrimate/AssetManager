@@ -98,9 +98,6 @@ final class GridDragController {
     /// A new column count: crossfades to it around the top card (set by the grid). From columns, to
     /// columns, and the change itself, which the grid runs at the right moment.
     @ObservationIgnored var crossfadeColumns: ((Int, Int, () -> Void) -> Void)?
-    /// During a layout switch's crossfade: each new card's starting size relative to its final one
-    /// (observed, so the grid picks it up in the same update as the new layout).
-    var switchGrow: [String: CGFloat] = [:]
 
     /// Cards hidden in the grid during a rearrange because they fade instead of gliding: a copy pinned
     /// to the screen fades in their place (see GridScroller.glideRearrange). Changes twice per rearrange.
@@ -642,8 +639,7 @@ private struct GridScroller: View {
 
     var body: some View {
         ScrollView(.vertical) {
-                GridContent(library: library, columns: columns, window: window,
-                            fadePhase: fadePhase, fadeTarget: fadeTarget)
+                GridContent(library: library, columns: columns, window: window)
                     .modifier(GlideShift(phase: glidePhase, target: glideTarget, delta: glideDelta))
                     .modifier(GridFadeIn(phase: fadePhase, target: fadeTarget,
                                          scale: crossfade?.scale ?? 1, pivot: crossfade?.contentPivot ?? .zero,
@@ -793,9 +789,8 @@ private struct GridScroller: View {
         }
     }
 
-    /// A new layout crossfades in place with a gentle resize, like a column change (owner's choice,
-    /// v0.5.142): the old layout fades out over the screen while the new one fades in underneath, already
-    /// in place. The page jumps at once to keep the top card where it was, hidden by the fade, the way
+    /// A new layout (owner's choice, v0.5.145): the new layout is drawn at once underneath, already in
+    /// place, and the old one dissolves away over it (GridMotion.layoutCrossfade). The page jumps at once to keep the top card where it was, hidden by the fade, the way
     /// window resizing never shows a scroll. Gliding showed the page sliding to keep the card in view.
     /// Runs the moment the layout changes (from LibraryStore), before the new layout is drawn.
     private func keepTopCard(fromMode oldMode: GridViewMode) {
@@ -962,7 +957,7 @@ private struct GridScroller: View {
             if abs(1 - k) <= 0.01 { return withTransaction(t0) { change() } }
             pivot = CGPoint(x: (n.minX - k * o.minX) / (1 - k), y: (n.minY - k * o.minY) / (1 - k))
         } else {
-            // A new layout: no whole-grid zoom (v0.5.142 looked bad); each card resizes on its own spot.
+            // A new layout: no zoom (v0.5.142 looked bad), just the old layout dissolving away.
             k = 1
             pivot = .zero
         }
@@ -975,25 +970,12 @@ private struct GridScroller: View {
             copies.append(GhostCard(
                 id: item.id, rect: r,
                 image: ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: 4096),
-                fadesIn: false, selected: library.selectedAssetID == item.id,
-                toSize: zoom ? nil : new[idx].size
+                fadesIn: false, selected: library.selectedAssetID == item.id
             ))
-        }
-        // Layout switches: each new card starts at its old size (the same area, so its picture isn't
-        // stretched) on its new spot, and settles to its new size as it fades in.
-        var grow: [String: CGFloat] = [:]
-        if !zoom {
-            for idx in items.indices {
-                let y = new[idx].minY + padY - landed
-                guard new[idx].maxY + padY - landed > -60, y < view.height + 60 else { continue }
-                let s = sqrt((old[idx].width * old[idx].height) / max(1, new[idx].width * new[idx].height))
-                // Kept within 15%: a card growing from half its size in half a second also read as a pop.
-                if abs(1 - s) > 0.01 { grow[items[idx].id] = min(max(s, 0.85), 1.15) }
-            }
         }
         let fade = GridCrossfade(cards: copies, scale: k, pivot: pivot,
                                  contentPivot: CGPoint(x: pivot.x, y: pivot.y + landed),
-                                 fadeInSpeed: zoom ? 2 : 1.25)
+                                 fadeInSpeed: zoom ? 2 : 1000)
         // Cards where the screen lands are built at once (see GridContent), not a frame later; growing,
         // the grid starts zoomed out, so more of it shows at first.
         let reach = max(0, k - 1) * view.height + 60
@@ -1017,7 +999,7 @@ private struct GridScroller: View {
             change()
             scrollPosition.scrollTo(y: landed)
             crossfade = fade
-            dragController.switchGrow = grow
+
             fadeTarget = next
         }
         // Counts up, so it's always a real change (see glideScroll).
@@ -1027,10 +1009,7 @@ private struct GridScroller: View {
             guard fadeTarget == next else { return }
             var t = Transaction()
             t.disablesAnimations = true
-            withTransaction(t) {
-                crossfade = nil
-                dragController.switchGrow = [:]
-            }
+            withTransaction(t) { crossfade = nil }
         }
     }
 
@@ -1181,9 +1160,6 @@ private struct GridContent: View {
     let library: LibraryStore
     let columns: Int
     let window: GridWindow
-    /// A layout switch's crossfade progress, for each new card settling to its size (TileSettle).
-    var fadePhase: Double = 0
-    var fadeTarget: Double = 0
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
@@ -1289,7 +1265,6 @@ private struct GridContent: View {
                     }
                 )
                 .modifier(TileEntrance(row: index / cols, token: library.gridRevealToken, revealDate: revealDate))
-                .modifier(TileSettle(phase: fadePhase, target: fadeTarget, from: dragController.switchGrow[item.id] ?? 1))
                 .id(item.id)
             }
         }
@@ -1343,8 +1318,6 @@ struct GhostCard: Identifiable {
     let image: NSImage?
     let fadesIn: Bool
     let selected: Bool
-    /// Layout switches: the size the card resizes toward as it fades out, about its own centre.
-    var toSize: CGSize? = nil
 }
 
 /// The copies, pinned to the screen so the grid's scrolling and shifting can't move them: outgoing
@@ -1409,7 +1382,7 @@ struct GridCrossfade {
     let pivot: CGPoint
     let contentPivot: CGPoint
     /// How much faster the new grid fades in than the copy fades out, so the screen never dips: 2× under
-    /// a zoom; 1.25× for a layout switch, where 2× made the new layout pop in.
+    /// a zoom; at once for a layout switch, so only the old layout's copy is see-through.
     var fadeInSpeed: CGFloat = 2
 }
 
@@ -1444,22 +1417,6 @@ private struct GridFadeIn: ViewModifier, @preconcurrency Animatable {
     }
 }
 
-/// A layout switch: a new card starts at its old size (uniformly, so the picture isn't stretched) about its
-/// own centre and settles to its new size as the crossfade runs.
-private struct TileSettle: ViewModifier, @preconcurrency Animatable {
-    var phase: Double
-    let target: Double
-    let from: CGFloat
-    var animatableData: Double {
-        get { phase }
-        set { phase = newValue }
-    }
-    func body(content: Content) -> some View {
-        let t = crossfadeProgress(phase: phase, target: target)
-        content.scaleEffect(from == 1 ? 1 : from + (1 - from) * t)
-    }
-}
-
 /// The copy of the old grid, pinned over the screen: grows by the same amount and fades out.
 private struct GhostGrid: View, @preconcurrency Animatable {
     let fade: GridCrossfade
@@ -1468,12 +1425,6 @@ private struct GhostGrid: View, @preconcurrency Animatable {
     var animatableData: Double {
         get { phase }
         set { phase = newValue }
-    }
-    /// A card's size part-way through: resizing toward its new size (layout switches) about its centre.
-    private func size(_ card: GhostCard, _ t: CGFloat) -> CGSize {
-        guard let to = card.toSize else { return card.rect.size }
-        return CGSize(width: card.rect.width + (to.width - card.rect.width) * t,
-                      height: card.rect.height + (to.height - card.rect.height) * t)
     }
     var body: some View {
         let t = crossfadeProgress(phase: phase, target: target)
@@ -1486,15 +1437,13 @@ private struct GhostGrid: View, @preconcurrency Animatable {
                         StudioTheme.bgSurface
                     }
                 }
-                .frame(width: size(card, t).width, height: size(card, t).height)
+                .frame(width: card.rect.width, height: card.rect.height)
                 .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
                 .overlay(
                     RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
                         .stroke(card.selected ? StudioTheme.accentFocus : Color.white.opacity(0.06),
                                 lineWidth: card.selected ? 2 : 1)
                 )
-                .offset(x: (card.rect.width - size(card, t).width) / 2,
-                        y: (card.rect.height - size(card, t).height) / 2)
                 .offset(x: card.rect.minX, y: card.rect.minY)
             }
         }
@@ -1510,11 +1459,12 @@ enum GridMotion {
     /// Column changes and layout switches crossfade (see crossfadeLayouts). The glide curves tried for
     /// layout switches are in ARCHITECTURE ("Layout switch motion").
     static let crossfade = Animation.spring(response: 0.34, dampingFraction: 1)
-    /// A layout switch's crossfade: slower and even. On the column change's quick spring, with the new
-    /// grid fading in twice as fast, the new layout was fully showing within a tenth of a second while
-    /// cards were still resizing, which read as a pop (owner, v0.5.143). Nothing travels to carry the eye,
-    /// so the fade itself has to be soft.
-    static let layoutCrossfade = Animation.timingCurve(0.4, 0, 0.2, 1, duration: 0.5)
+    /// A layout switch is one slow, even dissolve: the new layout sits fully drawn underneath and only
+    /// the old one fades away on top, so there's a single see-through layer, nothing resizes and nothing
+    /// enters (owner: "far far more smooth"). Tried: the column change's quick spring with a 2× fade-in
+    /// (v0.5.141: over in about a tenth of a second, read as no animation), cards resizing as they faded
+    /// (v0.5.143–0.5.144: popped, then ghostly pictures expanding).
+    static let layoutCrossfade = Animation.timingCurve(0.45, 0, 0.55, 1, duration: 0.6)
 }
 
 /// Unified single-identity SwiftUI Layout for Masonry, Mosaic and Uniform.

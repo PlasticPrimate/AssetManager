@@ -1,5 +1,5 @@
 #!/bin/sh
-# Warns, never blocks, when agent docs outgrow their budget (see the owner's rules in ~/.claude/CLAUDE.md).
+# Warns, never blocks, when agent docs outgrow their budget (see "Keeping docs clean" in AGENTS.md).
 # Turned on per clone with: git config core.hooksPath .githooks
 check() {
   [ -f "$1" ] || return 0

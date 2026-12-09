@@ -108,6 +108,8 @@ final class LibraryStore {
     var focusSearchTrigger: Int = 0
     var pendingSearchFocus: Bool = false
     var keyboardNavTrigger: Int = 0
+    /// Closing the viewer waits a moment while the grid scrolls the picture's card into full view.
+    @ObservationIgnored var isClosingLightbox = false
     var lightboxZoomTrigger: Int = 0
     var pendingLightboxZoomDelta: Double = 0
     /// Live grid width, updated on every frame while the sidebar/Inspector slide. Deliberately not

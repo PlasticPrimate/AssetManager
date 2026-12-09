@@ -68,8 +68,8 @@ enum TileFrames {
         boxes[id] = box
     }
 
-    /// The card's frame in window coordinates, if at least half of it is showing below the top bar.
-    static func visibleFrame(for id: String) -> CGRect? {
+    /// The card's frame in window coordinates, if at least `share` of it is showing below the top bar.
+    static func visibleFrame(for id: String, share: CGFloat = 0.5) -> CGRect? {
         guard let view = boxes[id]?.view,
               (view as? TileIdentifying)?.tileID == id,
               let content = view.window?.contentView else { return nil }
@@ -77,7 +77,7 @@ enum TileFrames {
         let frame = CGRect(x: r.minX, y: content.bounds.height - r.maxY, width: r.width, height: r.height)
         let gridArea = CGRect(x: 0, y: 48, width: content.bounds.width, height: content.bounds.height - 48)
         let shown = frame.intersection(gridArea)
-        guard !shown.isNull, shown.width * shown.height >= frame.width * frame.height * 0.5 else { return nil }
+        guard !shown.isNull, shown.width * shown.height >= frame.width * frame.height * share else { return nil }
         return frame
     }
 }
@@ -111,9 +111,36 @@ extension LibraryStore {
                 drawSize: to.size, cardRect: pending.from)
     }
 
-    /// Close the viewer, shrinking the picture back into its card when the card is on screen.
+    /// Close the viewer, shrinking the picture back into its card. The grid first scrolls (hidden behind
+    /// the viewer) so the whole card shows, as Apple Photos does; flying into a half-hidden card drew the
+    /// hidden part over the top bar, and a card scrolled away only faded.
     func closeLightbox() {
-        guard let id = lightboxAssetID else { return }
+        guard let id = lightboxAssetID, !isClosingLightbox else { return }
+        let flies = HeroZoom.isAllowed && !lightboxBlocksZoomBack && heroZoom?.assetID != id
+            && lightboxAsset?.mediaType != .video
+        let scrolled = drag.revealPicture?(id) ?? false
+        guard flies, scrolled else {
+            finishClosingLightbox(id)
+            return
+        }
+        // Wait for the card to be built and placed at its new spot (a few frames at most).
+        isClosingLightbox = true
+        func attempt(_ left: Int) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
+                guard let self else { return }
+                guard self.lightboxAssetID == id else { self.isClosingLightbox = false; return }
+                if TileFrames.visibleFrame(for: id, share: 0.99) != nil || left == 0 {
+                    self.isClosingLightbox = false
+                    self.finishClosingLightbox(id)
+                } else {
+                    attempt(left - 1)
+                }
+            }
+        }
+        attempt(8)
+    }
+
+    private func finishClosingLightbox(_ id: String) {
         if HeroZoom.isAllowed, !lightboxBlocksZoomBack,
            let asset = lightboxAsset, asset.mediaType != .video,
            let to = TileFrames.visibleFrame(for: id) {

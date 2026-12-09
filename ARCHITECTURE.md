@@ -126,7 +126,8 @@ The Inspector used to squeeze the top bar, so buttons slid out from under the mo
 - **The filmstrip** reuses the 560 copies.
 
 ### Viewer zoom (HeroZoom.swift, on trial)
-- **What:** double-click, Space, Return or "Open Lightbox" zooms the picture out of its card; closing shrinks it back if the card is on screen, otherwise fades.
+- **What:** double-click, Space, Return or "Open Lightbox" zooms the picture out of its card; closing shrinks it back into its card.
+- **The grid follows the viewer (like Apple Photos and Google Photos):** while the viewer is open, the grid behind it scrolls, without animating, so the current picture's whole card shows; closing does the same, waits a few frames for the card to be placed, then flies. Flying into a half-hidden card drew the hidden part over the top bar, and a card scrolled away only faded. The grid isn't scrolled when the viewer opens, or the blank patch over the card would miss it.
 - **How:** one flying copy on its own layer; the viewer's picture hides and a blank patch covers the card while it flies, so there's never a double. The landing spot comes from `HeroZoom.fittedRect`, which must match `mediaStage`'s margins.
 - **Why no per-card tracking:** a card's position is read from its click view only at open/close (`TileFrames`), per the smoothness rules.
 - **Smoothness:** the copy is drawn once at viewer size and only scaled, moved and cropped. Resizing it every frame, and hiding the card through card state (every card rebuilt as the zoom began), were the likely causes of the first version feeling less smooth.

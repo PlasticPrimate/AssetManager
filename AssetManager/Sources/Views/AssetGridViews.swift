@@ -85,6 +85,9 @@ final class GridDragController {
     /// Runs a change that re-cuts the grid (Mosaic − and +) and scrolls along with the picture, so it
     /// keeps its height on screen and you never lose sight of it (set by the grid).
     @ObservationIgnored var followPicture: ((String, () -> Void) -> Void)?
+    /// Scrolls the grid, without animating, so a picture's whole card shows; false if it already did
+    /// (set by the grid).
+    @ObservationIgnored var revealPicture: ((String) -> Bool)?
     @ObservationIgnored private(set) var grabPoint: CGPoint = .zero
     @ObservationIgnored private var edgeLink: CADisplayLink?
     @ObservationIgnored private var edgeLinkTarget: EdgeScrollLinkTarget?
@@ -573,6 +576,7 @@ private struct GridScroller: View {
             }
             .onAppear {
                 dragController.scrollToY = { y in scrollPosition.scrollTo(y: y) }
+                dragController.revealPicture = { id in reveal(id, animated: false) }
                 dragController.followPicture = { id, change in
                     let before = layoutFrame(of: id)
                     withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
@@ -591,11 +595,14 @@ private struct GridScroller: View {
             .onChange(of: library.keyboardNavTrigger) { _, _ in
                 scrollSelectionIntoView()
             }
+            // Like Apple Photos: while the viewer is open, the grid behind it follows the picture you're
+            // on, so closing always shrinks it into a card that's fully in view.
+            .onChange(of: library.lightboxAssetID) { old, new in
+                guard old != nil, let new else { return }
+                reveal(new, animated: false)
+            }
     }
 
-    /// Arrow keys: scroll just enough to show the selected card. Its position comes from the same maths
-    /// as the layout, not from the card itself, which may only just have been built (asking the card
-    /// made the scroll jump now and then).
     /// Where a picture sits in the grid's layout right now (nil if it isn't shown).
     private func layoutFrame(of id: String) -> CGRect? {
         let items = library.filteredAssets
@@ -615,26 +622,21 @@ private struct GridScroller: View {
         return idx < frames.count ? frames[idx] : nil
     }
 
+    /// Arrow keys: scroll just enough to show the selected card.
     private func scrollSelectionIntoView() {
-        let items = library.filteredAssets
-        guard let id = library.selectedAssetID,
-              let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        let frames = AssetGalleryLayout.computeFrames(
-            containerWidth: library.gridLayoutWidth,
-            columns: columns,
-            spacing: 14,
-            mode: library.viewMode,
-            aspectRatios: items.map(\.aspectRatio),
-            pixelSizes: items.map(\.pixelSize),
-            sizeSeeds: items.map(\.layoutSeed),
-            sizeRoles: library.mosaicRoleOverrides(for: items),
-            columnHints: library.viewMode == .masonry ? library.columnHints(for: items, columns: columns) : [],
-            count: items.count
-        ).frames
-        guard idx < frames.count else { return }
-        let card = frames[idx].offsetBy(dx: 0, dy: 20) // the grid's top padding
+        guard let id = library.selectedAssetID else { return }
+        reveal(id, animated: true)
+    }
+
+    /// Scrolls just enough to show a picture's whole card; false if it was already in full view. Its
+    /// position comes from the same maths as the layout, not from the card itself, which may only just
+    /// have been built (asking the card made the scroll jump now and then).
+    @discardableResult
+    private func reveal(_ id: String, animated: Bool) -> Bool {
+        guard let frame = layoutFrame(of: id) else { return false }
+        let card = frame.offsetBy(dx: 0, dy: 20) // the grid's top padding
         let viewHeight = dragController.gridViewport.height
-        guard viewHeight > 0 else { return }
+        guard viewHeight > 0 else { return false }
         let top = dragController.scrollOffsetY
         let gap: CGFloat = 14
         var target = top
@@ -644,10 +646,15 @@ private struct GridScroller: View {
             target = card.maxY + gap - viewHeight
         }
         target = min(max(0, target), dragController.maxScrollOffsetY)
-        guard abs(target - top) > 0.5 else { return }
-        withAnimation(.easeOut(duration: 0.14)) {
-            scrollPosition.scrollTo(y: target)
+        guard abs(target - top) > 0.5 else { return false }
+        if animated {
+            withAnimation(.easeOut(duration: 0.14)) { scrollPosition.scrollTo(y: target) }
+        } else {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { scrollPosition.scrollTo(y: target) }
         }
+        return true
     }
 }
 

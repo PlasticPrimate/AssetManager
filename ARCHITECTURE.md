@@ -46,7 +46,7 @@ The app's own data lives in `~/Library/Application Support/AssetManager/`. Pictu
   - Cards just off screen only use copies that are already saved.
 
 ## Clicks
-- **Never add and remove a view that takes clicks in response to its own click.** The toolbar menus' click-outside layer was inserted with each menu and removed by the click that closed it; SwiftUI then lost the next click, so Sort and Layout needed two clicks (v0.5.148). Keep such a layer in place and toggle `.allowsHitTesting` instead (v0.5.149, confirmed by the owner). The owner's earlier report of the app "freezing, can't click anything" was most likely this; if a real freeze (spinning, Not Responding) comes back, get an Activity Monitor sample.
+- **Never add and remove a view that takes clicks in response to its own click.** The toolbar menus' click-outside layer was inserted with each menu and removed by the click that closed it; SwiftUI then lost the next click, so Sort and Layout needed two clicks (v0.5.148). Keep such a layer in place and toggle `.allowsHitTesting` instead (v0.5.149, confirmed by the owner). The owner's earlier "freezing, can't click anything" report was this (owner confirmed).
 
 ## Grid
 

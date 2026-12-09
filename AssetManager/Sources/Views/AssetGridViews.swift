@@ -81,6 +81,9 @@ final class GridDragController {
     @ObservationIgnored var maxScrollOffsetY: CGFloat = 0
     /// Scrolls the grid to a y offset (set by the grid).
     @ObservationIgnored var scrollToY: ((CGFloat) -> Void)?
+    /// Mosaic: runs the commit of a corner resize and scrolls along with the picture, so it keeps its
+    /// height on screen while the grid re-cuts around it (set by the grid).
+    @ObservationIgnored var followMosaicResize: ((String, () -> Void) -> Void)?
     @ObservationIgnored private(set) var grabPoint: CGPoint = .zero
     @ObservationIgnored private var edgeLink: CADisplayLink?
     @ObservationIgnored private var edgeLinkTarget: EdgeScrollLinkTarget?
@@ -565,6 +568,15 @@ private struct GridScroller: View {
             }
             .onAppear {
                 dragController.scrollToY = { y in scrollPosition.scrollTo(y: y) }
+                dragController.followMosaicResize = { id, commit in
+                    let before = layoutFrame(of: id)
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
+                        commit()
+                        guard let before, let after = layoutFrame(of: id) else { return }
+                        let target = max(0, dragController.scrollOffsetY + after.minY - before.minY)
+                        if abs(target - dragController.scrollOffsetY) > 0.5 { scrollPosition.scrollTo(y: target) }
+                    }
+                }
             }
             .onChange(of: library.currentViewKey) { _, _ in
                 var t = Transaction()
@@ -579,6 +591,24 @@ private struct GridScroller: View {
     /// Arrow keys: scroll just enough to show the selected card. Its position comes from the same maths
     /// as the layout, not from the card itself, which may only just have been built (asking the card
     /// made the scroll jump now and then).
+    /// Where a picture sits in the grid's layout right now (nil if it isn't shown).
+    private func layoutFrame(of id: String) -> CGRect? {
+        let items = library.filteredAssets
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return nil }
+        let frames = AssetGalleryLayout.computeFrames(
+            containerWidth: library.gridLayoutWidth,
+            columns: columns,
+            spacing: 14,
+            mode: library.viewMode,
+            aspectRatios: items.map(\.aspectRatio),
+            pixelSizes: items.map(\.pixelSize),
+            columnHints: library.viewMode == .masonry ? library.columnHints(for: items, columns: columns) : [],
+            sizeScales: library.mosaicScaling(for: items),
+            count: items.count
+        ).frames
+        return idx < frames.count ? frames[idx] : nil
+    }
+
     private func scrollSelectionIntoView() {
         let items = library.filteredAssets
         guard let id = library.selectedAssetID,
@@ -649,6 +679,18 @@ private struct GridContent: View {
         let hints = mode == .masonry ? library.columnHints(for: items, columns: renderedColumns) : []
         let scaling = library.mosaicScaling(for: items)
         let cols = max(1, renderedColumns)
+        // Mosaic corner resize: the size the picture would get, shown on the picture alone while the
+        // grid holds still (re-cutting live made the picture jump about under the pointer).
+        let resizing = library.liveMosaicResize
+        let resizePreview: (id: String, size: CGSize)? = resizing.flatMap { live in
+            guard let idx = items.firstIndex(where: { $0.id == live.id }) else { return nil }
+            let frames = AssetGalleryLayout.computeFrames(
+                containerWidth: library.previewLayoutWidth, columns: renderedColumns, spacing: 14, mode: mode,
+                aspectRatios: ratios, pixelSizes: sizes,
+                sizeScales: library.mosaicScaling(for: items, includingLive: true), count: items.count
+            ).frames
+            return idx < frames.count ? (live.id, frames[idx].size) : nil
+        }
         // Settled width, not the live one: while the sidebar/Inspector slide, the layout resizes the cards
         // itself, and nothing here rebuilds or reloads until the width stops changing.
         let colWidth = max(40, (library.previewLayoutWidth - 14 * CGFloat(cols - 1)) / CGFloat(cols))
@@ -696,6 +738,7 @@ private struct GridContent: View {
                 AssetTileView(
                     item: item,
                     library: library,
+                    resizePreview: resizePreview?.id == item.id ? resizePreview?.size : nil,
                     previewTier: ThumbnailCache.gridTier(
                         forCard: mode.wholePictures && index < frames.count
                             ? frames[index].size
@@ -729,6 +772,7 @@ private struct GridContent: View {
                         dragController.dragSessionEnded(operation: operation)
                     }
                 )
+                .zIndex(resizePreview?.id == item.id ? 10 : 0)
                 .modifier(TileEntrance(row: index / cols, token: library.gridRevealToken, revealDate: revealDate))
                 .id(item.id)
             }
@@ -927,6 +971,8 @@ struct AssetGalleryLayout: Layout {
 struct AssetTileView: View {
     let item: AssetItem
     @Bindable var library: LibraryStore
+    /// Mosaic: while this picture's corner is dragged, the size it will get (drawn over the still grid).
+    var resizePreview: CGSize? = nil
     /// Grid preview size this card needs to look sharp (see ThumbnailCache.gridTier).
     let previewTier: Int
     let onDragStart: (NSImage?, CGPoint) -> Void
@@ -1024,7 +1070,31 @@ struct AssetTileView: View {
                     lineWidth: isSelected ? 2 : 1
                 )
         )
-        .opacity(library.drag.hiddenID == item.id ? 0 : 1)
+        .opacity(library.drag.hiddenID == item.id || resizePreview != nil ? 0 : 1)
+        .overlay(alignment: .topLeading) {
+            if let size = resizePreview {
+                // Grows from the top-left corner, so the corner being dragged stays under the pointer.
+                ZStack(alignment: .bottomTrailing) {
+                    Group {
+                        if let thumbnail {
+                            Image(nsImage: thumbnail).resizable().aspectRatio(contentMode: .fill)
+                        } else {
+                            StudioTheme.bgSurface
+                        }
+                    }
+                    .frame(width: size.width, height: size.height)
+                    .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                            .stroke(StudioTheme.accentFocus, lineWidth: 2)
+                    )
+                    ResizeGrip().padding(5)
+                }
+                .frame(width: size.width, height: size.height)
+                .shadow(color: .black.opacity(0.5), radius: 12, y: 4)
+                .allowsHitTesting(false)
+            }
+        }
         .overlay {
             TileDragInteractionOverlay(
                 item: item,
@@ -1051,14 +1121,18 @@ struct AssetTileView: View {
                     resizeBase = library.mosaicScale(for: item)
                 },
                 onResize: { factor in
-                    withAnimation(.interactiveSpring(response: 0.22, dampingFraction: 0.9)) {
+                    withAnimation(.interactiveSpring(response: 0.18, dampingFraction: 0.9)) {
                         library.resizeMosaicPicture(item, to: resizeBase * Double(factor))
                     }
                 },
                 onResizeEnd: {
                     isResizing = false
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
-                        library.finishMosaicResize()
+                    if let follow = library.drag.followMosaicResize {
+                        follow(item.id) { library.finishMosaicResize() }
+                    } else {
+                        withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
+                            library.finishMosaicResize()
+                        }
                     }
                 },
                 onDragStart: onDragStart,
@@ -1067,7 +1141,7 @@ struct AssetTileView: View {
             )
         }
         .overlay(alignment: .bottomTrailing) {
-            if canResize && (isHovered || isResizing) {
+            if canResize && (isHovered || isResizing) && resizePreview == nil {
                 // Mosaic: the grip shows where to drag (the press itself is caught by the card's drag
                 // view, which knows this corner).
                 ResizeGrip()

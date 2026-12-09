@@ -209,9 +209,13 @@ extension AssetGalleryLayout {
                     let own = side(normal[primary - range.lowerBound])
                     targets[primary] = own * level
                     limits[primary] = growing ? own * level...CGFloat.greatestFiniteMagnitude : 0...own * level
+                    // Prefer cuts that keep the picture near its old left edge: the grid scrolls to keep
+                    // its height on screen, so a sideways move is all that's left to follow.
+                    let near = StayNear(index: primary, x: normal[primary - range.lowerBound].minX,
+                                        weight: StayNear.defaultWeight)
                     guard let found = solveSection(
                         range: range, ratios: ratios, targets: targets,
-                        width: width, unit: unit, spacing: spacing, tries: 1000, emphasis: limits
+                        width: width, unit: unit, spacing: spacing, tries: 1000, emphasis: limits, stayNear: near
                     ) else { continue }
                     if best == nil || found.score < best!.score - 0.0001 {
                         var placed = [CGRect](repeating: .zero, count: range.count)
@@ -222,7 +226,8 @@ extension AssetGalleryLayout {
                     }
                 }
             }
-            guard let best else { break }
+            // A small icon once reached 10× when 4× was asked for, and was picked as the "nearest".
+            guard let best, best.option.scale <= 4.5, best.option.scale >= 0.3 else { break }
             options.append(best.option)
             // The next step starts beyond what this one reached, so every option differs.
             level = growing ? max(level, best.option.scale) : min(level, best.option.scale)
@@ -239,7 +244,8 @@ extension AssetGalleryLayout {
         unit: CGFloat,
         spacing: CGFloat,
         tries wanted: Int = 80,
-        emphasis: [Int: ClosedRange<CGFloat>] = [:]
+        emphasis: [Int: ClosedRange<CGFloat>] = [:],
+        stayNear: StayNear? = nil
     ) -> (tree: SliceTree, score: CGFloat)? {
         var rng = SeededRandom(seed: UInt64(range.lowerBound) &* 7919 &+ UInt64(range.count))
         let tries = range.count <= 2 ? 2 : wanted
@@ -248,7 +254,7 @@ extension AssetGalleryLayout {
             let tree = SliceTree.random(range: range, rng: &rng)
             guard let error = tree.sizeError(
                 width: width, ratios: ratios, targets: targets, spacing: spacing, minSide: unit * 0.22,
-                emphasis: emphasis
+                emphasis: emphasis, stayNear: stayNear
             ) else { continue }
             let score = error / CGFloat(range.count)
             if best == nil || score < best!.score { best = (tree, score) }
@@ -371,9 +377,14 @@ struct SliceTree: Sendable {
     /// How far pictures land from their target size (sum of log differences), or nil if a tile would be
     /// unusably small.
     func sizeError(width: CGFloat, ratios: [CGFloat], targets: [CGFloat], spacing: CGFloat,
-                   minSide: CGFloat, emphasis: [Int: ClosedRange<CGFloat>] = [:]) -> CGFloat? {
+                   minSide: CGFloat, emphasis: [Int: ClosedRange<CGFloat>] = [:],
+                   stayNear: StayNear? = nil) -> CGFloat? {
         var frames = [CGRect](repeating: .zero, count: range.count)
         place(width: width, x: 0, y: 0, ratios: ratios, spacing: spacing, into: &frames, offset: range.lowerBound)
+        var drift: CGFloat = 0
+        if let stayNear {
+            drift = abs(frames[stayNear.index - range.lowerBound].minX - stayNear.x) / max(width, 1) * stayNear.weight
+        }
         var error: CGFloat = 0
         for i in range {
             let f = frames[i - range.lowerBound]
@@ -390,7 +401,7 @@ struct SliceTree: Sendable {
                 error += miss
             }
         }
-        return error
+        return error + drift
     }
 }
 
@@ -406,6 +417,14 @@ struct SeededRandom: Sendable {
 
 private enum SeededRandomBox {
     nonisolated(unsafe) static var fallback = SeededRandom(seed: 1)
+}
+
+/// A resized picture's old left edge, and how much moving away from it (per full width) counts against a cut.
+struct StayNear: Sendable {
+    let index: Int
+    let x: CGFloat
+    let weight: CGFloat
+    static let defaultWeight: CGFloat = 12
 }
 
 /// One size a resized picture can take: the sections `first...last` re-cut as `tree` (nil: as normal).

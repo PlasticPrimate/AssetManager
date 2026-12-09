@@ -360,13 +360,15 @@ final class LibraryStore {
         return mosaicSizes[currentViewKey]?[item.id] ?? 1
     }
 
-    /// Each picture's Mosaic size, including the one being resized right now (empty when none is set).
-    func mosaicScaling(for items: [AssetItem]) -> [CGFloat] {
+    /// Each picture's saved Mosaic size (empty when none is set). `includingLive` adds the one being
+    /// resized right now; the grid itself doesn't, so nothing moves until the corner is let go.
+    func mosaicScaling(for items: [AssetItem], includingLive: Bool = false) -> [CGFloat] {
         guard viewMode == .mosaic else { return [] }
         let saved = mosaicSizes[currentViewKey] ?? [:]
-        guard !saved.isEmpty || liveMosaicResize != nil else { return [] }
+        let live = includingLive ? liveMosaicResize : nil
+        guard !saved.isEmpty || live != nil else { return [] }
         return items.map { item in
-            if let live = liveMosaicResize, live.id == item.id { return CGFloat(live.scale) }
+            if let live, live.id == item.id { return CGFloat(live.scale) }
             return CGFloat(saved[item.id] ?? 1)
         }
     }

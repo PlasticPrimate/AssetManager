@@ -799,7 +799,7 @@ private struct GridScroller: View {
         let cols = library.renderedGridColumns
         glideRearrange(old: layoutFrames(width: width, columns: cols, items: items, mode: oldMode),
                        new: layoutFrames(width: width, columns: cols, items: items),
-                       items: items, animation: GridContent.modeSpring, fadeFar: true)
+                       items: items, animation: GridContent.modeSpring, fadeFar: true, fade: GridMotion.layoutFade)
     }
 
     /// A column change or new layout, gliding like at the top of the page, where it looks right: there
@@ -814,7 +814,7 @@ private struct GridScroller: View {
     ///   one end only, if it travels no further than that; at large sizes, cards that landed from
     ///   screens away flew all the way down (v0.5.129).
     private func glideRearrange(old: [CGRect], new: [CGRect], items: [AssetItem], animation: Animation,
-                                fadeFar: Bool, glideReach: CGFloat = 0) {
+                                fadeFar: Bool, glideReach: CGFloat = 0, fade: Animation? = nil) {
         guard old.count == items.count, new.count == items.count else { return }
         let pad: CGFloat = 20 // the grid's top padding
         let from = dragController.scrollOffsetY
@@ -878,7 +878,7 @@ private struct GridScroller: View {
             ghosts = copies
             ghostTarget = next
         }
-        withAnimation(animation) { ghostPhase = next }
+        withAnimation(fade ?? animation) { ghostPhase = next }
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(600))
             guard ghostTarget == next else { return }
@@ -1433,10 +1433,19 @@ private struct GhostGrid: View, @preconcurrency Animatable {
 
 /// Motion shared by everything that changes the layout (menu, shortcut, the grid's own glide and scroll).
 enum GridMotion {
-    /// No bounce at all: cards, the scroll and the scroll bar settle without overshooting. The layout
-    /// menu's own springy animation (damping 0.78) used to drive the switch; it overshot by tens of points
-    /// on a long grid, so cards and the scroll bar bounced (v0.5.122).
-    static let layoutChange = Animation.spring(response: 0.38, dampingFraction: 1)
+    /// A layout switch (Emil Kowalski's animate skill): cards moving across the screen take his strong
+    /// ease-in-out, a soft start and soft landing, over 0.5s (the upper end he allows, for a large change
+    /// seen occasionally; the owner asked for gentler and slightly slower, v0.5.137). No bounce: the
+    /// menu's springy animation (damping 0.78) once overshot by tens of points (v0.5.122), and a
+    /// critically damped spring started at full speed. With Reduce Motion on, the switch is instant.
+    static var layoutChange: Animation {
+        reduceMotion ? .linear(duration: 0) : .timingCurve(0.77, 0, 0.175, 1, duration: 0.5)
+    }
+    /// Cards that fade during a layout switch: entering and leaving take his strong ease-out, same length.
+    static var layoutFade: Animation {
+        reduceMotion ? .linear(duration: 0) : .timingCurve(0.23, 1, 0.32, 1, duration: 0.5)
+    }
+    private static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     /// A column change's scale and crossfade: quick and calm, no overshoot (iPhone Photos' is about 0.3s).
     static let crossfade = Animation.spring(response: 0.34, dampingFraction: 1)
 }

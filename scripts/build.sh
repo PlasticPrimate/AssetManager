@@ -4,8 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CONFIG="${1:-release}"
-VERSION="${VERSION_OVERRIDE:-0.3.1}"
-BUILD_NUM="${BUILD_NUMBER:-100}"
+# Local builds carry the current version and a timestamp build number (like releases), so Sparkle
+# never sees them as older than the public release and silently replaces them with it.
+VERSION="${VERSION_OVERRIDE:-$(cat VERSION)}"
+BUILD_NUM="${BUILD_NUMBER:-$(date +%s)}"
 
 ./scripts/fetch_sparkle.sh
 swift build -c "$CONFIG"

@@ -183,6 +183,12 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
         return mediaType == .video ? 16.0 / 9.0 : 4.0 / 3.0
     }
 
+    /// Real pixel size (zero if unknown). Mosaic sizes tiles from it.
+    var pixelSize: CGSize {
+        guard let w = pixelWidth, let h = pixelHeight, w > 0, h > 0 else { return .zero }
+        return CGSize(width: w, height: h)
+    }
+
     var dimensionsText: String {
         if let w = pixelWidth, let h = pixelHeight, w > 0, h > 0 {
             return "\(w) × \(h)"

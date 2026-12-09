@@ -61,6 +61,7 @@ final class GridDragController {
 
     private(set) var snapshotIDs: [String] = []
     private(set) var snapshotRatios: [CGFloat] = []
+    private var snapshotSizes: [CGSize] = []
     private(set) var snapshotFrames: [CGRect] = []
     private var snapshotColumns: Int = 4
     private var snapshotMode: GridViewMode = .masonry
@@ -185,6 +186,7 @@ final class GridDragController {
             spacing: 14,
             mode: mode,
             aspectRatios: ratios,
+            pixelSizes: items.map(\.pixelSize),
             count: items.count
         ).frames
 
@@ -193,6 +195,7 @@ final class GridDragController {
         draggingID = itemID
         snapshotIDs = ids
         snapshotRatios = ratios
+        snapshotSizes = items.map(\.pixelSize)
         snapshotFrames = frames
         snapshotColumns = columns
         snapshotMode = mode
@@ -331,6 +334,10 @@ final class GridDragController {
         targetIndex = hitIndex
 
         // Compute the honest landing-slot frame for the hypothetical new order
+        var hypotheticalSizes = snapshotSizes
+        if srcIdx < hypotheticalSizes.count, hitIndex <= hypotheticalSizes.count - 1 {
+            hypotheticalSizes.insert(hypotheticalSizes.remove(at: srcIdx), at: hitIndex)
+        }
         var hypotheticalRatios = snapshotRatios
         let movedRatio = hypotheticalRatios.remove(at: srcIdx)
         hypotheticalRatios.insert(movedRatio, at: hitIndex)
@@ -340,6 +347,7 @@ final class GridDragController {
             spacing: 14,
             mode: snapshotMode,
             aspectRatios: hypotheticalRatios,
+            pixelSizes: hypotheticalSizes,
             count: hypotheticalRatios.count
         ).frames
 
@@ -368,6 +376,7 @@ final class GridDragController {
         sourceIndex = nil
         snapshotIDs = []
         snapshotRatios = []
+        snapshotSizes = []
         snapshotFrames = []
     }
 }
@@ -518,6 +527,7 @@ private struct GridScroller: View {
             spacing: 14,
             mode: library.viewMode,
             aspectRatios: items.map(\.aspectRatio),
+            pixelSizes: items.map(\.pixelSize),
             count: items.count
         ).frames
         guard idx < frames.count else { return }
@@ -571,6 +581,7 @@ private struct GridContent: View {
         let renderedColumns = columns
         let mode = library.viewMode
         let ratios = items.map(\.aspectRatio)
+        let sizes = mode == .mosaic ? items.map(\.pixelSize) : []
         let cols = max(1, renderedColumns)
         // Settled width, not the live one: while the sidebar/Inspector slide, the layout resizes the cards
         // itself, and nothing here rebuilds or reloads until the width stops changing.
@@ -586,6 +597,7 @@ private struct GridContent: View {
             spacing: 14,
             mode: mode,
             aspectRatios: ratios,
+            pixelSizes: sizes,
             count: items.count
         )
         let frames = layout.frames
@@ -605,6 +617,7 @@ private struct GridContent: View {
             spacing: 14,
             mode: mode,
             aspectRatios: ratios,
+            pixelSizes: sizes,
             builtIndices: built
         ) {
             ForEach(built.map { BuiltTile(index: $0, item: items[$0]) }) { tile in
@@ -696,6 +709,8 @@ struct AssetGalleryLayout: Layout {
     let mode: GridViewMode
     /// One per picture in the view, built or not.
     let aspectRatios: [CGFloat]
+    /// Real pixel sizes, one per picture (Mosaic only; empty otherwise).
+    var pixelSizes: [CGSize] = []
     /// Which pictures the subviews are (in order). nil = every picture is built.
     var builtIndices: [Int]? = nil
 
@@ -710,6 +725,7 @@ struct AssetGalleryLayout: Layout {
         spacing: CGFloat,
         mode: GridViewMode,
         aspectRatios: [CGFloat],
+        pixelSizes: [CGSize] = [],
         count: Int
     ) -> LayoutResult {
         guard count > 0, containerWidth > 0 else {
@@ -724,7 +740,8 @@ struct AssetGalleryLayout: Layout {
 
         if mode == .mosaic {
             return mosaicFrames(
-                colCount: colCount, cell: colWidth, spacing: spacing, aspectRatios: aspectRatios, count: count
+                containerWidth: containerWidth, unit: colWidth, spacing: spacing,
+                aspectRatios: aspectRatios, pixelSizes: pixelSizes, count: count
             )
         } else if mode == .uniform {
             for idx in 0..<count {
@@ -784,64 +801,141 @@ struct AssetGalleryLayout: Layout {
             spacing: spacing,
             mode: mode,
             aspectRatios: aspectRatios,
+            pixelSizes: pixelSizes,
             count: count
         )
     }
 
-    /// Mosaic: square cells, filled in reading order. Each picture asks for a tile that suits its shape:
-    /// wide pictures 2×1, tall ones 1×2, and every so often a squarish one gets a big 2×2. A tile that
-    /// doesn't fit at the next free cell shrinks (big → wide → small), so no gaps open mid-grid and the
-    /// order still reads left to right, top to bottom.
+    /// Mosaic, a pinboard: every picture is shown whole, sized by its real pixel size, and packed as
+    /// high as it fits. Sizes are compared within the folder on a log scale, so the biggest picture is
+    /// about 3× the width of the smallest of the same shape (true proportion made icons specks). Each
+    /// picture goes to the highest spot that leaves little empty space under it, and may flex a little to
+    /// fill a gap exactly; one that would leave a strip too narrow for anything grows to fill it.
     private static func mosaicFrames(
-        colCount: Int,
-        cell: CGFloat,
+        containerWidth: CGFloat,
+        unit: CGFloat,
         spacing: CGFloat,
         aspectRatios: [CGFloat],
+        pixelSizes: [CGSize],
         count: Int
     ) -> LayoutResult {
-        var taken: [[Bool]] = []
-        func isFree(_ r: Int, _ c: Int) -> Bool {
-            c < colCount && (r >= taken.count || !taken[r][c])
+        // How big each picture is: log of its side length (square root of its pixel area).
+        var logs = [CGFloat?](repeating: nil, count: count)
+        for i in 0..<min(count, pixelSizes.count) where pixelSizes[i].width > 0 && pixelSizes[i].height > 0 {
+            logs[i] = log(sqrt(pixelSizes[i].width * pixelSizes[i].height))
         }
-        func fits(_ r: Int, _ c: Int, _ w: Int, _ h: Int) -> Bool {
-            for dr in 0..<h { for dc in 0..<w where !isFree(r + dr, c + dc) { return false } }
-            return true
-        }
+        let known = logs.compactMap { $0 }.sorted()
+        // The 5th to 95th percentile spans small to big, so one odd file doesn't squash everyone else.
+        let lo: CGFloat = known.isEmpty ? 0 : known[Int(Double(known.count - 1) * 0.05)]
+        let hi: CGFloat = known.isEmpty ? 0 : known[Int(Double(known.count - 1) * 0.95)]
+
+        // The room as a skyline: runs across the width, each with the height its top is filled to.
+        // Every tile reserves its width plus one gap, so the room is one gap wider than the view.
+        let room = containerWidth + spacing
+        var skyline = [MosaicRun(x: 0, width: room, top: 0)]
+        let narrowest = unit * 0.5 + spacing
 
         var frames: [CGRect] = []
         frames.reserveCapacity(count)
-        var cursor = 0
-        var sinceBig = 4 // the first big tile comes a few pictures in, not at the very first
-        var rowsUsed = 0
+        var bottom: CGFloat = 0
         for idx in 0..<count {
-            while !isFree(cursor / colCount, cursor % colCount) { cursor += 1 }
-            let r = cursor / colCount, c = cursor % colCount
-            let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
-
-            var wishes: [(Int, Int)] = [(1, 1)]
-            if colCount >= 3, sinceBig >= 7, ratio >= 0.75, ratio <= 1.45 {
-                wishes = [(2, 2), (2, 1), (1, 1)]
-            } else if colCount >= 2, ratio >= 1.6 {
-                wishes = [(2, 1), (1, 1)]
-            } else if ratio <= 0.7 {
-                wishes = [(1, 2), (1, 1)]
+            let size = idx < pixelSizes.count ? pixelSizes[idx] : .zero
+            let ratio: CGFloat
+            if size.width > 0 && size.height > 0 {
+                ratio = min(max(size.width / size.height, 0.25), 4)
+            } else {
+                ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1
             }
-            let (w, h) = wishes.first { fits(r, c, $0.0, $0.1) } ?? (1, 1)
+            var t: CGFloat = 0.5
+            if let l = logs[idx], hi - lo > 0.01 {
+                t = min(max((l - lo) / (hi - lo), 0), 1)
+            }
+            // Same area for the same pixel count, whatever the shape.
+            let side = unit * (0.55 + 1.1 * t)
+            var w = min(containerWidth, side * ratio.squareRoot())
 
-            while taken.count < r + h { taken.append(Array(repeating: false, count: colCount)) }
-            for dr in 0..<h { for dc in 0..<w { taken[r + dr][c + dc] = true } }
-            frames.append(CGRect(
-                x: CGFloat(c) * (cell + spacing),
-                y: CGFloat(r) * (cell + spacing),
-                width: CGFloat(w) * cell + CGFloat(w - 1) * spacing,
-                height: CGFloat(h) * cell + CGFloat(h - 1) * spacing
-            ))
-            sinceBig = (w == 2 && h == 2) ? 0 : sinceBig + 1
-            rowsUsed = max(rowsUsed, r + h)
-            cursor += w
+            // Places to try: each run's left edge, each run's right edge with the tile flush against it,
+            // and a run filled exactly, if that only flexes the picture a little (-15% to +25%).
+            // Best: the spot whose top is highest, counting half the empty space it would leave under the
+            // tile, so a tile prefers to sit flat over bridging a dip.
+            var tries: [(x: CGFloat, w: CGFloat)] = []
+            for r in skyline {
+                tries.append((r.x, w))
+                tries.append((r.x + r.width - w - spacing, w))
+                let fit = r.width - spacing
+                if fit >= w * 0.85, fit <= w * 1.25, fit <= containerWidth { tries.append((r.x, fit)) }
+            }
+            var bestX: CGFloat = 0
+            var bestW = w
+            var bestTop = CGFloat.infinity
+            var bestScore = CGFloat.infinity
+            for (tx, tw) in tries where tx >= -0.5 && tx + tw + spacing <= room + 0.5 {
+                let cx = max(0, tx)
+                let cEnd = cx + tw + spacing
+                var top: CGFloat = 0
+                for r in skyline where r.x < cEnd - 0.5 && r.x + r.width > cx + 0.5 {
+                    top = max(top, r.top)
+                }
+                var waste: CGFloat = 0
+                for r in skyline where r.x < cEnd - 0.5 && r.x + r.width > cx + 0.5 {
+                    waste += (top - r.top) * (min(cEnd, r.x + r.width) - max(cx, r.x))
+                }
+                let score = top + 0.5 * waste / (tw + spacing)
+                if score < bestScore - 0.5 || (abs(score - bestScore) <= 0.5 && cx < bestX) {
+                    bestScore = score
+                    bestTop = top
+                    bestX = cx
+                    bestW = tw
+                }
+            }
+            let x = bestX
+            let top = bestTop.isFinite ? bestTop : 0
+            w = bestW
+
+            // Free space to the right at this height. If what's left is too narrow for any tile, grow
+            // into it (by at most half again), keeping the picture's shape.
+            var runEnd = x
+            for r in skyline where r.x + r.width > runEnd + 0.5 {
+                if r.x > runEnd + 0.5 || r.top > top + 0.5 { break }
+                runEnd = r.x + r.width
+            }
+            let leftover = runEnd - (x + w + spacing)
+            if leftover > 0.5, leftover < narrowest, leftover <= w * 0.5 {
+                w += leftover
+            }
+            let h = w / ratio
+            frames.append(CGRect(x: x, y: top, width: w, height: h))
+            bottom = max(bottom, top + h)
+
+            // Raise the skyline under the new tile.
+            let start = x
+            let end = x + w + spacing
+            var next: [MosaicRun] = []
+            for r in skyline {
+                if r.x + r.width <= start + 0.01 || r.x >= end - 0.01 { next.append(r); continue }
+                if r.x < start { next.append(MosaicRun(x: r.x, width: start - r.x, top: r.top)) }
+                if r.x + r.width > end { next.append(MosaicRun(x: end, width: r.x + r.width - end, top: r.top)) }
+            }
+            next.append(MosaicRun(x: start, width: end - start, top: top + h + spacing))
+            next.sort { $0.x < $1.x }
+            var merged: [MosaicRun] = []
+            for r in next {
+                if let last = merged.last, abs(last.top - r.top) < 0.5 {
+                    merged[merged.count - 1].width = r.x + r.width - last.x
+                } else {
+                    merged.append(r)
+                }
+            }
+            skyline = merged
         }
-        let totalH = CGFloat(rowsUsed) * cell + CGFloat(max(0, rowsUsed - 1)) * spacing
-        return LayoutResult(frames: frames, totalHeight: totalH)
+        return LayoutResult(frames: frames, totalHeight: bottom)
+    }
+
+    /// One stretch of the Mosaic skyline: from `x`, `width` wide, filled down to `top`.
+    private struct MosaicRun {
+        var x: CGFloat
+        var width: CGFloat
+        var top: CGFloat
     }
 
     /// Positions for the last width, so sizing and placing in one layout pass share the work.

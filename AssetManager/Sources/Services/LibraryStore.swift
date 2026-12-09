@@ -755,6 +755,7 @@ final class LibraryStore {
             spacing: 14,
             mode: viewMode,
             aspectRatios: list.map(\.aspectRatio),
+            pixelSizes: list.map(\.pixelSize),
             count: list.count
         ).frames
         guard idx < frames.count else { return }

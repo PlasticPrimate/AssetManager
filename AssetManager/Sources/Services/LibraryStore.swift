@@ -243,6 +243,7 @@ final class LibraryStore {
     private let indexFileURL: URL
     private let customOrderFileURL: URL
     private let columnMemoryFileURL: URL
+    private let mosaicSizesFileURL: URL
     private let customNamesFileURL: URL
 
     private struct PersistedIndex: Codable, Sendable {
@@ -257,6 +258,7 @@ final class LibraryStore {
         self.indexFileURL = dir.appendingPathComponent("library_index.json")
         self.customOrderFileURL = dir.appendingPathComponent("custom_order.json")
         self.columnMemoryFileURL = dir.appendingPathComponent("column_memory.json")
+        self.mosaicSizesFileURL = dir.appendingPathComponent("mosaic_sizes.json")
         self.customNamesFileURL = dir.appendingPathComponent("custom_names.json")
 
         loadPersistedState()
@@ -340,6 +342,67 @@ final class LibraryStore {
         if let columns {
             columnMemory["\(key)|\(columnCount)"] = columns
             persistColumnMemory()
+        }
+    }
+
+    // MARK: Mosaic picture sizes
+
+    /// Mosaic: how much bigger or smaller than its pixel size asks each picture should be, set with its
+    /// corner handle; per view, like the custom order. 1 = as pixel size asks.
+    var mosaicSizes: [String: [String: Double]] = [:]
+    /// The picture whose corner handle is being dragged, and its size right now.
+    var liveMosaicResize: (id: String, scale: Double)?
+
+    static let mosaicScaleRange: ClosedRange<Double> = 0.35...4
+
+    func mosaicScale(for item: AssetItem) -> Double {
+        if let live = liveMosaicResize, live.id == item.id { return live.scale }
+        return mosaicSizes[currentViewKey]?[item.id] ?? 1
+    }
+
+    /// Each picture's Mosaic size, including the one being resized right now (empty when none is set).
+    func mosaicScaling(for items: [AssetItem]) -> [CGFloat] {
+        guard viewMode == .mosaic else { return [] }
+        let saved = mosaicSizes[currentViewKey] ?? [:]
+        guard !saved.isEmpty || liveMosaicResize != nil else { return [] }
+        return items.map { item in
+            if let live = liveMosaicResize, live.id == item.id { return CGFloat(live.scale) }
+            return CGFloat(saved[item.id] ?? 1)
+        }
+    }
+
+    func resizeMosaicPicture(_ item: AssetItem, to scale: Double) {
+        let clamped = min(max(scale, Self.mosaicScaleRange.lowerBound), Self.mosaicScaleRange.upperBound)
+        liveMosaicResize = (item.id, clamped)
+    }
+
+    /// Letting go of the corner handle keeps the size.
+    func finishMosaicResize() {
+        guard let live = liveMosaicResize else { return }
+        var sizes = mosaicSizes[currentViewKey] ?? [:]
+        sizes[live.id] = abs(live.scale - 1) < 0.02 ? nil : live.scale
+        mosaicSizes[currentViewKey] = sizes
+        liveMosaicResize = nil
+        persistMosaicSizes()
+    }
+
+    func resetMosaicSize(_ item: AssetItem) {
+        guard mosaicSizes[currentViewKey]?.removeValue(forKey: item.id) != nil else { return }
+        persistMosaicSizes()
+    }
+
+    func resetAllMosaicSizes() {
+        guard mosaicSizes.removeValue(forKey: currentViewKey) != nil else { return }
+        persistMosaicSizes()
+    }
+
+    private func persistMosaicSizes() {
+        let snapshot = mosaicSizes
+        let target = mosaicSizesFileURL
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: target, options: .atomic)
+            }
         }
     }
 
@@ -473,6 +536,15 @@ final class LibraryStore {
             }
         }
         if movedColumns { persistColumnMemory() }
+        var movedSizes = false
+        for (key, sizes) in mosaicSizes {
+            if let size = sizes[oldPath] {
+                mosaicSizes[key]?[oldPath] = nil
+                mosaicSizes[key]?[newPath] = size
+                movedSizes = true
+            }
+        }
+        if movedSizes { persistMosaicSizes() }
         if selectedAssetID == oldPath { selectedAssetID = newPath }
         if lightboxAssetID == oldPath { lightboxAssetID = newPath }
     }
@@ -795,6 +867,7 @@ final class LibraryStore {
             aspectRatios: list.map(\.aspectRatio),
             pixelSizes: list.map(\.pixelSize),
             columnHints: columnHints(for: list, columns: renderedGridColumns),
+            sizeScales: mosaicScaling(for: list),
             count: list.count
         ).frames
         guard idx < frames.count else { return }
@@ -1111,6 +1184,10 @@ final class LibraryStore {
         if let orderData = try? Data(contentsOf: customOrderFileURL),
            let decodedOrder = try? JSONDecoder().decode([String: [String]].self, from: orderData) {
             self.customOrderByView = decodedOrder
+        }
+        if let sizeData = try? Data(contentsOf: mosaicSizesFileURL),
+           let decodedSizes = try? JSONDecoder().decode([String: [String: Double]].self, from: sizeData) {
+            self.mosaicSizes = decodedSizes
         }
         if let columnData = try? Data(contentsOf: columnMemoryFileURL),
            let decodedColumns = try? JSONDecoder().decode([String: [String: Int]].self, from: columnData) {

@@ -83,15 +83,19 @@ extension AssetGalleryLayout {
     /// behind HP's photo collages). Pictures go in sections of 5–10, each the full width; for each
     /// section the app tries about 80 cut patterns per length and keeps the one where pictures come closest
     /// to the size their pixel size asks for. Order is kept.
+    /// Sizes set with the corner handle (`sizeScales`) re-cut only that picture's section (see
+    /// `resizeOptions`); sections are grouped from pixel sizes alone, so resizing never regroups them.
     static func mosaicFrames(
         containerWidth: CGFloat,
         unit: CGFloat,
         spacing: CGFloat,
         aspectRatios: [CGFloat],
         pixelSizes: [CGSize],
+        sizeScales: [CGFloat] = [],
         count: Int
     ) -> LayoutResult {
         let ratios = trueRatios(pixelSizes: pixelSizes, aspectRatios: aspectRatios, count: count)
+        let baseTargets = targetSides(pixelSizes: pixelSizes, count: count, unit: unit)
         // Choosing the cuts is the slow part, so it's remembered for this set of pictures and column
         // count; laying the cuts out at any width (e.g. while a pane slides) is quick.
         var hasher = Hasher()
@@ -101,15 +105,55 @@ extension AssetGalleryLayout {
         for s in pixelSizes { hasher.combine(Int(s.width)); hasher.combine(Int(s.height)) }
         let key = hasher.finalize()
 
-        let sections: [SliceTree]
+        var sections: [SliceTree]
         if let cached = MosaicCache.shared.trees(for: key) {
             sections = cached
         } else {
-            let targets = targetSides(pixelSizes: pixelSizes, count: count, unit: unit)
             sections = chooseSections(
-                ratios: ratios, targets: targets, width: containerWidth, unit: unit, spacing: spacing
+                ratios: ratios, targets: baseTargets, width: containerWidth, unit: unit, spacing: spacing
             )
             MosaicCache.shared.store(sections, for: key)
+        }
+        let resized = (0..<min(count, sizeScales.count)).filter { abs(sizeScales[$0] - 1) > 0.001 }
+        // Last section first, so merging never shifts a section still to be handled.
+        var s = sections.count - 1
+        while s >= 0 {
+            let here = sections[s].range
+            guard let primary = resized.filter({ here.contains($0) })
+                .max(by: { abs(log(sizeScales[$0])) < abs(log(sizeScales[$1])) }) else { s -= 1; continue }
+            // Every size this picture can take is worked out once (when a drag starts) and the drag picks
+            // the nearest, so dragging further always gives a bigger (or smaller) picture and what you see
+            // while dragging is exactly what you get on letting go.
+            let reach = sections[max(0, s - 1)].range.lowerBound..<sections[min(sections.count - 1, s + 1)].range.upperBound
+            var optionHasher = Hasher()
+            optionHasher.combine(key)
+            optionHasher.combine(s)
+            optionHasher.combine(reach.upperBound)
+            optionHasher.combine(primary)
+            optionHasher.combine(sizeScales[primary] > 1)
+            for i in resized where reach.contains(i) && i != primary {
+                optionHasher.combine(i)
+                optionHasher.combine(Int(sizeScales[i] * 1000))
+            }
+            let optionKey = optionHasher.finalize()
+            let options: [ResizeOption]
+            if let cached = MosaicCache.shared.options(for: optionKey) {
+                options = cached
+            } else {
+                options = resizeOptions(
+                    sections: sections, at: s, primary: primary, ratios: ratios, baseTargets: baseTargets,
+                    scales: sizeScales, resized: resized, width: containerWidth, unit: unit, spacing: spacing
+                )
+                MosaicCache.shared.store(options, for: optionKey)
+            }
+            let wanted = sizeScales[primary]
+            if let pick = options.min(by: { abs(log($0.scale / wanted)) < abs(log($1.scale / wanted)) }),
+               let tree = pick.tree {
+                sections.replaceSubrange(pick.first...pick.last, with: [tree])
+                s = pick.first - 1
+            } else {
+                s -= 1
+            }
         }
 
         var frames = [CGRect](repeating: .zero, count: count)
@@ -119,6 +163,97 @@ extension AssetGalleryLayout {
             y += h + spacing
         }
         return LayoutResult(frames: frames, totalHeight: max(0, y - spacing))
+    }
+
+    /// The sizes one resized picture can take, from its normal size outward in steps of at least 12%,
+    /// until nothing fits. Each step may join the picture's section with the one before and/or after it,
+    /// since a section of 5–10 has too little room around a big picture. Other resized pictures nearby
+    /// keep to their side of normal; the rest stay between half and 1.8× their own size (a small icon was
+    /// once blown up to the full width).
+    private static func resizeOptions(
+        sections: [SliceTree],
+        at s: Int,
+        primary: Int,
+        ratios: [CGFloat],
+        baseTargets: [CGFloat],
+        scales: [CGFloat],
+        resized: [Int],
+        width: CGFloat,
+        unit: CGFloat,
+        spacing: CGFloat
+    ) -> [ResizeOption] {
+        let growing = scales[primary] > 1
+        var options = [ResizeOption(first: s, last: s, tree: nil, scale: 1)]
+        var level: CGFloat = 1
+        while true {
+            level = growing ? level * 1.12 : level / 1.12
+            if growing ? level > 4.2 : level < 0.33 { break }
+            var best: (option: ResizeOption, score: CGFloat)? = nil
+            for first in [s, s - 1] where first >= 0 {
+                for last in [s, s + 1] where last < sections.count {
+                    let range = sections[first].range.lowerBound..<sections[last].range.upperBound
+                    var normal = [CGRect](repeating: .zero, count: range.count)
+                    var y: CGFloat = 0
+                    for tree in sections[first...last] {
+                        y += tree.place(width: width, x: 0, y: y, ratios: ratios, spacing: spacing,
+                                        into: &normal, offset: range.lowerBound) + spacing
+                    }
+                    func side(_ f: CGRect) -> CGFloat { (f.width * f.height).squareRoot() }
+                    var targets = baseTargets
+                    var limits: [Int: ClosedRange<CGFloat>] = [:]
+                    for i in resized where range.contains(i) && i != primary {
+                        let own = side(normal[i - range.lowerBound])
+                        targets[i] *= scales[i]
+                        limits[i] = scales[i] > 1 ? own * 0.999...CGFloat.greatestFiniteMagnitude : 0...own * 1.001
+                    }
+                    let own = side(normal[primary - range.lowerBound])
+                    targets[primary] = own * level
+                    limits[primary] = growing ? own * level...CGFloat.greatestFiniteMagnitude : 0...own * level
+                    guard let found = solveSection(
+                        range: range, ratios: ratios, targets: targets,
+                        width: width, unit: unit, spacing: spacing, tries: 1000, emphasis: limits
+                    ) else { continue }
+                    if best == nil || found.score < best!.score - 0.0001 {
+                        var placed = [CGRect](repeating: .zero, count: range.count)
+                        found.tree.place(width: width, x: 0, y: 0, ratios: ratios, spacing: spacing,
+                                         into: &placed, offset: range.lowerBound)
+                        let scale = side(placed[primary - range.lowerBound]) / max(own, 1)
+                        best = (ResizeOption(first: first, last: last, tree: found.tree, scale: scale), found.score)
+                    }
+                }
+            }
+            guard let best else { break }
+            options.append(best.option)
+            // The next step starts beyond what this one reached, so every option differs.
+            level = growing ? max(level, best.option.scale) : min(level, best.option.scale)
+        }
+        return options
+    }
+
+    /// The best of `tries` seeded cut patterns for one section (nil if every one had a tile too small).
+    private static func solveSection(
+        range: Range<Int>,
+        ratios: [CGFloat],
+        targets: [CGFloat],
+        width: CGFloat,
+        unit: CGFloat,
+        spacing: CGFloat,
+        tries wanted: Int = 80,
+        emphasis: [Int: ClosedRange<CGFloat>] = [:]
+    ) -> (tree: SliceTree, score: CGFloat)? {
+        var rng = SeededRandom(seed: UInt64(range.lowerBound) &* 7919 &+ UInt64(range.count))
+        let tries = range.count <= 2 ? 2 : wanted
+        var best: (tree: SliceTree, score: CGFloat)? = nil
+        for _ in 0..<tries {
+            let tree = SliceTree.random(range: range, rng: &rng)
+            guard let error = tree.sizeError(
+                width: width, ratios: ratios, targets: targets, spacing: spacing, minSide: unit * 0.22,
+                emphasis: emphasis
+            ) else { continue }
+            let score = error / CGFloat(range.count)
+            if best == nil || score < best!.score { best = (tree, score) }
+        }
+        return best
     }
 
     private static func chooseSections(
@@ -137,16 +272,11 @@ extension AssetGalleryLayout {
             let lengths: [Int] = remaining <= 12 ? [remaining] : Array(5...10).filter { remaining - $0 >= 4 }
             var best: (tree: SliceTree, score: CGFloat)? = nil
             for length in lengths {
-                var rng = SeededRandom(seed: UInt64(start) &* 7919 &+ UInt64(length))
-                let tries = length <= 2 ? 2 : 80
-                for _ in 0..<tries {
-                    let tree = SliceTree.random(range: start..<(start + length), rng: &rng)
-                    guard let error = tree.sizeError(
-                        width: width, ratios: ratios, targets: targets, spacing: spacing, minSide: unit * 0.22
-                    ) else { continue }
-                    let score = error / CGFloat(length)
-                    if best == nil || score < best!.score { best = (tree, score) }
-                }
+                guard let candidate = solveSection(
+                    range: start..<(start + length), ratios: ratios, targets: targets,
+                    width: width, unit: unit, spacing: spacing
+                ) else { continue }
+                if best == nil || candidate.score < best!.score { best = candidate }
             }
             let chosen = best?.tree ?? SliceTree.random(
                 range: start..<(start + (lengths.first ?? remaining)),
@@ -241,14 +371,24 @@ struct SliceTree: Sendable {
     /// How far pictures land from their target size (sum of log differences), or nil if a tile would be
     /// unusably small.
     func sizeError(width: CGFloat, ratios: [CGFloat], targets: [CGFloat], spacing: CGFloat,
-                   minSide: CGFloat) -> CGFloat? {
+                   minSide: CGFloat, emphasis: [Int: ClosedRange<CGFloat>] = [:]) -> CGFloat? {
         var frames = [CGRect](repeating: .zero, count: range.count)
         place(width: width, x: 0, y: 0, ratios: ratios, spacing: spacing, into: &frames, offset: range.lowerBound)
         var error: CGFloat = 0
         for i in range {
             let f = frames[i - range.lowerBound]
             guard f.width >= minSide, f.height >= minSide else { return nil }
-            error += abs(log((f.width * f.height).squareRoot() / targets[i]))
+            let side = (f.width * f.height).squareRoot()
+            let miss = abs(log(side / targets[i]))
+            if let allowed = emphasis[i] {
+                guard allowed.contains(side) else { return nil }
+                error += miss * 6
+            } else {
+                // While another picture in the section is resized, the rest stay within reason
+                // (a small icon was blown up to the full width).
+                if !emphasis.isEmpty, side > targets[i] * 1.8 || side < targets[i] * 0.5 { return nil }
+                error += miss
+            }
         }
         return error
     }
@@ -268,7 +408,16 @@ private enum SeededRandomBox {
     nonisolated(unsafe) static var fallback = SeededRandom(seed: 1)
 }
 
-/// Remembers Mosaic's chosen cuts for the last few picture sets.
+/// One size a resized picture can take: the sections `first...last` re-cut as `tree` (nil: as normal).
+struct ResizeOption: Sendable {
+    let first: Int
+    let last: Int
+    let tree: SliceTree?
+    let scale: CGFloat
+}
+
+/// Remembers Mosaic's chosen cuts for the last few picture sets, and the sizes on offer around
+/// resized pictures.
 private final class MosaicCache: @unchecked Sendable {
     static let shared = MosaicCache()
     private let lock = NSLock()
@@ -284,5 +433,19 @@ private final class MosaicCache: @unchecked Sendable {
         entries.removeAll { $0.key == key }
         entries.insert((key, trees), at: 0)
         if entries.count > 6 { entries.removeLast() }
+    }
+
+    private var optionEntries: [(key: Int, options: [ResizeOption])] = []
+
+    func options(for key: Int) -> [ResizeOption]? {
+        lock.lock(); defer { lock.unlock() }
+        return optionEntries.first { $0.key == key }?.options
+    }
+
+    func store(_ options: [ResizeOption], for key: Int) {
+        lock.lock(); defer { lock.unlock() }
+        optionEntries.removeAll { $0.key == key }
+        optionEntries.insert((key, options), at: 0)
+        if optionEntries.count > 64 { optionEntries.removeLast() }
     }
 }

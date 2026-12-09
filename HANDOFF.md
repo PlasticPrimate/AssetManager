@@ -6,7 +6,7 @@
 - **No conversation:** no replies, review threads or status logs. Commit messages are the log.
 - **Budget:** about 30 lines. If it's longer, clean it up before adding anything.
 
-**Updated:** 2026-12-08 by Claude, at v0.5.94. One release each; the owner picks the order.
+**Updated:** 2026-12-09 by Claude, at v0.5.107. One release each; the owner picks the order.
 
 1. **Double NAS reads** *(found by Antigravity)*.
    - **Problem:** background preparation (`"prep|"+key`) and a grid card can read the same file at once.

@@ -9,7 +9,7 @@ How it works and why is in [ARCHITECTURE.md](ARCHITECTURE.md). The visual style 
 - **Browse in place.** Add local folders or NAS shares (`/Volumes/...`). Nothing is imported, and the app shows whether each drive is connected.
 - **Fast with big folders.** Small previews are made when a folder is added and saved on the Mac. Only the cards on screen are built, so folders of thousands scroll smoothly.
 - **Grid:**
-  - Uniform, Masonry, Justified or Mosaic layout, a size slider and instant search.
+  - Uniform, Masonry, Justified or Mosaic layout (resize any picture in Mosaic by its corner), a size slider and instant search.
   - Drag to rearrange, with edge scrolling. Dragging out of the window copies the file into other apps.
   - Sort by name, date added or your own arrangement (remembered per folder). Click the active option again to reverse it.
   - Favorites and Recent.

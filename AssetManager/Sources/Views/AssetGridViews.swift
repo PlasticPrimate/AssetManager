@@ -647,7 +647,7 @@ private struct GridScroller: View {
                     .modifier(GlideShift(phase: glidePhase, target: glideTarget, delta: glideDelta))
                     .modifier(GridFadeIn(phase: fadePhase, target: fadeTarget,
                                          scale: crossfade?.scale ?? 1, pivot: crossfade?.contentPivot ?? .zero,
-                                         active: crossfade != nil))
+                                         active: crossfade != nil, speed: crossfade?.fadeInSpeed ?? 2))
             }
             .overlay(alignment: .topLeading) {
                 if let crossfade {
@@ -987,11 +987,13 @@ private struct GridScroller: View {
                 let y = new[idx].minY + padY - landed
                 guard new[idx].maxY + padY - landed > -60, y < view.height + 60 else { continue }
                 let s = sqrt((old[idx].width * old[idx].height) / max(1, new[idx].width * new[idx].height))
-                if abs(1 - s) > 0.01 { grow[items[idx].id] = min(max(s, 0.5), 2) }
+                // Kept within 15%: a card growing from half its size in half a second also read as a pop.
+                if abs(1 - s) > 0.01 { grow[items[idx].id] = min(max(s, 0.85), 1.15) }
             }
         }
         let fade = GridCrossfade(cards: copies, scale: k, pivot: pivot,
-                                 contentPivot: CGPoint(x: pivot.x, y: pivot.y + landed))
+                                 contentPivot: CGPoint(x: pivot.x, y: pivot.y + landed),
+                                 fadeInSpeed: zoom ? 2 : 1.25)
         // Cards where the screen lands are built at once (see GridContent), not a frame later; growing,
         // the grid starts zoomed out, so more of it shows at first.
         let reach = max(0, k - 1) * view.height + 60
@@ -1019,7 +1021,7 @@ private struct GridScroller: View {
             fadeTarget = next
         }
         // Counts up, so it's always a real change (see glideScroll).
-        withAnimation(GridMotion.crossfade) { fadePhase = next }
+        withAnimation(zoom ? GridMotion.crossfade : GridMotion.layoutCrossfade) { fadePhase = next }
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(650))
             guard fadeTarget == next else { return }
@@ -1406,6 +1408,9 @@ struct GridCrossfade {
     let scale: CGFloat
     let pivot: CGPoint
     let contentPivot: CGPoint
+    /// How much faster the new grid fades in than the copy fades out, so the screen never dips: 2× under
+    /// a zoom; 1.25× for a layout switch, where 2× made the new layout pop in.
+    var fadeInSpeed: CGFloat = 2
 }
 
 /// How far a crossfade has got (0 → 1) from an up-counting phase (see GlideShift).
@@ -1425,6 +1430,7 @@ private struct GridFadeIn: ViewModifier, @preconcurrency Animatable {
     let scale: CGFloat
     let pivot: CGPoint
     let active: Bool
+    let speed: CGFloat
     var animatableData: Double {
         get { phase }
         set { phase = newValue }
@@ -1433,7 +1439,7 @@ private struct GridFadeIn: ViewModifier, @preconcurrency Animatable {
         let t = crossfadeProgress(phase: phase, target: target)
         let s = (1 + (scale - 1) * t) / scale
         content
-            .opacity(active ? Double(min(1, 2 * t)) : 1)
+            .opacity(active ? Double(min(1, speed * t)) : 1)
             .transformEffect(scale == 1 ? .identity : scaled(about: pivot, by: s))
     }
 }
@@ -1504,6 +1510,11 @@ enum GridMotion {
     /// Column changes and layout switches crossfade (see crossfadeLayouts). The glide curves tried for
     /// layout switches are in ARCHITECTURE ("Layout switch motion").
     static let crossfade = Animation.spring(response: 0.34, dampingFraction: 1)
+    /// A layout switch's crossfade: slower and even. On the column change's quick spring, with the new
+    /// grid fading in twice as fast, the new layout was fully showing within a tenth of a second while
+    /// cards were still resizing, which read as a pop (owner, v0.5.143). Nothing travels to carry the eye,
+    /// so the fade itself has to be soft.
+    static let layoutCrossfade = Animation.timingCurve(0.4, 0, 0.2, 1, duration: 0.5)
 }
 
 /// Unified single-identity SwiftUI Layout for Masonry, Mosaic and Uniform.

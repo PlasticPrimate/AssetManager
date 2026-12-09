@@ -5,10 +5,14 @@ extension AssetGalleryLayout {
 
     // MARK: Size targets
 
-    /// How wide a square version of each picture should be. Sizes are compared within the folder on a
-    /// log scale (5th–95th percentile), so the biggest is about 3× the smallest; true proportion made
-    /// icons specks. Each picture is then nudged a fixed step bigger or smaller (by its seed), so fewer
-    /// cards sit at the typical size (40% → about 27% within 20% of it) and same-camera photos differ.
+    /// How wide a square version of each picture should be. Pictures go in groups of 6–8 (in order), and
+    /// each group gets a hierarchy: its sharpest picture is the big one (1.9 columns), the next two are
+    /// medium (1.05) and the rest small (0.62), so every area mixes one focus with supporting pictures,
+    /// like a magazine page. Ties (same camera) are settled by each picture's fixed seed (date added and
+    /// file size), so a rename never changes its role. A group of low-resolution pictures (icons) gets no
+    /// big one, so nothing is blown up past its pixels.
+    /// Tried first: sizing by pixel size alone (about 3× range) left runs of similar cards; nudging each
+    /// picture a step up or down (v0.5.112) made lots of big cards that still looked alike.
     static func targetSides(pixelSizes: [CGSize], seeds: [UInt64] = [], count: Int, unit: CGFloat) -> [CGFloat] {
         var logs = [CGFloat?](repeating: nil, count: count)
         for i in 0..<min(count, pixelSizes.count) where pixelSizes[i].width > 0 && pixelSizes[i].height > 0 {
@@ -17,16 +21,28 @@ extension AssetGalleryLayout {
         let known = logs.compactMap { $0 }.sorted()
         let lo: CGFloat = known.isEmpty ? 0 : known[Int(Double(known.count - 1) * 0.05)]
         let hi: CGFloat = known.isEmpty ? 0 : known[Int(Double(known.count - 1) * 0.95)]
-        return logs.enumerated().map { i, l in
-            var t: CGFloat = 0.5
-            if let l, hi - lo > 0.01 { t = min(max((l - lo) / (hi - lo), 0), 1) }
-            if i < seeds.count {
-                // Spreading by rank, small random variations and stretching away from the middle each
-                // left ~35% of cards at the typical size; a fixed step either way gets it to ~27%.
-                t = min(max(t + ((seeds[i] >> 29) & 1 == 0 ? -0.35 : 0.35), 0), 1)
-            }
-            return unit * (0.55 + 1.1 * t)
+        let sharpness: [CGFloat] = logs.map { l in
+            guard let l, hi - lo > 0.01 else { return 0.5 }
+            return min(max((l - lo) / (hi - lo), 0), 1)
         }
+        func seed(_ i: Int) -> UInt64 { i < seeds.count ? seeds[i] : UInt64(i) &* 0x9E37_79B9_7F4A_7C15 }
+        var sides = [CGFloat](repeating: unit, count: count)
+        let lengths = [7, 6, 8]
+        var start = 0, group = 0
+        while start < count {
+            let end = min(count, start + lengths[group % lengths.count])
+            group += 1
+            let ranked = (start..<end).sorted { a, b in
+                if abs(sharpness[a] - sharpness[b]) > 0.05 { return sharpness[a] > sharpness[b] }
+                return (seed(a) >> 21) > (seed(b) >> 21)
+            }
+            for (rank, i) in ranked.enumerated() {
+                let big = rank == 0 && sharpness[i] >= 0.25
+                sides[i] = unit * (big ? 1.9 : rank <= 2 ? 1.05 : 0.62)
+            }
+            start = end
+        }
+        return sides
     }
 
     /// The picture's true shape (width ÷ height), kept within reason so a panorama stays usable.

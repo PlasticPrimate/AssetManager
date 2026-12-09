@@ -68,7 +68,7 @@ struct AssetManagerApp: App {
                 .keyboardShortcut("i", modifiers: .command)
 
                 Button("Next Layout") {
-                    withAnimation(GridMotion.layoutChange) { library.viewMode = library.viewMode.next }
+                    library.viewMode = library.viewMode.next
                 }
                 .keyboardShortcut("g", modifiers: [.command, .shift])
 

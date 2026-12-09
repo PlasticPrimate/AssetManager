@@ -971,21 +971,13 @@ private struct GridContent: View {
     /// How cards glide to a new column count (the grid scrolls with the same spring, see keepTopCard).
     static let columnSpring = Animation.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25)
     /// How cards glide to a new layout (the grid scrolls with the same spring, see keepTopCard(fromMode:)).
-    static var modeSpring: Animation { GridMotion.layoutChange }
+    static let modeSpring = Animation.spring(response: 0.35, dampingFraction: 0.94)
 
     private func recordSettledHeight(_ height: CGFloat) {
         if dragController.settledContentHeight != height {
             dragController.settledContentHeight = height
         }
     }
-}
-
-/// Motion shared by everything that changes the layout (menu, shortcut, the grid's own glide and scroll).
-enum GridMotion {
-    /// No bounce at all: cards, the scroll and the scroll bar settle without overshooting. The layout
-    /// menu's own springy animation (damping 0.78) used to drive the switch; it overshot by tens of points
-    /// on a long grid, so cards and the scroll bar bounced (v0.5.122).
-    static let layoutChange = Animation.spring(response: 0.38, dampingFraction: 1)
 }
 
 /// Unified single-identity SwiftUI Layout for Masonry, Mosaic and Uniform.
@@ -1076,22 +1068,16 @@ struct AssetGalleryLayout: Layout {
             // let columns drift apart, until side-by-side pictures were 15+ places apart in the order and
             // a one-spot move sent pictures all over the screen jumping columns.
             // A picture with a remembered column (Custom sort, see LibraryStore.columnHints) stays in it.
-            // Which column is shortest is judged at a fixed reference width, not the live one: the gaps
-            // stay 14 points while pictures scale with the window, so near-ties flipped as the window was
-            // resized and cards jumped columns. Now the columns only change with the column count.
             var colHeights = Array(repeating: CGFloat(0), count: colCount)
-            var refHeights = Array(repeating: CGFloat(0), count: colCount)
-            let refWidth: CGFloat = 240
             for idx in 0..<count {
                 var col = 0
-                for c in 1..<colCount where refHeights[c] < refHeights[col] - 0.5 { col = c }
+                for c in 1..<colCount where colHeights[c] < colHeights[col] - 0.5 { col = c }
                 if idx < columnHints.count, columnHints[idx] >= 0, columnHints[idx] < colCount { col = columnHints[idx] }
                 let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
                 let tileH = colWidth / max(0.35, ratio)
                 let x = CGFloat(col) * (colWidth + spacing)
                 frames.append(CGRect(x: x, y: colHeights[col], width: colWidth, height: tileH))
                 colHeights[col] += tileH + spacing
-                refHeights[col] += refWidth / max(0.35, ratio) + spacing
             }
             let maxH = max(0, (colHeights.max() ?? 0) - spacing)
             return LayoutResult(frames: frames, totalHeight: maxH)

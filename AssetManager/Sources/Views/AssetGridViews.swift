@@ -765,39 +765,20 @@ struct AssetGalleryLayout: Layout {
             let totalH = CGFloat(rows) * colWidth + CGFloat(max(0, rows - 1)) * spacing
             return LayoutResult(frames: frames, totalHeight: totalH)
         } else {
-            // Row-ordered Masonry: tiles are dealt across the columns left to right, one row at a time
-            // (tile i goes in column i % columns), so the order reads like text. Moving a tile slides every
-            // later tile one spot along, wrapping to the next row, exactly like a Justified or Uniform grid.
+            // Shortest column first (Pinterest, Eagle): each picture goes into the column that currently
+            // ends highest (leftmost on a tie). Pictures side by side are then always close in the order,
+            // so moving one only reflows the pictures after it, like text. Dealing strictly row by row
+            // let columns drift apart, until side-by-side pictures were 15+ places apart in the order and
+            // a one-spot move sent pictures all over the screen jumping columns.
             var colHeights = Array(repeating: CGFloat(0), count: colCount)
-            var columnTiles = Array(repeating: [Int](), count: colCount)
             for idx in 0..<count {
-                let col = idx % colCount
+                var col = 0
+                for c in 1..<colCount where colHeights[c] < colHeights[col] - 0.5 { col = c }
                 let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
                 let tileH = colWidth / max(0.35, ratio)
                 let x = CGFloat(col) * (colWidth + spacing)
-                let y = colHeights[col]
-                frames.append(CGRect(x: x, y: y, width: colWidth, height: tileH))
+                frames.append(CGRect(x: x, y: colHeights[col], width: colWidth, height: tileH))
                 colHeights[col] += tileH + spacing
-                columnTiles[col].append(idx)
-            }
-
-            // Fill in the bottom: while a column ends far above the tallest one, the last tile of the tallest
-            // column moves into that gap. Only tiles at the very bottom ever move; everything above keeps
-            // its row order.
-            var moves = 0
-            while moves < colCount * 4 {
-                guard let tallest = colHeights.indices.max(by: { colHeights[$0] < colHeights[$1] }),
-                      let shortest = colHeights.indices.min(by: { colHeights[$0] < colHeights[$1] }),
-                      tallest != shortest,
-                      let last = columnTiles[tallest].last else { break }
-                let step = frames[last].height + spacing
-                guard colHeights[shortest] + step < colHeights[tallest] else { break }
-                columnTiles[tallest].removeLast()
-                colHeights[tallest] -= step
-                frames[last].origin = CGPoint(x: CGFloat(shortest) * (colWidth + spacing), y: colHeights[shortest])
-                colHeights[shortest] += step
-                columnTiles[shortest].append(last)
-                moves += 1
             }
             let maxH = max(0, (colHeights.max() ?? 0) - spacing)
             return LayoutResult(frames: frames, totalHeight: maxH)

@@ -47,10 +47,10 @@ The app's own data lives in `~/Library/Application Support/AssetManager/`. Pictu
 
 ## Grid
 
-### Masonry fills row by row
-Picture 1 goes in column 1, picture 2 in column 2, and so on, like reading a page.
-- **Why:** "shortest column first" made faraway pictures swap columns when you dragged one.
-- **Rejected:** pinning pictures to columns, swapping only two pictures, Trello-style lists.
+### Masonry: shortest column first
+Each picture goes into the column that currently ends highest, like Pinterest and Eagle. Pictures side by side are always close in the order, so a move only reflows the pictures after it.
+- **Why:** row by row (picture 1 in column 1, 2 in column 2…) let columns drift apart; far down a folder, side-by-side pictures were 15+ places apart in the order, so a one-spot move sent pictures across the screen jumping columns. The owner chose this knowing pictures further down can change columns after a move.
+- **Rejected:** row by row with a bottom tidy-up; pinning pictures to columns; swapping only two pictures; Trello-style lists.
 
 ### Mosaic (`FreeSizeLayouts.swift`)
 Every picture whole, sized by real pixel size (compared within the folder on a log scale, 5th–95th percentile, about 3× from smallest to biggest), interlocking with no gaps.

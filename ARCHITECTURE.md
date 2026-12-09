@@ -54,6 +54,7 @@ Each picture goes into the column that currently ends highest, like Pinterest an
 - **Full circle:** remembered columns is close to where the project started. The owner first disliked the uneven columns, then, after trying the reflowing layouts, preferred them to pictures jumping columns. Don't switch Masonry to a reflowing order again without asking the owner.
 - **Rejected: a fixed spot per picture (v0.5.120).** A new column count deals every picture afresh, keeping only ~40% of each picture's neighbours per slider step (Uniform, Justified and Mosaic keep ~60%). Preferring each picture's spot from a 4-column deal raised that to ~62%, but the owner found the order shifts bad; reverted.
 - **Rejected:** row by row with a bottom tidy-up; swapping only two pictures.
+- **Rejected: keeping Uniform's column unless it falls a picture behind (v0.5.140).** Meant to calm Uniform <-> Masonry; the owner found cards switched columns more often than before. Measured on 400 pictures it kept the same neighbours per size step (39%) and more columns on a move, so the extra switching is in an action not yet measured.
 
 ### Justified (`FreeSizeLayouts.swift`)
 Rows fill the width exactly, every picture whole at its true shape, one height per row (Flickr, Google Photos). Pictures join a row while that brings its height closer to the target (0.85 × a column's width, so the size slider still works); the last row isn't stretched. A drop reflows along rows like text, which Masonry can't do.

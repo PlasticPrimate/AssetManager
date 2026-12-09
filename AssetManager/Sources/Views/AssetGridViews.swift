@@ -926,8 +926,7 @@ struct AssetTileView: View {
                 },
                 onDoubleClick: {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
-                    library.selectedAssetID = item.id
-                    library.lightboxAssetID = item.id
+                    library.openLightboxZooming(item, cardImage: thumbnail)
                 },
                 onDragStart: onDragStart,
                 onDragMoved: onDragMoved,
@@ -949,8 +948,7 @@ struct AssetTileView: View {
         }
         .contextMenu {
             Button("Open Lightbox") {
-                library.selectedAssetID = item.id
-                library.lightboxAssetID = item.id
+                library.openLightboxZooming(item, cardImage: thumbnail)
             }
             Button("Rename...") {
                 library.renamingAsset = item
@@ -1057,6 +1055,7 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
     }
 
     private func update(_ view: DragSourceNSView) {
+        if view.item?.id != item.id { TileFrames.register(view, for: item.id) }
         view.item = item
         view.onSelect = onSelect
         view.onDoubleClick = onDoubleClick
@@ -1066,8 +1065,9 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
         view.onDragEnd = onDragEnd
     }
 
-    final class DragSourceNSView: NSView, NSDraggingSource {
+    final class DragSourceNSView: NSView, NSDraggingSource, TileIdentifying {
         var item: AssetItem?
+        var tileID: String? { item?.id }
         var onSelect: () -> Void = {}
         var onDoubleClick: () -> Void = {}
         var onClickRelease: () -> Void = {}

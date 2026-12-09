@@ -128,11 +128,25 @@ struct MainWindowView: View {
             .allowsHitTesting(library.isSortMenuOpen)
             .zIndex(18)
 
+            // Covers the card whose picture is zooming (HeroZoom.swift)
+            if let hero = library.heroZoom {
+                HeroCardGap(rect: hero.cardRect)
+                    .transition(.identity)
+                    .zIndex(19)
+            }
+
             // Full-Window Lightbox Darkroom Focus Mode
             if let activeLightbox = library.lightboxAsset {
                 LightboxView(asset: activeLightbox, library: library)
                     .transition(.opacity)
                     .zIndex(20)
+            }
+
+            // The picture zooming between its card and the viewer (HeroZoom.swift)
+            if let hero = library.heroZoom {
+                HeroZoomLayer(zoom: hero)
+                    .transition(.identity)
+                    .zIndex(25)
             }
 
             // Quiet Bottom-Center Studio Dark Confirmation / Undo Toast
@@ -153,7 +167,10 @@ struct MainWindowView: View {
         }
         .animation(.easeOut(duration: 0.18), value: library.isSidebarVisible)
         .animation(.easeOut(duration: 0.16), value: library.isInspectorVisible)
-        .animation(.easeOut(duration: 0.15), value: library.lightboxAssetID != nil)
+        .animation(
+            library.pendingHeroOpen != nil || library.heroZoom != nil ? HeroZoom.backdropFade : .easeOut(duration: 0.15),
+            value: library.lightboxAssetID != nil
+        )
         .animation(.spring(response: 0.28, dampingFraction: 0.84), value: library.activeToast)
         .preferredColorScheme(.dark)
         .background(WindowChromeConfigurator(topBarHeight: 48))
@@ -749,7 +766,7 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
             if event.keyCode == 49 {
                 if isInLightbox {
                     if library.lightboxAsset?.mediaType != .video {
-                        library.lightboxAssetID = nil
+                        library.closeLightbox()
                         return true
                     }
                     return false

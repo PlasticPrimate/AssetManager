@@ -24,6 +24,10 @@ struct LightboxView: View {
     @ViewState private var cropInsetX: CGFloat = 0.1
     @ViewState private var cropInsetY: CGFloat = 0.1
 
+    private var isHeroFlying: Bool {
+        library.heroHiddenID == asset.id || library.pendingHeroOpen?.assetID == asset.id
+    }
+
     private var displayPath: (folder: String, file: String) {
         let parent = asset.url.deletingLastPathComponent().path
             .replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~")
@@ -50,6 +54,8 @@ struct LightboxView: View {
                             StudioTheme.bgDarkroom
 
                             mediaStage(in: stageGeo.size)
+                                // Hidden while the zoom flies in or out; the flying copy stands in for it.
+                                .opacity(isHeroFlying ? 0 : 1)
 
                             // Subtle Left / Right Navigation Chevrons
                             if !isChromeless && !isCropping {
@@ -67,6 +73,10 @@ struct LightboxView: View {
                             }
                         }
                         .frame(width: stageGeo.size.width, height: stageGeo.size.height)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { stage in
+                            library.lightboxStageFrame = stage
+                            library.beginHeroOpen(stage: stage)
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -103,6 +113,13 @@ struct LightboxView: View {
         }
         .background(StudioTheme.bgDarkroom)
         .ignoresSafeArea(.container, edges: .top)
+        .onChange(of: isChromeless, initial: true) { _, value in
+            library.lightboxIsChromeless = value
+        }
+        .onChange(of: abs(zoomScale - 1) > 0.01 || isCropping || rotationDegrees.truncatingRemainder(dividingBy: 360) != 0,
+                  initial: true) { _, value in
+            library.lightboxBlocksZoomBack = value
+        }
         .task(id: asset.id) {
             let targetID = asset.id
             zoomScale = 1.0
@@ -210,7 +227,7 @@ struct LightboxView: View {
                     if isChromeless {
                         setChromeless(false)
                     } else {
-                        library.lightboxAssetID = nil
+                        library.closeLightbox()
                     }
                 }
                 .keyboardShortcut(.escape, modifiers: [])
@@ -296,7 +313,7 @@ struct LightboxView: View {
             }
 
             Button {
-                library.lightboxAssetID = nil
+                library.closeLightbox()
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 12.5, weight: .semibold))
@@ -486,6 +503,7 @@ struct LightboxView: View {
 
     @ViewBuilder
     private func mediaStage(in size: CGSize) -> some View {
+        // Same margins as HeroZoom.fittedRect, so the zoom lands exactly on the picture.
         let padV: CGFloat = isChromeless ? 0 : 10
         let padH: CGFloat = isChromeless ? 0 : 56
         let availW = max(100, size.width - padH * 2)

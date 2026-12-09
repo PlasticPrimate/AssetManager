@@ -109,6 +109,14 @@ The Inspector used to squeeze the top bar, so buttons slid out from under the mo
 - **One click on the photo** hides all chrome.
 - **The filmstrip** reuses the 560 copies.
 
+### Viewer zoom (HeroZoom.swift, on trial)
+- **What:** double-click or "Open Lightbox" zooms the picture out of its card; closing shrinks it back if the card is on screen, otherwise fades.
+- **How:** one flying copy on its own layer; the viewer's picture hides and a blank patch covers the card while it flies, so there's never a double. The landing spot comes from `HeroZoom.fittedRect`, which must match `mediaStage`'s margins.
+- **Why no per-card tracking:** a card's position is read from its click view only at open/close (`TileFrames`), per the smoothness rules.
+- **Smoothness:** the copy is drawn once at viewer size and only scaled, moved and cropped. Resizing it every frame, and hiding the card through card state (every card rebuilt as the zoom began), were the likely causes of the first version feeling less smooth.
+- **Motion (Emil Kowalski's animate skill, saved in `~/Reference/Design/emil-skills`):** a no-bounce 0.32s spring so a close mid-flight turns around smoothly; backdrop fades 0.25s with a strong ease-out.
+- **Skipped on purpose:** keyboard opens (frequent, so they keep the quick fade), videos, zoomed/cropped/rotated pictures, and Reduce Motion.
+
 ### Sliders (v0.5.91)
 - **The two sliders:**
   - Grid size uses SwiftUI's `Slider` (mini, 7 visible marks).

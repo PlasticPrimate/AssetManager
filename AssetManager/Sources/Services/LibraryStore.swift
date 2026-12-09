@@ -72,7 +72,20 @@ final class LibraryStore {
         didSet { listVersion &+= 1 }
     }
     var selectedAssetID: String?
-    var lightboxAssetID: String?
+    var lightboxAssetID: String? {
+        didSet { if pendingHeroOpen?.assetID != lightboxAssetID { pendingHeroOpen = nil } }
+    }
+    /// The picture zooming between a card and the viewer (HeroZoom.swift). Changes only at the
+    /// start, a turn-around and the end of a flight, never per frame.
+    var heroZoom: HeroZoom?
+    /// The picture in flight, so the viewer hides its own copy. Cards don't watch this (see HeroCardGap).
+    var heroHiddenID: String?
+    var pendingHeroOpen: PendingHeroOpen?
+    /// Written by the viewer so a close knows where its picture is. Not watched by any view.
+    @ObservationIgnored var lightboxStageFrame: CGRect?
+    @ObservationIgnored var lightboxIsChromeless = false
+    /// Zoomed in, cropping or rotated: the picture isn't at its plain fitted spot, so close fades instead.
+    @ObservationIgnored var lightboxBlocksZoomBack = false
     var isSidebarVisible: Bool = true
     /// In macOS full screen the traffic lights only show in macOS's slide-down bar, so the room kept
     /// for them at the top left is given back to the interface. Set as the transition starts.

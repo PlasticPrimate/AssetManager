@@ -64,23 +64,20 @@ enum SidebarSelection: Hashable, Sendable {
 
 /// The choices in the Layout menu, in menu order.
 /// Masonry: equal columns, every picture at its own height. Mosaic: whole pictures sized by pixel size,
-/// interlocking with no gaps. Pinboard: whole pictures closer to true size, packed like Tetris, with a
-/// rare small gap. Uniform: every tile square.
+/// interlocking with no gaps. Uniform: every tile square.
 enum GridViewMode: String, CaseIterable, Identifiable, Sendable {
     case masonry
     case mosaic
-    case pinboard
     case uniform
 
-    /// Mosaic and Pinboard size each picture by its real pixel size, so they have no columns.
-    var sizesByPixels: Bool { self == .mosaic || self == .pinboard }
+    /// Mosaic sizes each picture by its real pixel size, so it has no columns.
+    var sizesByPixels: Bool { self == .mosaic }
 
     var id: String { rawValue }
     var label: String {
         switch self {
         case .masonry: return "Masonry"
         case .mosaic: return "Mosaic"
-        case .pinboard: return "Pinboard"
         case .uniform: return "Uniform"
         }
     }

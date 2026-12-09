@@ -1,8 +1,7 @@
 import Foundation
 
-/// Mosaic and Pinboard: the two layouts that size each picture by its real pixel size and show it whole.
-/// Mosaic never leaves gaps and lets sizes give a little; Pinboard keeps sizes truer and may leave a rare
-/// small gap. See ARCHITECTURE "Mosaic and Pinboard".
+/// Mosaic: every picture whole, sized by its real pixel size, interlocking with no gaps.
+/// See ARCHITECTURE "Mosaic".
 extension AssetGalleryLayout {
 
     // MARK: Size targets
@@ -115,148 +114,9 @@ extension AssetGalleryLayout {
         }
         return sections
     }
-
-    // MARK: Pinboard (Tetris-style strip packing)
-
-    /// Pinboard: pictures start at the size their pixel size asks for, then the board is filled like
-    /// Tetris ("best fit", Burke, Kendall & Whitwell 2004): always the lowest gap first, filled by
-    /// whichever of the next few pictures fits it best, flexed a little (−20% to +25%) to close it
-    /// exactly. A picture passed over six times goes in next, so order only shuffles locally. When no
-    /// picture fits a gap, the gap is left and raised to its lower neighbour.
-    static func pinboardFrames(
-        containerWidth: CGFloat,
-        unit: CGFloat,
-        spacing: CGFloat,
-        aspectRatios: [CGFloat],
-        pixelSizes: [CGSize],
-        count: Int
-    ) -> LayoutResult {
-        let ratios = trueRatios(pixelSizes: pixelSizes, aspectRatios: aspectRatios, count: count)
-        let targets = targetSides(pixelSizes: pixelSizes, count: count, unit: unit)
-        // Every tile reserves its width plus one gap, so the room is one gap wider than the view.
-        let room = containerWidth + spacing
-        var skyline = [SkyRun(x: 0, width: room, top: 0)]
-        var frames = [CGRect](repeating: .zero, count: count)
-        var placed = [Bool](repeating: false, count: count)
-        var firstOpen = 0
-        var passedOver = 0
-        var bottom: CGFloat = 0
-        let lookAhead = 6
-
-        func idealWidth(_ i: Int) -> CGFloat { min(containerWidth, targets[i] * ratios[i].squareRoot()) }
-
-        var remaining = count
-        while remaining > 0 {
-            while firstOpen < count && placed[firstOpen] { firstOpen += 1 }
-            // The lowest gap (leftmost on a tie).
-            var lowest = 0
-            for k in skyline.indices where skyline[k].top < skyline[lowest].top - 0.5 { lowest = k }
-            let run = skyline[lowest]
-            let gap = run.width - spacing
-
-            // Candidates: the next few unplaced pictures; an old one passed over too often goes now.
-            var candidates: [Int] = []
-            var i = firstOpen
-            while i < count && candidates.count < lookAhead {
-                if !placed[i] { candidates.append(i) }
-                i += 1
-            }
-            if passedOver >= 6 { candidates = [firstOpen] }
-
-            // Best fit: one that fills the gap exactly with the least flex; otherwise the widest that fits.
-            var choice: (index: Int, width: CGFloat, exact: Bool, flex: CGFloat)? = nil
-            for c in candidates {
-                let ideal = idealWidth(c)
-                if gap >= ideal * 0.8 && gap <= ideal * 1.25 {
-                    let flex = abs(log(gap / ideal))
-                    if choice == nil || !choice!.exact || flex < choice!.flex { choice = (c, gap, true, flex) }
-                } else if ideal < gap, choice == nil || (!choice!.exact && ideal > choice!.width) {
-                    // Too narrow to fill it: it goes at the left; it grows if what's left is a useless sliver.
-                    var w = ideal
-                    let leftover = gap - w - spacing
-                    if leftover > 0, leftover < unit * 0.45, w + leftover + spacing <= w * 1.25 { w = gap }
-                    choice = (c, w, w >= gap - 0.5, 0)
-                }
-            }
-            if passedOver >= 6, choice == nil {
-                // The overdue picture doesn't fit the lowest gap: put it where it sits highest instead.
-                choice = (firstOpen, idealWidth(firstOpen), false, 0)
-            }
-
-            guard let pick = choice else {
-                // Nothing fits this gap: leave it and raise it to its lower neighbour, so it merges.
-                let left = lowest > 0 ? skyline[lowest - 1].top : CGFloat.infinity
-                let right = lowest + 1 < skyline.count ? skyline[lowest + 1].top : CGFloat.infinity
-                let raised = min(left, right)
-                if raised.isFinite {
-                    skyline[lowest].top = raised
-                    skyline = SkyRun.merged(skyline)
-                } else {
-                    // A single full-width run that nothing fits (shouldn't happen): place the first anyway.
-                    passedOver = 6
-                }
-                continue
-            }
-
-            var x = run.x
-            var top = run.top
-            if passedOver >= 6 && pick.index == firstOpen && pick.width > gap + 0.5 {
-                // Overdue and too wide for the lowest gap: the leftmost spot where it sits highest.
-                var bestTop = CGFloat.infinity
-                for r in skyline where r.x + pick.width + spacing <= room + 0.5 {
-                    var t: CGFloat = 0
-                    for s in skyline where s.x < r.x + pick.width + spacing - 0.5 && s.x + s.width > r.x + 0.5 {
-                        t = max(t, s.top)
-                    }
-                    if t < bestTop - 0.5 { bestTop = t; x = r.x }
-                }
-                top = bestTop.isFinite ? bestTop : 0
-            }
-            let w = pick.width
-            let h = w / ratios[pick.index]
-            frames[pick.index] = CGRect(x: x, y: top, width: w, height: h)
-            placed[pick.index] = true
-            remaining -= 1
-            bottom = max(bottom, top + h)
-            passedOver = pick.index == firstOpen ? 0 : passedOver + 1
-            skyline = SkyRun.raise(skyline, from: x, to: x + w + spacing, top: top + h + spacing)
-        }
-        return LayoutResult(frames: frames, totalHeight: bottom)
-    }
 }
 
 // MARK: - Pieces
-
-/// One stretch of the Pinboard skyline: from `x`, `width` wide, filled down to `top`.
-private struct SkyRun {
-    var x: CGFloat
-    var width: CGFloat
-    var top: CGFloat
-
-    static func raise(_ runs: [SkyRun], from start: CGFloat, to end: CGFloat, top: CGFloat) -> [SkyRun] {
-        var next: [SkyRun] = []
-        for r in runs {
-            if r.x + r.width <= start + 0.01 || r.x >= end - 0.01 { next.append(r); continue }
-            if r.x < start { next.append(SkyRun(x: r.x, width: start - r.x, top: r.top)) }
-            if r.x + r.width > end { next.append(SkyRun(x: end, width: r.x + r.width - end, top: r.top)) }
-        }
-        next.append(SkyRun(x: start, width: end - start, top: top))
-        next.sort { $0.x < $1.x }
-        return merged(next)
-    }
-
-    static func merged(_ runs: [SkyRun]) -> [SkyRun] {
-        var out: [SkyRun] = []
-        for r in runs {
-            if let last = out.last, abs(last.top - r.top) < 0.5 {
-                out[out.count - 1].width = r.x + r.width - last.x
-            } else {
-                out.append(r)
-            }
-        }
-        return out
-    }
-}
 
 /// A Mosaic section: a tree of cuts over a run of pictures, in order. A leaf is one picture; `side`
 /// puts two parts side by side at one height, `stack` puts them one above the other at one width.

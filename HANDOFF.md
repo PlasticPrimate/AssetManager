@@ -9,7 +9,6 @@
 **Updated:** 2026-12-09 by Claude, at v0.5.124. One release each; the owner picks the order.
 
 0. **Cards near the top or bottom edge flash while the window resizes** (owner, v0.5.123). Suspects: the window picks cards from the settled-width layout, or SwiftUI applies the per-frame scroll a pass after the content. Not yet tested.
-0b. **Layout switch still slightly bouncy (v0.5.126).** The grid's glide starts a tick after the cards'. Failed (v0.5.127, reverted): starting both in the same instant let the glide animation take over the scroll view's jump too, so the grid scrolled far. Plan: jump and shift on one tick, then start the rearrange and the glide together on the next.
 1. **Double NAS reads** *(found by Antigravity)*.
    - **Problem:** background preparation (`"prep|"+key`) and a grid card can read the same file at once.
    - **Fix:**

@@ -95,6 +95,31 @@ final class GridDragController {
     /// moment the layout changes, so the scroll starts in the same frame and on the same spring as the
     /// cards' glide).
     @ObservationIgnored var keepTopCardAcrossMode: ((GridViewMode) -> Void)?
+
+    // Layout switches: cards on screen before and after glide; every other card fades out where it was
+    // and fades in where it lands, so nothing streaks across the screen (like Apple Photos' zoom).
+    /// Bumped for a card each time it fades instead of gliding: a new identity makes SwiftUI remove the
+    /// old card (fading out) and insert a new one (fading in) instead of moving it.
+    @ObservationIgnored private var cardGeneration: [String: Int] = [:]
+    /// How far the grid glides home during the current layout switch (see GridScroller.glideScroll);
+    /// the fading cards are moved against it so they stay still on screen.
+    @ObservationIgnored var switchGlideDelta: CGFloat = 0
+    /// Until when the current switch counts (its glide's length); after that the fades don't offset.
+    @ObservationIgnored var switchUntil: Date = .distantPast
+    /// Where the screen lands after the switch (layout coordinates); cards there are built at once so
+    /// they fade in rather than pop in a frame later.
+    @ObservationIgnored var switchLandingRange: ClosedRange<CGFloat>?
+
+    func cardIdentity(_ id: String) -> String {
+        guard let gen = cardGeneration[id] else { return id }
+        return id + "#\(gen)"
+    }
+
+    func refreshIdentity(of ids: [String]) {
+        for id in ids { cardGeneration[id, default: 0] += 1 }
+    }
+
+    var activeSwitchDelta: CGFloat { Date() < switchUntil ? switchGlideDelta : 0 }
     /// The card held in place during a resize, and how far down its own height the view's top edge sits
     /// (negative: the card starts below the edge). Kept until the resizing stops, so it can't drift.
     @ObservationIgnored var resizeAnchor: (id: String, ratio: CGFloat)?
@@ -739,14 +764,33 @@ private struct GridScroller: View {
         let width = library.gridLayoutWidth
         let cols = library.renderedGridColumns
         let old = layoutFrames(width: width, columns: cols, items: items, mode: oldMode)
-        let top = dragController.scrollOffsetY - pad
-        guard top > 0, let i = old.firstIndex(where: { $0.maxY > top }) else { return }
         let new = layoutFrames(width: width, columns: cols, items: items)
-        guard i < new.count else { return }
-        let ratio = (top - old[i].minY) / max(old[i].height, 1)
-        let target = max(0, new[i].minY + ratio * new[i].height + pad)
-        glideScroll(to: target, contentHeight: (new.map(\.maxY).max() ?? 0) + 2 * pad,
-                    animation: GridContent.modeSpring)
+        guard old.count == items.count, new.count == items.count else { return }
+        let from = dragController.scrollOffsetY
+        let viewHeight = max(1, dragController.gridViewport.height)
+        // Where the top card lands, so it stays put (at the very top, nothing scrolls).
+        var target = from
+        let top = from - pad
+        if top > 0, let i = old.firstIndex(where: { $0.maxY > top }) {
+            let ratio = (top - old[i].minY) / max(old[i].height, 1)
+            target = new[i].minY + ratio * new[i].height + pad
+        }
+        let contentHeight = (new.map(\.maxY).max() ?? 0) + 2 * pad
+        let to = min(max(0, target), max(0, contentHeight - viewHeight))
+
+        // Glide only cards on screen both before and after; the rest fade (see GridDragController).
+        func onScreen(_ f: CGRect, _ scroll: CGFloat) -> Bool {
+            f.maxY + pad > scroll && f.minY + pad < scroll + viewHeight
+        }
+        var fading: [String] = []
+        for k in items.indices where !(onScreen(old[k], from) && onScreen(new[k], to)) {
+            fading.append(items[k].id)
+        }
+        dragController.refreshIdentity(of: fading)
+        dragController.switchGlideDelta = to - from
+        dragController.switchUntil = Date().addingTimeInterval(0.7)
+        dragController.switchLandingRange = (to - pad - viewHeight * 0.5)...(to - pad + viewHeight * 1.5)
+        glideScroll(to: to, contentHeight: contentHeight, animation: GridContent.modeSpring)
     }
 
     /// Keeps the cards still on screen while they rearrange, without ever animating the scroll view.
@@ -912,8 +956,13 @@ private struct GridContent: View {
         let low = top - margin
         let high = top + window.height * 1.5 + margin
         let pinned = Set([dragController.draggingID, dragController.hiddenID].compactMap { $0 })
+        let landing = Date() < dragController.switchUntil ? dragController.switchLandingRange : nil
         let built: [Int] = items.indices.filter { i in
-            (i < frames.count && frames[i].maxY >= low && frames[i].minY <= high) || pinned.contains(items[i].id)
+            guard i < frames.count else { return pinned.contains(items[i].id) }
+            let f = frames[i]
+            if f.maxY >= low && f.minY <= high { return true }
+            if let landing, f.maxY >= landing.lowerBound, f.minY <= landing.upperBound { return true }
+            return pinned.contains(items[i].id)
         }
 
         AssetGalleryLayout(
@@ -968,7 +1017,8 @@ private struct GridContent: View {
                     }
                 )
                 .modifier(TileEntrance(row: index / cols, token: library.gridRevealToken, revealDate: revealDate))
-                .id(item.id)
+                .transition(GlideFade.transition(dragController))
+                .id(dragController.cardIdentity(item.id))
             }
         }
         .overlay(alignment: .topLeading) {
@@ -1015,6 +1065,31 @@ private struct GridContent: View {
         if dragController.settledContentHeight != height {
             dragController.settledContentHeight = height
         }
+    }
+}
+
+/// A card that fades instead of gliding during a layout switch. It fades where it is on screen: the grid
+/// glides home by the switch's distance, so the card is moved the opposite way on the same spring
+/// (out: toward +distance; in: from −distance), and the two cancel. Reads the distance when it runs,
+/// because a leaving card keeps the transition it was given before the switch.
+private struct GlideFade: ViewModifier {
+    let controller: GridDragController
+    let active: Bool
+    let sign: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(active ? 0 : 1)
+            .offset(y: active ? sign * controller.activeSwitchDelta : 0)
+    }
+
+    static func transition(_ controller: GridDragController) -> AnyTransition {
+        .asymmetric(
+            insertion: .modifier(active: GlideFade(controller: controller, active: true, sign: -1),
+                                 identity: GlideFade(controller: controller, active: false, sign: -1)),
+            removal: .modifier(active: GlideFade(controller: controller, active: true, sign: 1),
+                               identity: GlideFade(controller: controller, active: false, sign: 1))
+        )
     }
 }
 

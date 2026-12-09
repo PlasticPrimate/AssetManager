@@ -275,7 +275,7 @@ final class GridDragController {
         snapshotSizes = items.map(\.pixelSize)
         snapshotSeeds = items.map(\.layoutSeed)
         snapshotRoles = sizeRoles
-        if mode.sharesColumns, let first = frames.first {
+        if mode == .masonry, let first = frames.first {
             let step = first.width + 14
             snapshotHints = frames.map { Int(($0.minX / step).rounded()) }
         } else {
@@ -407,9 +407,9 @@ final class GridDragController {
 
     /// Where the dragged picture would land: its position in the order with it taken out (`targetIndex`),
     /// and in Masonry the column it joins (`targetColumn`).
-    /// - Masonry and Uniform: the column under the pointer; above the first card in it whose middle is below
-    ///   the pointer. A gap between two cards means between those two; a card's top half means above it.
-    /// - Mosaic and Justified: the card under (or nearest) the pointer; its left half means before it.
+    /// - Masonry: the column under the pointer; above the first card in it whose middle is below the
+    ///   pointer. A gap between two cards means between those two; a card's top half means above it.
+    /// - Mosaic and Uniform: the card under (or nearest) the pointer; its left half means before it.
     /// Before this, the nearest card's centre won and the picture took that card's place, so a drop
     /// clearly between two cards could land in the next column or on the far side of a card.
     func updateDrop(at point: CGPoint) {
@@ -419,7 +419,7 @@ final class GridDragController {
 
         var position: Int          // index into `others` to insert before (others.count = at the end)
         var column: Int? = nil
-        if snapshotMode.sharesColumns, snapshotHints.count == snapshotFrames.count {
+        if snapshotMode == .masonry, snapshotHints.count == snapshotFrames.count {
             let colWidth = snapshotFrames[srcIdx].width
             let step = colWidth + 14
             let col = min(max(0, Int(((point.x + 7) / step).rounded(.down))), max(0, snapshotColumns - 1))
@@ -739,7 +739,7 @@ private struct GridScroller: View {
             pixelSizes: items.map(\.pixelSize),
             sizeSeeds: items.map(\.layoutSeed),
             sizeRoles: library.mosaicRoleOverrides(for: items),
-            columnHints: mode.sharesColumns ? library.columnHints(for: items, columns: columns) : [],
+            columnHints: mode == .masonry ? library.columnHints(for: items, columns: columns) : [],
             count: items.count
         ).frames
     }
@@ -1073,7 +1073,7 @@ private struct GridScroller: View {
             pixelSizes: items.map(\.pixelSize),
             sizeSeeds: items.map(\.layoutSeed),
             sizeRoles: library.mosaicRoleOverrides(for: items),
-            columnHints: library.viewMode.sharesColumns ? library.columnHints(for: items, columns: cols) : [],
+            columnHints: library.viewMode == .masonry ? library.columnHints(for: items, columns: cols) : [],
             count: items.count
         ).frames
         return idx < frames.count ? frames[idx] : nil
@@ -1153,7 +1153,7 @@ private struct GridContent: View {
         let tileRoles = mode == .mosaic
             ? AssetGalleryLayout.mosaicRoles(pixelSizes: sizes, seeds: seeds, overrides: roles, count: items.count)
             : []
-        let hints = mode.sharesColumns ? library.columnHints(for: items, columns: renderedColumns) : []
+        let hints = mode == .masonry ? library.columnHints(for: items, columns: renderedColumns) : []
         let cols = max(1, renderedColumns)
         // Settled width, not the live one: while the sidebar/Inspector slide, the layout resizes the cards
         // itself, and nothing here rebuilds or reloads until the width stops changing.
@@ -1521,60 +1521,43 @@ struct AssetGalleryLayout: Layout {
                 sizeRoles: sizeRoles, count: count
             )
         } else if mode == .uniform {
-            // Masonry's columns, with every card square: switching between the two only changes heights.
-            let cols = masonryColumns(colCount: colCount, spacing: spacing, aspectRatios: aspectRatios, columnHints: columnHints, count: count)
-            var filled = Array(repeating: 0, count: colCount)
             for idx in 0..<count {
-                let col = cols[idx]
+                let col = idx % colCount
+                let row = idx / colCount
                 let x = CGFloat(col) * (colWidth + spacing)
-                let y = CGFloat(filled[col]) * (colWidth + spacing)
+                let y = CGFloat(row) * (colWidth + spacing)
                 frames.append(CGRect(x: x, y: y, width: colWidth, height: colWidth))
-                filled[col] += 1
             }
-            let rows = filled.max() ?? 0
+            let rows = Int(ceil(Double(count) / Double(colCount)))
             let totalH = CGFloat(rows) * colWidth + CGFloat(max(0, rows - 1)) * spacing
             return LayoutResult(frames: frames, totalHeight: totalH)
         } else {
-            let cols = masonryColumns(colCount: colCount, spacing: spacing, aspectRatios: aspectRatios, columnHints: columnHints, count: count)
+            // Shortest column first (Pinterest, Eagle): each picture goes into the column that currently
+            // ends highest (leftmost on a tie). Pictures side by side are then always close in the order,
+            // so moving one only reflows the pictures after it, like text. Dealing strictly row by row
+            // let columns drift apart, until side-by-side pictures were 15+ places apart in the order and
+            // a one-spot move sent pictures all over the screen jumping columns.
+            // A picture with a remembered column (Custom sort, see LibraryStore.columnHints) stays in it.
+            // Which column is shortest is judged at a fixed reference width, not the live one: the gaps
+            // stay 14 points while pictures scale with the window, so near-ties flipped as the window was
+            // resized and cards jumped columns. Now the columns only change with the column count.
             var colHeights = Array(repeating: CGFloat(0), count: colCount)
+            var refHeights = Array(repeating: CGFloat(0), count: colCount)
+            let refWidth: CGFloat = 240
             for idx in 0..<count {
-                let col = cols[idx]
+                var col = 0
+                for c in 1..<colCount where refHeights[c] < refHeights[col] - 0.5 { col = c }
+                if idx < columnHints.count, columnHints[idx] >= 0, columnHints[idx] < colCount { col = columnHints[idx] }
                 let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
                 let tileH = colWidth / max(0.35, ratio)
                 let x = CGFloat(col) * (colWidth + spacing)
                 frames.append(CGRect(x: x, y: colHeights[col], width: colWidth, height: tileH))
                 colHeights[col] += tileH + spacing
+                refHeights[col] += refWidth / max(0.35, ratio) + spacing
             }
             let maxH = max(0, (colHeights.max() ?? 0) - spacing)
             return LayoutResult(frames: frames, totalHeight: maxH)
         }
-    }
-
-    /// Which column each picture lives in, shared by Masonry and Uniform.
-    /// - Shortest column first (Pinterest, Eagle), softened: a picture keeps its place in reading order
-    ///   (column = position % columns) unless that column has fallen more than one picture behind the
-    ///   shortest. ~9 in 10 keep it; the bottom stays even and side-by-side pictures stay ~4 places apart in
-    ///   the order. Strictly keeping the column drifted: 11 screens of blank and 34 places apart at 3,000.
-    ///   Dealing strictly row by row once let a one-spot move send pictures across the screen (v0.5.103).
-    /// - A picture with a remembered column (Custom sort, see LibraryStore.columnHints) stays in it.
-    /// - Heights are judged at a fixed 240-point width, not the live one: the 14-point gaps don't scale with
-    ///   the pictures, so near-ties flipped as the window was resized and cards jumped columns (v0.5.123).
-    static func masonryColumns(colCount: Int, spacing: CGFloat, aspectRatios: [CGFloat], columnHints: [Int], count: Int) -> [Int] {
-        let refWidth: CGFloat = 240
-        var refHeights = Array(repeating: CGFloat(0), count: colCount)
-        var cols: [Int] = []
-        cols.reserveCapacity(count)
-        for idx in 0..<count {
-            var col = 0
-            for c in 1..<max(1, colCount) where refHeights[c] < refHeights[col] - 0.5 { col = c }
-            let home = idx % colCount
-            if refHeights[home] <= refHeights[col] + refWidth { col = home }
-            if idx < columnHints.count, columnHints[idx] >= 0, columnHints[idx] < colCount { col = columnHints[idx] }
-            let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
-            refHeights[col] += refWidth / max(0.35, ratio) + spacing
-            cols.append(col)
-        }
-        return cols
     }
 
     private func computeFrames(containerWidth: CGFloat, count: Int) -> LayoutResult {

@@ -132,6 +132,7 @@ The Inspector used to squeeze the top bar, so buttons slid out from under the mo
 - **Why no per-card tracking:** a card's position is read from its click view only at open/close (`TileFrames`), per the smoothness rules.
 - **Smoothness:** the copy is drawn once at viewer size and only scaled, moved and cropped. Resizing it every frame, and hiding the card through card state (every card rebuilt as the zoom began), were the likely causes of the first version feeling less smooth.
 - **Motion (Emil Kowalski's animate skill, saved in `~/Reference/Design/emil-skills`):** a no-bounce 0.32s spring so a close mid-flight turns around smoothly; backdrop fades 0.25s with a strong ease-out.
+- **Closing and scrolling:** the flying copy and the patch over the card are pinned to the screen. They go when the flight is logically complete (waiting for the spring to fully settle left the copy lingering over its card), and scrolling during a closing flight ends it at once; otherwise the picture stayed visible over the scrolling grid.
 - **Keyboard opens zoom too:** Emil's rule says don't animate keyboard actions, but the owner wants Space to match a click, as Quick Look does.
 - **Skipped on purpose:** videos, zoomed/cropped/rotated pictures, and Reduce Motion.
 

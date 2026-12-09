@@ -160,6 +160,18 @@ extension LibraryStore {
         lightboxAssetID = nil
     }
 
+    /// Ends a flight on the spot: the flying copy and the patch over the card go, and the card shows.
+    func endHeroZoomNow() {
+        heroScrollStart = nil
+        guard heroZoom != nil || heroHiddenID != nil else { return }
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            heroZoom = nil
+            heroHiddenID = nil
+        }
+    }
+
     /// Start a flight, or retarget the one in the air (it continues from its on-screen position).
     private func flyHero(assetID: String, image: NSImage, from: CGRect, to: CGRect, corner: CGFloat,
                          drawSize: CGSize, cardRect: CGRect) {
@@ -180,10 +192,15 @@ extension LibraryStore {
             zoom.rect = to
             zoom.cornerRadius = corner
             zoom.token = token
-            withAnimation(HeroZoom.spring, completionCriteria: .removed) {
+            // Only a flight back into the grid can be scrolled under (the viewer covers it on the way out).
+            self.heroScrollStart = self.lightboxAssetID == nil ? self.drag.scrollOffsetY : nil
+            // Logically complete, not removed: a spring takes a long tail to fully settle, and the copy
+            // lingered over the card that long, showing when you scrolled.
+            withAnimation(HeroZoom.spring, completionCriteria: .logicallyComplete) {
                 self.heroZoom = zoom
             } completion: { [weak self] in
                 guard let self, self.heroZoom?.token == token else { return }
+                self.heroScrollStart = nil
                 var t = Transaction()
                 t.disablesAnimations = true
                 withTransaction(t) {

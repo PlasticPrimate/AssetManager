@@ -81,6 +81,8 @@ final class LibraryStore {
     var heroZoom: HeroZoom?
     /// The picture in flight, so the viewer hides its own copy. Cards don't watch this (see HeroCardGap).
     var heroHiddenID: String?
+    /// Grid scroll position when a closing flight began; scrolling away from it ends the flight.
+    @ObservationIgnored var heroScrollStart: CGFloat?
     var pendingHeroOpen: PendingHeroOpen?
     /// Written by the viewer so a close knows where its picture is. Not watched by any view.
     @ObservationIgnored var lightboxStageFrame: CGRect?

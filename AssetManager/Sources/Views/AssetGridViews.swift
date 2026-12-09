@@ -556,6 +556,11 @@ private struct GridScroller: View {
                 CGPoint(x: geo.contentOffset.y, y: max(0, geo.contentSize.height - geo.containerSize.height))
             } action: { _, value in
                 dragController.scrollOffsetY = value.x
+                // The picture flying back into its card is pinned to the screen, so if the grid scrolls
+                // it would hang there over the wrong spot: hand over to the real card at once.
+                if let start = library.heroScrollStart, abs(value.x - start) > 1 {
+                    library.endHeroZoomNow()
+                }
                 dragController.maxScrollOffsetY = value.y
             }
             // Coarse version of the scroll position: changes every half screen, not every frame.

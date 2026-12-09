@@ -789,8 +789,8 @@ private struct GridScroller: View {
         }
     }
 
-    /// A new layout crossfades in place, like a column change but without the zoom (owner's choice,
-    /// v0.5.141): the old layout fades out over the screen while the new one fades in underneath, already
+    /// A new layout crossfades in place with a gentle resize, like a column change (owner's choice,
+    /// v0.5.142): the old layout fades out over the screen while the new one fades in underneath, already
     /// in place. The page jumps at once to keep the top card where it was, hidden by the fade, the way
     /// window resizing never shows a scroll. Gliding showed the page sliding to keep the card in view.
     /// Runs the moment the layout changes (from LibraryStore), before the new layout is drawn.
@@ -926,8 +926,9 @@ private struct GridScroller: View {
                          items: items, zoom: true, change: change)
     }
 
-    /// The crossfade behind column changes (`zoom`: scaled around the top card) and layout switches
-    /// (no zoom: cards change shape, so scaling to the top card would swing the whole grid).
+    /// The crossfade behind column changes (`zoom`: scaled so the top card maps exactly onto itself) and
+    /// layout switches (a gentle resize around the top card: cards change shape, so mapping it exactly
+    /// could swing the whole grid).
     private func crossfadeLayouts(old: [CGRect], new: [CGRect], items: [AssetItem], zoom: Bool,
                                   change: () -> Void) {
         let view = dragController.gridViewport
@@ -951,9 +952,20 @@ private struct GridScroller: View {
         // The top card on screen before and after; the scale and the fixed point that map one onto the other.
         let o = old[i].offsetBy(dx: padX, dy: padY - scroll)
         let n = new[i].offsetBy(dx: padX, dy: padY - landed)
-        let k = zoom ? n.width / max(o.width, 1) : 1
-        if zoom, abs(1 - k) <= 0.01 { return withTransaction(t0) { change() } }
-        let pivot = zoom ? CGPoint(x: (n.minX - k * o.minX) / (1 - k), y: (n.minY - k * o.minY) / (1 - k)) : .zero
+        var k = n.width / max(o.width, 1)
+        let pivot: CGPoint
+        if zoom {
+            if abs(1 - k) <= 0.01 { return withTransaction(t0) { change() } }
+            pivot = CGPoint(x: (n.minX - k * o.minX) / (1 - k), y: (n.minY - k * o.minY) / (1 - k))
+        } else {
+            // A new layout resizes gently around the top card as it fades (owner: a plain fade looked
+            // lifeless, v0.5.141): by how much that card's area changes, kept between a just-visible 4%
+            // and 15%, so cards that change shape but not size still breathe and big changes don't swing.
+            let area = sqrt((n.width * n.height) / max(1, o.width * o.height))
+            k = min(max(area, 0.87), 1.15)
+            if abs(1 - k) < 0.04 { k = k >= 1 ? 1.04 : 0.96 }
+            pivot = CGPoint(x: n.midX, y: n.minY)
+        }
         // The copies: every card showing now, with whatever picture is already in memory.
         var copies: [GhostCard] = []
         for (idx, f) in old.enumerated() {

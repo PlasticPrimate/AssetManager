@@ -53,6 +53,9 @@ Each picture goes into the column that currently ends highest, like Pinterest an
 - **Full circle:** remembered columns is close to where the project started. The owner first disliked the uneven columns, then, after trying the reflowing layouts, preferred them to pictures jumping columns. Don't switch Masonry to a reflowing order again without asking the owner.
 - **Rejected:** row by row with a bottom tidy-up; swapping only two pictures.
 
+### Justified (`FreeSizeLayouts.swift`)
+Rows fill the width exactly, every picture whole at its true shape, one height per row (Flickr, Google Photos). Pictures join a row while that brings its height closer to the target (0.85 × a column's width, so the size slider still works); the last row isn't stretched. A drop reflows along rows like text, which Masonry can't do.
+
 ### Mosaic (`FreeSizeLayouts.swift`)
 Every picture whole, sized by real pixel size (compared within the folder on a log scale, 5th–95th percentile, about 3× from smallest to biggest), interlocking with no gaps.
 - **How:** a slicing tree (HP's BRIC collages). Each section of 5–10 pictures is the full width, cut side-by-side or top-to-bottom until each picture has a slice, so there are never gaps. About 80 random cut patterns per length; the closest to target sizes wins. Seeded, so the same pictures always give the same layout. Choosing cuts takes ~0.1 s per 3,000 pictures, so it's cached per picture set and column count; a new width is instant.

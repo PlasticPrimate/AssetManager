@@ -915,7 +915,7 @@ private struct SortMenuView: View {
     }
 }
 
-/// App-styled Layout menu: Masonry, Mosaic, Uniform. Looks and moves exactly like the Sort menu.
+/// App-styled Layout menu: Uniform, Masonry, Justified, Mosaic. Looks and moves exactly like the Sort menu.
 private struct LayoutMenuView: View {
     @Bindable var library: LibraryStore
 
@@ -1014,7 +1014,8 @@ private struct ToolbarMenuRow<Icon: View, Trailing: View>: View {
 }
 
 /// The Layout icon, drawn as four outlined tiles so it can morph from one layout to the next.
-/// Masonry: two columns of uneven tiles. Mosaic: big, wide and tall, interlocking. Uniform: 2×2 squares.
+/// Masonry: two columns of uneven tiles. Justified: two full rows of uneven widths. Mosaic: big, wide
+/// and tall, interlocking. Uniform: 2×2 squares.
 struct LayoutGlyph: View {
     let mode: GridViewMode
 
@@ -1027,6 +1028,10 @@ struct LayoutGlyph: View {
             // The wide tile is drawn twice, so Uniform's two bottom squares merge into it.
             return [CGRect(x: 0, y: 0, width: 9.2, height: 8.6), CGRect(x: 0, y: 10, width: 9.2, height: 4),
                     CGRect(x: 0, y: 10, width: 9.2, height: 4), CGRect(x: 10.6, y: 0, width: 4, height: 14)]
+        case .justified:
+            // Two rows, each filling the width with pictures of different widths.
+            return [CGRect(x: 0, y: 0, width: 9, height: 6.3), CGRect(x: 10.4, y: 0, width: 4.2, height: 6.3),
+                    CGRect(x: 0, y: 7.7, width: 4.6, height: 6.3), CGRect(x: 6, y: 7.7, width: 8.6, height: 6.3)]
         case .uniform:
             return [CGRect(x: 0, y: 0, width: 6.6, height: 6.3), CGRect(x: 0, y: 7.7, width: 6.6, height: 6.3),
                     CGRect(x: 8, y: 0, width: 6.6, height: 6.3), CGRect(x: 8, y: 7.7, width: 6.6, height: 6.3)]

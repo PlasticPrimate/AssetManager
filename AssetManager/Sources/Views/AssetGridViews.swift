@@ -638,7 +638,7 @@ private struct GridContent: View {
         let renderedColumns = columns
         let mode = library.viewMode
         let ratios = items.map(\.aspectRatio)
-        let sizes = mode.sizesByPixels ? items.map(\.pixelSize) : []
+        let sizes = mode.wholePictures ? items.map(\.pixelSize) : []
         let hints = mode == .masonry ? library.columnHints(for: items, columns: renderedColumns) : []
         let cols = max(1, renderedColumns)
         // Settled width, not the live one: while the sidebar/Inspector slide, the layout resizes the cards
@@ -687,7 +687,7 @@ private struct GridContent: View {
                     item: item,
                     library: library,
                     previewTier: ThumbnailCache.gridTier(
-                        forCard: mode.sizesByPixels && index < frames.count
+                        forCard: mode.wholePictures && index < frames.count
                             ? frames[index].size
                             : CGSize(
                                 width: colWidth,
@@ -803,13 +803,19 @@ struct AssetGalleryLayout: Layout {
         frames.reserveCapacity(count)
 
         // SwiftUI sometimes asks how the grid would look in an endless width. Mosaic works the width
-        // into whole numbers and sizes, so an endless width crashed it (v0.5.99): use a normal width
-        // for that question instead.
-        if mode.sizesByPixels, !containerWidth.isFinite || !colWidth.isFinite {
+        // into whole numbers and sizes, so an endless width crashed it (v0.5.99); Justified would make
+        // endless rows. Use a normal width for that question instead.
+        if mode.wholePictures, !containerWidth.isFinite || !colWidth.isFinite {
             let fallback: CGFloat = 1000
             return computeFrames(
                 containerWidth: fallback, columns: columns, spacing: spacing, mode: mode,
                 aspectRatios: aspectRatios, pixelSizes: pixelSizes, columnHints: columnHints, count: count
+            )
+        }
+        if mode == .justified {
+            return justifiedFrames(
+                containerWidth: containerWidth, unit: colWidth, spacing: spacing,
+                aspectRatios: aspectRatios, pixelSizes: pixelSizes, count: count
             )
         }
         if mode == .mosaic {

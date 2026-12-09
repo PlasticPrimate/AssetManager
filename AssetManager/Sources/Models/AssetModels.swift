@@ -63,20 +63,22 @@ enum SidebarSelection: Hashable, Sendable {
 }
 
 /// The choices in the Layout menu, in menu order.
-/// Masonry: equal columns, every picture at its own height. Mosaic: whole pictures sized by pixel size,
-/// interlocking with no gaps. Uniform: every tile square.
+/// Uniform: every tile square. Masonry: equal columns, every picture at its own height. Justified: rows
+/// that fill the width, pictures whole. Mosaic: whole pictures sized by pixel size, interlocking.
 enum GridViewMode: String, CaseIterable, Identifiable, Sendable {
-    case masonry
-    case mosaic
     case uniform
+    case masonry
+    case justified
+    case mosaic
 
-    /// Mosaic sizes each picture by its real pixel size, so it has no columns.
-    var sizesByPixels: Bool { self == .mosaic }
+    /// Justified and Mosaic show every picture whole at its true shape and have no columns.
+    var wholePictures: Bool { self == .justified || self == .mosaic }
 
     var id: String { rawValue }
     var label: String {
         switch self {
         case .masonry: return "Masonry"
+        case .justified: return "Justified"
         case .mosaic: return "Mosaic"
         case .uniform: return "Uniform"
         }

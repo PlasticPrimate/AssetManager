@@ -1,7 +1,6 @@
 import Foundation
 
-/// Mosaic: every picture whole, sized by its real pixel size, interlocking with no gaps.
-/// See ARCHITECTURE "Mosaic".
+/// Justified and Mosaic: every picture whole at its true shape. See ARCHITECTURE "Justified" and "Mosaic".
 extension AssetGalleryLayout {
 
     // MARK: Size targets
@@ -31,6 +30,50 @@ extension AssetGalleryLayout {
             if s.width > 0 && s.height > 0 { return min(max(s.width / s.height, 0.25), 4) }
             return i < aspectRatios.count ? aspectRatios[i] : 1
         }
+    }
+
+    // MARK: Justified (rows)
+
+    /// Justified (Flickr, Google Photos): rows that fill the width exactly, every picture whole, all
+    /// pictures in a row the same height. Pictures join a row until its height comes closest to the
+    /// target (a bit under a column's width, so the size slider still works); the last row keeps the
+    /// target height instead of stretching. Order reads like text.
+    static func justifiedFrames(
+        containerWidth: CGFloat,
+        unit: CGFloat,
+        spacing: CGFloat,
+        aspectRatios: [CGFloat],
+        pixelSizes: [CGSize],
+        count: Int
+    ) -> LayoutResult {
+        let ratios = trueRatios(pixelSizes: pixelSizes, aspectRatios: aspectRatios, count: count)
+        let target = unit * 0.85
+        var frames = [CGRect](repeating: .zero, count: count)
+        var y: CGFloat = 0
+        var start = 0
+        while start < count {
+            var end = start
+            var sum: CGFloat = 0
+            var height = CGFloat.infinity
+            while end < count {
+                let n = CGFloat(end - start + 1)
+                let h = (containerWidth - (n - 1) * spacing) / (sum + ratios[end])
+                if end > start, abs(h - target) > abs(height - target) { break }
+                sum += ratios[end]
+                height = h
+                end += 1
+            }
+            if end >= count, height > target { height = target }
+            var x: CGFloat = 0
+            for i in start..<end {
+                let w = height * ratios[i]
+                frames[i] = CGRect(x: x, y: y, width: w, height: height)
+                x += w + spacing
+            }
+            y += height + spacing
+            start = end
+        }
+        return LayoutResult(frames: frames, totalHeight: max(0, y - spacing))
     }
 
     // MARK: Mosaic (slicing tree)

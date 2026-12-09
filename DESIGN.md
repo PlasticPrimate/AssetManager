@@ -38,12 +38,13 @@ The Figma source is at https://www.figma.com/design/ma6nSyZ6tA7BBXMHOi1scX. It d
 
 ## Toolbar
 - **Top-right buttons** are bare 30×26 icons, 8pt apart, in both the grid (Layout, Sort, Inspector) and the viewer (Edit, Crop, Inspector).
-  - A button shows a box (`bgChip` fill, hairline border) only while it's active: Inspector while open, Sort while its menu is open, Edit or Crop while on, and Layout briefly when pressed.
-  - Hover shows a tooltip and nothing else.
+  - A button shows a box (`bgChip` fill, hairline border) only while it's active: Inspector while open, Layout or Sort while its menu is open, Edit or Crop while on.
+  - Layout and Sort have no hover tooltip (the owner's call): the icon says it. Others show a tooltip on hover.
+  - The Layout icon is drawn by the app (four outlined tiles), shows the current layout, and morphs when it changes.
 - **Sliders** sit 8pt left of the icons.
   - The grid's size slider shows 7 marks.
   - The viewer's zoom slider shows none, but its knob matches. See ARCHITECTURE "Sliders".
-- **Sort menu:** a `bgSurface` fill with a `borderStrong` edge. The active row uses `bgChip`, and a hovered row uses `bgSurfaceHover`.
+- **Layout and Sort menus** look and move the same: a `bgSurface` fill with a `borderStrong` edge. The active row uses `bgChip`, and a hovered row uses `bgSurfaceHover`.
 - **Total Full Screen** (a click on the photo in the viewer) hides everything except a bare × where the Inspector button was.
 
 ## Loading

@@ -9,7 +9,7 @@ How it works and why is in [ARCHITECTURE.md](ARCHITECTURE.md). The visual style 
 - **Browse in place.** Add local folders or NAS shares (`/Volumes/...`). Nothing is imported, and the app shows whether each drive is connected.
 - **Fast with big folders.** Small previews are made when a folder is added and saved on the Mac. Only the cards on screen are built, so folders of thousands scroll smoothly.
 - **Grid:**
-  - Masonry or Uniform layout, a size slider and instant search.
+  - Masonry, Mosaic or Uniform layout, a size slider and instant search.
   - Drag to rearrange, with edge scrolling. Dragging out of the window copies the file into other apps.
   - Sort by name, date added or your own arrangement (remembered per folder). Click the active option again to reverse it.
   - Favorites and Recent.
@@ -36,7 +36,7 @@ How it works and why is in [ARCHITECTURE.md](ARCHITECTURE.md). The visual style 
 | `I` / `⌘I` | Inspector |
 | `F` | Favorite / unfavorite |
 | `⌘C` | Copy the selected file's path |
-| `⌘⇧G` | Masonry / Uniform |
+| `⌘⇧G` | Next layout (Masonry → Mosaic → Uniform) |
 | `⌘-` / `⌘=` | Smaller / larger cards (zoom out / in when full screen) |
 | `⌃-` / `⌃=` / `⌃0` | Zoom out / in / reset, full screen |
 | `⌘⇧O` | Add a folder |
@@ -60,6 +60,6 @@ RELEASE_NOTES="..." ./scripts/release.sh   # bump, sign, publish a GitHub releas
 
 ## Roadmap
 
-- **Done:** local and NAS browsing, preview caching, Masonry and Uniform grids, Inspector, full-screen viewer, Download Center, auto-updates.
+- **Done:** local and NAS browsing, preview caching, Masonry, Mosaic and Uniform grids, Inspector, full-screen viewer, Download Center, auto-updates.
 - **Next:** two preview sizes with transparency, an offline-capable index, tags, smart collections and ratings.
 - **Later:** on-device auto-tagging, text search inside images, visual similarity, and merging with Atelier's Freeform canvas.

@@ -52,6 +52,11 @@ Picture 1 goes in column 1, picture 2 in column 2, and so on, like reading a pag
 - **Why:** "shortest column first" made faraway pictures swap columns when you dragged one.
 - **Rejected:** pinning pictures to columns, swapping only two pictures, Trello-style lists.
 
+### Mosaic sizes tiles by shape
+Square cells, filled in reading order. Wide pictures (≥1.6) get 2×1, tall ones (≤0.7) 1×2, and about every eighth squarish picture a big 2×2. A tile that doesn't fit at the next free cell shrinks instead of leaving a gap. Arrow keys left/right follow the order, because tiles span columns.
+- **Why:** the owner defines Mosaic as mixed tile sizes, chosen by picture shape (like Apple Photos' Days view) so cropping stays light.
+- **Rejected:** a fixed repeating pattern (more cropping), favourites as big tiles (folders without favourites look Uniform).
+
 ### Dragging
 - **Picking up:** the app draws its own tilted, enlarged copy with a shadow. Other cards slide aside, with no landing highlight.
 - **Dropping outside the grid:** the copy flies home, sliding under the grid edge if home has scrolled away.

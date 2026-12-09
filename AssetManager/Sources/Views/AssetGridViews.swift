@@ -63,7 +63,7 @@ final class GridDragController {
     private(set) var snapshotRatios: [CGFloat] = []
     private(set) var snapshotFrames: [CGRect] = []
     private var snapshotColumns: Int = 4
-    private var snapshotIsUniform: Bool = false
+    private var snapshotMode: GridViewMode = .masonry
     private var snapshotWidth: CGFloat = 1000
     private var sourceIndex: Int?
 
@@ -172,7 +172,7 @@ final class GridDragController {
         itemID: String,
         items: [AssetItem],
         columns: Int,
-        isUniform: Bool,
+        mode: GridViewMode,
         width: CGFloat,
         image: NSImage?,
         grab: CGPoint
@@ -183,7 +183,7 @@ final class GridDragController {
             containerWidth: width,
             columns: columns,
             spacing: 14,
-            isUniform: isUniform,
+            mode: mode,
             aspectRatios: ratios,
             count: items.count
         ).frames
@@ -195,7 +195,7 @@ final class GridDragController {
         snapshotRatios = ratios
         snapshotFrames = frames
         snapshotColumns = columns
-        snapshotIsUniform = isUniform
+        snapshotMode = mode
         snapshotWidth = width
         sourceIndex = idx
         sourceFrame = frames[idx]
@@ -338,7 +338,7 @@ final class GridDragController {
             containerWidth: snapshotWidth,
             columns: snapshotColumns,
             spacing: 14,
-            isUniform: snapshotIsUniform,
+            mode: snapshotMode,
             aspectRatios: hypotheticalRatios,
             count: hypotheticalRatios.count
         ).frames
@@ -516,7 +516,7 @@ private struct GridScroller: View {
             containerWidth: library.gridLayoutWidth,
             columns: columns,
             spacing: 14,
-            isUniform: library.viewMode == .uniform,
+            mode: library.viewMode,
             aspectRatios: items.map(\.aspectRatio),
             count: items.count
         ).frames
@@ -569,7 +569,7 @@ private struct GridContent: View {
     var body: some View {
         let items = library.filteredAssets
         let renderedColumns = columns
-        let isUniform = library.viewMode == .uniform
+        let mode = library.viewMode
         let ratios = items.map(\.aspectRatio)
         let cols = max(1, renderedColumns)
         // Settled width, not the live one: while the sidebar/Inspector slide, the layout resizes the cards
@@ -584,7 +584,7 @@ private struct GridContent: View {
             containerWidth: library.previewLayoutWidth,
             columns: renderedColumns,
             spacing: 14,
-            isUniform: isUniform,
+            mode: mode,
             aspectRatios: ratios,
             count: items.count
         )
@@ -603,7 +603,7 @@ private struct GridContent: View {
         AssetGalleryLayout(
             columns: renderedColumns,
             spacing: 14,
-            isUniform: isUniform,
+            mode: mode,
             aspectRatios: ratios,
             builtIndices: built
         ) {
@@ -614,10 +614,12 @@ private struct GridContent: View {
                     item: item,
                     library: library,
                     previewTier: ThumbnailCache.gridTier(
-                        forCard: CGSize(
-                            width: colWidth,
-                            height: isUniform ? colWidth : colWidth / max(0.05, item.aspectRatio)
-                        ),
+                        forCard: mode == .mosaic && index < frames.count
+                            ? frames[index].size
+                            : CGSize(
+                                width: colWidth,
+                                height: mode == .uniform ? colWidth : colWidth / max(0.05, item.aspectRatio)
+                            ),
                         aspectRatio: item.aspectRatio,
                         scale: screenScale
                     ),
@@ -626,7 +628,7 @@ private struct GridContent: View {
                             itemID: item.id,
                             items: items,
                             columns: renderedColumns,
-                            isUniform: isUniform,
+                            mode: mode,
                             width: library.gridLayoutWidth,
                             image: image,
                             grab: grab
@@ -675,7 +677,7 @@ private struct GridContent: View {
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
         .animation(.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25), value: renderedColumns)
-        .animation(.spring(response: 0.35, dampingFraction: 0.94), value: isUniform)
+        .animation(.spring(response: 0.35, dampingFraction: 0.94), value: mode)
     }
 
     private func recordSettledHeight(_ height: CGFloat) {
@@ -685,13 +687,13 @@ private struct GridContent: View {
     }
 }
 
-/// Unified single-identity SwiftUI Layout for both Aspect-Ratio Masonry and Uniform Square Grid.
+/// Unified single-identity SwiftUI Layout for Masonry, Mosaic and Uniform.
 /// Because every tile keeps the exact same view identity across column changes and mode switches,
 /// SwiftUI physically glides and resizes every image with zero cross-dissolve or ghosting.
 struct AssetGalleryLayout: Layout {
     let columns: Int
     let spacing: CGFloat
-    let isUniform: Bool
+    let mode: GridViewMode
     /// One per picture in the view, built or not.
     let aspectRatios: [CGFloat]
     /// Which pictures the subviews are (in order). nil = every picture is built.
@@ -706,7 +708,7 @@ struct AssetGalleryLayout: Layout {
         containerWidth: CGFloat,
         columns: Int,
         spacing: CGFloat,
-        isUniform: Bool,
+        mode: GridViewMode,
         aspectRatios: [CGFloat],
         count: Int
     ) -> LayoutResult {
@@ -720,7 +722,11 @@ struct AssetGalleryLayout: Layout {
         var frames: [CGRect] = []
         frames.reserveCapacity(count)
 
-        if isUniform {
+        if mode == .mosaic {
+            return mosaicFrames(
+                colCount: colCount, cell: colWidth, spacing: spacing, aspectRatios: aspectRatios, count: count
+            )
+        } else if mode == .uniform {
             for idx in 0..<count {
                 let col = idx % colCount
                 let row = idx / colCount
@@ -776,10 +782,66 @@ struct AssetGalleryLayout: Layout {
             containerWidth: containerWidth,
             columns: columns,
             spacing: spacing,
-            isUniform: isUniform,
+            mode: mode,
             aspectRatios: aspectRatios,
             count: count
         )
+    }
+
+    /// Mosaic: square cells, filled in reading order. Each picture asks for a tile that suits its shape:
+    /// wide pictures 2×1, tall ones 1×2, and every so often a squarish one gets a big 2×2. A tile that
+    /// doesn't fit at the next free cell shrinks (big → wide → small), so no gaps open mid-grid and the
+    /// order still reads left to right, top to bottom.
+    private static func mosaicFrames(
+        colCount: Int,
+        cell: CGFloat,
+        spacing: CGFloat,
+        aspectRatios: [CGFloat],
+        count: Int
+    ) -> LayoutResult {
+        var taken: [[Bool]] = []
+        func isFree(_ r: Int, _ c: Int) -> Bool {
+            c < colCount && (r >= taken.count || !taken[r][c])
+        }
+        func fits(_ r: Int, _ c: Int, _ w: Int, _ h: Int) -> Bool {
+            for dr in 0..<h { for dc in 0..<w where !isFree(r + dr, c + dc) { return false } }
+            return true
+        }
+
+        var frames: [CGRect] = []
+        frames.reserveCapacity(count)
+        var cursor = 0
+        var sinceBig = 4 // the first big tile comes a few pictures in, not at the very first
+        var rowsUsed = 0
+        for idx in 0..<count {
+            while !isFree(cursor / colCount, cursor % colCount) { cursor += 1 }
+            let r = cursor / colCount, c = cursor % colCount
+            let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
+
+            var wishes: [(Int, Int)] = [(1, 1)]
+            if colCount >= 3, sinceBig >= 7, ratio >= 0.75, ratio <= 1.45 {
+                wishes = [(2, 2), (2, 1), (1, 1)]
+            } else if colCount >= 2, ratio >= 1.6 {
+                wishes = [(2, 1), (1, 1)]
+            } else if ratio <= 0.7 {
+                wishes = [(1, 2), (1, 1)]
+            }
+            let (w, h) = wishes.first { fits(r, c, $0.0, $0.1) } ?? (1, 1)
+
+            while taken.count < r + h { taken.append(Array(repeating: false, count: colCount)) }
+            for dr in 0..<h { for dc in 0..<w { taken[r + dr][c + dc] = true } }
+            frames.append(CGRect(
+                x: CGFloat(c) * (cell + spacing),
+                y: CGFloat(r) * (cell + spacing),
+                width: CGFloat(w) * cell + CGFloat(w - 1) * spacing,
+                height: CGFloat(h) * cell + CGFloat(h - 1) * spacing
+            ))
+            sinceBig = (w == 2 && h == 2) ? 0 : sinceBig + 1
+            rowsUsed = max(rowsUsed, r + h)
+            cursor += w
+        }
+        let totalH = CGFloat(rowsUsed) * cell + CGFloat(max(0, rowsUsed - 1)) * spacing
+        return LayoutResult(frames: frames, totalHeight: totalH)
     }
 
     /// Positions for the last width, so sizing and placing in one layout pass share the work.

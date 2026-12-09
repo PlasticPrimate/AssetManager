@@ -67,8 +67,8 @@ struct AssetManagerApp: App {
                 }
                 .keyboardShortcut("i", modifiers: .command)
 
-                Button("Switch Masonry / Uniform Grid") {
-                    library.viewMode = library.viewMode == .masonry ? .uniform : .masonry
+                Button("Next Layout (Masonry, Mosaic, Uniform)") {
+                    library.viewMode = library.viewMode.next
                 }
                 .keyboardShortcut("g", modifiers: [.command, .shift])
 

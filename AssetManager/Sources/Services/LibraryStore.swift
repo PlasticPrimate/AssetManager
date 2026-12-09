@@ -53,6 +53,7 @@ final class LibraryStore {
     }
     var viewMode: GridViewMode = .masonry
     var isSortMenuOpen = false
+    var isLayoutMenuOpen = false
     /// Changes whenever the user picks a sort or opens another folder, in the same update as the
     /// new order, so the tiles hide and replay their entrance without a flash of the new layout.
     var gridRevealToken = 0 {
@@ -752,7 +753,7 @@ final class LibraryStore {
             containerWidth: gridLayoutWidth,
             columns: renderedGridColumns,
             spacing: 14,
-            isUniform: viewMode == .uniform,
+            mode: viewMode,
             aspectRatios: list.map(\.aspectRatio),
             count: list.count
         ).frames
@@ -761,6 +762,31 @@ final class LibraryStore {
         let current = frames[idx]
         let indexed = Array(frames.enumerated())
         let target: Int
+
+        // Mosaic tiles span several columns, so there are no clean columns to follow: left/right step
+        // through the reading order, up/down go to the nearest tile under or over the card's centre.
+        if viewMode == .mosaic {
+            switch direction {
+            case .right: target = min(idx + 1, list.count - 1)
+            case .left: target = max(idx - 1, 0)
+            case .down:
+                target = indexed
+                    .filter { $0.element.minY >= current.maxY - 1 && $0.element.minX <= current.midX && $0.element.maxX >= current.midX }
+                    .min(by: { $0.element.minY < $1.element.minY })?
+                    .offset ?? idx
+            case .up:
+                target = indexed
+                    .filter { $0.element.maxY <= current.minY + 1 && $0.element.minX <= current.midX && $0.element.maxX >= current.midX }
+                    .max(by: { $0.element.maxY < $1.element.maxY })?
+                    .offset ?? idx
+            }
+            if target != idx {
+                hoverFrozenAt = NSEvent.mouseLocation
+                selectedAssetID = list[target].id
+                keyboardNavTrigger += 1
+            }
+            return
+        }
 
         switch direction {
         case .down:

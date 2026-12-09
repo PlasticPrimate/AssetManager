@@ -62,16 +62,27 @@ enum SidebarSelection: Hashable, Sendable {
     case folder(URL, rootID: UUID)
 }
 
+/// The three choices in the Layout menu, in menu order.
+/// Masonry: equal columns, every picture at its own height. Mosaic: square cells, with tiles sized by the
+/// picture's shape (wide, tall, or now and then a big 2×2). Uniform: every tile square.
 enum GridViewMode: String, CaseIterable, Identifiable, Sendable {
     case masonry
+    case mosaic
     case uniform
 
     var id: String { rawValue }
     var label: String {
         switch self {
         case .masonry: return "Masonry"
+        case .mosaic: return "Mosaic"
         case .uniform: return "Uniform"
         }
+    }
+
+    /// The next layout, for the ⌘⇧G shortcut.
+    var next: GridViewMode {
+        let all = Self.allCases
+        return all[(all.firstIndex(of: self)! + 1) % all.count]
     }
 }
 

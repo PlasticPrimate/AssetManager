@@ -3,10 +3,9 @@ import SwiftUI
 struct MainWindowView: View {
     @Bindable var library: LibraryStore
     @Bindable var downloads: DownloadManager
-    /// Layout button's box shows briefly when clicked, like a press flash.
-    @ViewState private var isLayoutFlashing = false
-    /// Sort button's position (global), to place the Sort menu under it.
+    /// Sort and Layout buttons' positions (global), to place each menu under its button.
     @ViewState private var sortButtonFrame: CGRect = .zero
+    @ViewState private var layoutButtonFrame: CGRect = .zero
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -99,33 +98,26 @@ struct MainWindowView: View {
             LiftedTileLayer(controller: library.drag)
                 .zIndex(15)
 
-            // Sort menu (app-styled), with an invisible layer that closes it on any click outside
-            if library.isSortMenuOpen {
+            // Sort and Layout menus (app-styled), with an invisible layer that closes them on any click outside
+            if library.isSortMenuOpen || library.isLayoutMenuOpen {
                 Color.black.opacity(0.001)
                     .ignoresSafeArea()
                     .onTapGesture {
                         library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
-                        closeSortMenu()
+                        closeToolbarMenus()
                     }
                     .zIndex(17)
             }
 
-            // The holder stays put; only the menu itself appears/leaves, so it grows out of the
-            // Sort button (its own top-right corner) rather than out of the window corner.
-            GeometryReader { geo in
-                let origin = geo.frame(in: .global).origin
-                ZStack(alignment: .topTrailing) {
-                    if library.isSortMenuOpen {
-                        SortMenuView(library: library)
-                            .transition(Self.sortMenuTransition)
-                    }
-                }
-                .padding(.top, max(0, sortButtonFrame.maxY - origin.y + 6))
-                .padding(.trailing, max(8, geo.size.width - (sortButtonFrame.maxX - origin.x)))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            // The holders stay put; only the menu itself appears/leaves, so it grows out of its
+            // button (its own top-right corner) rather than out of the window corner.
+            toolbarMenuHolder(isOpen: library.isSortMenuOpen, buttonFrame: sortButtonFrame) {
+                SortMenuView(library: library)
             }
-            .ignoresSafeArea()
-            .allowsHitTesting(library.isSortMenuOpen)
+            .zIndex(18)
+            toolbarMenuHolder(isOpen: library.isLayoutMenuOpen, buttonFrame: layoutButtonFrame) {
+                LayoutMenuView(library: library)
+            }
             .zIndex(18)
 
             // Covers the card whose picture is zooming (HeroZoom.swift)
@@ -240,7 +232,7 @@ struct MainWindowView: View {
             // Right Controls: Snapping Scale Slider + Layout + Sort + Info Inspector
             HStack(spacing: 8) {
                 scaleSlider
-                viewModeIconButton
+                layoutMenuButton
                 sortMenuButton
 
                 Button {
@@ -283,6 +275,7 @@ struct MainWindowView: View {
         Button {
             library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
             withAnimation(Self.sortMenuAnimation) {
+                library.isLayoutMenuOpen = false
                 library.isSortMenuOpen.toggle()
             }
         } label: {
@@ -299,17 +292,35 @@ struct MainWindowView: View {
         } action: { frame in
             sortButtonFrame = frame
         }
-        .studioTooltip(
-            "Sort · \(library.sortOrder.shortLabel)",
-            shortcut: "Click",
-            alignment: .trailing
-        )
     }
 
-    private func closeSortMenu() {
+    private func closeToolbarMenus() {
         withAnimation(Self.sortMenuAnimation) {
             library.isSortMenuOpen = false
+            library.isLayoutMenuOpen = false
         }
+    }
+
+    /// Places a toolbar menu under its button's right edge.
+    private func toolbarMenuHolder<Menu: View>(
+        isOpen: Bool,
+        buttonFrame: CGRect,
+        @ViewBuilder menu: @escaping () -> Menu
+    ) -> some View {
+        GeometryReader { geo in
+            let origin = geo.frame(in: .global).origin
+            ZStack(alignment: .topTrailing) {
+                if isOpen {
+                    menu()
+                        .transition(Self.sortMenuTransition)
+                }
+            }
+            .padding(.top, max(0, buttonFrame.maxY - origin.y + 6))
+            .padding(.trailing, max(8, geo.size.width - (buttonFrame.maxX - origin.x)))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(isOpen)
     }
 
     /// Menu motion: strong ease-out, 200ms, same path in and out.
@@ -321,33 +332,27 @@ struct MainWindowView: View {
         return .opacity.combined(with: .scale(scale: 0.95, anchor: .topTrailing))
     }
 
-    private var viewModeIconButton: some View {
+    /// Opens the Layout menu. Its icon shows the current layout and morphs when it changes.
+    private var layoutMenuButton: some View {
         Button {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
-                library.viewMode = library.viewMode == .masonry ? .uniform : .masonry
-            }
-            // Press flash: the box shows at once, then fades out.
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) { isLayoutFlashing = true }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                withAnimation(.easeOut(duration: 0.45)) { isLayoutFlashing = false }
+            library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+            withAnimation(Self.sortMenuAnimation) {
+                library.isSortMenuOpen = false
+                library.isLayoutMenuOpen.toggle()
             }
         } label: {
-            Image(systemName: library.viewMode == .masonry ? "rectangle.3.group" : "square.grid.2x2")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(StudioTheme.textPrimary)
-                .contentTransition(.symbolEffect(.replace))
+            LayoutGlyph(mode: library.viewMode)
+                .foregroundStyle(library.isLayoutMenuOpen ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                 .frame(width: 30, height: 26)
-                .background(ToolbarActiveBox(isActive: isLayoutFlashing))
+                .background(ToolbarActiveBox(isActive: library.isLayoutMenuOpen))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .studioTooltip(
-            library.viewMode == .masonry ? "Uniform Layout" : "Masonry Layout",
-            shortcut: "⌘⇧G",
-            alignment: .trailing
-        )
+        .onGeometryChange(for: CGRect.self) { geo in
+            geo.frame(in: .global)
+        } action: { frame in
+            layoutButtonFrame = frame
+        }
     }
 }
 
@@ -720,8 +725,11 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
         }
 
         private func handleKeyDown(_ event: NSEvent) -> Bool {
-            if library.isSortMenuOpen, event.keyCode == 53 {
-                withAnimation(MainWindowView.sortMenuAnimation) { library.isSortMenuOpen = false }
+            if library.isSortMenuOpen || library.isLayoutMenuOpen, event.keyCode == 53 {
+                withAnimation(MainWindowView.sortMenuAnimation) {
+                    library.isSortMenuOpen = false
+                    library.isLayoutMenuOpen = false
+                }
                 return true
             }
             // Never hijack keystrokes while typing in Search or Download Center text fields
@@ -903,17 +911,49 @@ private struct SortMenuView: View {
                 }
             }
         }
-        .padding(5)
-        .frame(width: 188)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(StudioTheme.bgSurface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(StudioTheme.borderStrong, lineWidth: 1)
-                )
-                .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
-        )
+        .modifier(ToolbarMenuPanel())
+    }
+}
+
+/// App-styled Layout menu: Masonry, Mosaic, Uniform. Looks and moves exactly like the Sort menu.
+private struct LayoutMenuView: View {
+    @Bindable var library: LibraryStore
+
+    var body: some View {
+        VStack(spacing: 2) {
+            ForEach(GridViewMode.allCases) { mode in
+                ToolbarMenuRow(title: mode.label, isActive: library.viewMode == mode) {
+                    LayoutGlyph(mode: mode)
+                } trailing: {
+                    EmptyView()
+                } action: {
+                    library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+                    // The menu stays open after a pick, like Sort; the grid glides into the new layout.
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                        library.viewMode = mode
+                    }
+                }
+            }
+        }
+        .modifier(ToolbarMenuPanel())
+    }
+}
+
+/// The panel both toolbar menus sit in.
+private struct ToolbarMenuPanel: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(5)
+            .frame(width: 188)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(StudioTheme.bgSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
+            )
     }
 }
 
@@ -922,26 +962,43 @@ private struct SortMenuRow: View {
     let isActive: Bool
     let isReversed: Bool
     let action: () -> Void
+
+    var body: some View {
+        ToolbarMenuRow(title: kind.title, isActive: isActive) {
+            Image(systemName: kind.icon)
+                .font(.system(size: 12.5, weight: .medium))
+        } trailing: {
+            if isActive && kind != .custom {
+                // First click ↓ (A→Z, newest first); second click ↑ (Z→A, oldest first).
+                Image(systemName: isReversed ? "arrow.up" : "arrow.down")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(StudioTheme.textPrimary)
+                    .contentTransition(.symbolEffect(.replace))
+            }
+        } action: { action() }
+    }
+}
+
+/// One row in a toolbar menu: icon, title, and an optional mark on the right.
+private struct ToolbarMenuRow<Icon: View, Trailing: View>: View {
+    let title: String
+    let isActive: Bool
+    @ViewBuilder let icon: () -> Icon
+    @ViewBuilder let trailing: () -> Trailing
+    let action: () -> Void
     @ViewState private var isHovered = false
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: kind.icon)
-                    .font(.system(size: 12.5, weight: .medium))
+                icon()
                     .frame(width: 18)
                     .foregroundStyle(isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                Text(kind.title)
+                Text(title)
                     .font(StudioTheme.ui(12.5, weight: isActive ? .medium : .regular))
                     .foregroundStyle(isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                 Spacer(minLength: 8)
-                if isActive && kind != .custom {
-                    // First click ↓ (A→Z, newest first); second click ↑ (Z→A, oldest first).
-                    Image(systemName: isReversed ? "arrow.up" : "arrow.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(StudioTheme.textPrimary)
-                        .contentTransition(.symbolEffect(.replace))
-                }
+                trailing()
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
@@ -953,5 +1010,40 @@ private struct SortMenuRow: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+    }
+}
+
+/// The Layout icon, drawn as four outlined tiles so it can morph from one layout to the next.
+/// Masonry: two columns of uneven tiles. Mosaic: one big, one wide, one tall. Uniform: 2×2 squares.
+struct LayoutGlyph: View {
+    let mode: GridViewMode
+
+    private var tiles: [CGRect] {
+        switch mode {
+        case .masonry:
+            return [CGRect(x: 0, y: 0, width: 6.6, height: 8), CGRect(x: 0, y: 9.4, width: 6.6, height: 4.6),
+                    CGRect(x: 8, y: 0, width: 6.6, height: 4.6), CGRect(x: 8, y: 6, width: 6.6, height: 8)]
+        case .mosaic:
+            // The wide tile is drawn twice, so Uniform's two bottom squares merge into it.
+            return [CGRect(x: 0, y: 0, width: 9.2, height: 8.6), CGRect(x: 0, y: 10, width: 9.2, height: 4),
+                    CGRect(x: 0, y: 10, width: 9.2, height: 4), CGRect(x: 10.6, y: 0, width: 4, height: 14)]
+        case .uniform:
+            return [CGRect(x: 0, y: 0, width: 6.6, height: 6.3), CGRect(x: 0, y: 7.7, width: 6.6, height: 6.3),
+                    CGRect(x: 8, y: 0, width: 6.6, height: 6.3), CGRect(x: 8, y: 7.7, width: 6.6, height: 6.3)]
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(0..<4, id: \.self) { i in
+                let t = tiles[i]
+                RoundedRectangle(cornerRadius: 1.6)
+                    .strokeBorder(lineWidth: 1.25)
+                    .frame(width: t.width, height: t.height)
+                    .offset(x: t.minX, y: t.minY)
+            }
+        }
+        .frame(width: 14.6, height: 14, alignment: .topLeading)
+        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: mode)
     }
 }

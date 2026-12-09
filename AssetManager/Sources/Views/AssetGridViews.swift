@@ -945,10 +945,13 @@ struct AssetTileView: View {
         library.selectedAssetID == item.id
     }
 
-    /// Mosaic shows a corner handle on the selected picture.
+    /// Mosaic: every picture's bottom-right corner can be dragged to resize it, like a window's.
+    /// (v0.5.108 allowed it only on the selected picture, so pressing any other corner moved the picture.)
     private var canResize: Bool {
-        isSelected && library.viewMode == .mosaic
+        library.viewMode == .mosaic && library.drag.draggingID == nil
     }
+    /// True while this picture's corner is being dragged, so the grip stays visible.
+    @ViewState private var isResizing = false
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -1042,13 +1045,18 @@ struct AssetTileView: View {
                 },
                 cardImage: thumbnail,
                 resizeEnabled: canResize,
-                onResizeBegin: { resizeBase = library.mosaicScale(for: item) },
+                onResizeBegin: {
+                    library.selectedAssetID = item.id
+                    isResizing = true
+                    resizeBase = library.mosaicScale(for: item)
+                },
                 onResize: { factor in
                     withAnimation(.interactiveSpring(response: 0.22, dampingFraction: 0.9)) {
                         library.resizeMosaicPicture(item, to: resizeBase * Double(factor))
                     }
                 },
                 onResizeEnd: {
+                    isResizing = false
                     withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
                         library.finishMosaicResize()
                     }
@@ -1059,15 +1067,11 @@ struct AssetTileView: View {
             )
         }
         .overlay(alignment: .bottomTrailing) {
-            if canResize {
-                // Mosaic: drag this corner to make the picture bigger or smaller (the click itself is
-                // caught by the card's drag view, which knows this corner).
-                Circle()
-                    .fill(Color.white)
-                    .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1))
-                    .frame(width: 11, height: 11)
-                    .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
-                    .padding(6)
+            if canResize && (isHovered || isResizing) {
+                // Mosaic: the grip shows where to drag (the press itself is caught by the card's drag
+                // view, which knows this corner).
+                ResizeGrip()
+                    .padding(5)
                     .allowsHitTesting(false)
                     .transition(.opacity)
             }
@@ -1179,6 +1183,22 @@ private struct GridDragOverlay: View {
 /// - Control-click: passes through to context menu
 /// - Drag inside window: 1:1 full-size tile snapshot at exact tile bounds
 /// - Drag outside window (Finder, Desktop, Figma, Slack, etc.): swaps to compact thumbnail preview with `.copy` ONLY
+/// Two short diagonal lines, like the resize corner of a Mac window: white with a soft shadow so they
+/// read on any picture.
+struct ResizeGrip: View {
+    var body: some View {
+        Canvas { context, size in
+            var path = Path()
+            let w = size.width, h = size.height
+            path.move(to: CGPoint(x: w, y: h * 0.2)); path.addLine(to: CGPoint(x: w * 0.2, y: h))
+            path.move(to: CGPoint(x: w, y: h * 0.6)); path.addLine(to: CGPoint(x: w * 0.6, y: h))
+            context.stroke(path, with: .color(.white), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+        }
+        .frame(width: 10, height: 10)
+        .shadow(color: .black.opacity(0.7), radius: 1.5)
+    }
+}
+
 private struct TileDragInteractionOverlay: NSViewRepresentable {
     let item: AssetItem
     let onSelect: () -> Void

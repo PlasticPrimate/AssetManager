@@ -1,6 +1,6 @@
 # AssetManager: rules for agents
 
-**First read the owner's global rules in `~/.claude/CLAUDE.md`.** They cover the owner and this machine; this file adds what's specific to AssetManager, including how to keep docs clean. Cloud agents can't read that file, so nothing they need may live only there. Claude and Antigravity both work here. The why behind the code is in [ARCHITECTURE.md](ARCHITECTURE.md), the look in [DESIGN.md](DESIGN.md), and open work in [HANDOFF.md](HANDOFF.md).
+**First read the owner's global rules in `~/Vibecoding Rules/AGENTS.md`.** They cover the owner and this machine; this file adds what's specific to AssetManager, including how to keep docs clean. Cloud agents can't read that file, so nothing they need may live only there. Claude and Antigravity both work here. The why behind the code is in [ARCHITECTURE.md](ARCHITECTURE.md), the look in [DESIGN.md](DESIGN.md), and open work in [HANDOFF.md](HANDOFF.md).
 
 ## The owner
 - Compare options with Apple Photos, Finder, Eagle or Lightroom.
@@ -43,4 +43,4 @@
 - A warn-only check flags docs over budget on every commit; act on it. In a fresh clone, turn it on with `git config core.hooksPath .githooks`.
 
 ## Sessions
-- Start sessions in `~/AssetManager` so this file loads.
+- Start sessions in `~/Projects/AssetManager` so this file loads.

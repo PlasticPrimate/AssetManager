@@ -99,30 +99,32 @@ struct MainWindowView: View {
                 .zIndex(15)
 
             // Sort and Layout menus (app-styled), with an invisible layer that closes them on any click outside
-            if library.isSortMenuOpen || library.isLayoutMenuOpen {
-                Color.black.opacity(0.001)
-                    .ignoresSafeArea()
-                    // A click on the other menu's button switches straight to that menu. This layer sits over
-                    // the toolbar, so before, the first click only closed the open menu and a second was
-                    // needed (menus stay open after a pick, so it happened often).
-                    .onTapGesture(coordinateSpace: .global) { location in
-                        library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
-                        if library.isLayoutMenuOpen, sortButtonFrame.contains(location) {
-                            withAnimation(Self.sortMenuAnimation) {
-                                library.isLayoutMenuOpen = false
-                                library.isSortMenuOpen = true
-                            }
-                        } else if library.isSortMenuOpen, layoutButtonFrame.contains(location) {
-                            withAnimation(Self.sortMenuAnimation) {
-                                library.isSortMenuOpen = false
-                                library.isLayoutMenuOpen = true
-                            }
-                        } else {
-                            closeToolbarMenus()
+            Color.black.opacity(0.001)
+                .ignoresSafeArea()
+                // A click on the other menu's button switches straight to that menu. This layer sits over
+                // the toolbar, so before, the first click only closed the open menu and a second was
+                // needed (menus stay open after a pick, so it happened often).
+                .onTapGesture(coordinateSpace: .global) { location in
+                    library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+                    if library.isLayoutMenuOpen, sortButtonFrame.contains(location) {
+                        withAnimation(Self.sortMenuAnimation) {
+                            library.isLayoutMenuOpen = false
+                            library.isSortMenuOpen = true
                         }
+                    } else if library.isSortMenuOpen, layoutButtonFrame.contains(location) {
+                        withAnimation(Self.sortMenuAnimation) {
+                            library.isSortMenuOpen = false
+                            library.isLayoutMenuOpen = true
+                        }
+                    } else {
+                        closeToolbarMenus()
                     }
-                    .zIndex(17)
-            }
+                }
+                // Always present, only catching clicks while a menu is open. When it was added and removed
+                // with each menu, the next click after closing one often didn't register (the button needed
+                // two clicks, v0.5.148); removing the view that just took a click is the likely cause.
+                .allowsHitTesting(library.isSortMenuOpen || library.isLayoutMenuOpen)
+                .zIndex(17)
 
             // The holders stay put; only the menu itself appears/leaves, so it grows out of its
             // button (its own top-right corner) rather than out of the window corner.

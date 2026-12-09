@@ -59,10 +59,16 @@ final class LibraryStore {
     /// Changes whenever the user picks a sort or opens another folder, in the same update as the
     /// new order, so the tiles hide and replay their entrance without a flash of the new layout.
     var gridRevealToken = 0 {
-        didSet { gridRevealDate = Date() }
+        didSet {
+            gridRevealDate = Date()
+            gridRevealTop = 0
+        }
     }
     /// When the current fade-in started. Cards built later (scrolled into view) skip the fade.
     @ObservationIgnored var gridRevealDate = Date()
+    /// Where on the page the entrance cascade starts (its first row); 0 except for a layout switch
+    /// partway down, which cascades from the top of the screen.
+    @ObservationIgnored var gridRevealTop: CGFloat = 0
     var sortOrder: AssetSortOrder = .dateNewest {
         didSet {
             listVersion &+= 1

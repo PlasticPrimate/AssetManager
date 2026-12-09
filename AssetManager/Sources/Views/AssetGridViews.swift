@@ -96,15 +96,10 @@ final class GridDragController {
     /// cards' glide).
     @ObservationIgnored var keepTopCardAcrossMode: ((GridViewMode) -> Void)?
 
-    // Layout switches: cards on screen before and after glide; every other card fades out where it was
-    // and fades in where it lands, so nothing streaks across the screen (like Apple Photos' zoom).
-    /// Bumped for a card each time it fades instead of gliding: a new identity makes SwiftUI remove the
-    /// old card (fading out) and insert a new one (fading in) instead of moving it.
-    @ObservationIgnored private var cardGeneration: [String: Int] = [:]
-    /// How far the grid glides home during the current layout switch (see GridScroller.glideScroll);
-    /// the fading cards are moved against it so they stay still on screen.
-    @ObservationIgnored var switchGlideDelta: CGFloat = 0
-    /// Until when the current switch counts (its glide's length); after that the fades don't offset.
+    /// Cards hidden in the grid during a rearrange because they fade instead of gliding: a copy pinned
+    /// to the screen fades in their place (see GridScroller.glideRearrange). Changes twice per rearrange.
+    var glideHidden: Set<String> = []
+    /// Until when the current rearrange counts (its glide's length).
     @ObservationIgnored var switchUntil: Date = .distantPast
     /// Cards on screen before or after a rearrange (layout switch or column change), kept built for the
     /// whole glide and decided in the same moment as the change. Further down the page the grid also
@@ -119,16 +114,6 @@ final class GridDragController {
     @ObservationIgnored var glideUntil: Date = .distantPast
     @ObservationIgnored var glideRetried = false
 
-    func cardIdentity(_ id: String) -> String {
-        guard let gen = cardGeneration[id] else { return id }
-        return id + "#\(gen)"
-    }
-
-    func refreshIdentity(of ids: [String]) {
-        for id in ids { cardGeneration[id, default: 0] += 1 }
-    }
-
-    var activeSwitchDelta: CGFloat { Date() < switchUntil ? switchGlideDelta : 0 }
     /// The card held in place during a resize, and how far down its own height the view's top edge sits
     /// (negative: the card starts below the edge). Kept until the resizing stops, so it can't drift.
     @ObservationIgnored var resizeAnchor: (id: String, ratio: CGFloat)?
@@ -634,12 +619,22 @@ private struct GridScroller: View {
     @ViewState private var glidePhase: Double = 0
     @ViewState private var glideTarget: Double = 0
     @ViewState private var glideDelta: CGFloat = 0
+    /// Copies of the cards that fade instead of gliding, pinned to the screen (see glideRearrange).
+    @ViewState private var ghosts: [GhostCard] = []
+    @ViewState private var ghostPhase: Double = 0
+    @ViewState private var ghostTarget: Double = 0
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
         ScrollView(.vertical) {
                 GridContent(library: library, columns: columns, window: window)
                     .modifier(GlideShift(phase: glidePhase, target: glideTarget, delta: glideDelta))
+            }
+            .overlay(alignment: .topLeading) {
+                if !ghosts.isEmpty {
+                    GhostCards(cards: ghosts, phase: ghostPhase, target: ghostTarget)
+                        .allowsHitTesting(false)
+                }
             }
             .onGeometryChange(for: CGRect.self) { geo in
                 geo.frame(in: .global)
@@ -814,20 +809,52 @@ private struct GridScroller: View {
         func onScreen(_ f: CGRect, _ scroll: CGFloat) -> Bool {
             f.maxY + pad > scroll && f.minY + pad < scroll + viewHeight
         }
+        // Gliding cards stay; every other card is hidden in the grid for the glide, and those on screen at
+        // either end get a copy pinned to the screen that fades out where it was or in where it lands.
+        // Nothing glides across the top edge: at the top of the page, which looks right, nothing comes
+        // from or goes above the screen.
+        let padX: CGFloat = 24
         var keep = Set<String>()
-        var fading: [String] = []
+        var hidden = Set<String>()
+        var copies: [GhostCard] = []
+        let selected = library.selectedAssetID
         for k in items.indices {
-            let before = onScreen(old[k], from), after = onScreen(new[k], to)
-            if before || after { keep.insert(items[k].id) }
-            guard fadeFar, !(before && after) else { continue }
-            let travel = hypot(new[k].midX - old[k].midX, (new[k].midY - to) - (old[k].midY - from))
-            if (before || after) && travel <= glideReach * viewHeight { continue }
-            fading.append(items[k].id)
+            let id = items[k].id
+            let a = old[k].offsetBy(dx: padX, dy: pad - from), b = new[k].offsetBy(dx: padX, dy: pad - to)
+            let before = a.maxY > 0 && a.minY < viewHeight, after = b.maxY > 0 && b.minY < viewHeight
+            if before || after { keep.insert(id) }
+            guard fadeFar else { continue }
+            let travel = hypot(b.midX - a.midX, b.midY - a.midY)
+            let glides = (before && after)
+                || ((before || after) && travel <= glideReach * viewHeight && a.midY > 0 && b.midY > 0)
+            if glides { continue }
+            hidden.insert(id)
+            guard before || after else { continue }
+            let image = ThumbnailCache.shared.cachedGridThumbnail(for: items[k], upTo: 4096)
+            if before { copies.append(GhostCard(id: id + "<", rect: a, image: image, fadesIn: false, selected: id == selected)) }
+            if after { copies.append(GhostCard(id: id + ">", rect: b, image: image, fadesIn: true, selected: id == selected)) }
         }
-        if fadeFar { dragController.refreshIdentity(of: fading) }
         dragController.glideKeepBuilt = keep
-        dragController.switchGlideDelta = to - from
         dragController.switchUntil = Date().addingTimeInterval(0.8)
+        let next = ghostTarget + 1
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            dragController.glideHidden = hidden
+            ghosts = copies
+            ghostTarget = next
+        }
+        withAnimation(animation) { ghostPhase = next }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard ghostTarget == next else { return }
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
+                dragController.glideHidden = []
+                ghosts = []
+            }
+        }
         glideScroll(to: to, contentHeight: contentHeight, animation: animation)
     }
 
@@ -873,7 +900,6 @@ private struct GridScroller: View {
             var t = Transaction()
             t.disablesAnimations = true
             withTransaction(t) { glideDelta = real }
-            dragController.switchGlideDelta = real
         }
         let to = dragController.glideToY
         // Landed: stop following, so scrolling by hand straight after isn't cancelled out by the shift.
@@ -1084,8 +1110,7 @@ private struct GridContent: View {
                     }
                 )
                 .modifier(TileEntrance(row: index / cols, token: library.gridRevealToken, revealDate: revealDate))
-                .transition(GlideFade.transition(dragController))
-                .id(dragController.cardIdentity(item.id))
+                .id(item.id)
             }
         }
         .overlay(alignment: .topLeading) {
@@ -1135,28 +1160,51 @@ private struct GridContent: View {
     }
 }
 
-/// A card that fades instead of gliding during a layout switch. It fades where it is on screen: the grid
-/// glides home by the switch's distance, so the card is moved the opposite way on the same spring
-/// (out: toward +distance; in: from −distance), and the two cancel. Reads the distance when it runs,
-/// because a leaving card keeps the transition it was given before the switch.
-private struct GlideFade: ViewModifier {
-    let controller: GridDragController
-    let active: Bool
-    let sign: CGFloat
+/// A copy of a card that fades instead of gliding, at its place on screen (before or after).
+struct GhostCard: Identifiable {
+    let id: String
+    let rect: CGRect
+    let image: NSImage?
+    let fadesIn: Bool
+    let selected: Bool
+}
 
-    func body(content: Content) -> some View {
-        content
-            .opacity(active ? 0 : 1)
-            .offset(y: active ? sign * controller.activeSwitchDelta : 0)
+/// The copies, pinned to the screen so the grid's scrolling and shifting can't move them: outgoing
+/// ones fade out where they were, incoming ones fade in where they land. When the glide ends the real
+/// cards take over at the same spots. Moving fading cards inside the grid against its shift went out
+/// of step whenever the scroll view moved late, and they slid in from above (v0.5.131).
+private struct GhostCards: View, @preconcurrency Animatable {
+    let cards: [GhostCard]
+    var phase: Double
+    let target: Double
+    var animatableData: Double {
+        get { phase }
+        set { phase = newValue }
     }
-
-    static func transition(_ controller: GridDragController) -> AnyTransition {
-        .asymmetric(
-            insertion: .modifier(active: GlideFade(controller: controller, active: true, sign: -1),
-                                 identity: GlideFade(controller: controller, active: false, sign: -1)),
-            removal: .modifier(active: GlideFade(controller: controller, active: true, sign: 1),
-                               identity: GlideFade(controller: controller, active: false, sign: 1))
-        )
+    var body: some View {
+        let t = 1 - min(1, max(0, target - phase))
+        ZStack(alignment: .topLeading) {
+            ForEach(cards) { card in
+                Group {
+                    if let image = card.image {
+                        Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
+                    } else {
+                        StudioTheme.bgSurface
+                    }
+                }
+                .frame(width: card.rect.width, height: card.rect.height)
+                .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                        .stroke(card.selected ? StudioTheme.accentFocus : Color.white.opacity(0.06),
+                                lineWidth: card.selected ? 2 : 1)
+                )
+                .opacity(card.fadesIn ? t : 1 - t)
+                .offset(x: card.rect.minX, y: card.rect.minY)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .clipped()
     }
 }
 
@@ -1378,6 +1426,9 @@ struct AssetTileView: View {
     @ViewState private var hoveredStep: Int? = nil
     @ViewState private var currentCardSize: CGSize = .zero
 
+    /// Hidden while a copy of it fades on screen during a rearrange (see GhostCards).
+    private var isGlideHidden: Bool { library.drag.glideHidden.contains(item.id) }
+
     private var showsSizeButtons: Bool {
         mosaicRole != nil && isHovered && library.drag.draggingID == nil
     }
@@ -1474,7 +1525,8 @@ struct AssetTileView: View {
                     lineWidth: isSelected ? 2 : 1
                 )
         )
-        .opacity(library.drag.hiddenID == item.id ? 0 : 1)
+        .opacity(library.drag.hiddenID == item.id || isGlideHidden ? 0 : 1)
+        .animation(nil, value: isGlideHidden)
         .overlay {
             TileDragInteractionOverlay(
                 item: item,

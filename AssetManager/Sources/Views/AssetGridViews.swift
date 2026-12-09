@@ -94,6 +94,38 @@ final class GridDragController {
     /// The card held in place during a resize, and how far down its own height the view's top edge sits
     /// (negative: the card starts below the edge). Kept until the resizing stops, so it can't drift.
     @ObservationIgnored var resizeAnchor: (id: String, ratio: CGFloat)?
+
+    /// The layout the grid last showed, so a new sort or layout can keep the same top card in place.
+    @ObservationIgnored private var lastLayout: (ids: [String], frames: [CGRect], mode: GridViewMode,
+                                                 sort: AssetSortOrder, view: String)?
+
+    /// Called by the grid each time it works out its layout. After a new sort or layout (same view), the
+    /// card that was first in order at the top edge stays there, cut off by the same share, like resizing
+    /// (see keepTopCard). Moves within Custom sort, new pictures and other changes don't scroll.
+    func noteLayout(ids: [String], frames: [CGRect], mode: GridViewMode, sort: AssetSortOrder, view: String) {
+        defer { lastLayout = (ids, frames, mode, sort, view) }
+        guard let last = lastLayout, last.view == view, last.mode != mode || last.sort != sort,
+              draggingID == nil else { return }
+        let pad: CGFloat = 20 // the grid's top padding
+        let top = scrollOffsetY - pad
+        guard top > 0, let i = last.frames.firstIndex(where: { $0.maxY > top }), i < last.ids.count,
+              let j = ids.firstIndex(of: last.ids[i]), j < frames.count else { return }
+        let ratio = (top - last.frames[i].minY) / max(last.frames[i].height, 1)
+        let target = max(0, frames[j].minY + ratio * frames[j].height + pad)
+        let modeChanged = last.mode != mode
+        // After this layout pass; a new layout glides with the cards' spring, a new sort (which fades the
+        // grid in again) jumps straight there.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let scroll = self.scrollToY else { return }
+            if modeChanged {
+                withAnimation(GridContent.modeSpring) { scroll(target) }
+            } else {
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) { scroll(target) }
+            }
+        }
+    }
     @ObservationIgnored var resizeAnchorClear: Task<Void, Never>?
     @ObservationIgnored private(set) var grabPoint: CGPoint = .zero
     @ObservationIgnored private var edgeLink: CADisplayLink?
@@ -692,16 +724,20 @@ private struct GridScroller: View {
     private func layoutFrame(of id: String) -> CGRect? {
         let items = library.filteredAssets
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return nil }
+        // The current column count, read fresh: this runs from closures the grid handed out when it
+        // appeared, whose own `columns` is frozen at that moment. Using it scrolled to wrong places after
+        // the size slider moved (closing the viewer, Mosaic − and +).
+        let cols = library.renderedGridColumns
         let frames = AssetGalleryLayout.computeFrames(
             containerWidth: library.gridLayoutWidth,
-            columns: columns,
+            columns: cols,
             spacing: 14,
             mode: library.viewMode,
             aspectRatios: items.map(\.aspectRatio),
             pixelSizes: items.map(\.pixelSize),
             sizeSeeds: items.map(\.layoutSeed),
             sizeRoles: library.mosaicRoleOverrides(for: items),
-            columnHints: library.viewMode == .masonry ? library.columnHints(for: items, columns: columns) : [],
+            columnHints: library.viewMode == .masonry ? library.columnHints(for: items, columns: cols) : [],
             count: items.count
         ).frames
         return idx < frames.count ? frames[idx] : nil
@@ -804,6 +840,9 @@ private struct GridContent: View {
             count: items.count
         )
         let frames = layout.frames
+        let _ = dragController.noteLayout(
+            ids: items.map(\.id), frames: frames, mode: mode, sort: library.sortOrder, view: library.currentViewKey
+        )
         let settledHeight = layout.totalHeight + 40 // plus the grid's top and bottom padding
         let _ = recordSettledHeight(settledHeight)
         let top = window.basis > 0 ? window.top * settledHeight / window.basis : window.top
@@ -902,11 +941,13 @@ private struct GridContent: View {
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
         .animation(Self.columnSpring, value: renderedColumns)
-        .animation(.spring(response: 0.35, dampingFraction: 0.94), value: mode)
+        .animation(Self.modeSpring, value: mode)
     }
 
     /// How cards glide to a new column count (the grid scrolls with the same spring, see keepTopCard).
     static let columnSpring = Animation.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25)
+    /// How cards glide to a new layout (the grid scrolls with the same spring, see noteLayout).
+    static let modeSpring = Animation.spring(response: 0.35, dampingFraction: 0.94)
 
     private func recordSettledHeight(_ height: CGFloat) {
         if dragController.settledContentHeight != height {

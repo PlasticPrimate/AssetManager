@@ -72,11 +72,6 @@ struct AssetManagerApp: App {
                 }
                 .keyboardShortcut("g", modifiers: [.command, .shift])
 
-                Button("Reset Picture Sizes") {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) { library.resetAllMosaicSizes() }
-                }
-                .disabled(library.viewMode != .mosaic)
-
                 Button("Tidy Columns") {
                     withAnimation(.spring(response: 0.35, dampingFraction: 0.94)) { library.tidyColumns() }
                 }

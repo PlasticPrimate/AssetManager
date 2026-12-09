@@ -771,11 +771,8 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
                     }
                     return false
                 } else {
-                    if let selected = library.selectedAsset {
-                        library.lightboxAssetID = selected.id
-                    } else if let first = library.filteredAssets.first {
-                        library.selectedAssetID = first.id
-                        library.lightboxAssetID = first.id
+                    if let item = library.selectedAsset ?? library.filteredAssets.first {
+                        library.openLightboxZooming(item, cardImage: nil)
                     }
                     return true
                 }
@@ -808,11 +805,8 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
                 }
                 return false
             case 36, 76: // Return / Enter
-                if let selected = library.selectedAsset {
-                    library.lightboxAssetID = selected.id
-                } else if let first = library.filteredAssets.first {
-                    library.selectedAssetID = first.id
-                    library.lightboxAssetID = first.id
+                if let item = library.selectedAsset ?? library.filteredAssets.first {
+                    library.openLightboxZooming(item, cardImage: nil)
                 }
                 return true
             default:

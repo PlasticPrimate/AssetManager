@@ -3,7 +3,7 @@ import SwiftUI
 
 // Zoom between a grid card and the viewer, like Apple Photos (see ARCHITECTURE "Viewer zoom").
 // One picture flies on its own layer above everything; the card and the viewer's own picture hide
-// while it flies, so there is never a double. Mouse opens zoom; keyboard opens keep the quick fade.
+// while it flies, so there is never a double. Mouse, Space and Return all zoom (the owner's call).
 
 /// The flying picture. `rect` is in window (SwiftUI global) coordinates.
 struct HeroZoom: Equatable {
@@ -89,11 +89,12 @@ protocol TileIdentifying: AnyObject {
 }
 
 extension LibraryStore {
-    /// Open the viewer from a card the user clicked, zooming out of it.
+    /// Open the viewer zooming out of the picture's card (fades instead if the card isn't on screen).
     func openLightboxZooming(_ item: AssetItem, cardImage: NSImage?) {
         selectedAssetID = item.id
         if HeroZoom.isAllowed, item.mediaType != .video,
-           let image = ThumbnailCache.shared.syncPreviewImage(for: item) ?? cardImage,
+           let image = ThumbnailCache.shared.syncPreviewImage(for: item) ?? cardImage
+               ?? ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: ThumbnailCache.gridTiers.last ?? 560),
            let from = TileFrames.visibleFrame(for: item.id) {
             pendingHeroOpen = PendingHeroOpen(assetID: item.id, image: image, from: from)
         }

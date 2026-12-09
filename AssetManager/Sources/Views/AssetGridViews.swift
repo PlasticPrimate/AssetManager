@@ -484,20 +484,20 @@ struct AssetGridContainer: View {
                 renderedColumns = library.gridColumnCount
                 library.renderedGridColumns = library.gridColumnCount
             }
+            .onChange(of: library.isSizeSliderDragging) { _, dragging in
+                // Letting go of the size slider: the zoomed grid settles into its new arrangement.
+                if !dragging { commitColumns(library.gridColumnCount) }
+            }
             .onChange(of: library.gridColumnCount) { _, targetCols in
+                columnCommitTask?.cancel()
+                // While the slider is held, the grid only zooms (GridScroller); it rearranges on release.
+                guard !library.isSizeSliderDragging else { return }
                 // Tiny 55ms coalesce: single clicks/slow drags feel instant, while fast drags
                 // skip noisy intermediate column counts and glide directly to the target size.
-                columnCommitTask?.cancel()
                 columnCommitTask = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(55))
                     guard !Task.isCancelled else { return }
-                    // Same spring as the cards' glide, so the top card holds still while the rest move.
-                    dragController.keepTopCard?(
-                        library.gridLayoutWidth, library.gridLayoutWidth, renderedColumns, targetCols,
-                        GridContent.columnSpring
-                    )
-                    renderedColumns = targetCols
-                    library.renderedGridColumns = targetCols
+                    commitColumns(targetCols)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
@@ -506,6 +506,18 @@ struct AssetGridContainer: View {
                 }
             }
         }
+    }
+
+    /// Moves to a new column count; the grid scrolls with the cards' own spring so the top card holds
+    /// still while the rest glide (see keepTopCard).
+    private func commitColumns(_ targetCols: Int) {
+        columnCommitTask?.cancel()
+        guard targetCols != renderedColumns else { return }
+        dragController.keepTopCard?(
+            library.gridLayoutWidth, library.gridLayoutWidth, renderedColumns, targetCols, GridContent.columnSpring
+        )
+        renderedColumns = targetCols
+        library.renderedGridColumns = targetCols
     }
 
     private var emptyStateView: some View {
@@ -557,6 +569,10 @@ private struct GridScroller: View {
     var body: some View {
         ScrollView(.vertical) {
                 GridContent(library: library, columns: columns, window: window)
+                    // Size slider held: the grid you see zooms as one piece around the view's top-left
+                    // (like pinching in Photos on iPhone), with no reshuffling until you let go.
+                    .scaleEffect(sliderZoom, anchor: zoomAnchor)
+                    .animation(GridContent.columnSpring, value: sliderZoom)
             }
             .onGeometryChange(for: CGRect.self) { geo in
                 geo.frame(in: .global)
@@ -622,6 +638,19 @@ private struct GridScroller: View {
                 guard old != nil, let new else { return }
                 reveal(new, animated: false)
             }
+    }
+
+    /// How much bigger the cards would be at the slider's column count than now (1 when not held).
+    private var sliderZoom: CGFloat {
+        guard library.isSizeSliderDragging else { return 1 }
+        return GridContent.zoom(from: columns, to: library.gridColumnCount, width: library.gridLayoutWidth)
+    }
+
+    /// The view's top-left, in the grid's own terms, so the zoom grows from there.
+    private var zoomAnchor: UnitPoint {
+        let height = dragController.settledContentHeight
+        guard height > 0 else { return .topLeading }
+        return UnitPoint(x: 0, y: min(1, max(0, dragController.scrollOffsetY / height)))
     }
 
     /// Every card's place at a given width and column count, using the same maths as the layout.
@@ -776,6 +805,11 @@ private struct GridContent: View {
         // itself, and nothing here rebuilds or reloads until the width stops changing.
         let colWidth = max(40, (library.previewLayoutWidth - 14 * CGFloat(cols - 1)) / CGFloat(cols))
         let screenScale = NSScreen.main?.backingScaleFactor ?? 2
+        // While the size slider zooms the grid in, cards fetch copies for their zoomed size, so they're
+        // already sharp when it settles (no blur, then sharpen). Changes only per slider mark.
+        let zoomBoost = library.isSizeSliderDragging
+            ? max(1, Self.zoom(from: renderedColumns, to: library.gridColumnCount, width: library.previewLayoutWidth))
+            : 1
         let revealDate = library.gridRevealDate
 
         // Which cards to build: those near the view, plus the dragged one, which must always exist
@@ -823,12 +857,12 @@ private struct GridContent: View {
                     library: library,
                     mosaicRole: index < tileRoles.count ? tileRoles[index] : nil,
                     previewTier: ThumbnailCache.gridTier(
-                        forCard: mode.wholePictures && index < frames.count
+                        forCard: (mode.wholePictures && index < frames.count
                             ? frames[index].size
                             : CGSize(
                                 width: colWidth,
                                 height: mode == .uniform ? colWidth : colWidth / max(0.05, item.aspectRatio)
-                            ),
+                            )).applying(CGAffineTransform(scaleX: zoomBoost, y: zoomBoost)),
                         aspectRatio: item.aspectRatio,
                         scale: screenScale
                     ),
@@ -896,6 +930,12 @@ private struct GridContent: View {
 
     /// How cards glide to a new column count (the grid scrolls with the same spring, see keepTopCard).
     static let columnSpring = Animation.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25)
+
+    /// Card width at `to` columns ÷ card width at `from` columns.
+    static func zoom(from: Int, to: Int, width: CGFloat) -> CGFloat {
+        func card(_ c: Int) -> CGFloat { max(1, (width - 14 * CGFloat(max(1, c) - 1)) / CGFloat(max(1, c))) }
+        return card(to) / card(from)
+    }
 
     private func recordSettledHeight(_ height: CGFloat) {
         if dragController.settledContentHeight != height {

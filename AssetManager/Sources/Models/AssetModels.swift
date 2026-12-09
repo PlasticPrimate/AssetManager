@@ -189,6 +189,17 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
     }
 
     /// Real pixel size (zero if unknown). Mosaic sizes tiles from it.
+    /// Mosaic: a fixed number per picture that decides whether it's nudged bigger or smaller than its
+    /// pixel size asks (see AssetGalleryLayout.targetSides). Made from what a rename keeps (date added,
+    /// file size), not the name or path, so renaming never changes a picture's size.
+    var layoutSeed: UInt64 {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        for v in [dateAdded.timeIntervalSinceReferenceDate.bitPattern, UInt64(truncatingIfNeeded: fileSize)] {
+            for shift in stride(from: 0, to: 64, by: 8) { h = (h ^ ((v >> UInt64(shift)) & 0xff)) &* 0x0000_0100_0000_01b3 }
+        }
+        return h
+    }
+
     var pixelSize: CGSize {
         guard let w = pixelWidth, let h = pixelHeight, w > 0, h > 0 else { return .zero }
         return CGSize(width: w, height: h)

@@ -102,9 +102,24 @@ struct MainWindowView: View {
             if library.isSortMenuOpen || library.isLayoutMenuOpen {
                 Color.black.opacity(0.001)
                     .ignoresSafeArea()
-                    .onTapGesture {
+                    // A click on the other menu's button switches straight to that menu. This layer sits over
+                    // the toolbar, so before, the first click only closed the open menu and a second was
+                    // needed (menus stay open after a pick, so it happened often).
+                    .onTapGesture(coordinateSpace: .global) { location in
                         library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
-                        closeToolbarMenus()
+                        if library.isLayoutMenuOpen, sortButtonFrame.contains(location) {
+                            withAnimation(Self.sortMenuAnimation) {
+                                library.isLayoutMenuOpen = false
+                                library.isSortMenuOpen = true
+                            }
+                        } else if library.isSortMenuOpen, layoutButtonFrame.contains(location) {
+                            withAnimation(Self.sortMenuAnimation) {
+                                library.isSortMenuOpen = false
+                                library.isLayoutMenuOpen = true
+                            }
+                        } else {
+                            closeToolbarMenus()
+                        }
                     }
                     .zIndex(17)
             }

@@ -931,7 +931,7 @@ private struct LayoutMenuView: View {
                 } action: {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
                     // The menu stays open after a pick, like Sort; the grid glides into the new layout.
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                    withAnimation(GridMotion.layoutChange) {
                         library.viewMode = mode
                     }
                 }

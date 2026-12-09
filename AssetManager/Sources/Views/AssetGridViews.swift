@@ -106,9 +106,12 @@ final class GridDragController {
     @ObservationIgnored var switchGlideDelta: CGFloat = 0
     /// Until when the current switch counts (its glide's length); after that the fades don't offset.
     @ObservationIgnored var switchUntil: Date = .distantPast
-    /// Where the screen lands after the switch (layout coordinates); cards there are built at once so
-    /// they fade in rather than pop in a frame later.
-    @ObservationIgnored var switchLandingRange: ClosedRange<CGFloat>?
+    /// Cards on screen before or after a rearrange (layout switch or column change), kept built for the
+    /// whole glide and decided in the same moment as the change. Further down the page the grid also
+    /// scrolls, and building only around the new scroll spot, a frame late, left cards that were on screen
+    /// missing at the start and made late ones pop in instead of gliding; at the top nothing scrolls, so
+    /// it never happened there.
+    @ObservationIgnored var glideKeepBuilt: Set<String> = []
 
     func cardIdentity(_ id: String) -> String {
         guard let gen = cardGeneration[id] else { return id }
@@ -726,6 +729,13 @@ private struct GridScroller: View {
         let items = library.filteredAssets
         guard !items.isEmpty else { return }
         let pad: CGFloat = 20 // the grid's top padding
+        if let animation, fromColumns != toColumns {
+            // A column change glides; see glideRearrange.
+            glideRearrange(old: layoutFrames(width: fromWidth, columns: fromColumns, items: items),
+                           new: layoutFrames(width: toWidth, columns: toColumns, items: items),
+                           items: items, animation: animation, fadeFar: false)
+            return
+        }
         if dragController.resizeAnchor == nil {
             let old = layoutFrames(width: fromWidth, columns: fromColumns, items: items)
             let top = dragController.scrollOffsetY - pad
@@ -760,37 +770,52 @@ private struct GridScroller: View {
         guard oldMode != library.viewMode, dragController.draggingID == nil, library.heroZoom == nil else { return }
         let items = library.filteredAssets
         guard !items.isEmpty else { return }
-        let pad: CGFloat = 20 // the grid's top padding
         let width = library.gridLayoutWidth
         let cols = library.renderedGridColumns
-        let old = layoutFrames(width: width, columns: cols, items: items, mode: oldMode)
-        let new = layoutFrames(width: width, columns: cols, items: items)
+        glideRearrange(old: layoutFrames(width: width, columns: cols, items: items, mode: oldMode),
+                       new: layoutFrames(width: width, columns: cols, items: items),
+                       items: items, animation: GridContent.modeSpring, fadeFar: true)
+    }
+
+    /// A column change or new layout, gliding like at the top of the page, where it looks right: there
+    /// nothing scrolls and the top-left card stays put while the rest reflow around it.
+    /// - The card held in place is the one near the top of the screen that moves sideways least (a card
+    ///   on the left edge before and after, when there is one), and its top edge keeps its height on
+    ///   screen. Holding the first card at the top edge instead made the fixed point itself jump sideways
+    ///   by about 40% of the width, so nothing on screen stayed still (ARCHITECTURE "Audit").
+    /// - Every card on screen before or after stays built for the whole glide (glideKeepBuilt).
+    /// - `fadeFar` (layout switches): only cards on screen both before and after glide; the rest fade.
+    private func glideRearrange(old: [CGRect], new: [CGRect], items: [AssetItem], animation: Animation,
+                                fadeFar: Bool) {
         guard old.count == items.count, new.count == items.count else { return }
+        let pad: CGFloat = 20 // the grid's top padding
         let from = dragController.scrollOffsetY
         let viewHeight = max(1, dragController.gridViewport.height)
-        // Where the top card lands, so it stays put (at the very top, nothing scrolls).
-        var target = from
         let top = from - pad
-        if top > 0, let i = old.firstIndex(where: { $0.maxY > top }) {
-            let ratio = (top - old[i].minY) / max(old[i].height, 1)
-            target = new[i].minY + ratio * new[i].height + pad
+        let candidates = items.indices.filter { old[$0].maxY > top && old[$0].minY < top + viewHeight * 0.4 }
+        func cost(_ k: Int) -> CGFloat { abs(new[k].minX - old[k].minX) + 0.25 * max(0, old[k].minY - top) }
+        var target = from
+        if let i = candidates.min(by: { cost($0) < cost($1) }) {
+            target = new[i].minY - (old[i].minY - from)
         }
         let contentHeight = (new.map(\.maxY).max() ?? 0) + 2 * pad
         let to = min(max(0, target), max(0, contentHeight - viewHeight))
 
-        // Glide only cards on screen both before and after; the rest fade (see GridDragController).
         func onScreen(_ f: CGRect, _ scroll: CGFloat) -> Bool {
             f.maxY + pad > scroll && f.minY + pad < scroll + viewHeight
         }
+        var keep = Set<String>()
         var fading: [String] = []
-        for k in items.indices where !(onScreen(old[k], from) && onScreen(new[k], to)) {
-            fading.append(items[k].id)
+        for k in items.indices {
+            let before = onScreen(old[k], from), after = onScreen(new[k], to)
+            if before || after { keep.insert(items[k].id) }
+            if fadeFar && !(before && after) { fading.append(items[k].id) }
         }
-        dragController.refreshIdentity(of: fading)
+        if fadeFar { dragController.refreshIdentity(of: fading) }
+        dragController.glideKeepBuilt = keep
         dragController.switchGlideDelta = to - from
-        dragController.switchUntil = Date().addingTimeInterval(0.7)
-        dragController.switchLandingRange = (to - pad - viewHeight * 0.5)...(to - pad + viewHeight * 1.5)
-        glideScroll(to: to, contentHeight: contentHeight, animation: GridContent.modeSpring)
+        dragController.switchUntil = Date().addingTimeInterval(0.8)
+        glideScroll(to: to, contentHeight: contentHeight, animation: animation)
     }
 
     /// Keeps the cards still on screen while they rearrange, without ever animating the scroll view.
@@ -956,13 +981,10 @@ private struct GridContent: View {
         let low = top - margin
         let high = top + window.height * 1.5 + margin
         let pinned = Set([dragController.draggingID, dragController.hiddenID].compactMap { $0 })
-        let landing = Date() < dragController.switchUntil ? dragController.switchLandingRange : nil
+        let keep = Date() < dragController.switchUntil ? dragController.glideKeepBuilt : []
         let built: [Int] = items.indices.filter { i in
-            guard i < frames.count else { return pinned.contains(items[i].id) }
-            let f = frames[i]
-            if f.maxY >= low && f.minY <= high { return true }
-            if let landing, f.maxY >= landing.lowerBound, f.minY <= landing.upperBound { return true }
-            return pinned.contains(items[i].id)
+            if i < frames.count, frames[i].maxY >= low, frames[i].minY <= high { return true }
+            return pinned.contains(items[i].id) || keep.contains(items[i].id)
         }
 
         AssetGalleryLayout(

@@ -73,6 +73,9 @@ enum GridViewMode: String, CaseIterable, Identifiable, Sendable {
 
     /// Justified and Mosaic show every picture whole at its true shape and have no columns.
     var wholePictures: Bool { self == .justified || self == .mosaic }
+    /// Uniform and Masonry put every picture in the same column (owner's choice, v0.5.141), so switching
+    /// between them only changes heights, and dragging in either keeps the other pictures still.
+    var sharesColumns: Bool { self == .masonry || self == .uniform }
 
     var id: String { rawValue }
     var label: String {

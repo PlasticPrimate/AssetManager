@@ -355,7 +355,7 @@ final class LibraryStore {
 
     // MARK: Remembered Masonry columns
 
-    /// Masonry with Custom sort remembers each picture's column (per view and column count), so moving
+    /// Masonry and Uniform with Custom sort remember each picture's column (callers check the layout) (per view and column count), so moving
     /// a picture only changes the column it left and the one it joined; shortest-column-first alone
     /// reshuffled whole columns after every move. New pictures go in the shortest column. Another
     /// column count deals pictures out afresh; Tidy Columns forgets the memory for this view.
@@ -398,7 +398,7 @@ final class LibraryStore {
     }
 
     func columnHints(for items: [AssetItem], columns: Int) -> [Int] {
-        guard viewMode == .masonry, sortOrder == .custom,
+        guard sortOrder == .custom,
               let memory = columnMemory["\(currentViewKey)|\(columns)"], !memory.isEmpty else { return [] }
         return items.map { memory[$0.id] ?? -1 }
     }
@@ -851,7 +851,7 @@ final class LibraryStore {
             pixelSizes: list.map(\.pixelSize),
             sizeSeeds: list.map(\.layoutSeed),
             sizeRoles: mosaicRoleOverrides(for: list),
-            columnHints: columnHints(for: list, columns: renderedGridColumns),
+            columnHints: viewMode.sharesColumns ? columnHints(for: list, columns: renderedGridColumns) : [],
             count: list.count
         ).frames
         guard idx < frames.count else { return }

@@ -6,8 +6,10 @@
 - **No conversation:** no replies, review threads or status logs. Commit messages are the log.
 - **Budget:** about 30 lines. If it's longer, clean it up before adding anything.
 
-**Updated:** 2026-12-09 by Claude, at v0.5.107. One release each; the owner picks the order.
+**Updated:** 2026-12-09 by Claude, at v0.5.124. One release each; the owner picks the order.
 
+0. **Grid motion (owner's reports on v0.5.122):** cards a bit bouncy on a layout switch; the scroll bar should grow and shrink without bouncing; Masonry cards swap columns while the window resizes; cards near the top or bottom edge flash in and out while the window resizes.
+   - **Failed (v0.5.123, reverted in v0.5.124):** a no-bounce spring for every layout switch (the menu used a 0.78-damped spring) and judging Masonry's shortest column at a fixed 240-point width. Columns stopped swapping, but the owner found card resizing far bouncier. Cause not found yet; ask whether the size slider was fine in v0.5.122.
 1. **Double NAS reads** *(found by Antigravity)*.
    - **Problem:** background preparation (`"prep|"+key`) and a grid card can read the same file at once.
    - **Fix:**

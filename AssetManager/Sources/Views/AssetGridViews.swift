@@ -595,11 +595,14 @@ private struct GridScroller: View {
     let columns: Int
     @ViewState private var scrollPosition = ScrollPosition()
     @ViewState private var window = GridWindow(top: 0, height: 1200, basis: 0)
+    /// How far the cards are drawn below their place while a rearrange glides home (see glideScroll).
+    @ViewState private var glideShift: CGFloat = 0
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
         ScrollView(.vertical) {
                 GridContent(library: library, columns: columns, window: window)
+                    .offset(y: glideShift)
             }
             .onGeometryChange(for: CGRect.self) { geo in
                 geo.frame(in: .global)
@@ -644,12 +647,11 @@ private struct GridScroller: View {
                 dragController.keepTopCardAcrossMode = { oldMode in keepTopCard(fromMode: oldMode) }
                 dragController.followPicture = { id, change in
                     let before = layoutFrame(of: id)
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
-                        change()
-                        guard let before, let after = layoutFrame(of: id) else { return }
-                        let target = max(0, dragController.scrollOffsetY + after.minY - before.minY)
-                        if abs(target - dragController.scrollOffsetY) > 0.5 { scrollPosition.scrollTo(y: target) }
-                    }
+                    let spring = Animation.spring(response: 0.4, dampingFraction: 0.9)
+                    withAnimation(spring) { change() }
+                    guard let before, let after = layoutFrame(of: id) else { return }
+                    glideScroll(to: dragController.scrollOffsetY + after.minY - before.minY,
+                                contentHeight: currentContentHeight(), animation: spring)
                 }
             }
             .onChange(of: library.currentViewKey) { _, _ in
@@ -715,7 +717,7 @@ private struct GridScroller: View {
         let target = max(0, new[idx].minY + anchor.ratio * new[idx].height + pad)
         guard abs(target - dragController.scrollOffsetY) > 0.5 else { return }
         if let animation {
-            withAnimation(animation) { scrollPosition.scrollTo(y: target) }
+            glideScroll(to: target, contentHeight: (new.map(\.maxY).max() ?? 0) + 2 * pad, animation: animation)
         } else {
             var t = Transaction()
             t.disablesAnimations = true
@@ -740,8 +742,35 @@ private struct GridScroller: View {
         guard i < new.count else { return }
         let ratio = (top - old[i].minY) / max(old[i].height, 1)
         let target = max(0, new[i].minY + ratio * new[i].height + pad)
-        guard abs(target - dragController.scrollOffsetY) > 0.5 else { return }
-        withAnimation(GridContent.modeSpring) { scrollPosition.scrollTo(y: target) }
+        glideScroll(to: target, contentHeight: (new.map(\.maxY).max() ?? 0) + 2 * pad,
+                    animation: GridContent.modeSpring)
+    }
+
+    /// Keeps the cards still on screen while they rearrange, without ever animating the scroll view.
+    /// The scroll view jumps to its final spot at once, the cards are drawn shifted back by the same
+    /// distance (so nothing moves that frame), and the shift glides to zero on the cards' own spring:
+    /// one motion, one curve. Animating the scroll view instead ran its own motion beside the cards'
+    /// spring (SwiftUI applies a scroll and a content change in separate passes), and the grid wobbled.
+    /// The usual "FLIP" technique: jump to the end, invert with a shift, play the shift back.
+    private func glideScroll(to target: CGFloat, contentHeight: CGFloat, animation: Animation) {
+        let maxOffset = max(0, contentHeight - dragController.gridViewport.height)
+        let to = min(max(0, target), maxOffset)
+        let delta = to - dragController.scrollOffsetY
+        guard abs(delta) > 0.5 else { return }
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            scrollPosition.scrollTo(y: to)
+            glideShift = delta
+        }
+        withAnimation(animation) { glideShift = 0 }
+    }
+
+    /// The grid's full height right now, with its top and bottom padding.
+    private func currentContentHeight() -> CGFloat {
+        let frames = layoutFrames(width: library.gridLayoutWidth, columns: library.renderedGridColumns,
+                                  items: library.filteredAssets)
+        return (frames.map(\.maxY).max() ?? 0) + 40
     }
 
     /// Where a picture sits in the grid's layout right now (nil if it isn't shown).

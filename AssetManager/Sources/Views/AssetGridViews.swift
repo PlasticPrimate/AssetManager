@@ -817,11 +817,16 @@ private struct GridScroller: View {
         var keep = Set<String>()
         var hidden = Set<String>()
         var copies: [GhostCard] = []
+        var missing: [(copy: String, item: AssetItem)] = []
         let selected = library.selectedAssetID
         for k in items.indices {
             let id = items[k].id
             let a = old[k].offsetBy(dx: padX, dy: pad - from), b = new[k].offsetBy(dx: padX, dy: pad - to)
-            let before = a.maxY > 0 && a.minY < viewHeight, after = b.maxY > 0 && b.minY < viewHeight
+            // A little slack at the edges: a card judged just off screen was hidden with no copy, leaving
+            // a gap at the edge until the glide ended.
+            let slack: CGFloat = 60
+            let before = a.maxY > -slack && a.minY < viewHeight + slack
+            let after = b.maxY > -slack && b.minY < viewHeight + slack
             if before || after { keep.insert(id) }
             guard fadeFar else { continue }
             let travel = hypot(b.midX - a.midX, b.midY - a.midY)
@@ -833,6 +838,7 @@ private struct GridScroller: View {
             let image = ThumbnailCache.shared.cachedGridThumbnail(for: items[k], upTo: 4096)
             if before { copies.append(GhostCard(id: id + "<", rect: a, image: image, fadesIn: false, selected: id == selected)) }
             if after { copies.append(GhostCard(id: id + ">", rect: b, image: image, fadesIn: true, selected: id == selected)) }
+            if image == nil, after { missing.append((id + ">", items[k])) }
         }
         dragController.glideKeepBuilt = keep
         dragController.switchUntil = Date().addingTimeInterval(0.8)
@@ -853,6 +859,21 @@ private struct GridScroller: View {
             withTransaction(t) {
                 dragController.glideHidden = []
                 ghosts = []
+            }
+        }
+        // Copies with no picture in memory (cards never loaded, often many when shrinking) load one now
+        // and show it as it arrives; they faded in blank until the real card took over (v0.5.132).
+        let tier = ThumbnailCache.gridTiers[0]
+        for (copy, item) in missing {
+            Task { @MainActor in
+                guard let img = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: CGFloat(tier))?.nsImage,
+                      ghostTarget == next, let idx = ghosts.firstIndex(where: { $0.id == copy }) else { return }
+                let g = ghosts[idx]
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) {
+                    ghosts[idx] = GhostCard(id: g.id, rect: g.rect, image: img, fadesIn: g.fadesIn, selected: g.selected)
+                }
             }
         }
         glideScroll(to: to, contentHeight: contentHeight, animation: animation)

@@ -738,6 +738,16 @@ struct AssetGalleryLayout: Layout {
         var frames: [CGRect] = []
         frames.reserveCapacity(count)
 
+        // SwiftUI sometimes asks how the grid would look in an endless width. Mosaic and Pinboard work
+        // the width into whole numbers and sizes, so an endless width crashed Mosaic (v0.5.99): use a
+        // normal width for that question instead.
+        if mode.sizesByPixels, !containerWidth.isFinite || !colWidth.isFinite {
+            let fallback: CGFloat = 1000
+            return computeFrames(
+                containerWidth: fallback, columns: columns, spacing: spacing, mode: mode,
+                aspectRatios: aspectRatios, pixelSizes: pixelSizes, count: count
+            )
+        }
         if mode == .pinboard {
             return pinboardFrames(
                 containerWidth: containerWidth, unit: colWidth, spacing: spacing,

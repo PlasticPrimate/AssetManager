@@ -155,8 +155,12 @@ extension AssetGalleryLayout {
                 MosaicCache.shared.store(options, for: optionKey)
             }
             let wanted = sizeScales[primary]
-            if let pick = options.min(by: { abs(log($0.scale / wanted)) < abs(log($1.scale / wanted)) }),
-               let tree = pick.tree {
+            // The picture only takes a size once the pointer reaches it, so its corner never runs ahead
+            // of the pointer (snapping to the nearest size made it leap: "boom").
+            let reached = wanted > 1
+                ? options.filter { $0.scale <= wanted * 1.03 }.max { $0.scale < $1.scale }
+                : options.filter { $0.scale >= wanted / 1.03 }.min { $0.scale < $1.scale }
+            if let pick = reached, let tree = pick.tree {
                 sections.replaceSubrange(pick.first...pick.last, with: [tree])
                 s = pick.first - 1
             } else {
@@ -196,6 +200,9 @@ extension AssetGalleryLayout {
         while true {
             level = growing ? level * 1.12 : level / 1.12
             if growing ? level > 4.2 : level < 0.33 { break }
+            // First look for a size just past this step (within 20%), so the drag has in-between sizes
+            // (without this it once leapt from 1.4× straight to 3.9×); only if none fits, any bigger size.
+            func search(capped: Bool) -> (option: ResizeOption, score: CGFloat)? {
             var best: (option: ResizeOption, score: CGFloat)? = nil
             for first in [s, s - 1] where first >= 0 {
                 for last in [s, s + 1] where last < sections.count {
@@ -216,7 +223,11 @@ extension AssetGalleryLayout {
                     }
                     let own = side(normal[primary - range.lowerBound])
                     targets[primary] = own * level
-                    limits[primary] = growing ? own * level...CGFloat.greatestFiniteMagnitude : 0...own * level
+                    if growing {
+                        limits[primary] = own * level...(capped ? own * level * 1.2 : CGFloat.greatestFiniteMagnitude)
+                    } else {
+                        limits[primary] = (capped ? own * level / 1.2 : 0)...own * level
+                    }
                     // Prefer cuts that keep the picture near its old left edge: the grid scrolls to keep
                     // its height on screen, so a sideways move is all that's left to follow.
                     let near = StayNear(index: primary, x: normal[primary - range.lowerBound].minX,
@@ -234,8 +245,10 @@ extension AssetGalleryLayout {
                     }
                 }
             }
+            return best
+            }
             // A small icon once reached 10× when 4× was asked for, and was picked as the "nearest".
-            guard let best, best.option.scale <= 4.5, best.option.scale >= 0.3 else { break }
+            guard let best = search(capped: true) ?? search(capped: false), best.option.scale <= 4.5, best.option.scale >= 0.3 else { break }
             options.append(best.option)
             // The next step starts beyond what this one reached, so every option differs.
             level = growing ? max(level, best.option.scale) : min(level, best.option.scale)

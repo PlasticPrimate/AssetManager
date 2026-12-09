@@ -789,8 +789,7 @@ private struct GridScroller: View {
         }
     }
 
-    /// A new layout (owner's choice, v0.5.146): the old layout fades out over the screen while the new
-    /// cards come in exactly like opening a folder. The page jumps at once to keep the top card where it was, hidden by the fade, the way
+    /// A new layout (owner's choice, v0.5.147): plays exactly the Sort fade-in, keeping the top card. The page jumps at once to keep the top card where it was, hidden by the fade, the way
     /// window resizing never shows a scroll. Gliding showed the page sliding to keep the card in view.
     /// Runs the moment the layout changes (from LibraryStore), before the new layout is drawn.
     private func keepTopCard(fromMode oldMode: GridViewMode) {
@@ -957,7 +956,7 @@ private struct GridScroller: View {
             if abs(1 - k) <= 0.01 { return withTransaction(t0) { change() } }
             pivot = CGPoint(x: (n.minX - k * o.minX) / (1 - k), y: (n.minY - k * o.minY) / (1 - k))
         } else {
-            // A new layout: no zoom (v0.5.142 looked bad); the new cards come in like opening a folder.
+            // A new layout: no zoom (v0.5.142 looked bad); see the Sort fade-in below.
             k = 1
             pivot = .zero
         }
@@ -974,8 +973,7 @@ private struct GridScroller: View {
             ))
         }
         let fade = GridCrossfade(cards: copies, scale: k, pivot: pivot,
-                                 contentPivot: CGPoint(x: pivot.x, y: pivot.y + landed),
-                                 fadeInSpeed: zoom ? 2 : 1000)
+                                 contentPivot: CGPoint(x: pivot.x, y: pivot.y + landed))
         // Cards where the screen lands are built at once (see GridContent), not a frame later; growing,
         // the grid starts zoomed out, so more of it shows at first.
         let reach = max(0, k - 1) * view.height + 60
@@ -992,6 +990,18 @@ private struct GridScroller: View {
         dragController.glideToY = landed
         dragController.glideUntil = Date().addingTimeInterval(0.7)
         dragController.glideRetried = false
+        if !zoom {
+            // A new layout plays exactly the Sort fade-in (owner, v0.5.147): the page jumps at once to keep
+            // the top card, and every card hides and comes in again (TileEntrance), from the top of the
+            // screen. No copy of the old layout: fading over the new cards hid their entrance (v0.5.146).
+            withTransaction(t0) {
+                change()
+                scrollPosition.scrollTo(y: landed)
+            }
+            library.gridRevealToken += 1
+            library.gridRevealTop = landed - padY
+            return
+        }
         let next = fadeTarget + 1
         var t = Transaction()
         t.disablesAnimations = true
@@ -999,16 +1009,10 @@ private struct GridScroller: View {
             change()
             scrollPosition.scrollTo(y: landed)
             crossfade = fade
-            if !zoom {
-                // The new cards come in exactly like opening a folder (TileEntrance), rows counted from
-                // the top of the screen so partway down they cascade like at the top.
-                library.gridRevealToken += 1
-                library.gridRevealTop = landed - padY
-            }
             fadeTarget = next
         }
         // Counts up, so it's always a real change (see glideScroll).
-        withAnimation(zoom ? GridMotion.crossfade : GridMotion.layoutCrossfade) { fadePhase = next }
+        withAnimation(GridMotion.crossfade) { fadePhase = next }
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(650))
             guard fadeTarget == next else { return }
@@ -1392,8 +1396,7 @@ struct GridCrossfade {
     let scale: CGFloat
     let pivot: CGPoint
     let contentPivot: CGPoint
-    /// How much faster the new grid fades in than the copy fades out, so the screen never dips: 2× under
-    /// a zoom; at once for a layout switch, whose cards fade in with their own entrance (TileEntrance).
+    /// How much faster the new grid fades in than the copy fades out, so the screen never dips.
     var fadeInSpeed: CGFloat = 2
 }
 
@@ -1470,9 +1473,6 @@ enum GridMotion {
     /// Column changes and layout switches crossfade (see crossfadeLayouts). The glide curves tried for
     /// layout switches are in ARCHITECTURE ("Layout switch motion").
     static let crossfade = Animation.spring(response: 0.34, dampingFraction: 1)
-    /// A layout switch: the old layout fades out on the same curve and length as the new cards' entrance
-    /// (TileEntrance, as when opening a folder), so the two cross evenly (owner's backup, v0.5.146).
-    static let layoutCrossfade = Animation.timingCurve(0.4, 0, 0.2, 1, duration: 0.55)
 }
 
 /// Unified single-identity SwiftUI Layout for Masonry, Mosaic and Uniform.

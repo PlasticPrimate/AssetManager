@@ -733,7 +733,7 @@ private struct GridScroller: View {
             // A column change glides; see glideRearrange.
             glideRearrange(old: layoutFrames(width: fromWidth, columns: fromColumns, items: items),
                            new: layoutFrames(width: toWidth, columns: toColumns, items: items),
-                           items: items, animation: animation, fadeFar: false)
+                           items: items, animation: animation, fadeFar: true, glideReach: 0.5)
             return
         }
         if dragController.resizeAnchor == nil {
@@ -784,9 +784,12 @@ private struct GridScroller: View {
     ///   screen. Holding the first card at the top edge instead made the fixed point itself jump sideways
     ///   by about 40% of the width, so nothing on screen stayed still (ARCHITECTURE "Audit").
     /// - Every card on screen before or after stays built for the whole glide (glideKeepBuilt).
-    /// - `fadeFar` (layout switches): only cards on screen both before and after glide; the rest fade.
+    /// - `fadeFar`: only cards on screen both before and after glide; the rest fade where they are.
+    ///   `glideReach` (column changes, in screen heights) also lets a card glide that is on screen at
+    ///   one end only, if it travels no further than that; at large sizes, cards that landed from
+    ///   screens away flew all the way down (v0.5.129).
     private func glideRearrange(old: [CGRect], new: [CGRect], items: [AssetItem], animation: Animation,
-                                fadeFar: Bool) {
+                                fadeFar: Bool, glideReach: CGFloat = 0) {
         guard old.count == items.count, new.count == items.count else { return }
         let pad: CGFloat = 20 // the grid's top padding
         let from = dragController.scrollOffsetY
@@ -809,7 +812,10 @@ private struct GridScroller: View {
         for k in items.indices {
             let before = onScreen(old[k], from), after = onScreen(new[k], to)
             if before || after { keep.insert(items[k].id) }
-            if fadeFar && !(before && after) { fading.append(items[k].id) }
+            guard fadeFar, !(before && after) else { continue }
+            let travel = hypot(new[k].midX - old[k].midX, (new[k].midY - to) - (old[k].midY - from))
+            if (before || after) && travel <= glideReach * viewHeight { continue }
+            fading.append(items[k].id)
         }
         if fadeFar { dragController.refreshIdentity(of: fading) }
         dragController.glideKeepBuilt = keep
@@ -1313,6 +1319,22 @@ struct AssetTileView: View {
 
     @ViewState private var thumbnail: NSImage?
     @ViewState private var isHovered: Bool = false
+
+    init(item: AssetItem, library: LibraryStore, mosaicRole: Int? = nil, previewTier: Int,
+         onDragStart: @escaping (NSImage?, CGPoint) -> Void,
+         onDragMoved: @escaping (CGSize, Bool) -> Void,
+         onDragEnd: @escaping (NSDragOperation) -> Void) {
+        self.item = item
+        self._library = Bindable(library)
+        self.mosaicRole = mosaicRole
+        self.previewTier = previewTier
+        self.onDragStart = onDragStart
+        self.onDragMoved = onDragMoved
+        self.onDragEnd = onDragEnd
+        // A new card shows the picture already in memory from its first frame. It used to start empty and
+        // fetch it a moment later, so cards made during a rearrange flashed their grey placeholder.
+        _thumbnail = SwiftUI.State(initialValue: ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: previewTier))
+    }
     /// Which of the − (-1) and + (1) buttons the pointer is over, for its highlight.
     @ViewState private var hoveredStep: Int? = nil
     @ViewState private var currentCardSize: CGSize = .zero

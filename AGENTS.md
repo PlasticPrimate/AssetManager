@@ -14,7 +14,8 @@
 - Record failed attempts under their HANDOFF item while the work is open, then move them to ARCHITECTURE.md once it ships.
 
 ## Testing
-- The owner tests by installing releases. Agents only run `swift build -c release`: no test suites, benchmarks or repeated runs.
+- The owner tests by installing releases through Sparkle on the MacBook Air (the test machine). "Commit it so I can test" means release it; don't offer branches or local builds instead.
+- Agents only run `swift build -c release`: no test suites, benchmarks or repeated runs.
 - **Exception, file safety:** when code moves, renames, overwrites or deletes the owner's files, check it once on throwaway files first.
 - **Exception, looks:** when matching how controls look, render them offscreen to a PNG and compare before releasing.
 

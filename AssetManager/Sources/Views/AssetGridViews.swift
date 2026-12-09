@@ -595,17 +595,14 @@ private struct GridScroller: View {
     let columns: Int
     @ViewState private var scrollPosition = ScrollPosition()
     @ViewState private var window = GridWindow(top: 0, height: 1200, basis: 0)
-    /// A rearrange's glide home (see glideScroll): `glidePhase` animates up to `glideTarget`, and the
-    /// cards are drawn `glideDelta` × (target − phase) below their place.
-    @ViewState private var glidePhase: Double = 0
-    @ViewState private var glideTarget: Double = 0
-    @ViewState private var glideDelta: CGFloat = 0
+    /// How far the cards are drawn below their place while a rearrange glides home (see glideScroll).
+    @ViewState private var glideShift: CGFloat = 0
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
         ScrollView(.vertical) {
                 GridContent(library: library, columns: columns, window: window)
-                    .modifier(GlideShift(phase: glidePhase, target: glideTarget, delta: glideDelta))
+                    .offset(y: glideShift)
             }
             .onGeometryChange(for: CGRect.self) { geo in
                 geo.frame(in: .global)
@@ -762,17 +759,14 @@ private struct GridScroller: View {
         guard abs(delta) > 0.5 else { return }
         var t = Transaction()
         t.disablesAnimations = true
-        let next = glideTarget + 1
         withTransaction(t) {
             scrollPosition.scrollTo(y: to)
-            glideDelta = delta
-            glideTarget = next
+            glideShift = delta
         }
-        // The phase only ever counts up, so this is always a real change that starts in the same frame as
-        // the cards' glide. Setting a shift and clearing it in one moment was sometimes merged into "no
-        // change" and flashed (v0.5.125); clearing it a tick later put the two glides a frame out of step,
-        // and the top card wobbled (v0.5.126).
-        withAnimation(animation) { glidePhase = next }
+        // On the next tick, after the shifted grid has been drawn: written in the same moment, SwiftUI
+        // sometimes merged both writes into "no change", so nothing glided and the grid flashed to its new
+        // place (v0.5.125).
+        DispatchQueue.main.async { withAnimation(animation) { glideShift = 0 } }
     }
 
     /// The grid's full height right now, with its top and bottom padding.
@@ -1015,20 +1009,6 @@ private struct GridContent: View {
         if dragController.settledContentHeight != height {
             dragController.settledContentHeight = height
         }
-    }
-}
-
-/// Draws the grid shifted down by `delta` × (target − phase); only the phase animates (see glideScroll).
-private struct GlideShift: ViewModifier, @preconcurrency Animatable {
-    var phase: Double
-    let target: Double
-    let delta: CGFloat
-    var animatableData: Double {
-        get { phase }
-        set { phase = newValue }
-    }
-    func body(content: Content) -> some View {
-        content.offset(y: delta * CGFloat(min(1, max(0, target - phase))))
     }
 }
 

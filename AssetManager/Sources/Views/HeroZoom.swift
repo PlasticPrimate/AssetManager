@@ -7,6 +7,9 @@ import SwiftUI
 
 /// The flying picture. `rect` is in window (SwiftUI global) coordinates.
 struct HeroZoom: Equatable {
+    /// Unique per new flight (preserved on mid-air retarget) so SwiftUI always mounts a fresh layer
+    /// cleanly even when re-opening the exact same photo mid-close.
+    let flightID: UUID
     let assetID: String
     let image: NSImage
     var rect: CGRect
@@ -16,6 +19,8 @@ struct HeroZoom: Equatable {
     let drawSize: CGSize
     /// The card's place, covered by a blank patch while the picture is out of it.
     var cardRect: CGRect
+    /// Visible grid viewport so the blank patch over a partially clipped card never paints over the top bar.
+    var cardClipRect: CGRect?
     /// Changes on every retarget, so an older flight finishing can't remove a newer one.
     var token = UUID()
 
@@ -62,12 +67,13 @@ struct HeroZoom: Equatable {
     }
 
     static func == (a: HeroZoom, b: HeroZoom) -> Bool {
-        a.token == b.token && a.rect == b.rect && a.cornerRadius == b.cornerRadius
+        a.flightID == b.flightID && a.token == b.token && a.rect == b.rect && a.cornerRadius == b.cornerRadius
     }
 }
 
 /// An open that waits for the viewer's first layout, to know where the picture lands.
 struct PendingHeroOpen {
+    let id = UUID()
     let assetID: String
     let aspect: CGFloat
     let image: NSImage
@@ -93,8 +99,15 @@ enum TileFrames {
         gridView = view
     }
 
-    /// The card's frame in window coordinates, if at least `share` of it is showing below the top bar.
-    static func visibleFrame(for id: String, share: CGFloat = 0.5) -> CGRect? {
+    /// The visible grid viewport in window coordinates (used to check visibility and clip `HeroCardGap`).
+    static var gridClipArea: CGRect? {
+        guard let view = gridView, let content = view.window?.contentView else { return nil }
+        return view.gridViewportInWindow
+            ?? CGRect(x: 0, y: 48, width: content.bounds.width, height: content.bounds.height - 48)
+    }
+
+    /// The card's frame in window coordinates, if at least `share` of it is visible in the grid.
+    static func visibleFrame(for id: String, share: CGFloat = 0.05) -> CGRect? {
         guard let view = gridView,
               let content = view.window?.contentView,
               let cardRect = view.cardFrameInGrid(for: id) else { return nil }
@@ -118,14 +131,25 @@ protocol GridCardFrameProviding: AnyObject {
 extension LibraryStore {
     /// Open the viewer zooming out of the picture's card (fades instead if the card isn't on screen).
     func openLightboxZooming(_ item: AssetItem, cardImage: NSImage?) {
+        // Cancel any in-flight close animation immediately so it can never clobber this new open.
+        endHeroZoomNow()
         selectedAssetID = item.id
         if HeroZoom.isAllowed, item.mediaType != .video,
            let image = ThumbnailCache.shared.syncFullImage(for: item)
                ?? ThumbnailCache.shared.syncPreviewImage(for: item)
-               ?? cardImage,
+               ?? cardImage
+               ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item),
            let from = TileFrames.visibleFrame(for: item.id) {
             let aspect = HeroZoom.aspectRatio(for: item, fallbackImage: image)
-            pendingHeroOpen = PendingHeroOpen(assetID: item.id, aspect: aspect, image: image, from: from)
+            let pending = PendingHeroOpen(assetID: item.id, aspect: aspect, image: image, from: from)
+            pendingHeroOpen = pending
+            // Safety net: if the viewer never reports a stage frame within 80ms, release `pendingHeroOpen`
+            // so `isHeroFlying` can never keep the viewer image hidden.
+            let pendingID = pending.id
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                guard let self, self.pendingHeroOpen?.id == pendingID else { return }
+                self.pendingHeroOpen = nil
+            }
         }
         lightboxAssetID = item.id
     }
@@ -140,67 +164,37 @@ extension LibraryStore {
                 drawSize: to.size, cardRect: pending.from)
     }
 
-    /// Close the viewer, shrinking the picture back into its card. If the open flight is still settling,
-    /// reverse straight back into its current card without scrolling the grid (scrolling mid-open moved
-    /// the card out from under the flying copy). Otherwise, if the card still needs scrolling into view,
-    /// wait until the scroll offset actually reaches the target so the landing spot always matches.
+    /// Unified close (Option A — Apple Photos style, zero polling):
+    /// - Any card still visible on screen shrinks straight back into its current frame immediately
+    ///   (partially cut-off opening cards were already scrolled cleanly into view behind the opaque
+    ///   viewer once the open glide finished; a mid-open Esc reverses into the exact unmoved card).
+    /// - If the card is completely off-screen (e.g. after a big window resize), scroll it into view
+    ///   and fade out cleanly instead of stalling in a polling loop.
     func closeLightbox() {
-        guard let id = lightboxAssetID, !isClosingLightbox else { return }
-        if heroZoom?.assetID == id {
-            if pendingHeroFlight?.assetID == id {
-                // Open flight hasn't even left the card yet: cancel cleanly.
-                endHeroZoomNow()
-                lightboxAssetID = nil
-                return
-            }
-            finishClosingLightbox(id)
+        guard let id = lightboxAssetID else { return }
+        if heroZoom?.assetID == id, pendingHeroFlight?.assetID == id {
+            // Open flight hasn't left the card yet: cancel cleanly.
+            endHeroZoomNow()
+            lightboxAssetID = nil
             return
         }
-        let flies = HeroZoom.isAllowed && !lightboxBlocksZoomBack && lightboxAsset?.mediaType != .video
-        guard let targetY = drag.revealPicture?(id), flies else {
-            finishClosingLightbox(id)
-            return
-        }
-        // Wait until the scroll view actually reaches `targetY` (never check `share: 0.99`, which passes
-        // before small edge scrolls apply and causes a target mismatch).
-        isClosingLightbox = true
-        func attempt(_ left: Int) {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
-                guard let self else { return }
-                guard self.lightboxAssetID == id else { self.isClosingLightbox = false; return }
-                let reached = abs(self.drag.scrollOffsetY - targetY) < 1.5
-                    || (targetY <= 1 && self.drag.scrollOffsetY <= 1)
-                    || (targetY >= self.drag.maxScrollOffsetY - 1 && self.drag.scrollOffsetY >= self.drag.maxScrollOffsetY - 1)
-                if reached && TileFrames.visibleFrame(for: id) != nil {
-                    self.isClosingLightbox = false
-                    self.finishClosingLightbox(id)
-                } else if left == 0 {
-                    // Scroll didn't settle in time: close with a clean fade instead of flying to a stale spot.
-                    self.isClosingLightbox = false
-                    self.lightboxAssetID = nil
-                } else {
-                    attempt(left - 1)
-                }
-            }
-        }
-        attempt(12)
-    }
-
-    private func finishClosingLightbox(_ id: String) {
         if HeroZoom.isAllowed, !lightboxBlocksZoomBack,
-           let asset = lightboxAsset, asset.mediaType != .video,
-           let to = TileFrames.visibleFrame(for: id) {
-            if heroZoom?.assetID == id {
-                // Still flying in: turn around from where it is now.
-                let zoom = heroZoom!
-                flyHero(assetID: id, image: zoom.image, from: .zero, to: to, corner: StudioTheme.radiusCard,
-                        drawSize: zoom.drawSize, cardRect: to)
-            } else if let stage = lightboxStageFrame,
-                      let image = ThumbnailCache.shared.syncPreviewImage(for: asset) ?? ThumbnailCache.shared.cachedMicroThumbnail(for: asset) {
-                let aspect = HeroZoom.aspectRatio(for: asset, fallbackImage: image)
-                let from = HeroZoom.fittedRect(in: stage, aspect: aspect, chromeless: lightboxIsChromeless)
-                flyHero(assetID: id, image: image, from: from, to: to, corner: StudioTheme.radiusCard,
-                        drawSize: from.size, cardRect: to)
+           let asset = lightboxAsset, asset.mediaType != .video {
+            if let to = TileFrames.visibleFrame(for: id) {
+                if heroZoom?.assetID == id {
+                    let zoom = heroZoom!
+                    flyHero(assetID: id, image: zoom.image, from: .zero, to: to, corner: StudioTheme.radiusCard,
+                            drawSize: zoom.drawSize, cardRect: to)
+                } else if let stage = lightboxStageFrame,
+                          let image = ThumbnailCache.shared.syncPreviewImage(for: asset)
+                              ?? ThumbnailCache.shared.cachedMicroThumbnail(for: asset) {
+                    let aspect = HeroZoom.aspectRatio(for: asset, fallbackImage: image)
+                    let from = HeroZoom.fittedRect(in: stage, aspect: aspect, chromeless: lightboxIsChromeless)
+                    flyHero(assetID: id, image: image, from: from, to: to, corner: StudioTheme.radiusCard,
+                            drawSize: from.size, cardRect: to)
+                }
+            } else {
+                _ = drag.revealPicture?(id)
             }
         }
         lightboxAssetID = nil
@@ -211,37 +205,12 @@ extension LibraryStore {
         heroScrollStart = nil
         pendingHeroOpen = nil
         pendingHeroFlight = nil
-        let waiters = heroFlightWaiters
-        heroFlightWaiters.removeAll()
-        for cont in waiters.values { cont.resume() }
         guard heroZoom != nil || heroHiddenID != nil else { return }
         var t = Transaction()
         t.disablesAnimations = true
         withTransaction(t) {
             heroZoom = nil
             heroHiddenID = nil
-        }
-    }
-
-    /// Suspends until the active hero open flight has completely settled (cancellation-safe) so heavy
-    /// 3,200px GPU uploads and neighbor preloading never stutter mid-animation.
-    func waitForHeroFlightToSettle() async {
-        guard heroZoom != nil || pendingHeroOpen != nil else { return }
-        let id = UUID()
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                if Task.isCancelled || (heroZoom == nil && pendingHeroOpen == nil) {
-                    cont.resume()
-                    return
-                }
-                heroFlightWaiters[id] = cont
-            }
-        } onCancel: {
-            Task { @MainActor [weak self] in
-                if let cont = self?.heroFlightWaiters.removeValue(forKey: id) {
-                    cont.resume()
-                }
-            }
         }
     }
 
@@ -257,14 +226,11 @@ extension LibraryStore {
             var t = Transaction()
             t.disablesAnimations = true
             withTransaction(t) {
-                heroZoom = HeroZoom(assetID: assetID, image: image, rect: from, cornerRadius: startCorner,
-                                    drawSize: drawSize, cardRect: cardRect, token: mountToken)
+                heroZoom = HeroZoom(flightID: UUID(), assetID: assetID, image: image, rect: from,
+                                    cornerRadius: startCorner, drawSize: drawSize, cardRect: cardRect,
+                                    cardClipRect: TileFrames.gridClipArea, token: mountToken)
                 heroHiddenID = assetID
             }
-            // Wait for `HeroZoomLayer.onAppear` -> `launchPendingHeroFlight(token:)` instead of firing
-            // `DispatchQueue.main.async` right away: when `beginHeroOpen` runs inside `.onGeometryChange`,
-            // `DispatchQueue.main.async` can run before the next display commit, overwriting `rect` to
-            // `to` before `HeroZoomLayer` ever renders at `from` and skipping the animation completely.
             return
         }
         pendingHeroFlight = nil
@@ -378,18 +344,23 @@ private struct AnimatedHeroImage: View, @preconcurrency Animatable {
     }
 }
 
-/// A blank patch over the card while its picture is away, drawn under the viewer. Hiding the card
-/// itself would make every card on screen rebuild just as the zoom starts, causing a stutter.
+/// A blank patch over the card while its picture is away, drawn under the viewer and clipped to
+/// the grid viewport so partially cut-off cards never paint a dark box over the top bar.
 struct HeroCardGap: View {
     let rect: CGRect
+    let clipRect: CGRect?
 
     var body: some View {
         GeometryReader { geo in
             let origin = geo.frame(in: .global).origin
-            RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
-                .fill(StudioTheme.bgCanvas)
-                .frame(width: rect.width + 4, height: rect.height + 4)
-                .position(x: rect.midX - origin.x, y: rect.midY - origin.y)
+            let raw = rect.insetBy(dx: -2, dy: -2)
+            let patch = clipRect.map { raw.intersection($0) } ?? raw
+            if !patch.isNull, patch.width > 0, patch.height > 0 {
+                RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                    .fill(StudioTheme.bgCanvas)
+                    .frame(width: patch.width, height: patch.height)
+                    .position(x: patch.midX - origin.x, y: patch.midY - origin.y)
+            }
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)

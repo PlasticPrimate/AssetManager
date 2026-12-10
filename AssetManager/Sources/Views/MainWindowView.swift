@@ -144,7 +144,7 @@ struct MainWindowView: View {
 
             // Covers the card whose picture is zooming (HeroZoom.swift)
             if let hero = library.heroZoom {
-                HeroCardGap(rect: hero.cardRect)
+                HeroCardGap(rect: hero.cardRect, clipRect: hero.cardClipRect)
                     .transition(.identity)
                     .zIndex(19)
             }
@@ -161,7 +161,7 @@ struct MainWindowView: View {
                 HeroZoomLayer(zoom: hero) {
                     library.launchPendingHeroFlight(token: hero.token)
                 }
-                .id(hero.assetID)
+                .id(hero.flightID)
                 .transition(.identity)
                 .zIndex(25)
             }

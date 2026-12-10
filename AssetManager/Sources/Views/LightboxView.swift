@@ -83,6 +83,11 @@ struct LightboxView: View {
                             library.lightboxStageFrame = stage
                             library.beginHeroOpen(stage: stage)
                         }
+                        .onChange(of: library.pendingHeroOpen?.id) { _, _ in
+                            if let stage = library.lightboxStageFrame {
+                                library.beginHeroOpen(stage: stage)
+                            }
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -193,11 +198,9 @@ struct LightboxView: View {
                         loadedAssetID = targetID
                     }
 
-                    // 3. Eagerly decode 3,200px full-res off main thread in parallel with the hero flight,
-                    // then wait until the zoom settles before swapping onto the GPU (zero mid-flight stutter).
+                    // 3. Eagerly decode 3,200px full-res off main thread and swap immediately without animation
+                    // (decoupled from HeroZoom so full-res display can never stall behind zoom state).
                     let decoded = await ThumbnailCache.shared.fullImage(for: asset)?.nsImage
-                    guard !Task.isCancelled else { return }
-                    await library.waitForHeroFlightToSettle()
                     guard !Task.isCancelled else { return }
                     if let decoded {
                         var t = Transaction()
@@ -219,8 +222,6 @@ struct LightboxView: View {
                 loadedAssetID = targetID
                 let rendered = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier), lane: .viewer)?.nsImage
                 guard !Task.isCancelled else { return }
-                await library.waitForHeroFlightToSettle()
-                guard !Task.isCancelled else { return }
                 var t = Transaction()
                 t.disablesAnimations = true
                 withTransaction(t) {
@@ -228,12 +229,15 @@ struct LightboxView: View {
                 }
             }
 
-            // Wait for any open zoom flight to finish before warming neighbor textures.
-            await library.waitForHeroFlightToSettle()
-            guard !Task.isCancelled else { return }
+            // Avoid competing with the 0.34s open glide before warming neighboring full-res images.
+            if library.heroZoom != nil {
+                try? await Task.sleep(for: .milliseconds(360))
+                guard !Task.isCancelled else { return }
+            }
             preloadNeighbors()
         }
         .onDisappear {
+            library.lightboxStageFrame = nil
             preloadTask?.cancel()
             preloadTask = nil
             player?.pause()

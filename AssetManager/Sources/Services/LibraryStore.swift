@@ -142,8 +142,6 @@ final class LibraryStore {
     var heroHiddenID: String?
     /// Grid scroll position when a closing flight began; scrolling away from it ends the flight.
     @ObservationIgnored var heroScrollStart: CGFloat?
-    /// Continuations waiting for the open hero flight to settle before uploading 3,200px full-res textures.
-    @ObservationIgnored var heroFlightWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     /// Pending target waiting for `HeroZoomLayer` to mount at `from` before starting the animated flight.
     @ObservationIgnored var pendingHeroFlight: PendingHeroFlight?
     var pendingHeroOpen: PendingHeroOpen?
@@ -176,8 +174,6 @@ final class LibraryStore {
     var focusSearchTrigger: Int = 0
     var pendingSearchFocus: Bool = false
     var keyboardNavTrigger: Int = 0
-    /// Closing the viewer waits a moment while the grid scrolls the picture's card into full view.
-    @ObservationIgnored var isClosingLightbox = false
     var lightboxZoomTrigger: Int = 0
     var pendingLightboxZoomDelta: Double = 0
     /// Live grid width, updated on every frame while the sidebar/Inspector slide. Deliberately not

@@ -9,7 +9,7 @@
 
 ## Working rules
 - `git pull` first, because the other agent may have shipped.
-- **No backtracking, no guesses:** prove the exact cause before changing code—if reading code alone isn't 100% conclusive, ask the owner to approve one targeted local diagnostic instead of shipping a guess (v0.5.166–173 backtracked on working zoom and full-res loading via rapid unverified patches). Audit working behavior in the touched area before shipping so nothing regresses.
+- **No backtracking, no guesses:** prove the exact cause before changing code, and audit working behavior in the touched area before shipping so nothing regresses (v0.5.166–173 backtracked on zoom and full-res loading via unverified patches).
 - Ship one change per release, with a short "what to check" list.
 - Ask before changing anything the owner has signed off: sliders, traffic lights, the loading screen.
 - When asked to change one visual property (like font size), change only that property — never alter font family, capitalization or color unasked.
@@ -20,6 +20,7 @@
 - Agents only run `./scripts/build.sh release`: no test suites, benchmarks or repeated runs—only run extra tests when the owner asks, or ask the owner to approve first if a check feels critical. (Running `build.sh` instead of raw `swift build` records a source fingerprint so `release.sh` skips a redundant ~28s recompile.)
 - **Exception, file safety:** when code moves, renames, overwrites or deletes the owner's files, check it once on throwaway files first.
 - **Exception, looks:** when matching how controls look, render them offscreen to a PNG and compare before releasing.
+- **Exception, timing & performance:** for animation/state-timing bugs or big-folder slowdowns, run one throwaway local check (synthetic data, zero NAS access, never committed) to prove the cause and verify the fix before releasing.
 
 ## Data and the machine
 - **The NAS holds the only originals:** ask before deleting, overwriting or bulk-moving anything there.

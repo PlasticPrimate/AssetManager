@@ -277,7 +277,7 @@ struct SidebarView: View {
                     .frame(width: 16, alignment: .center)
 
                 Text(title)
-                    .font(StudioTheme.eyebrow(13))
+                    .font(StudioTheme.eyebrow(12.5))
                     .tracking(0.9)
                     .foregroundStyle(StudioTheme.textMuted)
 

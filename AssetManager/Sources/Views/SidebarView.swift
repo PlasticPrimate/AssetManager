@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SidebarView: View {
     @Bindable var library: LibraryStore
@@ -19,38 +20,64 @@ struct SidebarView: View {
                     // SEARCH TAB (above Library)
                     searchRow
 
-                    // LIBRARY (collapsible with icon)
+                    // LIBRARY (collapsible with icon + new folder button)
                     VStack(alignment: .leading, spacing: 2) {
-                        collapsibleSectionHeader(
-                            title: "LIBRARY",
-                            icon: "square.stack",
-                            isExpanded: $isLibraryExpanded
-                        )
+                        HStack(spacing: 4) {
+                            collapsibleSectionHeader(
+                                title: "LIBRARY",
+                                icon: "square.stack",
+                                isExpanded: $isLibraryExpanded
+                            )
+                            Spacer(minLength: 4)
+                            Button {
+                                library.libraryFolderEditor = LibraryFolderEditorRequest(
+                                    mode: .create(parentID: nil, initialAssetPath: nil)
+                                )
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(StudioTheme.textSecondary)
+                                    .frame(width: 20, height: 20)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("New Library Folder (⌘⇧N)")
+                        }
+                        .padding(.trailing, 4)
+                        .contextMenu {
+                            Button("New Folder…") {
+                                library.libraryFolderEditor = LibraryFolderEditorRequest(
+                                    mode: .create(parentID: nil, initialAssetPath: nil)
+                                )
+                            }
+                            let hidden = library.hiddenBuiltInKinds
+                            if !hidden.isEmpty {
+                                Divider()
+                                ForEach(hidden, id: \.self) { kind in
+                                    Button("Show \(library.builtInTitle(for: kind))") {
+                                        library.setBuiltIn(kind, hidden: false)
+                                    }
+                                }
+                            }
+                            if library.hasCustomLibraryBuiltIns {
+                                Divider()
+                                Button("Reset Built-in Items") {
+                                    library.resetBuiltInLibraryItems()
+                                }
+                            }
+                        }
 
                         if isLibraryExpanded {
-                            sidebarRow(
-                                title: "All Assets",
-                                icon: "square.grid.2x2",
-                                count: library.allAssets.count,
-                                isSelected: library.selection == .allAssets
-                            ) {
-                                library.selection = .allAssets
-                            }
-                            sidebarRow(
-                                title: "Recent",
-                                icon: "clock",
-                                count: nil,
-                                isSelected: library.selection == .recent
-                            ) {
-                                library.selection = .recent
-                            }
-                            sidebarRow(
-                                title: "Favorites",
-                                icon: "star",
-                                count: library.favoritePaths.count,
-                                isSelected: library.selection == .favorites
-                            ) {
-                                library.selection = .favorites
+                            let rows = visibleLibraryRows()
+                            let showChevronSlot = library.hasAnyNestedLibraryFolders
+                            VStack(alignment: .leading, spacing: 1) {
+                                ForEach(rows) { row in
+                                    LibrarySidebarRowView(
+                                        row: row,
+                                        showChevronSlot: showChevronSlot,
+                                        library: library
+                                    )
+                                }
                             }
                         }
                     }
@@ -264,6 +291,57 @@ struct SidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: - Library Virtual Folders & Built-in Items
+
+    fileprivate struct VisibleLibraryRow: Identifiable {
+        enum Kind {
+            case builtIn(BuiltInLibraryKind)
+            case folder(LibraryFolder)
+        }
+        let id: String
+        let kind: Kind
+        let depth: Int
+        let hasChildren: Bool
+    }
+
+    private func visibleLibraryRows() -> [VisibleLibraryRow] {
+        var rows: [VisibleLibraryRow] = []
+        var visited = Set<UUID>()
+
+        func appendFolder(_ folder: LibraryFolder, depth: Int) {
+            guard visited.insert(folder.id).inserted else { return }
+            let children = library.childLibraryFolders(of: folder.id)
+            rows.append(VisibleLibraryRow(
+                id: LibrarySidebarItemID.folder(folder.id).persistenceKey,
+                kind: .folder(folder),
+                depth: depth,
+                hasChildren: !children.isEmpty
+            ))
+            if !children.isEmpty && library.isLibraryFolderExpanded(folder.id) {
+                for child in children {
+                    appendFolder(child, depth: depth + 1)
+                }
+            }
+        }
+
+        for item in library.topLevelLibraryItems {
+            switch item {
+            case .builtIn(let kind):
+                rows.append(VisibleLibraryRow(
+                    id: item.persistenceKey,
+                    kind: .builtIn(kind),
+                    depth: 0,
+                    hasChildren: false
+                ))
+            case .folder(let id):
+                if let folder = library.libraryFolder(withID: id) {
+                    appendFolder(folder, depth: 0)
+                }
+            }
+        }
+        return rows
     }
 
     // MARK: - Device & Nested Folder Tree
@@ -531,6 +609,374 @@ private struct SidebarTreeRow: View {
         .onHover { hovering in
             isHovered = hovering
         }
+    }
+}
+
+private struct LibrarySidebarRowView: View {
+    let row: SidebarView.VisibleLibraryRow
+    let showChevronSlot: Bool
+    @Bindable var library: LibraryStore
+
+    @ViewState private var isHovered: Bool = false
+    @ViewState private var dropPlacement: LibraryStore.LibraryDropPlacement? = nil
+
+    private var title: String {
+        switch row.kind {
+        case .builtIn(let kind): return library.builtInTitle(for: kind)
+        case .folder(let folder): return folder.name
+        }
+    }
+
+    private var icon: String {
+        switch row.kind {
+        case .builtIn(let kind): return kind.systemImage
+        case .folder: return "folder"
+        }
+    }
+
+    private var count: Int? {
+        switch row.kind {
+        case .builtIn(.allAssets): return library.allAssets.count
+        case .builtIn(.recent): return nil
+        case .builtIn(.favorites): return library.favoritePaths.count
+        case .folder(let folder): return library.assetCount(forLibraryFolder: folder.id)
+        }
+    }
+
+    private var isSelected: Bool {
+        switch row.kind {
+        case .builtIn(let kind): return library.selection == kind.selection
+        case .folder(let folder): return library.selection == .libraryFolder(folder.id)
+        }
+    }
+
+    private var isExpanded: Bool {
+        if case .folder(let folder) = row.kind {
+            return library.isLibraryFolderExpanded(folder.id)
+        }
+        return false
+    }
+
+    private var acceptsAssetDrop: Bool {
+        switch row.kind {
+        case .folder: return true
+        case .builtIn(.favorites): return true
+        case .builtIn: return false
+        }
+    }
+
+    private var allowsNestDrop: Bool {
+        if case .folder = row.kind { return true }
+        return false
+    }
+
+    private var indent: CGFloat {
+        CGFloat(min(row.depth, 6)) * 12
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if indent > 0 {
+                Spacer().frame(width: indent)
+            }
+
+            if showChevronSlot {
+                if row.hasChildren, case .folder(let folder) = row.kind {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            library.toggleLibraryFolderExpanded(folder.id)
+                        }
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(isHovered || isSelected ? StudioTheme.textSecondary : StudioTheme.textMuted)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                            .frame(width: 16, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Color.clear
+                        .frame(width: 16, height: 26)
+                }
+            }
+
+            Button {
+                switch row.kind {
+                case .builtIn(let kind): library.selection = kind.selection
+                case .folder(let folder): library.selection = .libraryFolder(folder.id)
+                }
+            } label: {
+                HStack(spacing: showChevronSlot ? 7 : 8) {
+                    Image(systemName: icon)
+                        .font(.system(size: 12.5, weight: .regular))
+                        .foregroundStyle(isSelected || dropPlacement == .into ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                        .frame(width: 16, alignment: .center)
+
+                    Text(title)
+                        .font(StudioTheme.ui(12.5, weight: isSelected ? .medium : .regular))
+                        .foregroundStyle(isSelected || dropPlacement == .into ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    if let count, count > 0 {
+                        Text("\(count)")
+                            .font(StudioTheme.mono(10.5))
+                            .foregroundStyle(StudioTheme.textMuted)
+                    }
+                }
+                .padding(.vertical, showChevronSlot ? 5 : 6)
+                .padding(.leading, showChevronSlot ? 2 : 8)
+                .padding(.trailing, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.leading, showChevronSlot ? 4 : 0)
+        .background(
+            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                .fill(
+                    dropPlacement == .into
+                        ? StudioTheme.bgChip
+                        : (isSelected
+                            ? StudioTheme.bgSurfaceHover
+                            : (isHovered ? StudioTheme.bgSurfaceHover.opacity(0.45) : Color.clear))
+                )
+        )
+        .overlay {
+            if dropPlacement == .into {
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                    .stroke(StudioTheme.accentFocus.opacity(0.65), lineWidth: 1.5)
+            }
+        }
+        .overlay(alignment: .top) {
+            if dropPlacement == .before {
+                Rectangle()
+                    .fill(StudioTheme.accentFocus)
+                    .frame(height: 2)
+                    .padding(.leading, (showChevronSlot ? 20 : 8) + indent)
+                    .padding(.trailing, 6)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if dropPlacement == .after {
+                Rectangle()
+                    .fill(StudioTheme.accentFocus)
+                    .frame(height: 2)
+                    .padding(.leading, (showChevronSlot ? 20 : 8) + indent)
+                    .padding(.trailing, 6)
+            }
+        }
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .onDrag {
+            library.draggingLibraryItemKey = row.id
+            return NSItemProvider(item: row.id as NSString, typeIdentifier: UTType.librarySidebarItem.identifier)
+        }
+        .onDrop(
+            of: [.assetManagerID, .librarySidebarItem],
+            delegate: LibraryRowDropDelegate(
+                targetKey: row.id,
+                targetKind: row.kind,
+                acceptsAssetDrop: acceptsAssetDrop,
+                allowsNestDrop: allowsNestDrop,
+                library: library,
+                dropPlacement: $dropPlacement
+            )
+        )
+        .contextMenu {
+            rowContextMenu
+        }
+    }
+
+    @ViewBuilder
+    private var rowContextMenu: some View {
+        switch row.kind {
+        case .builtIn(let kind):
+            Button("Rename…") {
+                library.libraryFolderEditor = LibraryFolderEditorRequest(mode: .renameBuiltIn(kind))
+            }
+            let itemID = LibrarySidebarItemID.builtIn(kind)
+            if library.canNudgeLibraryItem(itemID, direction: -1) {
+                Button("Move Up") {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        library.nudgeLibraryItem(itemID, direction: -1)
+                    }
+                }
+            }
+            if library.canNudgeLibraryItem(itemID, direction: 1) {
+                Button("Move Down") {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        library.nudgeLibraryItem(itemID, direction: 1)
+                    }
+                }
+            }
+            if kind.canHide {
+                Divider()
+                Button("Hide from Library") {
+                    library.setBuiltIn(kind, hidden: true)
+                }
+            }
+            let hidden = library.hiddenBuiltInKinds
+            if !hidden.isEmpty || library.hasCustomLibraryBuiltIns {
+                Divider()
+                if !hidden.isEmpty {
+                    Menu("Show Hidden") {
+                        ForEach(hidden, id: \.self) { hiddenKind in
+                            Button(library.builtInTitle(for: hiddenKind)) {
+                                library.setBuiltIn(hiddenKind, hidden: false)
+                            }
+                        }
+                    }
+                }
+                if library.hasCustomLibraryBuiltIns {
+                    Button("Reset Built-in Items") {
+                        library.resetBuiltInLibraryItems()
+                    }
+                }
+            }
+
+        case .folder(let folder):
+            Button("New Subfolder…") {
+                library.libraryFolderEditor = LibraryFolderEditorRequest(
+                    mode: .create(parentID: folder.id, initialAssetPath: nil)
+                )
+            }
+            Button("Rename…") {
+                library.libraryFolderEditor = LibraryFolderEditorRequest(mode: .renameFolder(folder.id))
+            }
+            let itemID = LibrarySidebarItemID.folder(folder.id)
+            if library.canNudgeLibraryItem(itemID, direction: -1) {
+                Button("Move Up") {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        library.nudgeLibraryItem(itemID, direction: -1)
+                    }
+                }
+            }
+            if library.canNudgeLibraryItem(itemID, direction: 1) {
+                Button("Move Down") {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        library.nudgeLibraryItem(itemID, direction: 1)
+                    }
+                }
+            }
+            if folder.parentID != nil {
+                Button("Move to Top Level") {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        library.moveLibraryFolderToTopLevel(folder.id)
+                    }
+                }
+            }
+            Divider()
+            Button("Delete Folder", role: .destructive) {
+                library.deleteLibraryFolder(folder.id)
+            }
+        }
+    }
+}
+
+@MainActor
+private struct LibraryRowDropDelegate: DropDelegate {
+    let targetKey: String
+    let targetKind: SidebarView.VisibleLibraryRow.Kind
+    let acceptsAssetDrop: Bool
+    let allowsNestDrop: Bool
+    let library: LibraryStore
+    @Binding var dropPlacement: LibraryStore.LibraryDropPlacement?
+
+    func validateDrop(info: DropInfo) -> Bool {
+        if info.hasItemsConforming(to: [.assetManagerID]) {
+            return acceptsAssetDrop && library.drag.draggingID != nil
+        }
+        if info.hasItemsConforming(to: [.librarySidebarItem]) {
+            return library.draggingLibraryItemKey != nil
+        }
+        return false
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        if info.hasItemsConforming(to: [.assetManagerID]) {
+            guard acceptsAssetDrop, library.drag.draggingID != nil else {
+                dropPlacement = nil
+                return DropProposal(operation: .forbidden)
+            }
+            dropPlacement = .into
+            return DropProposal(operation: .copy)
+        }
+
+        if info.hasItemsConforming(to: [.librarySidebarItem]),
+           let draggedKey = library.draggingLibraryItemKey {
+            let candidate = placement(for: info.location, draggedKey: draggedKey)
+            if let candidate,
+               library.canMoveLibrarySidebarItem(key: draggedKey, targetKey: targetKey, placement: candidate) {
+                dropPlacement = candidate
+                return DropProposal(operation: .move)
+            }
+            dropPlacement = nil
+            return DropProposal(operation: .forbidden)
+        }
+
+        dropPlacement = nil
+        return DropProposal(operation: .forbidden)
+    }
+
+    func dropExited(info: DropInfo) {
+        dropPlacement = nil
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let currentPlacement = dropPlacement
+        dropPlacement = nil
+
+        if info.hasItemsConforming(to: [.assetManagerID]),
+           let assetID = library.drag.draggingID,
+           acceptsAssetDrop {
+            library.drag.completeSidebarDrop()
+            switch targetKind {
+            case .folder(let folder):
+                library.addAsset(assetID, toLibraryFolder: folder.id)
+            case .builtIn(.favorites):
+                library.addFavoriteByPath(assetID)
+            case .builtIn:
+                return false
+            }
+            return true
+        }
+
+        if info.hasItemsConforming(to: [.librarySidebarItem]),
+           let draggedKey = library.draggingLibraryItemKey {
+            library.draggingLibraryItemKey = nil
+            let resolved = currentPlacement ?? placement(for: info.location, draggedKey: draggedKey)
+            guard let resolved,
+                  library.canMoveLibrarySidebarItem(key: draggedKey, targetKey: targetKey, placement: resolved) else {
+                return false
+            }
+            withAnimation(.easeOut(duration: 0.15)) {
+                library.moveLibrarySidebarItem(key: draggedKey, targetKey: targetKey, placement: resolved)
+            }
+            return true
+        }
+
+        return false
+    }
+
+    private func placement(for location: CGPoint, draggedKey: String) -> LibraryStore.LibraryDropPlacement? {
+        let canNest: Bool
+        if allowsNestDrop, case .folder = LibrarySidebarItemID(persistenceKey: draggedKey) {
+            canNest = true
+        } else {
+            canNest = false
+        }
+
+        if canNest {
+            if location.y < 7 { return .before }
+            if location.y > 21 { return .after }
+            return .into
+        }
+        return location.y < 14 ? .before : .after
     }
 }
 

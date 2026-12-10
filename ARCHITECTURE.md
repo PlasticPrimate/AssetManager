@@ -155,6 +155,9 @@ The Inspector used to squeeze the top bar, so buttons slid out from under the mo
 ### Sources: grouped by device with a collapsible folder tree
 Added folders are grouped by physical or network device (e.g. ZimaOS Server, this Mac, external drives) using macOS volume metadata (`StorageDeviceResolver`), persisted on each root so offline NAS shares keep their device grouping and status dot. Clicking a device shows all its assets; clicking a chevron collapses or expands independently. The full nested folder tree is collected during the existing single directory enumerator pass (zero extra NAS round-trips) with folders collapsed by default and expand/collapse state + custom device names persisted locally.
 
+### Library: virtual folders and editable built-in items
+Custom folders in Library (`library_folders.json`) are virtual collections referencing asset paths without moving or duplicating originals on the NAS or Mac. They support collapsible nesting, drag-from-grid drops (grid drags expose `[.move, .copy]` within the app so reordering uses `.move` and dropping onto Library folders/Favorites uses `.copy`), right-click "Add to Folder", and built-in items (`All Assets`, `Recent`, `Favorites`) can be renamed, reordered alongside custom folders, and hidden (`Recent`/`Favorites`) with a restore menu on the Library header.
+
 ### Traffic lights and full screen (v0.5.88–v0.5.94)
 - **Placement:** centered in the 48pt top bar, at x 16/36/56.
 - **During resizes:** macOS resets them on every frame. `ChromeTrackingView` corrects them inside the same update.

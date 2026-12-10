@@ -38,6 +38,13 @@ struct AssetManagerApp: App {
                 }
                 .keyboardShortcut("d", modifiers: .command)
 
+                Button("New Library Folder...") {
+                    library.libraryFolderEditor = LibraryFolderEditorRequest(
+                        mode: .create(parentID: nil, initialAssetPath: nil)
+                    )
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+
                 Button("Add Local or ZimaOS Folder...") {
                     library.addStorageRootViaPanel()
                 }

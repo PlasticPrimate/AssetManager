@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 extension UTType {
     static let assetManagerID = UTType(exportedAs: "com.atelier.assetmanager.asset-id", conformingTo: .utf8PlainText)
+    static let librarySidebarItem = UTType(exportedAs: "com.atelier.assetmanager.library-sidebar-item", conformingTo: .utf8PlainText)
 }
 
 private extension NSPasteboard.PasteboardType {
@@ -333,6 +334,12 @@ final class GridDragController {
         return result
     }
 
+    /// Called when a carried tile is dropped onto a Library folder or Favorites in the sidebar.
+    func completeSidebarDrop() {
+        didCommit = true
+        endDrag()
+    }
+
     /// The system drag ended. Commits were already handled in `commitDrop`; anything else flies back home,
     /// except a successful copy out to another app, where the tile simply reappears in its slot.
     func dragSessionEnded(operation: NSDragOperation) {
@@ -579,35 +586,46 @@ struct AssetGridContainer: View {
     }
 
     private var emptyStateView: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "photo.on.rectangle.angled")
+        let isLibraryFolder: Bool
+        if case .libraryFolder = library.selection {
+            isLibraryFolder = true
+        } else {
+            isLibraryFolder = false
+        }
+
+        return VStack(spacing: 14) {
+            Image(systemName: isLibraryFolder ? "folder" : "photo.on.rectangle.angled")
                 .font(.system(size: 28, weight: .light))
                 .foregroundStyle(StudioTheme.textMuted)
 
-            Text("No assets in this view")
+            Text(isLibraryFolder ? "This folder is empty" : "No assets in this view")
                 .font(StudioTheme.ui(15, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
 
-            Text("Add a local folder, mount your ZimaOS SMB share, or press ⌘D to download from a URL.")
+            Text(isLibraryFolder
+                 ? "Drag assets onto this folder in the sidebar, or right-click any asset and choose Add to Folder."
+                 : "Add a local folder, mount your ZimaOS SMB share, or press ⌘D to download from a URL.")
                 .font(StudioTheme.ui(12.5))
                 .foregroundStyle(StudioTheme.textSecondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 340)
 
-            HStack(spacing: 10) {
-                Button {
-                    library.addStorageRootViaPanel()
-                } label: {
-                    Text("Add Storage Folder")
-                        .font(StudioTheme.ui(12.5, weight: .medium))
-                        .foregroundStyle(StudioTheme.bgCanvas)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
+            if !isLibraryFolder {
+                HStack(spacing: 10) {
+                    Button {
+                        library.addStorageRootViaPanel()
+                    } label: {
+                        Text("Add Storage Folder")
+                            .font(StudioTheme.ui(12.5, weight: .medium))
+                            .foregroundStyle(StudioTheme.bgCanvas)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+                .padding(.top, 4)
             }
-            .padding(.top, 4)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(StudioTheme.bgCanvas)
@@ -1841,6 +1859,37 @@ struct AssetTileView: View {
             Button(library.isFavorite(item) ? "Remove Favorite" : "Add to Favorites") {
                 library.toggleFavorite(item)
             }
+            Menu("Add to Folder") {
+                let folders = library.flattenedLibraryFolders()
+                if !folders.isEmpty {
+                    ForEach(folders, id: \.folder.id) { entry in
+                        let inFolder = library.folderContainsAssetDirectly(entry.folder.id, assetPath: item.url.path)
+                        let prefix = entry.depth > 0 ? String(repeating: "  ", count: entry.depth) + "↳ " : ""
+                        Button {
+                            library.toggleAsset(item.url.path, inLibraryFolder: entry.folder.id)
+                        } label: {
+                            if inFolder {
+                                Label(prefix + entry.folder.name, systemImage: "checkmark")
+                            } else {
+                                Text(prefix + entry.folder.name)
+                            }
+                        }
+                    }
+                    Divider()
+                }
+                Button("New Folder with Asset…") {
+                    library.libraryFolderEditor = LibraryFolderEditorRequest(
+                        mode: .create(parentID: nil, initialAssetPath: item.url.path)
+                    )
+                }
+            }
+            if case .libraryFolder(let activeFolderID) = library.selection,
+               let activeFolder = library.libraryFolder(withID: activeFolderID),
+               library.folderContainsAsset(activeFolderID, assetPath: item.url.path) {
+                Button("Remove from \(activeFolder.name)") {
+                    library.removeAsset(item.url.path, fromLibraryFolder: activeFolderID)
+                }
+            }
             Divider()
             Button("Reveal in Finder") {
                 library.revealInFinder(item)
@@ -2126,7 +2175,8 @@ private struct TileDragInteractionOverlay: NSViewRepresentable {
         func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
             switch context {
             case .withinApplication:
-                return .move
+                // .move reorders cards in the grid; .copy adds a reference into a Library folder or Favorites in the sidebar.
+                return [.move, .copy]
             case .outsideApplication:
                 return .copy
             @unknown default:

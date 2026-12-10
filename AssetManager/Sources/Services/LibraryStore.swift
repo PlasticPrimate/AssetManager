@@ -200,9 +200,20 @@ final class LibraryStore {
     var lastSelectionPreservingTap: TimeInterval = 0
     var renamingAsset: AssetItem?
     var renamingDevice: StorageDevice?
+    var libraryFolderEditor: LibraryFolderEditorRequest?
     var customDeviceNames: [String: String] = [:]
     var collapsedDeviceIDs: Set<String> = []
     var expandedFolderPaths: Set<String> = []
+    var libraryFolders: [LibraryFolder] = [] {
+        didSet { listVersion &+= 1 }
+    }
+    var libraryTopLevelOrder: [String] = BuiltInLibraryKind.allCases.map {
+        LibrarySidebarItemID.builtIn($0).persistenceKey
+    }
+    var builtInCustomNames: [String: String] = [:]
+    var hiddenBuiltIns: Set<String> = []
+    var expandedLibraryFolderIDs: Set<UUID> = []
+    @ObservationIgnored var draggingLibraryItemKey: String?
     var customOrderByView: [String: [String]] = [:] {
         didSet { listVersion &+= 1 }
     }
@@ -325,6 +336,7 @@ final class LibraryStore {
     private let deviceNamesDefaultsKey = "AssetManager.DeviceNames.v1"
     private let collapsedDevicesDefaultsKey = "AssetManager.CollapsedDevices.v1"
     private let expandedFoldersDefaultsKey = "AssetManager.ExpandedFolders.v1"
+    private let expandedLibraryFoldersDefaultsKey = "AssetManager.ExpandedLibraryFolders.v1"
     private var volumeObservers: [NSObjectProtocol] = []
     private let indexFileURL: URL
     private let customOrderFileURL: URL
@@ -333,10 +345,18 @@ final class LibraryStore {
     private let customNamesFileURL: URL
     private let viewSettingsFileURL: URL
     private let boardStampsFileURL: URL
+    private let libraryFoldersFileURL: URL
 
     private struct PersistedIndex: Codable, Sendable {
         let assets: [AssetItem]
         let subfolders: [UUID: [FolderNode]]
+    }
+
+    private struct PersistedLibrarySidebar: Codable, Sendable {
+        var folders: [LibraryFolder]
+        var topLevelOrder: [String]
+        var builtInCustomNames: [String: String]
+        var hiddenBuiltIns: [String]
     }
 
     init() {
@@ -350,6 +370,7 @@ final class LibraryStore {
         self.customNamesFileURL = dir.appendingPathComponent("custom_names.json")
         self.viewSettingsFileURL = dir.appendingPathComponent("view_settings.json")
         self.boardStampsFileURL = dir.appendingPathComponent("board_stamps.json")
+        self.libraryFoldersFileURL = dir.appendingPathComponent("library_folders.json")
 
         isApplyingViewSettings = true
         loadPersistedState()
@@ -367,10 +388,601 @@ final class LibraryStore {
         case .recent: return "recent"
         case .favorites: return "favorites"
         case .downloads: return "downloads"
+        case .libraryFolder(let id): return "libfolder:\(id.uuidString)"
         case .device(let id): return "device:\(id)"
         case .root(let id): return "root:\(id.uuidString)"
         case .folder(let url, _): return "folder:\(url.path)"
         }
+    }
+
+    // MARK: - Virtual Library Folders & Editable Built-in Items
+
+    enum LibraryDropPlacement: Equatable, Sendable {
+        case before
+        case after
+        case into
+    }
+
+    func builtInTitle(for kind: BuiltInLibraryKind) -> String {
+        if let custom = builtInCustomNames[kind.rawValue], !custom.isEmpty {
+            return custom
+        }
+        return kind.defaultTitle
+    }
+
+    func hasCustomBuiltInName(_ kind: BuiltInLibraryKind) -> Bool {
+        if let custom = builtInCustomNames[kind.rawValue], !custom.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    func isBuiltInHidden(_ kind: BuiltInLibraryKind) -> Bool {
+        kind.canHide && hiddenBuiltIns.contains(kind.rawValue)
+    }
+
+    var hiddenBuiltInKinds: [BuiltInLibraryKind] {
+        BuiltInLibraryKind.allCases.filter { isBuiltInHidden($0) }
+    }
+
+    var hasCustomLibraryBuiltIns: Bool {
+        if !builtInCustomNames.isEmpty || !hiddenBuiltIns.isEmpty { return true }
+        let builtInOrder = topLevelLibraryItems.compactMap { item -> BuiltInLibraryKind? in
+            if case .builtIn(let kind) = item { return kind }
+            return nil
+        }
+        return builtInOrder != BuiltInLibraryKind.allCases
+    }
+
+    var hasAnyNestedLibraryFolders: Bool {
+        libraryFolders.contains { $0.parentID != nil }
+    }
+
+    var topLevelLibraryItems: [LibrarySidebarItemID] {
+        let topFolderIDs = Set(libraryFolders.filter { $0.parentID == nil }.map(\.id))
+        var seen = Set<LibrarySidebarItemID>()
+        var result: [LibrarySidebarItemID] = []
+
+        for key in libraryTopLevelOrder {
+            guard let item = LibrarySidebarItemID(persistenceKey: key), !seen.contains(item) else { continue }
+            switch item {
+            case .builtIn(let kind):
+                seen.insert(item)
+                if !isBuiltInHidden(kind) {
+                    result.append(item)
+                }
+            case .folder(let id):
+                if topFolderIDs.contains(id) {
+                    seen.insert(item)
+                    result.append(item)
+                }
+            }
+        }
+
+        // Ensure any built-in or top-level folder missing from order still appears cleanly
+        for kind in BuiltInLibraryKind.allCases {
+            let item = LibrarySidebarItemID.builtIn(kind)
+            if !seen.contains(item) {
+                seen.insert(item)
+                if !isBuiltInHidden(kind) {
+                    result.append(item)
+                }
+            }
+        }
+        for folder in libraryFolders where folder.parentID == nil {
+            let item = LibrarySidebarItemID.folder(folder.id)
+            if !seen.contains(item) {
+                seen.insert(item)
+                result.append(item)
+            }
+        }
+
+        return result
+    }
+
+    func libraryFolder(withID id: UUID) -> LibraryFolder? {
+        libraryFolders.first { $0.id == id }
+    }
+
+    func childLibraryFolders(of parentID: UUID) -> [LibraryFolder] {
+        libraryFolders.filter { $0.parentID == parentID }
+    }
+
+    func flattenedLibraryFolders() -> [(folder: LibraryFolder, depth: Int)] {
+        var result: [(folder: LibraryFolder, depth: Int)] = []
+        var visited = Set<UUID>()
+
+        func appendBranch(_ folder: LibraryFolder, depth: Int) {
+            guard visited.insert(folder.id).inserted else { return }
+            result.append((folder, depth))
+            for child in childLibraryFolders(of: folder.id) {
+                appendBranch(child, depth: depth + 1)
+            }
+        }
+
+        for item in topLevelLibraryItems {
+            if case .folder(let id) = item, let folder = libraryFolder(withID: id) {
+                appendBranch(folder, depth: 0)
+            }
+        }
+        return result
+    }
+
+    func isLibraryFolderExpanded(_ id: UUID) -> Bool {
+        expandedLibraryFolderIDs.contains(id)
+    }
+
+    func toggleLibraryFolderExpanded(_ id: UUID) {
+        if expandedLibraryFolderIDs.contains(id) {
+            expandedLibraryFolderIDs.remove(id)
+        } else {
+            expandedLibraryFolderIDs.insert(id)
+        }
+        persistExpandedLibraryFolders()
+    }
+
+    func isLibraryFolder(_ candidateID: UUID, descendantOf ancestorID: UUID) -> Bool {
+        var cursor = libraryFolder(withID: candidateID)?.parentID
+        var hops = 0
+        while let parent = cursor, hops < 64 {
+            if parent == ancestorID { return true }
+            cursor = libraryFolder(withID: parent)?.parentID
+            hops += 1
+        }
+        return false
+    }
+
+    func recursiveAssetPaths(forLibraryFolder folderID: UUID) -> Set<String> {
+        var paths = Set<String>()
+        var visited = Set<UUID>()
+
+        func collect(_ id: UUID) {
+            guard visited.insert(id).inserted, let folder = libraryFolder(withID: id) else { return }
+            for path in folder.assetPaths {
+                paths.insert(path)
+            }
+            for child in libraryFolders where child.parentID == id {
+                collect(child.id)
+            }
+        }
+
+        collect(folderID)
+        return paths
+    }
+
+    func assetCount(forLibraryFolder folderID: UUID) -> Int {
+        rebuildLookupsIfNeeded()
+        let paths = recursiveAssetPaths(forLibraryFolder: folderID)
+        var count = 0
+        for path in paths where cachedByID[path] != nil {
+            count += 1
+        }
+        return count
+    }
+
+    func folderContainsAssetDirectly(_ folderID: UUID, assetPath: String) -> Bool {
+        libraryFolder(withID: folderID)?.assetPaths.contains(assetPath) ?? false
+    }
+
+    func folderContainsAsset(_ folderID: UUID, assetPath: String) -> Bool {
+        recursiveAssetPaths(forLibraryFolder: folderID).contains(assetPath)
+    }
+
+    func createLibraryFolder(name rawName: String, parentID: UUID? = nil, initialAssetPath: String? = nil) {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let validParentID = parentID.flatMap { pid in libraryFolder(withID: pid)?.id }
+        let initialPaths = initialAssetPath.map { [$0] } ?? []
+        let folder = LibraryFolder(name: trimmed, parentID: validParentID, assetPaths: initialPaths)
+        libraryFolders.append(folder)
+
+        if let validParentID {
+            expandedLibraryFolderIDs.insert(validParentID)
+            persistExpandedLibraryFolders()
+        } else {
+            reconcileLibraryTopLevelOrder()
+            libraryTopLevelOrder.append(LibrarySidebarItemID.folder(folder.id).persistenceKey)
+        }
+        persistLibrarySidebar()
+
+        if initialAssetPath != nil {
+            showToast("Created \(trimmed) and added asset", icon: "folder.badge.plus")
+        } else {
+            showToast("Created folder \(trimmed)", icon: "folder.badge.plus")
+        }
+    }
+
+    func renameLibraryFolder(_ folderID: UUID, to rawName: String) {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = libraryFolders.firstIndex(where: { $0.id == folderID }),
+              libraryFolders[idx].name != trimmed else { return }
+        libraryFolders[idx].name = trimmed
+        persistLibrarySidebar()
+        showToast("Renamed folder to \(trimmed)", icon: "pencil")
+    }
+
+    func renameBuiltInLibraryItem(_ kind: BuiltInLibraryKind, to rawName: String) {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == kind.defaultTitle {
+            builtInCustomNames.removeValue(forKey: kind.rawValue)
+            persistLibrarySidebar()
+            showToast("Reset name to \(kind.defaultTitle)", icon: "arrow.uturn.backward")
+        } else {
+            builtInCustomNames[kind.rawValue] = trimmed
+            persistLibrarySidebar()
+            showToast("Renamed to \(trimmed)", icon: "pencil")
+        }
+    }
+
+    func setBuiltIn(_ kind: BuiltInLibraryKind, hidden: Bool) {
+        guard kind.canHide else { return }
+        let label = builtInTitle(for: kind)
+        if hidden {
+            hiddenBuiltIns.insert(kind.rawValue)
+            let wasSelected = (selection == kind.selection)
+            if wasSelected {
+                selection = .allAssets
+            }
+            persistLibrarySidebar()
+            showToast("Hidden \(label)", icon: "eye.slash", undoLabel: "Undo") { [weak self] in
+                guard let self else { return }
+                self.hiddenBuiltIns.remove(kind.rawValue)
+                if wasSelected {
+                    self.selection = kind.selection
+                }
+                self.persistLibrarySidebar()
+                self.showToast("Restored \(label)", icon: "eye")
+            }
+        } else {
+            hiddenBuiltIns.remove(kind.rawValue)
+            persistLibrarySidebar()
+            showToast("Showing \(label)", icon: "eye")
+        }
+    }
+
+    func resetBuiltInLibraryItems() {
+        builtInCustomNames.removeAll()
+        hiddenBuiltIns.removeAll()
+        let customTopKeys = libraryTopLevelOrder.filter { key in
+            if case .folder = LibrarySidebarItemID(persistenceKey: key) { return true }
+            return false
+        }
+        let defaultBuiltIns = BuiltInLibraryKind.allCases.map { LibrarySidebarItemID.builtIn($0).persistenceKey }
+        libraryTopLevelOrder = defaultBuiltIns + customTopKeys
+        reconcileLibraryTopLevelOrder()
+        persistLibrarySidebar()
+        showToast("Reset Library items", icon: "arrow.uturn.backward")
+    }
+
+    func deleteLibraryFolder(_ folderID: UUID) {
+        guard let target = libraryFolder(withID: folderID) else { return }
+
+        var toDelete = Set<UUID>()
+        func collect(_ id: UUID) {
+            guard toDelete.insert(id).inserted else { return }
+            for child in libraryFolders where child.parentID == id {
+                collect(child.id)
+            }
+        }
+        collect(folderID)
+
+        let previousFolders = libraryFolders
+        let previousOrder = libraryTopLevelOrder
+        let previousSelection = selection
+        let wasSelected: Bool
+        if case .libraryFolder(let activeID) = selection, toDelete.contains(activeID) {
+            wasSelected = true
+        } else {
+            wasSelected = false
+        }
+
+        libraryFolders.removeAll { toDelete.contains($0.id) }
+        let deletedKeys = Set(toDelete.map { LibrarySidebarItemID.folder($0).persistenceKey })
+        libraryTopLevelOrder.removeAll { deletedKeys.contains($0) }
+        expandedLibraryFolderIDs.subtract(toDelete)
+        if wasSelected {
+            selection = .allAssets
+        }
+        persistLibrarySidebar()
+        persistExpandedLibraryFolders()
+
+        showToast("Deleted \(target.name)", icon: "folder.badge.minus", undoLabel: "Undo") { [weak self] in
+            guard let self else { return }
+            self.libraryFolders = previousFolders
+            self.libraryTopLevelOrder = previousOrder
+            if wasSelected {
+                self.selection = previousSelection
+            }
+            self.persistLibrarySidebar()
+            self.showToast("Restored \(target.name)", icon: "folder")
+        }
+    }
+
+    func addAsset(_ assetPath: String, toLibraryFolder folderID: UUID) {
+        guard let idx = libraryFolders.firstIndex(where: { $0.id == folderID }) else { return }
+        let folderName = libraryFolders[idx].name
+        if libraryFolders[idx].assetPaths.contains(assetPath) {
+            showToast("Already in \(folderName)", icon: "folder")
+            return
+        }
+        libraryFolders[idx].assetPaths.append(assetPath)
+        persistLibrarySidebar()
+        showToast("Added to \(folderName)", icon: "folder.badge.plus", undoLabel: "Undo") { [weak self] in
+            guard let self,
+                  let restoreIdx = self.libraryFolders.firstIndex(where: { $0.id == folderID }) else { return }
+            self.libraryFolders[restoreIdx].assetPaths.removeAll { $0 == assetPath }
+            self.persistLibrarySidebar()
+            self.showToast("Removed from \(folderName)", icon: "arrow.uturn.backward")
+        }
+    }
+
+    func toggleAsset(_ assetPath: String, inLibraryFolder folderID: UUID) {
+        guard let idx = libraryFolders.firstIndex(where: { $0.id == folderID }) else { return }
+        if libraryFolders[idx].assetPaths.contains(assetPath) {
+            removeAsset(assetPath, fromLibraryFolder: folderID)
+        } else {
+            addAsset(assetPath, toLibraryFolder: folderID)
+        }
+    }
+
+    func removeAsset(_ assetPath: String, fromLibraryFolder folderID: UUID) {
+        guard let target = libraryFolder(withID: folderID) else { return }
+
+        var affectedIDs: [UUID] = []
+        var visited = Set<UUID>()
+        func collect(_ id: UUID) {
+            guard visited.insert(id).inserted else { return }
+            if let idx = libraryFolders.firstIndex(where: { $0.id == id }),
+               libraryFolders[idx].assetPaths.contains(assetPath) {
+                affectedIDs.append(id)
+                libraryFolders[idx].assetPaths.removeAll { $0 == assetPath }
+            }
+            for child in libraryFolders where child.parentID == id {
+                collect(child.id)
+            }
+        }
+        collect(folderID)
+        guard !affectedIDs.isEmpty else { return }
+
+        persistLibrarySidebar()
+        showToast("Removed from \(target.name)", icon: "folder.badge.minus", undoLabel: "Undo") { [weak self] in
+            guard let self else { return }
+            for id in affectedIDs {
+                if let idx = self.libraryFolders.firstIndex(where: { $0.id == id }),
+                   !self.libraryFolders[idx].assetPaths.contains(assetPath) {
+                    self.libraryFolders[idx].assetPaths.append(assetPath)
+                }
+            }
+            self.persistLibrarySidebar()
+            self.showToast("Restored to \(target.name)", icon: "arrow.uturn.backward")
+        }
+    }
+
+    func addFavoriteByPath(_ assetPath: String) {
+        let favTitle = builtInTitle(for: .favorites)
+        if favoritePaths.contains(assetPath) {
+            showToast("Already in \(favTitle)", icon: "star.fill")
+            return
+        }
+        favoritePaths.insert(assetPath)
+        UserDefaults.standard.set(Array(favoritePaths), forKey: favoritesDefaultsKey)
+        showToast("Added to \(favTitle)", icon: "star.fill", undoLabel: "Undo") { [weak self] in
+            guard let self else { return }
+            self.favoritePaths.remove(assetPath)
+            UserDefaults.standard.set(Array(self.favoritePaths), forKey: self.favoritesDefaultsKey)
+            self.showToast("Removed from \(favTitle)", icon: "star")
+        }
+    }
+
+    func canNudgeLibraryItem(_ item: LibrarySidebarItemID, direction: Int) -> Bool {
+        switch item {
+        case .builtIn:
+            let visible = topLevelLibraryItems
+            guard let idx = visible.firstIndex(of: item) else { return false }
+            let next = idx + direction
+            return visible.indices.contains(next)
+        case .folder(let id):
+            guard let folder = libraryFolder(withID: id) else { return false }
+            if let parentID = folder.parentID {
+                let siblings = childLibraryFolders(of: parentID)
+                guard let idx = siblings.firstIndex(where: { $0.id == id }) else { return false }
+                return siblings.indices.contains(idx + direction)
+            } else {
+                let visible = topLevelLibraryItems
+                guard let idx = visible.firstIndex(of: item) else { return false }
+                return visible.indices.contains(idx + direction)
+            }
+        }
+    }
+
+    func nudgeLibraryItem(_ item: LibrarySidebarItemID, direction: Int) {
+        switch item {
+        case .builtIn:
+            let visible = topLevelLibraryItems
+            guard let idx = visible.firstIndex(of: item) else { return }
+            let targetIdx = idx + direction
+            guard visible.indices.contains(targetIdx) else { return }
+            moveLibrarySidebarItem(
+                key: item.persistenceKey,
+                targetKey: visible[targetIdx].persistenceKey,
+                placement: direction < 0 ? .before : .after
+            )
+        case .folder(let id):
+            guard let folder = libraryFolder(withID: id) else { return }
+            if let parentID = folder.parentID {
+                let siblings = childLibraryFolders(of: parentID)
+                guard let idx = siblings.firstIndex(where: { $0.id == id }) else { return }
+                let targetIdx = idx + direction
+                guard siblings.indices.contains(targetIdx) else { return }
+                moveLibrarySidebarItem(
+                    key: item.persistenceKey,
+                    targetKey: LibrarySidebarItemID.folder(siblings[targetIdx].id).persistenceKey,
+                    placement: direction < 0 ? .before : .after
+                )
+            } else {
+                let visible = topLevelLibraryItems
+                guard let idx = visible.firstIndex(of: item) else { return }
+                let targetIdx = idx + direction
+                guard visible.indices.contains(targetIdx) else { return }
+                moveLibrarySidebarItem(
+                    key: item.persistenceKey,
+                    targetKey: visible[targetIdx].persistenceKey,
+                    placement: direction < 0 ? .before : .after
+                )
+            }
+        }
+    }
+
+    func moveLibraryFolderToTopLevel(_ folderID: UUID) {
+        guard let idx = libraryFolders.firstIndex(where: { $0.id == folderID }),
+              libraryFolders[idx].parentID != nil else { return }
+        libraryFolders[idx].parentID = nil
+        reconcileLibraryTopLevelOrder()
+        let key = LibrarySidebarItemID.folder(folderID).persistenceKey
+        if !libraryTopLevelOrder.contains(key) {
+            libraryTopLevelOrder.append(key)
+        }
+        persistLibrarySidebar()
+    }
+
+    func canMoveLibrarySidebarItem(key draggedKey: String, targetKey: String, placement: LibraryDropPlacement) -> Bool {
+        guard draggedKey != targetKey,
+              let dragged = LibrarySidebarItemID(persistenceKey: draggedKey),
+              let target = LibrarySidebarItemID(persistenceKey: targetKey) else { return false }
+
+        switch (dragged, target) {
+        case (.builtIn, .builtIn):
+            return placement != .into
+        case (.builtIn, .folder(let targetID)):
+            guard placement != .into,
+                  let targetFolder = libraryFolder(withID: targetID) else { return false }
+            return targetFolder.parentID == nil
+        case (.folder(let dragID), .builtIn):
+            return placement != .into && libraryFolder(withID: dragID) != nil
+        case (.folder(let dragID), .folder(let targetID)):
+            guard dragID != targetID,
+                  libraryFolder(withID: dragID) != nil,
+                  libraryFolder(withID: targetID) != nil else { return false }
+            if isLibraryFolder(targetID, descendantOf: dragID) { return false }
+            return true
+        }
+    }
+
+    func moveLibrarySidebarItem(key draggedKey: String, targetKey: String, placement: LibraryDropPlacement) {
+        guard canMoveLibrarySidebarItem(key: draggedKey, targetKey: targetKey, placement: placement),
+              let dragged = LibrarySidebarItemID(persistenceKey: draggedKey),
+              let target = LibrarySidebarItemID(persistenceKey: targetKey) else { return }
+
+        reconcileLibraryTopLevelOrder()
+
+        switch placement {
+        case .into:
+            guard case .folder(let dragID) = dragged,
+                  case .folder(let targetID) = target,
+                  let dragIdx = libraryFolders.firstIndex(where: { $0.id == dragID }) else { return }
+            var folder = libraryFolders.remove(at: dragIdx)
+            folder.parentID = targetID
+            libraryFolders.append(folder)
+            libraryTopLevelOrder.removeAll { $0 == draggedKey }
+            expandedLibraryFolderIDs.insert(targetID)
+            persistExpandedLibraryFolders()
+            persistLibrarySidebar()
+
+        case .before, .after:
+            let targetParentID: UUID?
+            if case .folder(let targetID) = target {
+                targetParentID = libraryFolder(withID: targetID)?.parentID
+            } else {
+                targetParentID = nil
+            }
+
+            if let newParentID = targetParentID {
+                // Reordering or moving into a nested parent's sibling list
+                guard case .folder(let dragID) = dragged,
+                      case .folder(let targetID) = target,
+                      let dragIdx = libraryFolders.firstIndex(where: { $0.id == dragID }) else { return }
+                var moved = libraryFolders.remove(at: dragIdx)
+                moved.parentID = newParentID
+                libraryTopLevelOrder.removeAll { $0 == draggedKey }
+
+                if let targetIdx = libraryFolders.firstIndex(where: { $0.id == targetID }) {
+                    let insertAt = placement == .before ? targetIdx : targetIdx + 1
+                    libraryFolders.insert(moved, at: min(insertAt, libraryFolders.count))
+                } else {
+                    libraryFolders.append(moved)
+                }
+                persistLibrarySidebar()
+            } else {
+                // Moving to / reordering in the top-level Library list
+                if case .folder(let dragID) = dragged,
+                   let dragIdx = libraryFolders.firstIndex(where: { $0.id == dragID }) {
+                    libraryFolders[dragIdx].parentID = nil
+                }
+                libraryTopLevelOrder.removeAll { $0 == draggedKey }
+                if let targetIdx = libraryTopLevelOrder.firstIndex(of: targetKey) {
+                    let insertAt = placement == .before ? targetIdx : targetIdx + 1
+                    libraryTopLevelOrder.insert(draggedKey, at: min(insertAt, libraryTopLevelOrder.count))
+                } else {
+                    libraryTopLevelOrder.append(draggedKey)
+                }
+                persistLibrarySidebar()
+            }
+        }
+    }
+
+    private func reconcileLibraryTopLevelOrder() {
+        let topFolderIDs = Set(libraryFolders.filter { $0.parentID == nil }.map(\.id))
+        var seen = Set<String>()
+        var cleaned: [String] = []
+        for key in libraryTopLevelOrder {
+            guard !seen.contains(key), let item = LibrarySidebarItemID(persistenceKey: key) else { continue }
+            switch item {
+            case .builtIn:
+                seen.insert(key)
+                cleaned.append(key)
+            case .folder(let id):
+                if topFolderIDs.contains(id) {
+                    seen.insert(key)
+                    cleaned.append(key)
+                }
+            }
+        }
+        for kind in BuiltInLibraryKind.allCases {
+            let key = LibrarySidebarItemID.builtIn(kind).persistenceKey
+            if !seen.contains(key) {
+                seen.insert(key)
+                cleaned.append(key)
+            }
+        }
+        for folder in libraryFolders where folder.parentID == nil {
+            let key = LibrarySidebarItemID.folder(folder.id).persistenceKey
+            if !seen.contains(key) {
+                seen.insert(key)
+                cleaned.append(key)
+            }
+        }
+        libraryTopLevelOrder = cleaned
+    }
+
+    private func persistLibrarySidebar() {
+        let snapshot = PersistedLibrarySidebar(
+            folders: libraryFolders,
+            topLevelOrder: libraryTopLevelOrder,
+            builtInCustomNames: builtInCustomNames,
+            hiddenBuiltIns: Array(hiddenBuiltIns)
+        )
+        let target = libraryFoldersFileURL
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: target, options: .atomic)
+            }
+        }
+    }
+
+    private func persistExpandedLibraryFolders() {
+        UserDefaults.standard.set(expandedLibraryFolderIDs.map(\.uuidString), forKey: expandedLibraryFoldersDefaultsKey)
     }
 
     // MARK: - Devices & Collapsible Folder Tree
@@ -1030,6 +1642,14 @@ final class LibraryStore {
             }
         }
         if movedRoles { persistMosaicRoles() }
+        var movedLibraryFolders = false
+        for idx in libraryFolders.indices {
+            if libraryFolders[idx].assetPaths.contains(oldPath) {
+                libraryFolders[idx].assetPaths = libraryFolders[idx].assetPaths.map { $0 == oldPath ? newPath : $0 }
+                movedLibraryFolders = true
+            }
+        }
+        if movedLibraryFolders { persistLibrarySidebar() }
         markBoardChangedAfterRename(newPath)
         if selectedAssetID == oldPath { selectedAssetID = newPath }
         if lightboxAssetID == oldPath { lightboxAssetID = newPath }
@@ -1062,7 +1682,7 @@ final class LibraryStore {
 
     var filteredAssets: [AssetItem] {
         // Read every input so screens watching this list still update when one changes.
-        _ = (allAssets, favoritePaths, selection, searchQuery, sortOrder, customOrderByView, customNamesByPath)
+        _ = (allAssets, favoritePaths, selection, searchQuery, sortOrder, customOrderByView, customNamesByPath, libraryFolders)
         if cachedListVersion == listVersion { return cachedList }
         let list = buildFilteredAssets()
         cachedList = list
@@ -1086,6 +1706,9 @@ final class LibraryStore {
             base = source.filter { favoritePaths.contains($0.url.path) }
         case .downloads:
             base = []
+        case .libraryFolder(let folderID):
+            let paths = recursiveAssetPaths(forLibraryFolder: folderID)
+            base = source.filter { paths.contains($0.url.path) }
         case .device(let deviceID):
             let rootIDs = Set(roots(forDevice: deviceID).map(\.id))
             base = source.filter { rootIDs.contains($0.rootID) }
@@ -1162,10 +1785,18 @@ final class LibraryStore {
 
     var breadcrumbTitle: (parent: String, current: String) {
         switch selection {
-        case .allAssets: return ("Library", "All Assets")
-        case .recent: return ("Library", "Recent")
-        case .favorites: return ("Library", "Favorites")
+        case .allAssets: return ("Library", builtInTitle(for: .allAssets))
+        case .recent: return ("Library", builtInTitle(for: .recent))
+        case .favorites: return ("Library", builtInTitle(for: .favorites))
         case .downloads: return ("Downloads", "Download Center")
+        case .libraryFolder(let folderID):
+            if let folder = libraryFolder(withID: folderID) {
+                if let parentID = folder.parentID, let parent = libraryFolder(withID: parentID) {
+                    return (parent.name, folder.name)
+                }
+                return ("Library", folder.name)
+            }
+            return ("Library", "Folder")
         case .device(let deviceID):
             let name = devices.first(where: { $0.id == deviceID })?.name ?? "Sources"
             return ("Sources", name)
@@ -1190,13 +1821,39 @@ final class LibraryStore {
     var breadcrumbSegments: [BreadcrumbSegment] {
         switch selection {
         case .allAssets:
-            return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: "All Assets", selection: nil)]
+            return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: builtInTitle(for: .allAssets), selection: nil)]
         case .recent:
-            return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: "Recent", selection: nil)]
+            return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: builtInTitle(for: .recent), selection: nil)]
         case .favorites:
-            return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: "Favorites", selection: nil)]
+            return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: builtInTitle(for: .favorites), selection: nil)]
         case .downloads:
             return [BreadcrumbSegment(title: "Downloads", selection: nil), BreadcrumbSegment(title: "Download Center", selection: nil)]
+        case .libraryFolder(let folderID):
+            var chain: [LibraryFolder] = []
+            var cursor: UUID? = folderID
+            var visited = Set<UUID>()
+            while let id = cursor, visited.insert(id).inserted, let folder = libraryFolder(withID: id) {
+                chain.append(folder)
+                cursor = folder.parentID
+            }
+            chain.reverse()
+            guard !chain.isEmpty else {
+                return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: "Folder", selection: nil)]
+            }
+            var full: [BreadcrumbSegment] = [BreadcrumbSegment(title: "Library", selection: .allAssets)]
+            for (idx, folder) in chain.enumerated() {
+                let isLast = idx == chain.count - 1
+                full.append(BreadcrumbSegment(title: folder.name, selection: isLast ? nil : .libraryFolder(folder.id)))
+            }
+            if full.count > 4 {
+                return [
+                    full[0],
+                    BreadcrumbSegment(title: "…", selection: nil),
+                    full[full.count - 2],
+                    full[full.count - 1]
+                ]
+            }
+            return full
         case .device(let deviceID):
             let name = devices.first(where: { $0.id == deviceID })?.name ?? "Sources"
             return [BreadcrumbSegment(title: "Sources", selection: nil), BreadcrumbSegment(title: name, selection: nil)]
@@ -1408,6 +2065,14 @@ final class LibraryStore {
             var trashedURL: NSURL?
             try FileManager.default.trashItem(at: item.url, resultingItemURL: &trashedURL)
             allAssets.removeAll { $0.id == item.id }
+            var removedFromFolderIDs: [UUID] = []
+            for idx in libraryFolders.indices {
+                if libraryFolders[idx].assetPaths.contains(item.url.path) {
+                    removedFromFolderIDs.append(libraryFolders[idx].id)
+                    libraryFolders[idx].assetPaths.removeAll { $0 == item.url.path }
+                }
+            }
+            if !removedFromFolderIDs.isEmpty { persistLibrarySidebar() }
             if selectedAssetID == item.id { selectedAssetID = nil }
             if lightboxAssetID == item.id { lightboxAssetID = nil }
 
@@ -1419,6 +2084,15 @@ final class LibraryStore {
                         try FileManager.default.moveItem(at: movedTo, to: originalURL)
                         self.allAssets.append(item)
                         self.allAssets.sort { $0.dateModified > $1.dateModified }
+                        if !removedFromFolderIDs.isEmpty {
+                            for id in removedFromFolderIDs {
+                                if let idx = self.libraryFolders.firstIndex(where: { $0.id == id }),
+                                   !self.libraryFolders[idx].assetPaths.contains(originalURL.path) {
+                                    self.libraryFolders[idx].assetPaths.append(originalURL.path)
+                                }
+                            }
+                            self.persistLibrarySidebar()
+                        }
                         self.selectedAssetID = item.id
                         self.showToast("Restored \(item.filename)", icon: "arrow.uturn.backward")
                     } catch {
@@ -1802,6 +2476,17 @@ final class LibraryStore {
         if let namesData = try? Data(contentsOf: customNamesFileURL),
            let decodedNames = try? JSONDecoder().decode([String: String].self, from: namesData) {
             self.customNamesByPath = decodedNames
+        }
+        if let libData = try? Data(contentsOf: libraryFoldersFileURL),
+           let decodedLib = try? JSONDecoder().decode(PersistedLibrarySidebar.self, from: libData) {
+            self.libraryFolders = decodedLib.folders
+            self.libraryTopLevelOrder = decodedLib.topLevelOrder
+            self.builtInCustomNames = decodedLib.builtInCustomNames
+            self.hiddenBuiltIns = Set(decodedLib.hiddenBuiltIns)
+            reconcileLibraryTopLevelOrder()
+        }
+        if let savedExpandedLib = UserDefaults.standard.array(forKey: expandedLibraryFoldersDefaultsKey) as? [String] {
+            self.expandedLibraryFolderIDs = Set(savedExpandedLib.compactMap(UUID.init(uuidString:)))
         }
     }
 

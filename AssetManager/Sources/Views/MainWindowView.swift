@@ -206,6 +206,9 @@ struct MainWindowView: View {
         .sheet(item: $library.renamingDevice) { device in
             RenameDeviceSheet(device: device, library: library)
         }
+        .sheet(item: $library.libraryFolderEditor) { request in
+            LibraryFolderEditorSheet(request: request, library: library)
+        }
         .onAppear {
             let store = library
             downloads.onDownloadCompleted = { [weak store] folder in
@@ -683,6 +686,150 @@ private struct RenameDeviceSheet: View {
 
     private func commitRename() {
         library.renameDevice(device, to: draftName)
+        dismiss()
+    }
+}
+
+private struct LibraryFolderEditorSheet: View {
+    let request: LibraryFolderEditorRequest
+    @Bindable var library: LibraryStore
+    @Environment(\.dismiss) private var dismiss
+    @ViewState private var draftName: String = ""
+    @FocusState private var isFocused: Bool
+
+    private var sheetTitle: String {
+        switch request.mode {
+        case .create(let parentID, _):
+            return parentID == nil ? "New Library Folder" : "New Subfolder"
+        case .renameFolder:
+            return "Rename Folder"
+        case .renameBuiltIn(let kind):
+            return "Rename \(kind.defaultTitle)"
+        }
+    }
+
+    private var sheetSubtitle: String {
+        switch request.mode {
+        case .create(let parentID, let initialAssetPath):
+            if let parentID, let parent = library.libraryFolder(withID: parentID) {
+                return "Creates a virtual folder inside \(parent.name). Your original files stay untouched."
+            }
+            if initialAssetPath != nil {
+                return "Creates a virtual folder and adds this asset to it. Your original files stay untouched."
+            }
+            return "Virtual folders organize assets without moving or duplicating files on your Mac or NAS."
+        case .renameFolder:
+            return "Renames this virtual Library folder without touching any files on disk."
+        case .renameBuiltIn:
+            return "Changes how this item appears in Library."
+        }
+    }
+
+    private var primaryButtonTitle: String {
+        if case .create = request.mode { return "Create" }
+        return "Save"
+    }
+
+    private var showResetButton: Bool {
+        if case .renameBuiltIn(let kind) = request.mode {
+            return library.hasCustomBuiltInName(kind)
+        }
+        return false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(sheetTitle)
+                .font(StudioTheme.ui(14, weight: .semibold))
+                .foregroundStyle(StudioTheme.textPrimary)
+
+            Text(sheetSubtitle)
+                .font(StudioTheme.ui(12))
+                .foregroundStyle(StudioTheme.textSecondary)
+
+            TextField("Folder name", text: $draftName)
+                .textFieldStyle(.plain)
+                .font(StudioTheme.ui(13))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .focused($isFocused)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(StudioTheme.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                        )
+                )
+                .onSubmit {
+                    commit()
+                }
+
+            HStack {
+                if showResetButton, case .renameBuiltIn(let kind) = request.mode {
+                    Button("Reset") {
+                        library.renameBuiltInLibraryItem(kind, to: "")
+                        dismiss()
+                    }
+                    .buttonStyle(.plain)
+                    .font(StudioTheme.ui(12, weight: .medium))
+                    .foregroundStyle(StudioTheme.textSecondary)
+                }
+
+                Spacer()
+
+                Button("Cancel") {
+                    dismiss()
+                }
+                .buttonStyle(.plain)
+                .font(StudioTheme.ui(12, weight: .medium))
+                .foregroundStyle(StudioTheme.textSecondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+
+                Button(primaryButtonTitle) {
+                    commit()
+                }
+                .buttonStyle(.plain)
+                .font(StudioTheme.ui(12, weight: .medium))
+                .foregroundStyle(StudioTheme.bgCanvas)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
+                .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 360)
+        .background(StudioTheme.bgSidebar)
+        .preferredColorScheme(.dark)
+        .onAppear {
+            switch request.mode {
+            case .create:
+                draftName = ""
+            case .renameFolder(let id):
+                draftName = library.libraryFolder(withID: id)?.name ?? ""
+            case .renameBuiltIn(let kind):
+                draftName = library.builtInTitle(for: kind)
+            }
+            DispatchQueue.main.async {
+                isFocused = true
+            }
+        }
+    }
+
+    private func commit() {
+        let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        switch request.mode {
+        case .create(let parentID, let initialAssetPath):
+            library.createLibraryFolder(name: trimmed, parentID: parentID, initialAssetPath: initialAssetPath)
+        case .renameFolder(let id):
+            library.renameLibraryFolder(id, to: trimmed)
+        case .renameBuiltIn(let kind):
+            library.renameBuiltInLibraryItem(kind, to: trimmed)
+        }
         dismiss()
     }
 }

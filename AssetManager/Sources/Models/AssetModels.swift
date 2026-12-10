@@ -302,11 +302,103 @@ struct BreadcrumbSegment: Hashable, Sendable {
     let selection: SidebarSelection?
 }
 
+enum BuiltInLibraryKind: String, Codable, CaseIterable, Hashable, Sendable {
+    case allAssets
+    case recent
+    case favorites
+
+    var defaultTitle: String {
+        switch self {
+        case .allAssets: return "All Assets"
+        case .recent: return "Recent"
+        case .favorites: return "Favorites"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .allAssets: return "square.grid.2x2"
+        case .recent: return "clock"
+        case .favorites: return "star"
+        }
+    }
+
+    var selection: SidebarSelection {
+        switch self {
+        case .allAssets: return .allAssets
+        case .recent: return .recent
+        case .favorites: return .favorites
+        }
+    }
+
+    var canHide: Bool {
+        self != .allAssets
+    }
+}
+
+struct LibraryFolder: Identifiable, Codable, Hashable, Sendable {
+    let id: UUID
+    var name: String
+    var parentID: UUID?
+    var assetPaths: [String]
+    var createdAt: Date
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        parentID: UUID? = nil,
+        assetPaths: [String] = [],
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.parentID = parentID
+        self.assetPaths = assetPaths
+        self.createdAt = createdAt
+    }
+}
+
+enum LibrarySidebarItemID: Hashable, Sendable {
+    case builtIn(BuiltInLibraryKind)
+    case folder(UUID)
+
+    var persistenceKey: String {
+        switch self {
+        case .builtIn(let kind): return "builtin:\(kind.rawValue)"
+        case .folder(let id): return "folder:\(id.uuidString)"
+        }
+    }
+
+    init?(persistenceKey: String) {
+        if persistenceKey.hasPrefix("builtin:"),
+           let kind = BuiltInLibraryKind(rawValue: String(persistenceKey.dropFirst(8))) {
+            self = .builtIn(kind)
+        } else if persistenceKey.hasPrefix("folder:"),
+                  let id = UUID(uuidString: String(persistenceKey.dropFirst(7))) {
+            self = .folder(id)
+        } else {
+            return nil
+        }
+    }
+}
+
+struct LibraryFolderEditorRequest: Identifiable, Equatable, Sendable {
+    enum Mode: Equatable, Sendable {
+        case create(parentID: UUID?, initialAssetPath: String?)
+        case renameFolder(UUID)
+        case renameBuiltIn(BuiltInLibraryKind)
+    }
+
+    let id = UUID()
+    let mode: Mode
+}
+
 enum SidebarSelection: Hashable, Sendable {
     case allAssets
     case recent
     case favorites
     case downloads
+    case libraryFolder(UUID)
     case device(String)
     case root(UUID)
     case folder(URL, rootID: UUID)

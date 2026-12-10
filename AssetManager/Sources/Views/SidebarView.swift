@@ -416,7 +416,7 @@ struct SidebarView: View {
                         indent: 12,
                         hasChildren: !subfolders.isEmpty,
                         isExpanded: rootExpanded,
-                        statusColor: (root.kind != .local && !root.isAccessible) ? StudioTheme.accentOffline : nil,
+                        statusColor: (root.kind != .local && !library.isRootAccessible(root)) ? StudioTheme.accentOffline : nil,
                         onToggleExpand: {
                             withAnimation(.easeOut(duration: 0.15)) {
                                 library.toggleFolderExpanded(root.path)

@@ -36,7 +36,14 @@ struct ToastNotice: Identifiable, Equatable {
 @MainActor
 @Observable
 final class LibraryStore {
-    var roots: [StorageRoot] = []
+    var roots: [StorageRoot] = [] {
+        didSet { devicesVersion &+= 1 }
+    }
+    /// Cached online/offline status per storage root, updated off the main thread so SwiftUI views never
+    /// issue synchronous SMB `stat()` calls while rendering the sidebar, toolbar, or inspector.
+    var rootReachability: [UUID: Bool] = [:] {
+        didSet { devicesVersion &+= 1 }
+    }
     var subfoldersByRoot: [UUID: [FolderNode]] = [:]
     var allAssets: [AssetItem] = [] {
         didSet { listVersion &+= 1; assetsVersion &+= 1 }
@@ -203,7 +210,9 @@ final class LibraryStore {
     var renamingAsset: AssetItem?
     var renamingDevice: StorageDevice?
     var libraryFolderEditor: LibraryFolderEditorRequest?
-    var customDeviceNames: [String: String] = [:]
+    var customDeviceNames: [String: String] = [:] {
+        didSet { devicesVersion &+= 1 }
+    }
     var collapsedDeviceIDs: Set<String> = []
     var expandedFolderPaths: Set<String> = []
     var libraryFolders: [LibraryFolder] = [] {
@@ -226,7 +235,9 @@ final class LibraryStore {
     // Saved results, so the sorted list and lookups aren't rebuilt on every read.
     // Each input above bumps a counter when it changes; a read rebuilds only if the
     // counter moved since the last build. See "Smoothness rules" in ARCHITECTURE.md.
-    @ObservationIgnored private var listVersion = 0
+    @ObservationIgnored private(set) var listVersion = 0
+    @ObservationIgnored private(set) var columnMemoryVersion = 0
+    @ObservationIgnored private(set) var mosaicRolesVersion = 0
     @ObservationIgnored private var cachedListVersion = -1
     @ObservationIgnored private var cachedList: [AssetItem] = []
     @ObservationIgnored private var assetsVersion = 0
@@ -234,6 +245,9 @@ final class LibraryStore {
     @ObservationIgnored private var cachedByID: [String: AssetItem] = [:]
     @ObservationIgnored private var cachedCountByRoot: [UUID: Int] = [:]
     @ObservationIgnored private var cachedCountByFolder: [String: Int] = [:]
+    @ObservationIgnored private var devicesVersion = 0
+    @ObservationIgnored private var cachedDevicesVersion = -1
+    @ObservationIgnored private var cachedDevices: [StorageDevice] = []
 
     private func rebuildLookupsIfNeeded() {
         _ = allAssets // keep screens that read the lookups updating when files change
@@ -247,19 +261,18 @@ final class LibraryStore {
         }
         byID.reserveCapacity(allAssets.count)
         for item in allAssets {
-            byID[item.id] = item
+            let path = item.id
+            byID[path] = item
             counts[item.rootID, default: 0] += 1
             if let rootPath = rootPathByID[item.rootID] {
-                var dirURL = item.url.deletingLastPathComponent()
-                var dirPath = StorageDeviceResolver.normalizePath(dirURL.path)
+                let rootPrefix = rootPath + "/"
+                var cursor = path[...]
                 var guardDepth = 0
-                while dirPath != rootPath && dirPath.hasPrefix(rootPath + "/") && guardDepth < 64 {
-                    folderCounts[dirPath, default: 0] += 1
-                    let parent = dirURL.deletingLastPathComponent()
-                    let parentPath = StorageDeviceResolver.normalizePath(parent.path)
-                    if parentPath == dirPath { break }
-                    dirURL = parent
-                    dirPath = parentPath
+                while let slash = cursor.lastIndex(of: "/"), slash > cursor.startIndex, guardDepth < 64 {
+                    cursor = cursor[..<slash]
+                    if cursor == rootPath[...] { break }
+                    if !cursor.hasPrefix(rootPrefix) { break }
+                    folderCounts[String(cursor), default: 0] += 1
                     guardDepth += 1
                 }
             }
@@ -347,6 +360,14 @@ final class LibraryStore {
         isApplyingViewSettings = false
         applyViewSettings()
         setupVolumeMonitoring()
+        // Start decoding the first screenful of saved SSD thumbnails into RAM immediately so the grid
+        // opens filled in instead of waiting for SwiftUI tile tasks to wake up.
+        let initialPreheat = Array(filteredAssets.prefix(40))
+        if !initialPreheat.isEmpty {
+            Task.detached(priority: .userInitiated) {
+                await ThumbnailCache.shared.preheatSmallThumbnails(for: initialPreheat)
+            }
+        }
         Task { await refreshAll() }
         startBoardSync()
     }
@@ -1045,7 +1066,14 @@ final class LibraryStore {
         }
     }
 
+    func isRootAccessible(_ root: StorageRoot) -> Bool {
+        if root.kind == .local { return true }
+        return rootReachability[root.id] ?? true
+    }
+
     var devices: [StorageDevice] {
+        _ = (roots, customDeviceNames, rootReachability)
+        if cachedDevicesVersion == devicesVersion { return cachedDevices }
         var grouped: [String: [StorageRoot]] = [:]
         for root in roots {
             grouped[effectiveDeviceID(for: root), default: []].append(root)
@@ -1065,7 +1093,7 @@ final class LibraryStore {
                 kind = deviceRoots.first?.kind ?? .local
             }
             let name = deviceDisplayName(for: devID, roots: sortedRoots, kind: kind)
-            let accessibleCount = sortedRoots.filter(\.isAccessible).count
+            let accessibleCount = sortedRoots.filter { isRootAccessible($0) }.count
             let allOnline = kind == .local || accessibleCount == sortedRoots.count
             return StorageDevice(
                 id: devID,
@@ -1075,12 +1103,15 @@ final class LibraryStore {
                 allOnline: allOnline
             )
         }
-        return list.sorted { a, b in
+        let sorted = list.sorted { a, b in
             let ra = deviceSortRank(a.kind)
             let rb = deviceSortRank(b.kind)
             if ra != rb { return ra < rb }
             return a.name.localizedStandardCompare(b.name) == .orderedAscending
         }
+        cachedDevices = sorted
+        cachedDevicesVersion = devicesVersion
+        return sorted
     }
 
     func roots(forDevice deviceID: String) -> [StorageRoot] {
@@ -1202,11 +1233,11 @@ final class LibraryStore {
     }
 
     func displayName(for item: AssetItem) -> String {
-        customNamesByPath[item.url.path] ?? item.filename
+        customNamesByPath[item.id] ?? item.filename
     }
 
     func isVirtualName(for item: AssetItem) -> Bool {
-        customNamesByPath[item.url.path] != nil
+        customNamesByPath[item.id] != nil
     }
 
     /// Sort menu click. Choosing the active Alphabetical or Date option again flips its direction.
@@ -1503,13 +1534,17 @@ final class LibraryStore {
     /// a picture only changes the column it left and the one it joined; shortest-column-first alone
     /// reshuffled whole columns after every move. New pictures go in the shorter nearest column. Another
     /// column count deals pictures out afresh; Tidy Columns forgets the memory for this view.
-    var columnMemory: [String: [String: Int]] = [:]
+    var columnMemory: [String: [String: Int]] = [:] {
+        didSet { columnMemoryVersion &+= 1 }
+    }
 
     // MARK: Mosaic sizes chosen with − and +
 
     /// Mosaic: sizes chosen with the card's − and + buttons (0 small, 1 medium, 2 big), per view like the
     /// custom order. The size stays with the picture wherever it's moved.
-    var mosaicRoles: [String: [String: Int]] = [:]
+    var mosaicRoles: [String: [String: Int]] = [:] {
+        didSet { mosaicRolesVersion &+= 1 }
+    }
 
     /// One per picture (-1 = automatic); empty when none is chosen or not in Mosaic.
     func mosaicRoleOverrides(for items: [AssetItem]) -> [Int] {
@@ -1723,12 +1758,12 @@ final class LibraryStore {
             let cutoff = Date().addingTimeInterval(-7 * 24 * 3600)
             base = source.filter { $0.dateModified >= cutoff }
         case .favorites:
-            base = source.filter { favoritePaths.contains($0.url.path) }
+            base = source.filter { favoritePaths.contains($0.id) }
         case .downloads:
             base = []
         case .libraryFolder(let folderID):
             let paths = recursiveAssetPaths(forLibraryFolder: folderID)
-            base = source.filter { paths.contains($0.url.path) }
+            base = source.filter { paths.contains($0.id) }
         case .device(let deviceID):
             let rootIDs = Set(roots(forDevice: deviceID).map(\.id))
             base = source.filter { rootIDs.contains($0.rootID) }
@@ -1736,7 +1771,7 @@ final class LibraryStore {
             base = source.filter { $0.rootID == rootID }
         case .folder(let folderURL, _):
             let prefix = folderURL.path.hasSuffix("/") ? folderURL.path : folderURL.path + "/"
-            base = source.filter { $0.url.path.hasPrefix(prefix) }
+            base = source.filter { $0.id.hasPrefix(prefix) }
         }
 
         let q = ignoreSearch ? "" : searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1759,13 +1794,12 @@ final class LibraryStore {
         case .dateOldest:
             return matched.sorted { $0.dateAdded < $1.dateAdded }
         case .nameAsc:
-            return matched.sorted {
-                displayName(for: $0).localizedStandardCompare(displayName(for: $1)) == .orderedAscending
-            }
+            // Pre-extract display names once so O(N log N) comparisons avoid repeated dictionary lookups.
+            let keyed = matched.map { (item: $0, name: displayName(for: $0)) }
+            return keyed.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }.map(\.item)
         case .nameDesc:
-            return matched.sorted {
-                displayName(for: $0).localizedStandardCompare(displayName(for: $1)) == .orderedDescending
-            }
+            let keyed = matched.map { (item: $0, name: displayName(for: $0)) }
+            return keyed.sorted { $0.name.localizedStandardCompare($1.name) == .orderedDescending }.map(\.item)
         case .custom:
             guard let order = customOrderByView[currentViewKey], !order.isEmpty else {
                 return matched.sorted { $0.dateModified > $1.dateModified }
@@ -1921,9 +1955,9 @@ final class LibraryStore {
             return roots.first(where: { $0.id == id })?.url
         case .device(let deviceID):
             let deviceRoots = roots(forDevice: deviceID)
-            return deviceRoots.first(where: { $0.isAccessible })?.url ?? deviceRoots.first?.url
+            return deviceRoots.first(where: { isRootAccessible($0) })?.url ?? deviceRoots.first?.url
         default:
-            return roots.first(where: { $0.isAccessible })?.url
+            return roots.first(where: { isRootAccessible($0) })?.url
                 ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         }
     }
@@ -1934,7 +1968,7 @@ final class LibraryStore {
     }
 
     func toggleFavorite(_ item: AssetItem) {
-        let path = item.url.path
+        let path = item.id
         let favTitle = builtInTitle(for: .favorites)
         if favoritePaths.contains(path) {
             favoritePaths.remove(path)
@@ -1953,7 +1987,7 @@ final class LibraryStore {
     }
 
     func isFavorite(_ item: AssetItem) -> Bool {
-        favoritePaths.contains(item.url.path)
+        favoritePaths.contains(item.id)
     }
 
     func addStorageRootViaPanel() {
@@ -2198,19 +2232,31 @@ final class LibraryStore {
             return
         }
 
-        // Compute pixel-exact tile frames using the exact same layout engine as AssetGalleryLayout
-        let frames = AssetGalleryLayout.computeFrames(
-            containerWidth: gridLayoutWidth,
-            columns: renderedGridColumns,
-            spacing: 14,
-            mode: viewMode,
-            aspectRatios: list.map(\.aspectRatio),
-            pixelSizes: list.map(\.pixelSize),
-            sizeSeeds: list.map(\.layoutSeed),
-            sizeRoles: mosaicRoleOverrides(for: list),
-            columnHints: columnHints(for: list, columns: renderedGridColumns),
-            count: list.count
-        ).frames
+        // Reuse cached grid frames when current width/layout matches so arrow-key navigation in big folders is instant.
+        let frames: [CGRect]
+        if let cached = drag.cachedLayout,
+           cached.key.listVersion == listVersion,
+           cached.key.mode == viewMode,
+           cached.key.columns == renderedGridColumns,
+           abs(cached.key.width - gridLayoutWidth) < 0.5,
+           cached.key.columnMemoryVersion == (viewMode == .masonry ? columnMemoryVersion : 0),
+           cached.key.mosaicRolesVersion == (viewMode == .mosaic ? mosaicRolesVersion : 0),
+           cached.result.frames.count == list.count {
+            frames = cached.result.frames
+        } else {
+            frames = AssetGalleryLayout.computeFrames(
+                containerWidth: gridLayoutWidth,
+                columns: renderedGridColumns,
+                spacing: 14,
+                mode: viewMode,
+                aspectRatios: list.map(\.aspectRatio),
+                pixelSizes: list.map(\.pixelSize),
+                sizeSeeds: list.map(\.layoutSeed),
+                sizeRoles: mosaicRoleOverrides(for: list),
+                columnHints: columnHints(for: list, columns: renderedGridColumns),
+                count: list.count
+            ).frames
+        }
         guard idx < frames.count else { return }
 
         let current = frames[idx]
@@ -2310,7 +2356,7 @@ final class LibraryStore {
     }
 
     func refreshAll() async {
-        remapRemountedVolumes()
+        await remapRemountedVolumesAsync()
         await refresh(roots: roots)
     }
 
@@ -2375,7 +2421,8 @@ final class LibraryStore {
             let firstScreenIDs = Set(ordered.prefix(24).map(\.id))
             let size = ThumbnailCache.smallTier
             let missing = await Task.detached(priority: .userInitiated) {
-                ordered.filter { !ThumbnailCache.shared.hasSavedCopy(for: $0, size: size) }
+                let existingFiles = ThumbnailCache.shared.savedDiskFilenames()
+                return ordered.filter { !ThumbnailCache.shared.hasSavedCopy(for: $0, size: size, in: existingFiles) }
             }.value
 
             if !missing.isEmpty {
@@ -2439,15 +2486,31 @@ final class LibraryStore {
             scannedAssets: scanned.assets,
             expectedGenerations: expectedGenerations
         )
+        for (id, online) in scanned.reachability where result.acceptedRootIDs.contains(id) {
+            if rootReachability[id] != online {
+                rootReachability[id] = online
+            }
+        }
         let freshDevices = scanned.resolvedDevices.filter { result.acceptedRootIDs.contains($0.key) }
         applyResolvedDevices(freshDevices)
 
         if !result.acceptedRootIDs.isEmpty {
-            allAssets = result.merged
+            let assetsChanged = allAssets != result.merged
+            var subfoldersChanged = false
             for id in result.acceptedRootIDs {
-                subfoldersByRoot[id] = scanned.subfolders[id] ?? []
+                let nextFolders = scanned.subfolders[id] ?? []
+                if subfoldersByRoot[id] != nextFolders {
+                    subfoldersByRoot[id] = nextFolders
+                    subfoldersChanged = true
+                }
             }
-            catalog.saveAssets(result.freshAssets, forRootIDs: result.acceptedRootIDs, subfolders: subfoldersByRoot)
+            if assetsChanged {
+                allAssets = result.merged
+            }
+            // Skip full UI rebuild and SQLite rewrite when a background refresh found zero changes.
+            if assetsChanged || subfoldersChanged {
+                catalog.saveAssets(result.freshAssets, forRootIDs: result.acceptedRootIDs, subfolders: subfoldersByRoot)
+            }
         }
         if scanToken == token { scanProgress = nil }
         if wasEmpty, !filteredAssets.isEmpty { gridRevealToken += 1 }
@@ -2475,12 +2538,25 @@ final class LibraryStore {
     /// pictures that already have a copy are skipped, so each copy is only ever made once.
     private func prepareSmallCopies() {
         previewPrepTask?.cancel()
-        let reachable = Set(roots.filter(\.isAccessible).map(\.id)) // one check per drive, not per picture
-        let items = allAssets.filter { reachable.contains($0.rootID) }
+        let reachable = Set(roots.filter { isRootAccessible($0) }.map(\.id))
+        // Prioritize the currently visible folder's order first so browsing it finishes preparing fastest.
+        let visibleOrdered = filteredAssets.filter { reachable.contains($0.rootID) }
+        var seen = Set<String>()
+        seen.reserveCapacity(allAssets.count)
+        var items: [AssetItem] = []
+        items.reserveCapacity(allAssets.count)
+        for item in visibleOrdered where seen.insert(item.id).inserted {
+            items.append(item)
+        }
+        for item in allAssets where reachable.contains(item.rootID) && seen.insert(item.id).inserted {
+            items.append(item)
+        }
+        let prepItems = items
         let size = ThumbnailCache.smallTier
         previewPrepTask = Task { [weak self] in
             let missing = await Task.detached(priority: .utility) {
-                items.filter { !ThumbnailCache.shared.hasSavedCopy(for: $0, size: size) }
+                let existingFiles = ThumbnailCache.shared.savedDiskFilenames()
+                return prepItems.filter { !ThumbnailCache.shared.hasSavedCopy(for: $0, size: size, in: existingFiles) }
             }.value
             guard let self, !Task.isCancelled else { return }
             guard !missing.isEmpty else {
@@ -2560,7 +2636,6 @@ final class LibraryStore {
         self.subfoldersByRoot = snap.subfolders.filter { validRootIDs.contains($0.key) }
 
         deduplicateOverlappingRoots()
-        remapRemountedVolumes()
     }
 
     /// Cleans up any legacy overlapping roots (parent + child both saved), keeping the outermost parent.
@@ -2613,31 +2688,51 @@ final class LibraryStore {
     }
 
     /// If macOS remounted a NAS share or external drive under a new `/Volumes/<Name>-1` path, match it
-    /// by its stable `volumeUUID` and rebase the root and all saved paths cleanly.
-    private func remapRemountedVolumes() {
+    /// by its stable `volumeUUID` off the main thread and rebase the root and all saved paths cleanly.
+    private func remapRemountedVolumesAsync() async {
+        let snapshotRoots = roots
+        let probe = await Task.detached(priority: .userInitiated) { () -> (reachability: [UUID: Bool], remaps: [(rootID: UUID, oldRootPath: String, newRootPath: String)]) in
+            var reachability: [UUID: Bool] = [:]
+            var remaps: [(rootID: UUID, oldRootPath: String, newRootPath: String)] = []
+            for root in snapshotRoots {
+                let accessible = root.isAccessible
+                reachability[root.id] = accessible
+                guard !accessible,
+                      let uuid = root.volumeUUID, !uuid.isEmpty,
+                      let oldVol = StorageDeviceResolver.volumeComponent(from: root.path),
+                      let liveMount = StorageDeviceResolver.mountURL(forVolumeUUID: uuid) else { continue }
+                let oldVolPrefix = "/Volumes/\(oldVol)"
+                let newVolPrefix = StorageDeviceResolver.normalizePath(liveMount.path)
+                guard oldVolPrefix != newVolPrefix, root.path.hasPrefix(oldVolPrefix) else { continue }
+                let candidatePath = newVolPrefix + String(root.path.dropFirst(oldVolPrefix.count))
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: candidatePath, isDirectory: &isDir), isDir.boolValue else { continue }
+                reachability[root.id] = true
+                remaps.append((
+                    rootID: root.id,
+                    oldRootPath: StorageDeviceResolver.normalizePath(root.path),
+                    newRootPath: StorageDeviceResolver.normalizePath(candidatePath)
+                ))
+            }
+            return (reachability, remaps)
+        }.value
+
+        for (id, online) in probe.reachability {
+            if rootReachability[id] != online {
+                rootReachability[id] = online
+            }
+        }
+        guard !probe.remaps.isEmpty else { return }
+
         var remaps: [(oldPrefix: String, newPrefix: String)] = []
         var changedRoots = false
-
-        for idx in roots.indices {
-            let root = roots[idx]
-            guard !root.isAccessible,
-                  let uuid = root.volumeUUID, !uuid.isEmpty,
-                  let oldVol = StorageDeviceResolver.volumeComponent(from: root.path),
-                  let liveMount = StorageDeviceResolver.mountURL(forVolumeUUID: uuid) else { continue }
-            let oldVolPrefix = "/Volumes/\(oldVol)"
-            let newVolPrefix = StorageDeviceResolver.normalizePath(liveMount.path)
-            guard oldVolPrefix != newVolPrefix, root.path.hasPrefix(oldVolPrefix) else { continue }
-            let candidatePath = newVolPrefix + String(root.path.dropFirst(oldVolPrefix.count))
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: candidatePath, isDirectory: &isDir), isDir.boolValue else { continue }
-
-            let oldRootPath = StorageDeviceResolver.normalizePath(root.path)
-            let newRootPath = StorageDeviceResolver.normalizePath(candidatePath)
-            roots[idx].path = newRootPath
-            remaps.append((oldRootPath, newRootPath))
-            changedRoots = true
+        for r in probe.remaps {
+            if let idx = roots.firstIndex(where: { $0.id == r.rootID }) {
+                roots[idx].path = r.newRootPath
+                remaps.append((r.oldRootPath, r.newRootPath))
+                changedRoots = true
+            }
         }
-
         guard changedRoots, !remaps.isEmpty else { return }
 
         func rebase(_ path: String) -> String {

@@ -8,6 +8,7 @@ enum LibraryScanner {
         let assets: [AssetItem]
         let subfolders: [UUID: [FolderNode]]
         let resolvedDevices: [UUID: ResolvedStorageDevice]
+        let reachability: [UUID: Bool]
     }
 
     private static let supportedExtensions: Set<String> = [
@@ -26,20 +27,23 @@ enum LibraryScanner {
         let fm = FileManager.default
         // Defensive deduplication: never trap even if legacy state held duplicate paths.
         let existingByPath = Dictionary(
-            existingAssets.map { ($0.url.path, $0) },
+            existingAssets.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
         var collectedAssets: [AssetItem] = []
         var seenPaths = Set<String>()
         var foldersMap: [UUID: [FolderNode]] = [:]
         var resolvedDevices: [UUID: ResolvedStorageDevice] = [:]
+        var reachability: [UUID: Bool] = [:]
 
         for root in roots {
             // Preserve cached assets if an SMB share or external drive is temporarily unmounted/offline.
-            guard root.isAccessible else {
+            let accessible = root.isAccessible
+            reachability[root.id] = accessible
+            guard accessible else {
                 foldersMap[root.id] = existingSubfolders[root.id] ?? []
                 for item in existingAssets where item.rootID == root.id {
-                    if seenPaths.insert(item.url.path).inserted {
+                    if seenPaths.insert(item.id).inserted {
                         collectedAssets.append(item)
                     }
                 }
@@ -100,62 +104,115 @@ enum LibraryScanner {
             var rootAssets: [AssetItem] = []
             rootAssets.reserveCapacity(candidateFiles.count)
 
-            for (n, entry) in candidateFiles.enumerated() {
-                reporter?.report(ScanProgress(phase: .reading, done: n, total: candidateFiles.count))
-                guard seenPaths.insert(entry.url.path).inserted else { continue }
+            struct PendingProbe: Sendable {
+                let url: URL
+                let path: String
+                let ext: String
+                let size: Int64
+                let modDate: Date
+                let addDate: Date
+            }
+            var toProbe: [PendingProbe] = []
+            var readDone = 0
+
+            for entry in candidateFiles {
+                let path = entry.url.path
+                guard seenPaths.insert(path).inserted else { continue }
 
                 // Fast incremental reuse: skip CGImageSource, AVAsset, and sidecar reads if unchanged.
-                if let cached = existingByPath[entry.url.path],
+                if let cached = existingByPath[path],
                    cached.rootID == root.id,
                    cached.fileSize == entry.size,
                    abs(cached.dateModified.timeIntervalSince(entry.modDate)) < 1.0,
                    (cached.mediaType != .video || cached.pixelWidth != nil || cached.metadataProbed == true) {
                     rootAssets.append(cached)
+                    readDone += 1
+                    reporter?.report(ScanProgress(phase: .reading, done: readDone, total: candidateFiles.count))
                     continue
                 }
 
-                let mediaType = AssetMediaType.detect(from: entry.url)
-                var w: Int?
-                var h: Int?
-                var duration: Double?
-                var probed: Bool? = nil
-                if mediaType == .image, let dims = readImageDimensions(url: entry.url) {
-                    w = dims.width
-                    h = dims.height
-                } else if mediaType == .video {
-                    probed = true
-                    if let meta = await readVideoMetadata(url: entry.url) {
-                        w = meta.width
-                        h = meta.height
-                        duration = meta.duration
-                    }
-                }
-
-                let sidecar = readSourceSidecar(for: entry.url, knownJSONPaths: existingJSONPaths)
-
-                let item = AssetItem(
+                toProbe.append(PendingProbe(
                     url: entry.url,
-                    rootID: root.id,
-                    filename: entry.url.lastPathComponent,
-                    fileExtension: entry.ext,
-                    mediaType: mediaType,
-                    fileSize: entry.size,
-                    dateModified: entry.modDate,
-                    dateAdded: entry.addDate,
-                    pixelWidth: w,
-                    pixelHeight: h,
-                    durationSeconds: duration,
-                    sourceURL: sidecar?.url,
-                    sourceTool: sidecar?.tool,
-                    metadataProbed: probed
-                )
-                rootAssets.append(item)
+                    path: path,
+                    ext: entry.ext,
+                    size: entry.size,
+                    modDate: entry.modDate,
+                    addDate: entry.addDate
+                ))
+            }
+
+            if !toProbe.isEmpty {
+                let jsonPaths = existingJSONPaths
+                let rootID = root.id
+                let totalCount = candidateFiles.count
+                let probedItems = await withTaskGroup(of: AssetItem.self, returning: [AssetItem].self) { group in
+                    var results: [AssetItem] = []
+                    results.reserveCapacity(toProbe.count)
+                    var next = 0
+                    let concurrency = min(6, toProbe.count)
+
+                    func enqueue(_ entry: PendingProbe) {
+                        group.addTask {
+                            let mediaType = AssetMediaType.detect(from: entry.url)
+                            var w: Int?
+                            var h: Int?
+                            var duration: Double?
+                            var probed: Bool? = nil
+                            if mediaType == .image, let dims = readImageDimensions(url: entry.url) {
+                                w = dims.width
+                                h = dims.height
+                            } else if mediaType == .video {
+                                probed = true
+                                if let meta = await readVideoMetadata(url: entry.url) {
+                                    w = meta.width
+                                    h = meta.height
+                                    duration = meta.duration
+                                }
+                            }
+                            let sidecar = readSourceSidecar(for: entry.url, knownJSONPaths: jsonPaths)
+                            return AssetItem(
+                                url: entry.url,
+                                rootID: rootID,
+                                filename: entry.url.lastPathComponent,
+                                fileExtension: entry.ext,
+                                mediaType: mediaType,
+                                fileSize: entry.size,
+                                dateModified: entry.modDate,
+                                dateAdded: entry.addDate,
+                                pixelWidth: w,
+                                pixelHeight: h,
+                                durationSeconds: duration,
+                                sourceURL: sidecar?.url,
+                                sourceTool: sidecar?.tool,
+                                metadataProbed: probed,
+                                cachedPath: entry.path
+                            )
+                        }
+                    }
+
+                    for _ in 0..<concurrency {
+                        enqueue(toProbe[next]); next += 1
+                    }
+                    for await item in group {
+                        results.append(item)
+                        readDone += 1
+                        reporter?.report(ScanProgress(phase: .reading, done: readDone, total: totalCount))
+                        if next < toProbe.count {
+                            enqueue(toProbe[next]); next += 1
+                        }
+                    }
+                    return results
+                }
+                rootAssets.append(contentsOf: probedItems)
             }
 
             var directCountByFolder: [String: Int] = [:]
             for item in rootAssets {
-                let parentPath = StorageDeviceResolver.normalizePath(item.url.deletingLastPathComponent().path)
-                directCountByFolder[parentPath, default: 0] += 1
+                let p = item.id
+                if let slash = p.lastIndex(of: "/"), slash > p.startIndex {
+                    let parentPath = String(p[..<slash])
+                    directCountByFolder[parentPath, default: 0] += 1
+                }
             }
 
             let rootPath = StorageDeviceResolver.normalizePath(root.url.path)
@@ -172,7 +229,12 @@ enum LibraryScanner {
             collectedAssets.append(contentsOf: rootAssets)
         }
 
-        return Result(assets: collectedAssets, subfolders: foldersMap, resolvedDevices: resolvedDevices)
+        return Result(
+            assets: collectedAssets,
+            subfolders: foldersMap,
+            resolvedDevices: resolvedDevices,
+            reachability: reachability
+        )
     }
 
     private static func buildFolderTree(

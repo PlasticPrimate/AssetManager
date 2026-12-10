@@ -122,6 +122,31 @@ final class GridDragController {
     /// (negative: the card starts below the edge). Kept until the resizing stops, so it can't drift.
     @ObservationIgnored var resizeAnchor: (id: String, ratio: CGFloat)?
 
+    /// Cached settled-width grid layout so scrolling half a screen never recomputes frames,
+    /// aspect ratios, Mosaic roles, or Masonry column hints for the whole folder.
+    struct CachedGridLayout {
+        struct Key: Equatable {
+            let listVersion: Int
+            let mode: GridViewMode
+            let columns: Int
+            let width: CGFloat
+            let columnMemoryVersion: Int
+            let mosaicRolesVersion: Int
+        }
+        let key: Key
+        let ratios: [CGFloat]
+        let sizes: [CGSize]
+        let seeds: [UInt64]
+        let roles: [Int]
+        let tileRoles: [Int]
+        let hints: [Int]
+        let result: AssetGalleryLayout.LayoutResult
+    }
+    @ObservationIgnored var cachedLayout: CachedGridLayout?
+    @ObservationIgnored var lastScrollYForPreheat: CGFloat = 0
+    @ObservationIgnored var scrollDirection: CGFloat = 1
+    @ObservationIgnored var preheatTask: Task<Void, Never>?
+
     /// The layout the grid last showed, so a new sort or layout can keep the same top card in place.
     @ObservationIgnored private var lastLayout: (ids: [String], frames: [CGRect], mode: GridViewMode,
                                                  sort: AssetSortOrder, view: String)?
@@ -240,6 +265,31 @@ final class GridDragController {
         scrollToY?(next)
         // The grid moved under a still pointer: keep the drop target current.
         updateDrop(at: CGPoint(x: p.x - layoutOrigin.x, y: p.y - layoutOrigin.y + moved))
+    }
+
+    func beginDrag(
+        itemID: String,
+        library: LibraryStore,
+        image: NSImage?,
+        grab: CGPoint
+    ) {
+        let items = library.filteredAssets
+        let columns = library.renderedGridColumns
+        let mode = library.viewMode
+        let width = library.gridLayoutWidth
+        let hints = mode == .masonry ? library.columnHints(for: items, columns: columns) : []
+        let roles = library.mosaicRoleOverrides(for: items)
+        beginDrag(
+            itemID: itemID,
+            items: items,
+            columns: columns,
+            mode: mode,
+            columnHints: hints,
+            sizeRoles: roles,
+            width: width,
+            image: image,
+            grab: grab
+        )
     }
 
     func beginDrag(
@@ -684,6 +734,10 @@ private struct GridScroller: View {
             .onScrollGeometryChange(for: CGPoint.self) { geo in
                 CGPoint(x: geo.contentOffset.y, y: max(0, geo.contentSize.height - geo.containerSize.height))
             } action: { _, value in
+                let delta = value.x - dragController.scrollOffsetY
+                if abs(delta) > 1 {
+                    dragController.scrollDirection = delta > 0 ? 1 : -1
+                }
                 dragController.scrollOffsetY = value.x
                 // The picture flying back into its card is pinned to the screen, so if the grid scrolls
                 // it would hang there over the wrong spot: hand over to the real card at once.
@@ -708,6 +762,7 @@ private struct GridScroller: View {
                 return GridWindow(top: (top / step).rounded(.down) * step, height: h, basis: settled)
             } action: { _, newWindow in
                 window = newWindow
+                schedulePreheat(for: newWindow)
             }
             .onAppear {
                 dragController.scrollToY = { y in scrollPosition.scrollTo(y: y) }
@@ -729,6 +784,8 @@ private struct GridScroller: View {
                 }
             }
             .onDisappear {
+                dragController.preheatTask?.cancel()
+                dragController.preheatTask = nil
                 dragController.scrollToY = nil
                 dragController.revealPicture = nil
                 dragController.keepTopCard = nil
@@ -740,6 +797,13 @@ private struct GridScroller: View {
                 var t = Transaction()
                 t.disablesAnimations = true
                 withTransaction(t) { scrollPosition.scrollTo(edge: .top) }
+                let firstBatch = Array(library.filteredAssets.prefix(48))
+                if !firstBatch.isEmpty {
+                    dragController.preheatTask?.cancel()
+                    dragController.preheatTask = Task.detached(priority: .utility) {
+                        await ThumbnailCache.shared.preheatSmallThumbnails(for: firstBatch)
+                    }
+                }
             }
             .onChange(of: library.keyboardNavTrigger) { _, _ in
                 scrollSelectionIntoView()
@@ -750,6 +814,59 @@ private struct GridScroller: View {
                 guard old != nil, let new else { return }
                 reveal(new, animated: false)
             }
+    }
+
+    /// Proactively decodes saved 560px SSD thumbnails into RAM ahead of the scroll direction so newly
+    /// entering cards hit memory on frame 1 instead of flashing placeholders.
+    private func schedulePreheat(for win: GridWindow) {
+        guard let cached = dragController.cachedLayout else { return }
+        let items = library.filteredAssets
+        let frames = cached.result.frames
+        guard frames.count == items.count, !items.isEmpty else { return }
+
+        let settledHeight = cached.result.totalHeight + 40
+        let top = win.basis > 0 ? win.top * settledHeight / win.basis : win.top
+        let h = win.height
+        let dir = dragController.scrollDirection
+
+        // Prioritize the visible viewport first, then ~2.5 screens ahead in the direction of scroll.
+        let visLow = top
+        let visHigh = top + h
+        let aheadLow: CGFloat
+        let aheadHigh: CGFloat
+        if dir >= 0 {
+            aheadLow = visHigh
+            aheadHigh = visHigh + h * 2.5
+        } else {
+            aheadLow = max(0, visLow - h * 2.5)
+            aheadHigh = visLow
+        }
+
+        var visibleItems: [AssetItem] = []
+        var aheadItems: [AssetItem] = []
+        visibleItems.reserveCapacity(40)
+        aheadItems.reserveCapacity(120)
+        let smallTier = ThumbnailCache.smallTier
+        for i in 0..<frames.count {
+            let f = frames[i]
+            if f.maxY >= visLow && f.minY <= visHigh {
+                if ThumbnailCache.shared.cachedExactGridThumbnail(for: items[i], tier: smallTier) == nil {
+                    visibleItems.append(items[i])
+                }
+            } else if f.maxY >= aheadLow && f.minY <= aheadHigh {
+                if ThumbnailCache.shared.cachedExactGridThumbnail(for: items[i], tier: smallTier) == nil {
+                    aheadItems.append(items[i])
+                }
+            }
+        }
+        if dir < 0 { aheadItems.reverse() }
+        let batch = visibleItems + aheadItems
+        guard !batch.isEmpty else { return }
+
+        dragController.preheatTask?.cancel()
+        dragController.preheatTask = Task.detached(priority: .utility) {
+            await ThumbnailCache.shared.preheatSmallThumbnails(for: batch)
+        }
     }
 
     /// Every card's place at a given width and column count, using the same maths as the layout.
@@ -1060,16 +1177,28 @@ private struct GridScroller: View {
         // appeared, whose own `columns` is frozen at that moment. Using it scrolled to wrong places after
         // the size slider moved (closing the viewer, Mosaic − and +).
         let cols = library.renderedGridColumns
+        let width = library.gridLayoutWidth
+        let mode = library.viewMode
+        if let cached = dragController.cachedLayout,
+           cached.key.listVersion == library.listVersion,
+           cached.key.mode == mode,
+           cached.key.columns == cols,
+           abs(cached.key.width - width) < 0.5,
+           cached.key.columnMemoryVersion == (mode == .masonry ? library.columnMemoryVersion : 0),
+           cached.key.mosaicRolesVersion == (mode == .mosaic ? library.mosaicRolesVersion : 0),
+           idx < cached.result.frames.count {
+            return cached.result.frames[idx]
+        }
         let frames = AssetGalleryLayout.computeFrames(
-            containerWidth: library.gridLayoutWidth,
+            containerWidth: width,
             columns: cols,
             spacing: 14,
-            mode: library.viewMode,
+            mode: mode,
             aspectRatios: items.map(\.aspectRatio),
             pixelSizes: items.map(\.pixelSize),
             sizeSeeds: items.map(\.layoutSeed),
             sizeRoles: library.mosaicRoleOverrides(for: items),
-            columnHints: library.viewMode == .masonry ? library.columnHints(for: items, columns: cols) : [],
+            columnHints: mode == .masonry ? library.columnHints(for: items, columns: cols) : [],
             count: items.count
         ).frames
         return idx < frames.count ? frames[idx] : nil
@@ -1142,63 +1271,49 @@ private struct GridContent: View {
         let items = library.filteredAssets
         let renderedColumns = columns
         let mode = library.viewMode
-        let ratios = items.map(\.aspectRatio)
-        let sizes = mode.wholePictures ? items.map(\.pixelSize) : []
-        let seeds = mode == .mosaic ? items.map(\.layoutSeed) : []
-        let roles = library.mosaicRoleOverrides(for: items)
-        // Each card's current size (for its − and + buttons); Mosaic only.
-        let tileRoles = mode == .mosaic
-            ? AssetGalleryLayout.mosaicRoles(pixelSizes: sizes, seeds: seeds, overrides: roles, count: items.count)
-            : []
-        let hints = mode == .masonry ? library.columnHints(for: items, columns: renderedColumns) : []
+        let settledWidth = library.previewLayoutWidth
+        let selectedID = library.selectedAssetID
+        let cached = resolveCachedLayout(
+            items: items, mode: mode, columns: renderedColumns, settledWidth: settledWidth
+        )
+
+        let frames = cached.result.frames
+        let tileRoles = cached.tileRoles
         let cols = max(1, renderedColumns)
         // Settled width, not the live one: while the sidebar/Inspector slide, the layout resizes the cards
         // itself, and nothing here rebuilds or reloads until the width stops changing.
-        let colWidth = max(40, (library.previewLayoutWidth - 14 * CGFloat(cols - 1)) / CGFloat(cols))
+        let colWidth = max(40, (settledWidth - 14 * CGFloat(cols - 1)) / CGFloat(cols))
         let screenScale = displayScale > 0 ? displayScale : 2
         let revealDate = library.gridRevealDate
 
         // Which cards to build: those near the view, plus the dragged one, which must always exist
         // (it runs the drag, including flying home).
-        let layout = AssetGalleryLayout.computeFrames(
-            containerWidth: library.previewLayoutWidth,
-            columns: renderedColumns,
-            spacing: 14,
-            mode: mode,
-            aspectRatios: ratios,
-            pixelSizes: sizes,
-            sizeSeeds: seeds,
-            sizeRoles: roles,
-            columnHints: hints,
-            count: items.count
-        )
-        let frames = layout.frames
-        let _ = dragController.noteLayout(
-            ids: items.map(\.id), frames: frames, mode: mode, sort: library.sortOrder, view: library.currentViewKey
-        )
-        let settledHeight = layout.totalHeight + 40 // plus the grid's top and bottom padding
+        let settledHeight = cached.result.totalHeight + 40 // plus the grid's top and bottom padding
         let _ = recordSettledHeight(settledHeight)
         let top = window.basis > 0 ? window.top * settledHeight / window.basis : window.top
         let margin = window.height * 1.5
         let low = top - margin
         let high = top + window.height * 1.5 + margin
-        let pinned = Set([dragController.draggingID, dragController.hiddenID].compactMap { $0 })
-        let keep = Date() < dragController.switchUntil ? dragController.glideKeepBuilt : []
-        let built: [Int] = items.indices.filter { i in
-            if i < frames.count, frames[i].maxY >= low, frames[i].minY <= high { return true }
-            return pinned.contains(items[i].id) || keep.contains(items[i].id)
-        }
+        let pinned: Set<String> = (dragController.draggingID != nil || dragController.hiddenID != nil)
+            ? Set([dragController.draggingID, dragController.hiddenID].compactMap { $0 })
+            : []
+        let keep: Set<String> = Date() < dragController.switchUntil ? dragController.glideKeepBuilt : []
+        let built = visibleBuiltIndices(
+            items: items, frames: frames, low: low, high: high, pinned: pinned, keep: keep
+        )
 
         AssetGalleryLayout(
             columns: renderedColumns,
             spacing: 14,
             mode: mode,
-            aspectRatios: ratios,
-            pixelSizes: sizes,
-            sizeSeeds: seeds,
-            sizeRoles: roles,
-            columnHints: hints,
-            builtIndices: built
+            aspectRatios: cached.ratios,
+            pixelSizes: cached.sizes,
+            sizeSeeds: cached.seeds,
+            sizeRoles: cached.roles,
+            columnHints: cached.hints,
+            builtIndices: built,
+            precomputedWidth: settledWidth,
+            precomputedResult: cached.result
         ) {
             ForEach(built.map { BuiltTile(index: $0, item: items[$0]) }) { tile in
                 let index = tile.index
@@ -1218,29 +1333,9 @@ private struct GridContent: View {
                         aspectRatio: item.aspectRatio,
                         scale: screenScale
                     ),
-                    onDragStart: { image, grab in
-                        dragController.beginDrag(
-                            itemID: item.id,
-                            items: items,
-                            columns: renderedColumns,
-                            mode: mode,
-                            columnHints: hints,
-                            sizeRoles: roles,
-                            width: library.gridLayoutWidth,
-                            image: image,
-                            grab: grab
-                        )
-                    },
-                    onDragMoved: { delta, outside in
-                        dragController.dragDelta = delta
-                        if dragController.isOutsideWindow != outside {
-                            dragController.isOutsideWindow = outside
-                        }
-                    },
-                    onDragEnd: { operation in
-                        dragController.dragSessionEnded(operation: operation)
-                    }
+                    isSelected: item.id == selectedID
                 )
+                .equatable()
                 .modifier(TileEntrance(row: index / cols, token: library.gridRevealToken, revealDate: revealDate))
                 .id(item.id)
             }
@@ -1281,6 +1376,90 @@ private struct GridContent: View {
 
     /// How cards glide to a new layout (the grid scrolls with the same curve, see keepTopCard(fromMode:)).
     static var modeSpring: Animation { GridMotion.layoutChange }
+
+    private func resolveCachedLayout(
+        items: [AssetItem],
+        mode: GridViewMode,
+        columns renderedColumns: Int,
+        settledWidth: CGFloat
+    ) -> GridDragController.CachedGridLayout {
+        let colMemVersion = mode == .masonry ? library.columnMemoryVersion : 0
+        let rolesVersion = mode == .mosaic ? library.mosaicRolesVersion : 0
+        let layoutKey = GridDragController.CachedGridLayout.Key(
+            listVersion: library.listVersion,
+            mode: mode,
+            columns: renderedColumns,
+            width: settledWidth,
+            columnMemoryVersion: colMemVersion,
+            mosaicRolesVersion: rolesVersion
+        )
+        if let existing = dragController.cachedLayout, existing.key == layoutKey,
+           existing.result.frames.count == items.count {
+            return existing
+        }
+        let ratios = items.map(\.aspectRatio)
+        let sizes = mode.wholePictures ? items.map(\.pixelSize) : []
+        let seeds = mode == .mosaic ? items.map(\.layoutSeed) : []
+        let roles = library.mosaicRoleOverrides(for: items)
+        let tileRoles = mode == .mosaic
+            ? AssetGalleryLayout.mosaicRoles(pixelSizes: sizes, seeds: seeds, overrides: roles, count: items.count)
+            : []
+        let hints = mode == .masonry ? library.columnHints(for: items, columns: renderedColumns) : []
+        let layout = AssetGalleryLayout.computeFrames(
+            containerWidth: settledWidth,
+            columns: renderedColumns,
+            spacing: 14,
+            mode: mode,
+            aspectRatios: ratios,
+            pixelSizes: sizes,
+            sizeSeeds: seeds,
+            sizeRoles: roles,
+            columnHints: hints,
+            count: items.count
+        )
+        let builtCache = GridDragController.CachedGridLayout(
+            key: layoutKey,
+            ratios: ratios,
+            sizes: sizes,
+            seeds: seeds,
+            roles: roles,
+            tileRoles: tileRoles,
+            hints: hints,
+            result: layout
+        )
+        dragController.cachedLayout = builtCache
+        dragController.noteLayout(
+            ids: items.map(\.id), frames: layout.frames, mode: mode, sort: library.sortOrder, view: library.currentViewKey
+        )
+        return builtCache
+    }
+
+    private func visibleBuiltIndices(
+        items: [AssetItem],
+        frames: [CGRect],
+        low: CGFloat,
+        high: CGFloat,
+        pinned: Set<String>,
+        keep: Set<String>
+    ) -> [Int] {
+        let hasPinned = !pinned.isEmpty
+        let hasKeep = !keep.isEmpty
+        var built: [Int] = []
+        built.reserveCapacity(128)
+        for i in 0..<items.count {
+            if i < frames.count {
+                let f = frames[i]
+                if f.maxY >= low && f.minY <= high {
+                    built.append(i)
+                    continue
+                }
+            }
+            if (hasPinned && pinned.contains(items[i].id)) || (hasKeep && keep.contains(items[i].id)) {
+                built.append(i)
+            }
+        }
+        return built
+    }
 
     private func recordSettledHeight(_ height: CGFloat) {
         if dragController.settledContentHeight != height {
@@ -1466,6 +1645,9 @@ struct AssetGalleryLayout: Layout {
     var columnHints: [Int] = []
     /// Which pictures the subviews are (in order). nil = every picture is built.
     var builtIndices: [Int]? = nil
+    /// Settled-width frames already computed by `GridContent`, so scrolling never runs `computeFrames` twice.
+    var precomputedWidth: CGFloat = -1
+    var precomputedResult: LayoutResult? = nil
 
     struct LayoutResult {
         let frames: [CGRect]
@@ -1586,6 +1768,10 @@ struct AssetGalleryLayout: Layout {
     func makeCache(subviews: Subviews) -> Cache { Cache() }
 
     private func frames(for width: CGFloat, subviews: Subviews, cache: inout Cache) -> LayoutResult {
+        if let precomputedResult, abs(width - precomputedWidth) < 0.5,
+           precomputedResult.frames.count == (builtIndices == nil ? subviews.count : aspectRatios.count) {
+            return precomputedResult
+        }
         if cache.width == width { return cache.result }
         let count = builtIndices == nil ? subviews.count : aspectRatios.count
         let result = computeFrames(containerWidth: width, count: count)
@@ -1613,35 +1799,37 @@ struct AssetGalleryLayout: Layout {
     }
 }
 
-struct AssetTileView: View {
+struct AssetTileView: View, Equatable {
     let item: AssetItem
-    @Bindable var library: LibraryStore
+    let library: LibraryStore
     /// Mosaic: this card's size (0 small, 1 medium, 2 big), shown with − and + in its name bar on hover.
     var mosaicRole: Int? = nil
     /// Settled Mosaic card size (avoids per-frame `.onGeometryChange` invalidation on every built card).
     var mosaicCardSize: CGSize = .zero
     /// Grid preview size this card needs to look sharp (see ThumbnailCache.gridTier).
     let previewTier: Int
-    let onDragStart: (NSImage?, CGPoint) -> Void
-    let onDragMoved: (CGSize, Bool) -> Void
-    let onDragEnd: (NSDragOperation) -> Void
+    /// Passed in by `GridContent` so selecting a card only re-renders the 2 affected tiles instead of all built tiles.
+    let isSelected: Bool
 
     @ViewState private var thumbnail: NSImage?
     @ViewState private var isHovered: Bool = false
 
+    nonisolated static func == (lhs: AssetTileView, rhs: AssetTileView) -> Bool {
+        lhs.item == rhs.item
+            && lhs.mosaicRole == rhs.mosaicRole
+            && lhs.mosaicCardSize == rhs.mosaicCardSize
+            && lhs.previewTier == rhs.previewTier
+            && lhs.isSelected == rhs.isSelected
+    }
+
     init(item: AssetItem, library: LibraryStore, mosaicRole: Int? = nil, mosaicCardSize: CGSize = .zero,
-         previewTier: Int,
-         onDragStart: @escaping (NSImage?, CGPoint) -> Void,
-         onDragMoved: @escaping (CGSize, Bool) -> Void,
-         onDragEnd: @escaping (NSDragOperation) -> Void) {
+         previewTier: Int, isSelected: Bool) {
         self.item = item
-        self._library = Bindable(library)
+        self.library = library
         self.mosaicRole = mosaicRole
         self.mosaicCardSize = mosaicCardSize
         self.previewTier = previewTier
-        self.onDragStart = onDragStart
-        self.onDragMoved = onDragMoved
-        self.onDragEnd = onDragEnd
+        self.isSelected = isSelected
         // A new card shows the picture already in memory from its first frame. It used to start empty and
         // fetch it a moment later, so cards made during a rearrange flashed their grey placeholder.
         _thumbnail = SwiftUI.State(initialValue: ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: previewTier))
@@ -1671,10 +1859,6 @@ struct AssetTileView: View {
     /// Only on-screen cards fetch new previews (so they never wait behind ones you can't see) or hold
     /// sharp ones; cards built just off screen use the small copy if it's already saved on the Mac.
     @ViewState private var isOnScreen = false
-
-    private var isSelected: Bool {
-        library.selectedAssetID == item.id
-    }
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -1771,9 +1955,18 @@ struct AssetTileView: View {
                     library.openLightboxZooming(item, cardImage: thumbnail)
                 },
                 cardImage: thumbnail,
-                onDragStart: onDragStart,
-                onDragMoved: onDragMoved,
-                onDragEnd: onDragEnd
+                onDragStart: { image, grab in
+                    library.drag.beginDrag(itemID: item.id, library: library, image: image, grab: grab)
+                },
+                onDragMoved: { delta, outside in
+                    library.drag.dragDelta = delta
+                    if library.drag.isOutsideWindow != outside {
+                        library.drag.isOutsideWindow = outside
+                    }
+                },
+                onDragEnd: { operation in
+                    library.drag.dragSessionEnded(operation: operation)
+                }
             )
         }
         .overlay(alignment: .bottomTrailing) {
@@ -1789,16 +1982,7 @@ struct AssetTileView: View {
                 .transition(.opacity)
             }
         }
-        .onContinuousHover { phase in
-            guard mosaicRole != nil else { return }
-            switch phase {
-            case .active(let point):
-                let step = SizeStepMetrics.step(at: point, cardSize: mosaicCardSize)
-                if step != hoveredStep { hoveredStep = step }
-            case .ended:
-                if hoveredStep != nil { hoveredStep = nil }
-            }
-        }
+        .modifier(MosaicHoverTracker(enabled: mosaicRole != nil, cardSize: mosaicCardSize, hoveredStep: $hoveredStep))
         .onHover { hovering in
             if let frozen = library.hoverFrozenAt {
                 if NSEvent.mouseLocation == frozen {
@@ -1872,19 +2056,32 @@ struct AssetTileView: View {
             }
         }
         .onScrollVisibilityChange(threshold: 0.01) { visible in
-            isOnScreen = visible
+            if isOnScreen != visible { isOnScreen = visible }
+        }
+        // Stable base-preview load: never cancelled when the card crosses from offscreen onto screen.
+        .task(id: item.id) {
+            if thumbnail != nil { return }
+            let base = ThumbnailCache.smallTier
+            if let quick = ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: previewTier) {
+                thumbnail = quick
+                return
+            }
+            if let img = await ThumbnailCache.shared.thumbnail(
+                for: item, maxPixelSize: CGFloat(base), generate: false, highPriority: isOnScreen
+            )?.nsImage, !Task.isCancelled, thumbnail == nil {
+                thumbnail = img
+            }
         }
         .task(id: "\(item.id)|\(isOnScreen ? previewTier : 0)") {
-            let base = ThumbnailCache.gridTiers[0]
+            let base = ThumbnailCache.smallTier
             guard isOnScreen else {
-                // Built just off screen: get ready with the small copy if it's already saved on the Mac
-                // (no slow NAS read), and drop any large copy to save memory.
-                if let quick = ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: base) {
-                    if quick !== thumbnail { thumbnail = quick }
-                } else if let img = await ThumbnailCache.shared.thumbnail(
-                    for: item, maxPixelSize: CGFloat(base), generate: false
-                )?.nsImage, !Task.isCancelled {
-                    thumbnail = img
+                // Card left the viewport: only downgrade from a large 1,600px copy if the small copy
+                // is already hot in RAM (never kick off an SSD read for a card scrolling away).
+                if let current = thumbnail,
+                   max(current.size.width, current.size.height) > CGFloat(base),
+                   let quick = ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: base),
+                   quick !== current {
+                    thumbnail = quick
                 }
                 return
             }
@@ -1893,22 +2090,49 @@ struct AssetTileView: View {
             if let quick = ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: tier), quick !== thumbnail {
                 thumbnail = quick
             }
-            if thumbnail == nil, tier != base,
-               let img = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: CGFloat(base))?.nsImage,
+            if thumbnail == nil,
+               let img = await ThumbnailCache.shared.thumbnail(
+                   for: item, maxPixelSize: CGFloat(base), highPriority: true
+               )?.nsImage,
                !Task.isCancelled, thumbnail == nil {
                 thumbnail = img
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, tier != base else { return }
             // Upgrading to the larger copy waits 150ms if the exact tier isn't already in RAM, so cards
             // that only fly past during a fast scroll never trigger heavy NAS reads.
-            if tier != base, ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: tier) == nil {
+            if ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: tier) == nil {
                 try? await Task.sleep(for: .milliseconds(150))
                 guard !Task.isCancelled else { return }
             }
-            if let img = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: CGFloat(tier))?.nsImage,
-               !Task.isCancelled {
+            if let img = await ThumbnailCache.shared.thumbnail(
+                for: item, maxPixelSize: CGFloat(tier), highPriority: true
+            )?.nsImage, !Task.isCancelled {
                 thumbnail = img
             }
+        }
+    }
+}
+
+/// Only installs `.onContinuousHover` (a per-card mouse tracking area) in Mosaic mode, where the − / +
+/// buttons need pointer coordinates; Uniform, Masonry, and Justified cards skip that overhead completely.
+private struct MosaicHoverTracker: ViewModifier {
+    let enabled: Bool
+    let cardSize: CGSize
+    @Binding var hoveredStep: Int?
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.onContinuousHover { phase in
+                switch phase {
+                case .active(let point):
+                    let step = SizeStepMetrics.step(at: point, cardSize: cardSize)
+                    if step != hoveredStep { hoveredStep = step }
+                case .ended:
+                    if hoveredStep != nil { hoveredStep = nil }
+                }
+            }
+        } else {
+            content
         }
     }
 }
@@ -2366,6 +2590,15 @@ private struct TileEntrance: ViewModifier {
     /// When this fade-in started. A card built well after that (scrolled into view) just appears.
     let revealDate: Date
     @ViewState private var revealedToken: Int?
+
+    init(row: Int, token: Int, revealDate: Date) {
+        self.row = row
+        self.token = token
+        self.revealDate = revealDate
+        // Cards scrolled into view well after a folder/sort transition start already revealed on frame 1,
+        // avoiding an invisible first frame and a redundant state update in `.onAppear`.
+        _revealedToken = SwiftUI.State(initialValue: Date().timeIntervalSince(revealDate) > 0.6 ? token : nil)
+    }
 
     func body(content: Content) -> some View {
         let shown = revealedToken == token

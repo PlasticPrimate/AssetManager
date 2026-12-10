@@ -33,10 +33,133 @@ private final class SendableImageCache: @unchecked Sendable {
     }
 }
 
+/// Priority-bounded, deduplicated local SSD image decoder so scrolling a huge folder never
+/// saturates all CPU cores with 80 simultaneous JPEG decodes and visible cards always decode first.
+private actor DiskDecodeQueue {
+    enum Priority: Sendable {
+        case high // visible on-screen cards, viewer, inspector
+        case low  // proactive lookahead preheating and offscreen cards
+    }
+
+    private struct Job {
+        var isRunning: Bool
+        var isHighPriority: Bool
+        var waiters: [UUID: CheckedContinuation<SendableImage?, Never>]
+        let work: @Sendable () -> SendableImage?
+    }
+
+    private let maxConcurrent = 4
+    private var activeCount = 0
+    private var highQueue: [String] = []
+    private var lowQueue: [String] = []
+    private var jobs: [String: Job] = [:]
+
+    func decode(
+        key: String,
+        priority: Priority,
+        work: @escaping @Sendable () -> SendableImage?
+    ) async -> SendableImage? {
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<SendableImage?, Never>) in
+                if Task.isCancelled {
+                    cont.resume(returning: nil)
+                    return
+                }
+                addWaiter(key: key, id: waiterID, cont: cont, priority: priority, work: work)
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(key: key, id: waiterID) }
+        }
+    }
+
+    private func addWaiter(
+        key: String,
+        id: UUID,
+        cont: CheckedContinuation<SendableImage?, Never>,
+        priority: Priority,
+        work: @escaping @Sendable () -> SendableImage?
+    ) {
+        if var existing = jobs[key] {
+            existing.waiters[id] = cont
+            if !existing.isRunning && priority == .high && !existing.isHighPriority {
+                existing.isHighPriority = true
+                if let idx = lowQueue.firstIndex(of: key) {
+                    lowQueue.remove(at: idx)
+                }
+                highQueue.append(key)
+            }
+            jobs[key] = existing
+            return
+        }
+
+        jobs[key] = Job(
+            isRunning: false,
+            isHighPriority: priority == .high,
+            waiters: [id: cont],
+            work: work
+        )
+        if priority == .high {
+            highQueue.append(key)
+        } else {
+            lowQueue.append(key)
+        }
+        pump()
+    }
+
+    private func cancelWaiter(key: String, id: UUID) {
+        guard let cont = jobs[key]?.waiters.removeValue(forKey: id) else { return }
+        cont.resume(returning: nil)
+        if let job = jobs[key], job.waiters.isEmpty, !job.isRunning {
+            jobs.removeValue(forKey: key)
+            if job.isHighPriority {
+                if let idx = highQueue.firstIndex(of: key) { highQueue.remove(at: idx) }
+            } else {
+                if let idx = lowQueue.firstIndex(of: key) { lowQueue.remove(at: idx) }
+            }
+        }
+    }
+
+    private func pump() {
+        while activeCount < maxConcurrent {
+            let nextKey: String
+            if !highQueue.isEmpty {
+                nextKey = highQueue.removeFirst()
+            } else if !lowQueue.isEmpty {
+                nextKey = lowQueue.removeFirst()
+            } else {
+                break
+            }
+            guard var job = jobs[nextKey], !job.isRunning, !job.waiters.isEmpty else { continue }
+            job.isRunning = true
+            jobs[nextKey] = job
+            activeCount += 1
+            let work = job.work
+            let isHigh = job.isHighPriority
+            Task.detached(priority: isHigh ? .userInitiated : .utility) {
+                let result = work()
+                await self.complete(key: nextKey, result: result)
+            }
+        }
+    }
+
+    private func complete(key: String, result: SendableImage?) {
+        activeCount -= 1
+        if let job = jobs.removeValue(forKey: key) {
+            for cont in job.waiters.values {
+                cont.resume(returning: result)
+            }
+        }
+        pump()
+    }
+}
+
 /// Two-tier local preview cache (small 560px + large 1,600px, with PNG transparency preservation)
 /// backed by memory + SSD so browsing NAS shares stays instant.
 ///
 /// - Grid cards, filmstrip, Inspector, and palette share the two permanent sizes (never 10 separate sizes).
+/// - Small (560px) and large (1,600px) tiers live in separate RAM caches so loading large previews
+///   never evicts hundreds of small grid thumbnails while scrolling big folders.
 /// - Background preparation and grid cards share the exact same `PreviewLoader` key, so a file is never
 ///   read twice over the NAS and queued background work is promoted immediately when a card appears.
 actor ThumbnailCache {
@@ -47,11 +170,18 @@ actor ThumbnailCache {
     nonisolated static let largeTier = 1600
     nonisolated static let gridTiers = [smallTier, largeTier]
     private nonisolated static let cacheFilePrefix = "v2_"
+    private nonisolated static let hexTable: [UInt8] = Array("0123456789abcdef".utf8)
 
-    private nonisolated let memoryCache = SendableImageCache(countLimit: 600, totalCostLimit: 400 * 1024 * 1024)
+    private nonisolated let smallMemoryCache = SendableImageCache(countLimit: 2000, totalCostLimit: 400 * 1024 * 1024)
+    private nonisolated let largeMemoryCache = SendableImageCache(countLimit: 64, totalCostLimit: 260 * 1024 * 1024)
     private nonisolated let fullImageCache = SendableImageCache(countLimit: 14, totalCostLimit: 180 * 1024 * 1024)
+    private nonisolated let diskQueue = DiskDecodeQueue()
     private nonisolated let diskCacheDir: URL
     private let paletteCache = NSCache<NSString, NSArray>()
+
+    private nonisolated func memoryCache(for tier: Int) -> SendableImageCache {
+        tier <= Self.smallTier ? smallMemoryCache : largeMemoryCache
+    }
 
     init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
@@ -77,14 +207,14 @@ actor ThumbnailCache {
     /// Instant RAM lookup: the sharpest grid preview already decoded, up to `tier`.
     nonisolated func cachedGridThumbnail(for item: AssetItem, upTo tier: Int) -> NSImage? {
         for size in Self.gridTiers.reversed() where size <= tier {
-            if let mem = memoryCache.object(forKey: cacheKey(for: item, size: size)) { return mem }
+            if let mem = memoryCache(for: size).object(forKey: cacheKey(for: item, size: size)) { return mem }
         }
         return nil
     }
 
     /// Instant RAM lookup for an *exact* preview tier (used by the fast-scroll debounce check).
     nonisolated func cachedExactGridThumbnail(for item: AssetItem, tier: Int) -> NSImage? {
-        memoryCache.object(forKey: cacheKey(for: item, size: tier))
+        memoryCache(for: tier).object(forKey: cacheKey(for: item, size: tier))
     }
 
     /// Synchronous 0ms RAM lookup for an already-decoded full-screen image (3,200px RAM-only copy).
@@ -99,7 +229,7 @@ actor ThumbnailCache {
             return full
         }
         for size in Self.gridTiers.reversed() {
-            if let mem = memoryCache.object(forKey: cacheKey(for: item, size: size)) {
+            if let mem = memoryCache(for: size).object(forKey: cacheKey(for: item, size: size)) {
                 return mem
             }
         }
@@ -113,9 +243,8 @@ actor ThumbnailCache {
         }
         for size in Self.gridTiers.reversed() {
             let key = cacheKey(for: item, size: size)
-            if let diskImage = loadFromDisk(key: key) {
-                memoryCache.setObject(diskImage, forKey: key, cost: Self.cost(of: diskImage))
-                return SendableImage(nsImage: diskImage)
+            if let loaded = await loadFromDiskQueued(key: key, tier: size, priority: .high) {
+                return loaded
             }
         }
         return nil
@@ -146,36 +275,78 @@ actor ThumbnailCache {
     }
 
     /// A preview of `item` quantized to the two permanent tiers (`smallTier` or `largeTier`):
-    /// checks RAM, then saved SSD copy, then generates through the shared `PreviewLoader`.
+    /// checks RAM, then saved SSD copy (via the bounded priority queue), then generates through `PreviewLoader`.
     nonisolated func thumbnail(
         for item: AssetItem,
         maxPixelSize: CGFloat = CGFloat(smallTier),
         lane: PreviewLoader.Lane = .grid,
-        generate: Bool = true
+        generate: Bool = true,
+        highPriority: Bool = true
     ) async -> SendableImage? {
         let tier = Int(maxPixelSize) <= Self.smallTier ? Self.smallTier : Self.largeTier
         let key = cacheKey(for: item, size: tier)
-        if let mem = memoryCache.object(forKey: key) {
+        let cache = memoryCache(for: tier)
+        if let mem = cache.object(forKey: key) {
             return SendableImage(nsImage: mem)
         }
 
-        if let diskImage = loadFromDisk(key: key) {
-            memoryCache.setObject(diskImage, forKey: key, cost: Self.cost(of: diskImage))
-            return SendableImage(nsImage: diskImage)
+        if let diskLoaded = await loadFromDiskQueued(key: key, tier: tier, priority: highPriority ? .high : .low) {
+            return diskLoaded
         }
         if Task.isCancelled || !generate { return nil }
 
         let loaded = await PreviewLoader.shared.load(key: key, lane: lane) { [self] in
-            if let mem = memoryCache.object(forKey: key) { return SendableImage(nsImage: mem) }
+            if let mem = cache.object(forKey: key) { return SendableImage(nsImage: mem) }
             if let diskImage = loadFromDisk(key: key) { return SendableImage(nsImage: diskImage) }
             guard let generated = await Self.generate(for: item, maxPixelSize: CGFloat(tier)) else { return nil }
             saveToDisk(image: generated, key: key)
             return SendableImage(nsImage: generated)
         }
         if let loaded {
-            memoryCache.setObject(loaded.nsImage, forKey: key, cost: Self.cost(of: loaded.nsImage))
+            cache.setObject(loaded.nsImage, forKey: key, cost: Self.cost(of: loaded.nsImage))
         }
         return loaded
+    }
+
+    /// Proactively decodes saved `smallTier` SSD previews into RAM ahead of the scroll position.
+    /// Runs at low priority (never delays visible cards) and never reads originals from the NAS.
+    nonisolated func preheatSmallThumbnails(for items: [AssetItem]) async {
+        guard !items.isEmpty else { return }
+        let tier = Self.smallTier
+        await withTaskGroup(of: Void.self) { group in
+            var pending = 0
+            for item in items {
+                if Task.isCancelled { break }
+                let key = cacheKey(for: item, size: tier)
+                if smallMemoryCache.object(forKey: key) != nil { continue }
+                if pending >= 4 {
+                    _ = await group.next()
+                    pending -= 1
+                }
+                if Task.isCancelled { break }
+                pending += 1
+                group.addTask { [self] in
+                    _ = await self.loadFromDiskQueued(key: key, tier: tier, priority: .low)
+                }
+            }
+        }
+    }
+
+    /// Snapshot of all filenames currently saved in the local disk cache (one directory read instead of
+    /// thousands of per-file `stat()` calls when checking which assets need background preparation).
+    nonisolated func savedDiskFilenames() -> Set<String> {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: diskCacheDir.path) else {
+            return []
+        }
+        return Set(names)
+    }
+
+    /// Fast O(1) check against a `savedDiskFilenames()` snapshot.
+    nonisolated func hasSavedCopy(for item: AssetItem, size: Int, in existingFiles: Set<String>) -> Bool {
+        let tier = size <= Self.smallTier ? Self.smallTier : Self.largeTier
+        let key = cacheKey(for: item, size: tier)
+        return existingFiles.contains("\(Self.cacheFilePrefix)\(key).jpg")
+            || existingFiles.contains("\(Self.cacheFilePrefix)\(key).png")
     }
 
     /// True if a copy of this tier is already saved on the Mac (PNG or JPEG).
@@ -201,7 +372,7 @@ actor ThumbnailCache {
 
     /// Extracts dominant colors by reusing the saved `smallTier` copy (never generating a separate tiny file).
     func dominantPalette(for item: AssetItem) async -> [Color] {
-        let key = "pal_\(item.url.path)_\(item.dateModified.timeIntervalSince1970)" as NSString
+        let key = "pal_\(item.id)_\(item.dateModified.timeIntervalSince1970)" as NSString
         if let cached = paletteCache.object(forKey: key) as? [NSColor] {
             return cached.map { Color(nsColor: $0) }
         }
@@ -218,9 +389,15 @@ actor ThumbnailCache {
     // MARK: - Disk & Transparency Helpers
 
     private nonisolated func cacheKey(for item: AssetItem, size: Int) -> String {
-        let raw = "\(item.url.path)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSince1970))|\(size)|v2"
+        let raw = "\(item.id)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSince1970))|\(size)|v2"
         let digest = SHA256.hash(data: Data(raw.utf8))
-        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        var out: [UInt8] = []
+        out.reserveCapacity(32)
+        for byte in digest.prefix(16) {
+            out.append(Self.hexTable[Int(byte >> 4)])
+            out.append(Self.hexTable[Int(byte & 0x0F)])
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     private nonisolated func diskURL(forKey key: String, ext: String) -> URL {
@@ -229,16 +406,36 @@ actor ThumbnailCache {
 
     private nonisolated func existingDiskURL(forKey key: String) -> URL? {
         let fm = FileManager.default
-        let png = diskURL(forKey: key, ext: "png")
-        if fm.fileExists(atPath: png.path) { return png }
+        // Most assets are opaque JPEGs; checking .jpg first cuts failed stat() syscalls nearly in half.
         let jpg = diskURL(forKey: key, ext: "jpg")
         if fm.fileExists(atPath: jpg.path) { return jpg }
+        let png = diskURL(forKey: key, ext: "png")
+        if fm.fileExists(atPath: png.path) { return png }
         return nil
     }
 
     private nonisolated func loadFromDisk(key: String) -> NSImage? {
         guard let url = existingDiskURL(forKey: key) else { return nil }
         return Self.decodedImage(at: url)
+    }
+
+    private nonisolated func loadFromDiskQueued(
+        key: String,
+        tier: Int,
+        priority: DiskDecodeQueue.Priority
+    ) async -> SendableImage? {
+        let cache = memoryCache(for: tier)
+        if let mem = cache.object(forKey: key) {
+            return SendableImage(nsImage: mem)
+        }
+        return await diskQueue.decode(key: key, priority: priority) { [self] in
+            if let mem = cache.object(forKey: key) {
+                return SendableImage(nsImage: mem)
+            }
+            guard let img = loadFromDisk(key: key) else { return nil }
+            cache.setObject(img, forKey: key, cost: Self.cost(of: img))
+            return SendableImage(nsImage: img)
+        }
     }
 
     /// Saves transparent images as PNG (preserving see-through areas on PNGs/stickers/WebPs) and opaque

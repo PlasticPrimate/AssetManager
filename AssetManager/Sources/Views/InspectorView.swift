@@ -85,7 +85,7 @@ struct InspectorView: View {
                                 let root = library.roots.first(where: { $0.id == asset.rootID })
                                 let dotColor: Color = {
                                     guard let root, root.kind != .local else { return StudioTheme.textSecondary }
-                                    return root.isAccessible ? StudioTheme.accentOnline : StudioTheme.accentOffline
+                                    return library.isRootAccessible(root) ? StudioTheme.accentOnline : StudioTheme.accentOffline
                                 }()
                                 Circle()
                                     .fill(dotColor)

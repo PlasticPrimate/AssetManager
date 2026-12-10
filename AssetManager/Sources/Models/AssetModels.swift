@@ -278,6 +278,25 @@ struct StorageRoot: Identifiable, Codable, Hashable, Sendable {
         }
     }
 
+    /// Fast stored initializer used when loading already-saved roots from SQLite (never touches the filesystem/NAS).
+    init(
+        storedID id: UUID,
+        name: String,
+        path: String,
+        kind: StorageKind,
+        deviceID: String?,
+        deviceName: String?,
+        volumeUUID: String?
+    ) {
+        self.id = id
+        self.name = name
+        self.path = path
+        self.kind = kind
+        self.deviceID = deviceID
+        self.deviceName = deviceName
+        self.volumeUUID = volumeUUID
+    }
+
     var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
 
     var isAccessible: Bool {
@@ -524,7 +543,8 @@ enum AssetMediaType: String, Codable, Sendable {
 }
 
 struct AssetItem: Identifiable, Hashable, Codable, Sendable {
-    var id: String { url.path }
+    /// Stored file path so reading `item.id` never repeatedly bridges `URL.path` through CFURL.
+    let id: String
     let url: URL
     let rootID: UUID
     let filename: String
@@ -541,6 +561,66 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
     /// True once metadata (like video dimensions) has been probed, so unreadable/audio-only videos
     /// aren't re-read over the NAS on every refresh unless their size or modified date changes.
     var metadataProbed: Bool? = nil
+
+    init(
+        url: URL,
+        rootID: UUID,
+        filename: String,
+        fileExtension: String,
+        mediaType: AssetMediaType,
+        fileSize: Int64,
+        dateModified: Date,
+        dateAdded: Date,
+        pixelWidth: Int?,
+        pixelHeight: Int?,
+        durationSeconds: Double?,
+        sourceURL: String?,
+        sourceTool: String?,
+        metadataProbed: Bool? = nil,
+        cachedPath: String? = nil
+    ) {
+        self.id = cachedPath ?? url.path
+        self.url = url
+        self.rootID = rootID
+        self.filename = filename
+        self.fileExtension = fileExtension
+        self.mediaType = mediaType
+        self.fileSize = fileSize
+        self.dateModified = dateModified
+        self.dateAdded = dateAdded
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.durationSeconds = durationSeconds
+        self.sourceURL = sourceURL
+        self.sourceTool = sourceTool
+        self.metadataProbed = metadataProbed
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case url, rootID, filename, fileExtension, mediaType, fileSize,
+             dateModified, dateAdded, pixelWidth, pixelHeight, durationSeconds,
+             sourceURL, sourceTool, metadataProbed
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let url = try c.decode(URL.self, forKey: .url)
+        self.id = url.path
+        self.url = url
+        self.rootID = try c.decode(UUID.self, forKey: .rootID)
+        self.filename = try c.decode(String.self, forKey: .filename)
+        self.fileExtension = try c.decode(String.self, forKey: .fileExtension)
+        self.mediaType = try c.decode(AssetMediaType.self, forKey: .mediaType)
+        self.fileSize = try c.decode(Int64.self, forKey: .fileSize)
+        self.dateModified = try c.decode(Date.self, forKey: .dateModified)
+        self.dateAdded = try c.decode(Date.self, forKey: .dateAdded)
+        self.pixelWidth = try c.decodeIfPresent(Int.self, forKey: .pixelWidth)
+        self.pixelHeight = try c.decodeIfPresent(Int.self, forKey: .pixelHeight)
+        self.durationSeconds = try c.decodeIfPresent(Double.self, forKey: .durationSeconds)
+        self.sourceURL = try c.decodeIfPresent(String.self, forKey: .sourceURL)
+        self.sourceTool = try c.decodeIfPresent(String.self, forKey: .sourceTool)
+        self.metadataProbed = try c.decodeIfPresent(Bool.self, forKey: .metadataProbed)
+    }
 
     var aspectRatio: CGFloat {
         if let w = pixelWidth, let h = pixelHeight, w > 0, h > 0 {

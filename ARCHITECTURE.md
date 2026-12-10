@@ -37,6 +37,7 @@ Swift 6.4's `swiftbuild` engine on Command Line Tools alternates its synthesized
   - It makes a 560-pixel copy of every picture, so the grid opens fully filled in.
 - **Later refreshes** (after a download, a crop or a drive reconnecting) do the same quietly, with a slim bar over the grid. Only the affected drive is rescanned.
 - **Two permanent local copy sizes (like Apple Photos):** small (`560` px) for grid cards, filmstrip, Inspector, and color palette; large (`1,600` px) for big grid tiles and fast viewer previews. Pre-v2 multi-tier cache files are swept quietly in the background.
+- **Split RAM caches & prioritized SSD decoding (`ThumbnailCache`):** `560` px (up to 2,000 in RAM) and `1,600` px (up to 64) use separate memory caches so large tiles never evict hundreds of small grid cards. Local SSD decodes go through a bounded 4-slot priority queue (`visible` ahead of `prefetch`, deduplicated by key), and scrolling proactively preheats ~2.5 screens ahead in the direction of travel so cards hit RAM on frame 1 instead of flashing placeholders.
 - **Transparency preserved:** previews with real see-through pixels save as PNG; opaque images (including opaque PNG screenshots) save as 90% JPEG. Checking alpha uses an RGBA `CGContext` cleared to 0 with `.copy` blend mode (`.alphaOnly` with `DeviceGray` fails in Core Graphics).
 - **Full screen & Crop:** full screen reads the original into a RAM-only viewer copy capped at 3,200 px (with cancellable neighbor preloading so rapid arrow presses never pile up NAS reads). Saving a crop decodes the **full-resolution original** off the main thread, applies rotation and Quick Edit adjustments, preserves PNG transparency, and allocates a fresh filename with `.withoutOverwriting`.
 - **`PreviewLoader`:**
@@ -46,7 +47,7 @@ Swift 6.4's `swiftbuild` engine on Command Line Tools alternates its synthesized
     - **Background preparation:** 2.
   - Background prep and grid cards share the exact same load key; when a higher-priority screen asks for a queued item, `PreviewLoader` promotes it immediately so the NAS is never read twice.
   - Fast-scrolling waits 150 ms before upgrading a `560` card to `1,600` whenever the exact `1,600` copy isn't already in RAM (checking `upTo: tier` matched the `560` copy and bypassed the guard).
-  - A card that scrolls away stops waiting; cards just off screen only use copies already saved.
+  - A card's base `560` SSD load stays attached to `item.id` so crossing into view never cancels it mid-decode; cards scrolling off screen never kick off new SSD reads.
 
 ## Clicks and window focus
 - **Never add and remove a view that takes clicks in response to its own click.** The toolbar menus' click-outside layer was inserted with each menu and removed by the click that closed it; SwiftUI then lost the next click, so Sort and Layout needed two clicks (v0.5.148). Keep such a layer in place and toggle `.allowsHitTesting` instead (v0.5.149, confirmed by the owner). The owner's earlier "freezing, can't click anything" report was this (owner confirmed).
@@ -142,8 +143,8 @@ Each folder keeps its Layout, Sort, custom order, remembered columns and Mosaic 
 Cards rebuild whenever something they watch changes. Scroll position (while edge scrolling) and grid width (while a panel slides) change **every frame**. If cards watch those, the grid rebuilds 60–120 times a second.
 
 1. **Cards never watch per-frame values.** Keep them in a separate piece (`GridScroller`), mark them unwatched, or use a settled version (`previewLayoutWidth`).
-2. **Cost grows with what's on screen, not folder size.** Never make every picture load, track or rebuild at once.
-3. **Don't redo work on every read.** `filteredAssets` is cached, so anything that changes which pictures show, or their order, must bump `listVersion`.
+2. **Cost grows with what's on screen, not folder size.** Never make every picture load, track or rebuild at once. Cache the settled layout (`CachedGridLayout`) and pass precomputed frames into `AssetGalleryLayout` so scrolling half a screen does zero full-folder layout math. Keep `AssetTileView` `Equatable` (no fresh closures per scroll step) and pass `isSelected` down so scrolling and clicking only rebuild the tiles that actually changed.
+3. **Don't redo work on every read.** `filteredAssets`, `devices`, and `AssetItem.id` (stored path, avoiding repeated `URL.path` bridging) are cached; never check NAS reachability (`FileManager.fileExists`) on the main thread during rendering or startup, and skip `allAssets`/SQLite rewrites when a refresh finds zero changes.
 4. **"Slightly less smooth" is an early warning.** Fix it while it's small.
 5. **Every "what to check" for a grid change covers motion:**
    - edge scrolling with a picture in hand
@@ -207,5 +208,5 @@ Custom folders in Library (`library_folders.json`) are virtual collections refer
 ## Thinking ahead: merging with Atelier
 
 - **Freeform resizes pictures to any size,** so one shared copy system should pick copies by drawn size. Atelier makes one 1,400-pixel PNG; AssetManager makes JPEGs.
-- **Transparent PNGs and stickers must stay see-through.** AssetManager's JPEG copies don't do this yet.
+- **Transparent PNGs and stickers must stay see-through.** AssetManager now saves PNG copies when real alpha exists and JPEG otherwise.
 - **Only load what's visible.** A big board makes this essential.

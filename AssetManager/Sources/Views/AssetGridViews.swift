@@ -127,8 +127,51 @@ final class GridDragController {
     /// (negative: the card starts below the edge). Kept until the resizing stops, so it can't drift.
     @ObservationIgnored var resizeAnchor: (id: String, ratio: CGFloat)?
 
-    /// Cached settled-width grid layout so scrolling half a screen never recomputes frames,
-    /// aspect ratios, Mosaic roles, or Masonry column hints for the whole folder.
+    /// Per-list layout inputs computed ONCE per `listVersion`, reused across all column counts,
+    /// widths, and layout modes so scaling never remaps or hashes thousands of items.
+    final class ItemLayoutInputs {
+        let listVersion: Int
+        let ids: [String]
+        let indexByID: [String: Int]
+        let ratios: [CGFloat]
+        var pixelSizes: [CGSize]?
+        var seeds: [UInt64]?
+
+        init(items: [AssetItem], listVersion: Int) {
+            self.listVersion = listVersion
+            var ids: [String] = []
+            ids.reserveCapacity(items.count)
+            var indexByID: [String: Int] = [:]
+            indexByID.reserveCapacity(items.count)
+            var ratios: [CGFloat] = []
+            ratios.reserveCapacity(items.count)
+            for (i, item) in items.enumerated() {
+                ids.append(item.id)
+                indexByID[item.id] = i
+                ratios.append(item.aspectRatio)
+            }
+            self.ids = ids
+            self.indexByID = indexByID
+            self.ratios = ratios
+        }
+
+        func ensuredPixelSizes(for items: [AssetItem]) -> [CGSize] {
+            if let pixelSizes, pixelSizes.count == items.count { return pixelSizes }
+            let computed = items.map(\.pixelSize)
+            self.pixelSizes = computed
+            return computed
+        }
+
+        func ensuredSeeds(for items: [AssetItem]) -> [UInt64] {
+            if let seeds, seeds.count == items.count { return seeds }
+            let computed = items.map(\.layoutSeed)
+            self.seeds = computed
+            return computed
+        }
+    }
+
+    /// Cached settled-width grid layout so scrolling half a screen or sliding between column counts
+    /// never recomputes frames, aspect ratios, Mosaic roles, or Masonry column hints for the whole folder.
     struct CachedGridLayout {
         struct Key: Equatable {
             let listVersion: Int
@@ -146,13 +189,191 @@ final class GridDragController {
         let roles: [Int]
         let tileRoles: [Int]
         let hints: [Int]
+        let fastMosaicCacheKey: Int?
         let result: AssetGalleryLayout.LayoutResult
     }
     @ObservationIgnored var cachedLayout: CachedGridLayout?
+    @ObservationIgnored private var cachedInputs: ItemLayoutInputs?
+    @ObservationIgnored private var cachedLayoutLRU: [CachedGridLayout] = []
+    @ObservationIgnored var crossfadeBuiltIndices: [Int] = []
+    @ObservationIgnored private var mosaicPrewarmTask: Task<Void, Never>?
+    @ObservationIgnored private var mosaicPrewarmTag: (listVersion: Int, mosaicRolesVersion: Int)?
     @ObservationIgnored var lastScrollYForPreheat: CGFloat = -.infinity
     @ObservationIgnored var lastPreheatTime: TimeInterval = 0
     @ObservationIgnored var preheatTrailingTask: Task<Void, Never>?
     @ObservationIgnored var scrollDirection: CGFloat = 1
+
+    static func mosaicCacheKey(listVersion: Int, columns: Int, mosaicRolesVersion: Int) -> Int {
+        var h = Hasher()
+        h.combine(0x4D4F_5341)
+        h.combine(listVersion)
+        h.combine(columns)
+        h.combine(mosaicRolesVersion)
+        return h.finalize()
+    }
+
+    func layoutInputs(for items: [AssetItem], listVersion: Int) -> ItemLayoutInputs {
+        if let existing = cachedInputs, existing.listVersion == listVersion, existing.ids.count == items.count {
+            return existing
+        }
+        let built = ItemLayoutInputs(items: items, listVersion: listVersion)
+        cachedInputs = built
+        return built
+    }
+
+    /// Resolves a full layout from the 8-entry LRU cache (holding all 7 column steps simultaneously)
+    /// or computes it once using cached per-list inputs, eliminating redundant O(N) work during scaling.
+    func resolveLayout(
+        items: [AssetItem],
+        mode: GridViewMode,
+        columns: Int,
+        width: CGFloat,
+        library: LibraryStore,
+        makeActive: Bool = true
+    ) -> CachedGridLayout {
+        let colMemVersion = mode == .masonry ? library.columnMemoryVersion : 0
+        let rolesVersion = mode == .mosaic ? library.mosaicRolesVersion : 0
+        let listVersion = library.listVersion
+
+        if let hitIdx = cachedLayoutLRU.firstIndex(where: {
+            $0.key.listVersion == listVersion
+                && $0.key.mode == mode
+                && $0.key.columns == columns
+                && abs($0.key.width - width) < 0.5
+                && $0.key.columnMemoryVersion == colMemVersion
+                && $0.key.mosaicRolesVersion == rolesVersion
+                && $0.result.frames.count == items.count
+        }) {
+            let hit = cachedLayoutLRU[hitIdx]
+            if hitIdx > 0 {
+                cachedLayoutLRU.remove(at: hitIdx)
+                cachedLayoutLRU.insert(hit, at: 0)
+            }
+            if makeActive {
+                cachedLayout = hit
+            }
+            if mode == .mosaic {
+                scheduleMosaicPrewarm(
+                    items: items, listVersion: listVersion, mosaicRolesVersion: rolesVersion,
+                    currentColumns: columns, width: width, roles: hit.roles
+                )
+            }
+            return hit
+        }
+
+        let inputs = layoutInputs(for: items, listVersion: listVersion)
+        let ratios = inputs.ratios
+        let sizes = mode.wholePictures ? inputs.ensuredPixelSizes(for: items) : []
+        let seeds = mode == .mosaic ? inputs.ensuredSeeds(for: items) : []
+        let roles = mode == .mosaic ? library.mosaicRoleOverrides(for: items) : []
+        let tileRoles = mode == .mosaic
+            ? AssetGalleryLayout.mosaicRoles(pixelSizes: sizes, seeds: seeds, overrides: roles, count: items.count)
+            : []
+        let hints = mode == .masonry ? library.columnHints(for: items, columns: columns) : []
+        let mosaicKey: Int? = mode == .mosaic
+            ? Self.mosaicCacheKey(listVersion: listVersion, columns: columns, mosaicRolesVersion: rolesVersion)
+            : nil
+        let layout = AssetGalleryLayout.computeFrames(
+            containerWidth: width,
+            columns: columns,
+            spacing: 14,
+            mode: mode,
+            aspectRatios: ratios,
+            pixelSizes: sizes,
+            sizeSeeds: seeds,
+            sizeRoles: roles,
+            columnHints: hints,
+            fastMosaicCacheKey: mosaicKey,
+            count: items.count
+        )
+        let key = CachedGridLayout.Key(
+            listVersion: listVersion,
+            mode: mode,
+            columns: columns,
+            width: width,
+            columnMemoryVersion: colMemVersion,
+            mosaicRolesVersion: rolesVersion
+        )
+        let built = CachedGridLayout(
+            key: key,
+            indexByID: inputs.indexByID,
+            ratios: ratios,
+            sizes: sizes,
+            seeds: seeds,
+            roles: roles,
+            tileRoles: tileRoles,
+            hints: hints,
+            fastMosaicCacheKey: mosaicKey,
+            result: layout
+        )
+        cachedLayoutLRU.insert(built, at: 0)
+        if cachedLayoutLRU.count > 8 {
+            cachedLayoutLRU.removeLast()
+        }
+        if makeActive {
+            cachedLayout = built
+        }
+        if mode == .mosaic {
+            scheduleMosaicPrewarm(
+                items: items, listVersion: listVersion, mosaicRolesVersion: rolesVersion,
+                currentColumns: columns, width: width, roles: roles
+            )
+        }
+        return built
+    }
+
+    func cancelMosaicPrewarm() {
+        mosaicPrewarmTask?.cancel()
+        mosaicPrewarmTask = nil
+    }
+
+    /// Precomputes Mosaic slice trees for the remaining size-slider steps (2...8) off the main thread
+    /// so scaling in big Mosaic folders hits cache in <1ms instead of freezing the UI.
+    private func scheduleMosaicPrewarm(
+        items: [AssetItem],
+        listVersion: Int,
+        mosaicRolesVersion: Int,
+        currentColumns: Int,
+        width: CGFloat,
+        roles: [Int]
+    ) {
+        guard items.count >= 80, width > 150 else { return }
+        if let tag = mosaicPrewarmTag, tag.listVersion == listVersion, tag.mosaicRolesVersion == mosaicRolesVersion {
+            return
+        }
+        mosaicPrewarmTag = (listVersion, mosaicRolesVersion)
+        mosaicPrewarmTask?.cancel()
+
+        let inputs = layoutInputs(for: items, listVersion: listVersion)
+        let ratios = inputs.ratios
+        let sizes = inputs.ensuredPixelSizes(for: items)
+        let seeds = inputs.ensuredSeeds(for: items)
+        let count = items.count
+        // Warm nearest column steps first so the very next slider step is ready first.
+        let otherCols = (2...8)
+            .filter { $0 != currentColumns }
+            .sorted { abs($0 - currentColumns) < abs($1 - currentColumns) }
+        let jobs: [(Int, Int)] = otherCols.map {
+            ($0, Self.mosaicCacheKey(listVersion: listVersion, columns: $0, mosaicRolesVersion: mosaicRolesVersion))
+        }
+
+        mosaicPrewarmTask = Task.detached(priority: .utility) {
+            for (cols, key) in jobs {
+                if Task.isCancelled { return }
+                AssetGalleryLayout.prewarmMosaicCache(
+                    containerWidth: width,
+                    columns: cols,
+                    spacing: 14,
+                    aspectRatios: ratios,
+                    pixelSizes: sizes,
+                    sizeSeeds: seeds,
+                    sizeRoles: roles,
+                    fastCacheKey: key,
+                    count: count
+                )
+            }
+        }
+    }
 
     /// The layout the grid last showed, so a new sort or layout can keep the same top card in place.
     @ObservationIgnored private var lastLayout: (ids: [String], frames: [CGRect], mode: GridViewMode,
@@ -716,7 +937,7 @@ private struct GridScroller: View {
 
     var body: some View {
         ScrollView(.vertical) {
-                GridContent(library: library, columns: columns, window: window)
+                GridContent(library: library, columns: columns, window: window, isCrossfading: crossfade != nil)
                     .modifier(GlideShift(phase: glidePhase, target: glideTarget, delta: glideDelta))
                     .modifier(GridFadeIn(phase: fadePhase, target: fadeTarget,
                                          scale: crossfade?.scale ?? 1, pivot: crossfade?.contentPivot ?? .zero,
@@ -755,6 +976,12 @@ private struct GridScroller: View {
                 }
                 dragController.maxScrollOffsetY = value.y
                 followGlideScroll(offset: value.x, maxOffset: value.y)
+                if crossfade != nil, Date() >= dragController.glideUntil,
+                   abs(value.x - dragController.glideToY) > 12 {
+                    var t = Transaction()
+                    t.disablesAnimations = true
+                    withTransaction(t) { crossfade = nil }
+                }
                 if abs(value.x - dragController.lastScrollYForPreheat) >= 180 {
                     dragController.lastScrollYForPreheat = value.x
                     scheduleThrottledPreheat(offsetY: value.x)
@@ -797,6 +1024,7 @@ private struct GridScroller: View {
                 }
             }
             .onDisappear {
+                dragController.cancelMosaicPrewarm()
                 dragController.preheatTrailingTask?.cancel()
                 dragController.preheatTrailingTask = nil
                 dragController.scrollToY = nil
@@ -893,22 +1121,18 @@ private struct GridScroller: View {
         ThumbnailCache.shared.updateRollingSmallPreheat(visible: visibleItems, ahead: aheadItems)
     }
 
-    /// Every card's place at a given width and column count, using the same maths as the layout.
+    /// Every card's place at a given width and column count, using cached per-list inputs & LRU layouts.
     private func layoutFrames(width: CGFloat, columns: Int, items: [AssetItem],
                               mode: GridViewMode? = nil) -> [CGRect] {
-        let mode = mode ?? library.viewMode
-        return AssetGalleryLayout.computeFrames(
-            containerWidth: width,
+        let resolvedMode = mode ?? library.viewMode
+        return dragController.resolveLayout(
+            items: items,
+            mode: resolvedMode,
             columns: columns,
-            spacing: 14,
-            mode: mode,
-            aspectRatios: items.map(\.aspectRatio),
-            pixelSizes: items.map(\.pixelSize),
-            sizeSeeds: items.map(\.layoutSeed),
-            sizeRoles: library.mosaicRoleOverrides(for: items),
-            columnHints: mode == .masonry ? library.columnHints(for: items, columns: columns) : [],
-            count: items.count
-        ).frames
+            width: width,
+            library: library,
+            makeActive: false
+        ).result.frames
     }
 
     /// Window or side panel resize: the cards reflow, and the grid scrolls so the top card (the
@@ -919,8 +1143,22 @@ private struct GridScroller: View {
         let items = library.filteredAssets
         guard !items.isEmpty else { return }
         let pad: CGFloat = 20 // the grid's top padding
+        let inputs = dragController.layoutInputs(for: items, listVersion: library.listVersion)
+        let mode = library.viewMode
+        let sizes = mode.wholePictures ? inputs.ensuredPixelSizes(for: items) : []
+        let seeds = mode == .mosaic ? inputs.ensuredSeeds(for: items) : []
+        let roles = mode == .mosaic ? library.mosaicRoleOverrides(for: items) : []
+        let hints = mode == .masonry ? library.columnHints(for: items, columns: cols) : []
+        let mosaicKey: Int? = mode == .mosaic
+            ? GridDragController.mosaicCacheKey(
+                listVersion: library.listVersion, columns: cols, mosaicRolesVersion: library.mosaicRolesVersion
+            )
+            : nil
+
         if dragController.resizeAnchor == nil {
-            let old = layoutFrames(width: fromWidth, columns: cols, items: items)
+            let old = dragController.resolveLayout(
+                items: items, mode: mode, columns: cols, width: fromWidth, library: library, makeActive: false
+            ).result.frames
             let top = dragController.scrollOffsetY - pad
             guard top > 0, let i = old.firstIndex(where: { $0.maxY > top }) else { return }
             dragController.resizeAnchor = (items[i].id, (top - old[i].minY) / max(old[i].height, 1))
@@ -932,8 +1170,20 @@ private struct GridScroller: View {
             dragController.resizeAnchor = nil
         }
         guard let anchor = dragController.resizeAnchor,
-              let idx = items.firstIndex(where: { $0.id == anchor.id }) else { return }
-        let new = layoutFrames(width: toWidth, columns: cols, items: items)
+              let idx = inputs.indexByID[anchor.id] else { return }
+        let new = AssetGalleryLayout.computeFrames(
+            containerWidth: toWidth,
+            columns: cols,
+            spacing: 14,
+            mode: mode,
+            aspectRatios: inputs.ratios,
+            pixelSizes: sizes,
+            sizeSeeds: seeds,
+            sizeRoles: roles,
+            columnHints: hints,
+            fastMosaicCacheKey: mosaicKey,
+            count: items.count
+        ).frames
         guard idx < new.count else { return }
         let target = max(0, new[idx].minY + anchor.ratio * new[idx].height + pad)
         guard abs(target - dragController.scrollOffsetY) > 0.5 else { return }
@@ -1048,13 +1298,22 @@ private struct GridScroller: View {
         var t0 = Transaction()
         t0.disablesAnimations = true
         guard from != to, width > 150 else { return withTransaction(t0) { change() } }
-        crossfadeLayouts(old: layoutFrames(width: width, columns: from, items: items),
-                         new: layoutFrames(width: width, columns: to, items: items),
+        let mode = library.viewMode
+        let oldLayout = dragController.resolveLayout(
+            items: items, mode: mode, columns: from, width: width, library: library, makeActive: false
+        )
+        let newLayout = dragController.resolveLayout(
+            items: items, mode: mode, columns: to, width: width, library: library, makeActive: true
+        )
+        crossfadeLayouts(old: oldLayout.result.frames,
+                         new: newLayout.result.frames,
+                         newTotalHeight: newLayout.result.totalHeight,
                          items: items, change: change)
     }
 
     /// The crossfade behind column changes, scaled so the top card maps exactly onto itself.
-    private func crossfadeLayouts(old: [CGRect], new: [CGRect], items: [AssetItem], change: () -> Void) {
+    private func crossfadeLayouts(old: [CGRect], new: [CGRect], newTotalHeight: CGFloat,
+                                  items: [AssetItem], change: () -> Void) {
         let view = dragController.gridViewport
         var t0 = Transaction()
         t0.disablesAnimations = true
@@ -1070,7 +1329,7 @@ private struct GridScroller: View {
         let candidates = items.indices.filter { old[$0].maxY > top && old[$0].minY < top + view.height * 0.4 }
         func cost(_ k: Int) -> CGFloat { abs(new[k].minX - old[k].minX) + 0.25 * max(0, old[k].minY - top) }
         let i = candidates.min(by: { cost($0) < cost($1) }) ?? 0
-        let contentHeight = (new.map(\.maxY).max() ?? 0) + 2 * padY
+        let contentHeight = newTotalHeight + 2 * padY
         let target = new[i].minY - (old[i].minY - scroll)
         let landed = min(max(0, target), max(0, contentHeight - view.height))
         // The top card on screen before and after; the scale and the fixed point that map one onto the other.
@@ -1093,16 +1352,28 @@ private struct GridScroller: View {
         }
         let fade = GridCrossfade(cards: copies, scale: k, pivot: pivot,
                                  contentPivot: CGPoint(x: pivot.x, y: pivot.y + landed))
-        // Cards where the screen lands are built at once (see GridContent), not a frame later; growing,
-        // the grid starts zoomed out, so more of it shows at first.
+        // Only mount the cards visible during the scale (+ zoom reach) on frame 1 so a 10,000-photo
+        // folder builds the exact same ~40-70 cards as a small folder; offscreen scroll buffer expands
+        // quietly once the 0.34s crossfade ends.
         let reach = max(0, k - 1) * view.height + 60
-        var keep = Set<String>()
-        for (idx, f) in new.enumerated() {
+        var visibleIndices: [Int] = []
+        visibleIndices.reserveCapacity(96)
+        for idx in 0..<new.count {
+            let f = new[idx]
             let y = f.minY + padY - landed
-            if f.maxY + padY - landed > -reach && y < view.height + reach { keep.insert(items[idx].id) }
+            if f.maxY + padY - landed > -reach && y < view.height + reach {
+                visibleIndices.append(idx)
+            }
         }
-        dragController.glideKeepBuilt = keep
-        dragController.switchUntil = Date().addingTimeInterval(0.7)
+        dragController.crossfadeBuiltIndices = visibleIndices
+        dragController.settledContentHeight = contentHeight
+        let winH = (max(300, view.height) / 200).rounded(.up) * 200
+        let winStep = winH / 2
+        let nextWindow = GridWindow(
+            top: (max(0, landed) / winStep).rounded(.down) * winStep,
+            height: winH,
+            basis: contentHeight
+        )
         // If the scroll view can't take the spot yet (the page grows), ask again once it can
         // (see followGlideScroll).
         dragController.glideFromY = scroll
@@ -1114,6 +1385,7 @@ private struct GridScroller: View {
         t.disablesAnimations = true
         withTransaction(t) {
             change()
+            window = nextWindow
             scrollPosition.scrollTo(y: landed)
             crossfade = fade
             fadeTarget = next
@@ -1121,7 +1393,7 @@ private struct GridScroller: View {
         // Counts up, so it's always a real change (see glideScroll).
         withAnimation(GridMotion.crossfade) { fadePhase = next }
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(650))
+            try? await Task.sleep(for: .milliseconds(500))
             guard fadeTarget == next else { return }
             var t = Transaction()
             t.disablesAnimations = true
@@ -1288,6 +1560,7 @@ private struct GridContent: View {
     let library: LibraryStore
     let columns: Int
     let window: GridWindow
+    let isCrossfading: Bool
     @Environment(\.displayScale) private var displayScale
     private var dragController: GridDragController { library.drag }
 
@@ -1323,9 +1596,11 @@ private struct GridContent: View {
             ? Set([dragController.draggingID, dragController.hiddenID].compactMap { $0 })
             : []
         let keep: Set<String> = Date() < dragController.switchUntil ? dragController.glideKeepBuilt : []
-        let built = visibleBuiltIndices(
-            items: items, frames: frames, low: low, high: high, pinned: pinned, keep: keep
-        )
+        let built: [Int] = (isCrossfading && !dragController.crossfadeBuiltIndices.isEmpty && (dragController.crossfadeBuiltIndices.last ?? -1) < items.count)
+            ? dragController.crossfadeBuiltIndices
+            : visibleBuiltIndices(
+                items: items, frames: frames, low: low, high: high, pinned: pinned, keep: keep
+            )
 
         let liveTop = max(0, (window.basis > 0 ? dragController.scrollOffsetY * settledHeight / window.basis : dragController.scrollOffsetY) - 20)
         let visLow = liveTop - 120
@@ -1341,6 +1616,7 @@ private struct GridContent: View {
             sizeSeeds: cached.seeds,
             sizeRoles: cached.roles,
             columnHints: cached.hints,
+            fastMosaicCacheKey: cached.fastMosaicCacheKey,
             builtIndices: built,
             precomputedWidth: settledWidth,
             precomputedResult: cached.result
@@ -1424,59 +1700,17 @@ private struct GridContent: View {
         columns renderedColumns: Int,
         settledWidth: CGFloat
     ) -> GridDragController.CachedGridLayout {
-        let colMemVersion = mode == .masonry ? library.columnMemoryVersion : 0
-        let rolesVersion = mode == .mosaic ? library.mosaicRolesVersion : 0
-        let layoutKey = GridDragController.CachedGridLayout.Key(
-            listVersion: library.listVersion,
+        let builtCache = dragController.resolveLayout(
+            items: items,
             mode: mode,
             columns: renderedColumns,
             width: settledWidth,
-            columnMemoryVersion: colMemVersion,
-            mosaicRolesVersion: rolesVersion
+            library: library,
+            makeActive: true
         )
-        if let existing = dragController.cachedLayout, existing.key == layoutKey,
-           existing.result.frames.count == items.count {
-            return existing
-        }
-        let ratios = items.map(\.aspectRatio)
-        let sizes = mode.wholePictures ? items.map(\.pixelSize) : []
-        let seeds = mode == .mosaic ? items.map(\.layoutSeed) : []
-        let roles = library.mosaicRoleOverrides(for: items)
-        let tileRoles = mode == .mosaic
-            ? AssetGalleryLayout.mosaicRoles(pixelSizes: sizes, seeds: seeds, overrides: roles, count: items.count)
-            : []
-        let hints = mode == .masonry ? library.columnHints(for: items, columns: renderedColumns) : []
-        let layout = AssetGalleryLayout.computeFrames(
-            containerWidth: settledWidth,
-            columns: renderedColumns,
-            spacing: 14,
-            mode: mode,
-            aspectRatios: ratios,
-            pixelSizes: sizes,
-            sizeSeeds: seeds,
-            sizeRoles: roles,
-            columnHints: hints,
-            count: items.count
-        )
-        var indexByID: [String: Int] = [:]
-        indexByID.reserveCapacity(items.count)
-        for (i, item) in items.enumerated() {
-            indexByID[item.id] = i
-        }
-        let builtCache = GridDragController.CachedGridLayout(
-            key: layoutKey,
-            indexByID: indexByID,
-            ratios: ratios,
-            sizes: sizes,
-            seeds: seeds,
-            roles: roles,
-            tileRoles: tileRoles,
-            hints: hints,
-            result: layout
-        )
-        dragController.cachedLayout = builtCache
+        let inputs = dragController.layoutInputs(for: items, listVersion: library.listVersion)
         dragController.noteLayout(
-            ids: items.map(\.id), frames: layout.frames, mode: mode, sort: library.sortOrder, view: library.currentViewKey
+            ids: inputs.ids, frames: builtCache.result.frames, mode: mode, sort: library.sortOrder, view: library.currentViewKey
         )
         return builtCache
     }
@@ -1690,6 +1924,8 @@ struct AssetGalleryLayout: Layout {
     var sizeRoles: [Int] = []
     /// Remembered Masonry column per picture (-1 = none; empty when not remembering).
     var columnHints: [Int] = []
+    /// O(1) cache key for Mosaic slice trees so width/column layout passes skip hashing all items.
+    var fastMosaicCacheKey: Int? = nil
     /// Which pictures the subviews are (in order). nil = every picture is built.
     var builtIndices: [Int]? = nil
     /// Settled-width frames already computed by `GridContent`, so scrolling never runs `computeFrames` twice.
@@ -1711,6 +1947,7 @@ struct AssetGalleryLayout: Layout {
         sizeSeeds: [UInt64] = [],
         sizeRoles: [Int] = [],
         columnHints: [Int] = [],
+        fastMosaicCacheKey: Int? = nil,
         count: Int
     ) -> LayoutResult {
         guard count > 0, containerWidth > 0 else {
@@ -1731,7 +1968,7 @@ struct AssetGalleryLayout: Layout {
             return computeFrames(
                 containerWidth: fallback, columns: columns, spacing: spacing, mode: mode,
                 aspectRatios: aspectRatios, pixelSizes: pixelSizes, sizeSeeds: sizeSeeds, sizeRoles: sizeRoles,
-                columnHints: columnHints, count: count
+                columnHints: columnHints, fastMosaicCacheKey: fastMosaicCacheKey, count: count
             )
         }
         if mode == .justified {
@@ -1742,9 +1979,9 @@ struct AssetGalleryLayout: Layout {
         }
         if mode == .mosaic {
             return mosaicFrames(
-                containerWidth: containerWidth, unit: colWidth, spacing: spacing,
+                containerWidth: containerWidth, columns: colCount, unit: colWidth, spacing: spacing,
                 aspectRatios: aspectRatios, pixelSizes: pixelSizes, sizeSeeds: sizeSeeds,
-                sizeRoles: sizeRoles, count: count
+                sizeRoles: sizeRoles, fastCacheKey: fastMosaicCacheKey, count: count
             )
         } else if mode == .uniform {
             for idx in 0..<count {
@@ -1774,8 +2011,10 @@ struct AssetGalleryLayout: Layout {
                 // beside it, whichever is shorter (its own on a tie). Any column let 46% of pictures jump two
                 // or more columns on a Uniform <-> Masonry switch; this caps it at one, and one step is
                 // enough to keep the columns nearly even (bottoms 545 vs 360pt apart in a 400-picture test).
-                var col = idx % colCount
-                for c in [col - 1, col + 1] where c >= 0 && c < colCount && refHeights[c] < refHeights[col] - 0.5 { col = c }
+                let base = idx % colCount
+                var col = base
+                if base > 0, refHeights[base - 1] < refHeights[col] - 0.5 { col = base - 1 }
+                if base + 1 < colCount, refHeights[base + 1] < refHeights[col] - 0.5 { col = base + 1 }
                 if idx < columnHints.count, columnHints[idx] >= 0, columnHints[idx] < colCount { col = columnHints[idx] }
                 let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
                 let tileH = colWidth / max(0.35, ratio)
@@ -1800,6 +2039,7 @@ struct AssetGalleryLayout: Layout {
             sizeSeeds: sizeSeeds,
             sizeRoles: sizeRoles,
             columnHints: columnHints,
+            fastMosaicCacheKey: fastMosaicCacheKey,
             count: count
         )
     }
@@ -2211,16 +2451,23 @@ private struct GridInteractionOverlay: NSViewRepresentable {
                live.frames.count == items.count {
                 return live.frames
             }
+            let inputs = library.drag.layoutInputs(for: items, listVersion: library.listVersion)
+            let mosaicKey: Int? = mode == .mosaic
+                ? GridDragController.mosaicCacheKey(
+                    listVersion: library.listVersion, columns: cols, mosaicRolesVersion: library.mosaicRolesVersion
+                )
+                : nil
             let frames = AssetGalleryLayout.computeFrames(
                 containerWidth: w,
                 columns: cols,
                 spacing: 14,
                 mode: mode,
-                aspectRatios: items.map(\.aspectRatio),
-                pixelSizes: mode.wholePictures ? items.map(\.pixelSize) : [],
-                sizeSeeds: mode == .mosaic ? items.map(\.layoutSeed) : [],
-                sizeRoles: library.mosaicRoleOverrides(for: items),
+                aspectRatios: inputs.ratios,
+                pixelSizes: mode.wholePictures ? inputs.ensuredPixelSizes(for: items) : [],
+                sizeSeeds: mode == .mosaic ? inputs.ensuredSeeds(for: items) : [],
+                sizeRoles: mode == .mosaic ? library.mosaicRoleOverrides(for: items) : [],
                 columnHints: mode == .masonry ? library.columnHints(for: items, columns: cols) : [],
+                fastMosaicCacheKey: mosaicKey,
                 count: items.count
             ).frames
             liveWidthCache = (w, library.listVersion, mode, cols, frames)

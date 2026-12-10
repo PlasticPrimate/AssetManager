@@ -139,25 +139,32 @@ extension AssetGalleryLayout {
     /// to the size their pixel size asks for. Order is kept.
     static func mosaicFrames(
         containerWidth: CGFloat,
+        columns: Int? = nil,
         unit: CGFloat,
         spacing: CGFloat,
         aspectRatios: [CGFloat],
         pixelSizes: [CGSize],
         sizeSeeds: [UInt64] = [],
         sizeRoles: [Int] = [],
+        fastCacheKey: Int? = nil,
         count: Int
     ) -> LayoutResult {
         let ratios = trueRatios(pixelSizes: pixelSizes, aspectRatios: aspectRatios, count: count)
-        // Choosing the cuts is the slow part, so it's remembered for this set of pictures and column
-        // count; laying the cuts out at any width (e.g. while a pane slides) is quick.
-        var hasher = Hasher()
-        hasher.combine(count)
-        hasher.combine(Int((containerWidth / max(unit, 1)).rounded()))
-        for r in ratios { hasher.combine(Int(r * 1000)) }
-        for s in pixelSizes { hasher.combine(Int(s.width)); hasher.combine(Int(s.height)) }
-        for s in sizeSeeds { hasher.combine(s) }
-        for r in sizeRoles { hasher.combine(r) }
-        let key = hasher.finalize()
+        let key: Int
+        if let fastCacheKey {
+            key = fastCacheKey
+        } else {
+            // Choosing the cuts is the slow part, so it's remembered for this set of pictures and column
+            // count; laying the cuts out at any width (e.g. while a pane slides) is quick.
+            var hasher = Hasher()
+            hasher.combine(count)
+            hasher.combine(columns ?? Int((containerWidth / max(unit, 1)).rounded()))
+            for r in ratios { hasher.combine(Int(r * 1000)) }
+            for s in pixelSizes { hasher.combine(Int(s.width)); hasher.combine(Int(s.height)) }
+            for s in sizeSeeds { hasher.combine(s) }
+            for r in sizeRoles { hasher.combine(r) }
+            key = hasher.finalize()
+        }
 
         let sections: [SliceTree]
         if let cached = MosaicCache.shared.trees(for: key) {
@@ -173,12 +180,45 @@ extension AssetGalleryLayout {
         }
 
         var frames = [CGRect](repeating: .zero, count: count)
+        var termsBuf: [(a: CGFloat, b: CGFloat)] = []
+        termsBuf.reserveCapacity(32)
         var y: CGFloat = 0
         for tree in sections {
-            let h = tree.place(width: containerWidth, x: 0, y: y, ratios: ratios, spacing: spacing, into: &frames)
+            let h = tree.place(
+                width: containerWidth, x: 0, y: y, ratios: ratios, spacing: spacing,
+                into: &frames, termsBuf: &termsBuf
+            )
             y += h + spacing
         }
         return LayoutResult(frames: frames, totalHeight: max(0, y - spacing))
+    }
+
+    /// Precomputes Mosaic slice trees into the thread-safe cache off the main thread so dragging the
+    /// size slider in a big Mosaic folder hits cache in <1ms instead of searching hundreds of thousands
+    /// of trees synchronously on the main thread.
+    nonisolated static func prewarmMosaicCache(
+        containerWidth: CGFloat,
+        columns: Int,
+        spacing: CGFloat,
+        aspectRatios: [CGFloat],
+        pixelSizes: [CGSize],
+        sizeSeeds: [UInt64],
+        sizeRoles: [Int],
+        fastCacheKey: Int,
+        count: Int
+    ) {
+        guard count > 0, containerWidth > 0 else { return }
+        if MosaicCache.shared.trees(for: fastCacheKey) != nil { return }
+        let colCount = max(1, columns)
+        let unit = max(40, (containerWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
+        let ratios = trueRatios(pixelSizes: pixelSizes, aspectRatios: aspectRatios, count: count)
+        let targets = targetSides(
+            pixelSizes: pixelSizes, seeds: sizeSeeds, roles: sizeRoles, count: count, unit: unit
+        )
+        let sections = chooseSections(
+            ratios: ratios, targets: targets, width: containerWidth, unit: unit, spacing: spacing
+        )
+        MosaicCache.shared.store(sections, for: fastCacheKey)
     }
 
     private static func chooseSections(
@@ -190,6 +230,16 @@ extension AssetGalleryLayout {
     ) -> [SliceTree] {
         let count = ratios.count
         var sections: [SliceTree] = []
+        sections.reserveCapacity(max(1, count / 6))
+        // Reusable scratch buffers eliminate ~1.5M heap allocations per 10k-photo folder while
+        // producing the exact same RNG sequence and trees as allocating fresh per trial.
+        var trialNodes: [SliceTree.Node] = []
+        trialNodes.reserveCapacity(32)
+        var trialTerms: [(a: CGFloat, b: CGFloat)] = []
+        trialTerms.reserveCapacity(32)
+        var trialFrames: [CGRect] = []
+        trialFrames.reserveCapacity(16)
+        let minSide = unit * 0.22
         var start = 0
         while start < count {
             let remaining = count - start
@@ -199,19 +249,28 @@ extension AssetGalleryLayout {
             for length in lengths {
                 var rng = SeededRandom(seed: UInt64(start) &* 7919 &+ UInt64(length))
                 let tries = length <= 2 ? 2 : 80
+                let range = start..<(start + length)
                 for _ in 0..<tries {
-                    let tree = SliceTree.random(range: start..<(start + length), rng: &rng)
-                    guard let error = tree.sizeError(
-                        width: width, ratios: ratios, targets: targets, spacing: spacing, minSide: unit * 0.22
+                    let root = SliceTree.buildRandom(range: range, rng: &rng, into: &trialNodes)
+                    guard let error = SliceTree.sizeError(
+                        nodes: trialNodes, root: root, range: range,
+                        width: width, ratios: ratios, targets: targets, spacing: spacing, minSide: minSide,
+                        termsBuf: &trialTerms, framesBuf: &trialFrames
                     ) else { continue }
                     let score = error / CGFloat(length)
-                    if best == nil || score < best!.score { best = (tree, score) }
+                    if best == nil || score < best!.score {
+                        best = (SliceTree(nodes: trialNodes, root: root, range: range), score)
+                    }
                 }
             }
-            let chosen = best?.tree ?? SliceTree.random(
-                range: start..<(start + (lengths.first ?? remaining)),
-                rng: &SeededRandomBox.fallback
-            )
+            let chosen: SliceTree
+            if let best {
+                chosen = best.tree
+            } else {
+                let fallbackRange = start..<(start + (lengths.first ?? remaining))
+                let root = SliceTree.buildRandom(range: fallbackRange, rng: &SeededRandomBox.fallback, into: &trialNodes)
+                chosen = SliceTree(nodes: trialNodes, root: root, range: fallbackRange)
+            }
             sections.append(chosen)
             start = chosen.range.upperBound
         }
@@ -236,47 +295,59 @@ struct SliceTree: Sendable {
     var root = 0
     var range: Range<Int>
 
-    static func random(range: Range<Int>, rng: inout SeededRandom) -> SliceTree {
-        var tree = SliceTree(range: range)
+    /// Builds a random tree into a reusable scratch `nodes` buffer and returns its root index.
+    static func buildRandom(range: Range<Int>, rng: inout SeededRandom, into nodes: inout [Node]) -> Int {
+        nodes.removeAll(keepingCapacity: true)
         func build(_ lo: Int, _ hi: Int) -> Int {
             if lo == hi {
-                tree.nodes.append(Node(kind: .leaf, item: lo))
-                return tree.nodes.count - 1
+                nodes.append(Node(kind: .leaf, item: lo))
+                return nodes.count - 1
             }
             let mid = lo + Int(rng.next() % UInt64(hi - lo))
             let l = build(lo, mid)
             let r = build(mid + 1, hi)
-            tree.nodes.append(Node(kind: rng.next() % 2 == 0 ? .side : .stack, left: l, right: r))
-            return tree.nodes.count - 1
+            nodes.append(Node(kind: rng.next() % 2 == 0 ? .side : .stack, left: l, right: r))
+            return nodes.count - 1
         }
-        tree.root = build(range.lowerBound, range.upperBound - 1)
-        return tree
+        return build(range.lowerBound, range.upperBound - 1)
+    }
+
+    static func random(range: Range<Int>, rng: inout SeededRandom) -> SliceTree {
+        var nodes: [Node] = []
+        nodes.reserveCapacity(range.count * 2)
+        let root = buildRandom(range: range, rng: &rng, into: &nodes)
+        return SliceTree(nodes: nodes, root: root, range: range)
     }
 
     /// Height = a·width + b for every node (children come before parents in `nodes`).
-    private func terms(ratios: [CGFloat], spacing: CGFloat) -> [(a: CGFloat, b: CGFloat)] {
-        var t = [(a: CGFloat, b: CGFloat)](repeating: (0, 0), count: nodes.count)
-        for (k, n) in nodes.enumerated() {
+    private static func fillTerms(
+        nodes: [Node], ratios: [CGFloat], spacing: CGFloat, into t: inout [(a: CGFloat, b: CGFloat)]
+    ) {
+        t.removeAll(keepingCapacity: true)
+        for n in nodes {
             switch n.kind {
             case .leaf:
-                t[k] = (1 / ratios[n.item], 0)
+                t.append((1 / ratios[n.item], 0))
             case .stack:
-                t[k] = (t[n.left].a + t[n.right].a, t[n.left].b + t[n.right].b + spacing)
+                let l = t[n.left], r = t[n.right]
+                t.append((l.a + r.a, l.b + r.b + spacing))
             case .side:
                 let l = t[n.left], r = t[n.right]
                 let a = 1 / (1 / l.a + 1 / r.a)
-                t[k] = (a, a * (-spacing + l.b / l.a + r.b / r.a))
+                t.append((a, a * (-spacing + l.b / l.a + r.b / r.a)))
             }
         }
-        return t
     }
 
-    /// Lays the section out at `width`; returns its height.
-    @discardableResult
+    /// Lays the section out at `width` using a reusable `termsBuf`; returns its height.
     /// `frames` is indexed by picture minus `offset` (a trial layout only holds its own section).
-    func place(width: CGFloat, x: CGFloat, y: CGFloat, ratios: [CGFloat], spacing: CGFloat,
-               into frames: inout [CGRect], offset: Int = 0) -> CGFloat {
-        let t = terms(ratios: ratios, spacing: spacing)
+    @discardableResult
+    static func place(
+        nodes: [Node], root: Int, width: CGFloat, x: CGFloat, y: CGFloat,
+        ratios: [CGFloat], spacing: CGFloat, into frames: inout [CGRect], offset: Int = 0,
+        termsBuf: inout [(a: CGFloat, b: CGFloat)]
+    ) -> CGFloat {
+        fillTerms(nodes: nodes, ratios: ratios, spacing: spacing, into: &termsBuf)
         func go(_ k: Int, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat) {
             let n = nodes[k]
             switch n.kind {
@@ -284,29 +355,49 @@ struct SliceTree: Sendable {
                 let slot = n.item - offset
                 if slot >= 0, slot < frames.count { frames[slot] = CGRect(x: x, y: y, width: w, height: w / ratios[n.item]) }
             case .stack:
-                let hl = t[n.left].a * w + t[n.left].b
+                let hl = termsBuf[n.left].a * w + termsBuf[n.left].b
                 go(n.left, x, y, w)
                 go(n.right, x, y + hl + spacing, w)
             case .side:
-                let h = t[k].a * w + t[k].b
-                let wl = (h - t[n.left].b) / t[n.left].a
+                let h = termsBuf[k].a * w + termsBuf[k].b
+                let wl = (h - termsBuf[n.left].b) / termsBuf[n.left].a
                 go(n.left, x, y, wl)
                 go(n.right, x + wl + spacing, y, w - wl - spacing)
             }
         }
         go(root, x, y, width)
-        return t[root].a * width + t[root].b
+        return termsBuf[root].a * width + termsBuf[root].b
+    }
+
+    @discardableResult
+    func place(width: CGFloat, x: CGFloat, y: CGFloat, ratios: [CGFloat], spacing: CGFloat,
+               into frames: inout [CGRect], offset: Int = 0,
+               termsBuf: inout [(a: CGFloat, b: CGFloat)]) -> CGFloat {
+        Self.place(
+            nodes: nodes, root: root, width: width, x: x, y: y,
+            ratios: ratios, spacing: spacing, into: &frames, offset: offset, termsBuf: &termsBuf
+        )
     }
 
     /// How far pictures land from their target size (sum of log differences), or nil if a tile would be
-    /// unusably small.
-    func sizeError(width: CGFloat, ratios: [CGFloat], targets: [CGFloat], spacing: CGFloat,
-                   minSide: CGFloat) -> CGFloat? {
-        var frames = [CGRect](repeating: .zero, count: range.count)
-        place(width: width, x: 0, y: 0, ratios: ratios, spacing: spacing, into: &frames, offset: range.lowerBound)
+    /// unusably small. Uses caller-owned scratch buffers to avoid per-trial heap allocations.
+    static func sizeError(
+        nodes: [Node], root: Int, range: Range<Int>,
+        width: CGFloat, ratios: [CGFloat], targets: [CGFloat], spacing: CGFloat, minSide: CGFloat,
+        termsBuf: inout [(a: CGFloat, b: CGFloat)], framesBuf: inout [CGRect]
+    ) -> CGFloat? {
+        let len = range.count
+        if framesBuf.count < len {
+            framesBuf = [CGRect](repeating: .zero, count: len)
+        }
+        place(
+            nodes: nodes, root: root, width: width, x: 0, y: 0,
+            ratios: ratios, spacing: spacing, into: &framesBuf, offset: range.lowerBound,
+            termsBuf: &termsBuf
+        )
         var error: CGFloat = 0
         for i in range {
-            let f = frames[i - range.lowerBound]
+            let f = framesBuf[i - range.lowerBound]
             guard f.width >= minSide, f.height >= minSide else { return nil }
             error += abs(log((f.width * f.height).squareRoot() / targets[i]))
         }
@@ -343,6 +434,6 @@ private final class MosaicCache: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         entries.removeAll { $0.key == key }
         entries.insert((key, trees), at: 0)
-        if entries.count > 6 { entries.removeLast() }
+        if entries.count > 16 { entries.removeLast() }
     }
 }

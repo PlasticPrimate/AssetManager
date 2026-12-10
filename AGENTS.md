@@ -16,7 +16,7 @@
 
 ## Testing
 - The owner tests by installing releases through Sparkle on the MacBook Air (the test machine). "Commit it so I can test" means release it; don't offer branches or local builds instead.
-- Agents only run `swift build -c release`: no test suites, benchmarks or repeated runs.
+- Agents only run `./scripts/build.sh release`: no test suites, benchmarks or repeated runs. (Running `build.sh` instead of raw `swift build` records a source fingerprint so `release.sh` skips a redundant ~28s recompile.)
 - **Exception, file safety:** when code moves, renames, overwrites or deletes the owner's files, check it once on throwaway files first.
 - **Exception, looks:** when matching how controls look, render them offscreen to a PNG and compare before releasing.
 

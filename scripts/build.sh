@@ -10,7 +10,27 @@ VERSION="${VERSION_OVERRIDE:-$(cat VERSION)}"
 BUILD_NUM="${BUILD_NUMBER:-$(date +%s)}"
 
 ./scripts/fetch_sparkle.sh
-swift build -c "$CONFIG"
+
+# Swift 6.4's swiftbuild on Command Line Tools alternates its synthesized TOOLCHAINS ID
+# between XcodeDefault and CommandLineTools across runs, invalidating the build description
+# and forcing a full ~28s recompile even when zero source files changed. Skip swift build
+# when the existing binary matches a content fingerprint of all Swift sources.
+SOURCE_FINGERPRINT="$(
+  {
+    shasum -a 256 Package.swift scripts/fetch_sparkle.sh
+    find AssetManager/Sources -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256
+  } | shasum -a 256 | awk '{print $1}'
+)"
+FINGERPRINT_FILE=".build/$CONFIG/.source-fingerprint"
+if [ "${FORCE_BUILD:-0}" != "1" ] \
+   && [ -x ".build/$CONFIG/AssetManager" ] \
+   && [ -f "$FINGERPRINT_FILE" ] \
+   && [ "$(cat "$FINGERPRINT_FILE")" = "$SOURCE_FINGERPRINT" ]; then
+  echo "Reusing up-to-date $CONFIG binary (sources unchanged)"
+else
+  swift build -c "$CONFIG"
+  printf '%s\n' "$SOURCE_FINGERPRINT" > "$FINGERPRINT_FILE"
+fi
 
 APP="build/AssetManager.app"
 rm -rf "$APP"

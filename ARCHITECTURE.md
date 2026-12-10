@@ -25,6 +25,9 @@ AssetManager browses pictures and videos **where they already are**, on the Mac 
 
 The app's own data lives in `~/Library/Application Support/AssetManager/`. Picture copies live in `~/Library/Caches/com.atelier.AssetManager/Thumbnails/`; macOS may clear them, and they're rebuilt when needed.
 
+### Release build cache (`scripts/build.sh`)
+Swift 6.4's `swiftbuild` engine on Command Line Tools alternates its synthesized `TOOLCHAINS` identifier between `com.apple.dt.toolchain.XcodeDefault` and `org.swift.CommandLineTools` across runs, invalidating `.build`'s build description and forcing a full ~28s recompile on unchanged code. `scripts/build.sh` hashes `Package.swift` and `AssetManager/Sources/` into `.build/<config>/.source-fingerprint` and reuses the existing binary when unchanged (`FORCE_BUILD=1` forces a recompile).
+
 ## Picture copies and loading
 
 - **Adding a folder:**

@@ -36,6 +36,7 @@
 - **Picture loading:** see "Picture copies and loading".
 - **Traffic lights:** see "Traffic lights and full screen".
 - **Sliders:** see "Sliders".
+- **Viewer zoom:** see "Viewer zoom".
 
 ## Keeping docs clean
 - **Each fact lives in one place.** AGENTS.md: lasting rules, short. ARCHITECTURE.md or DESIGN.md: the why. HANDOFF.md: open work only.

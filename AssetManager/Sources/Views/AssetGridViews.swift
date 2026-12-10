@@ -89,9 +89,9 @@ final class GridDragController {
     /// Scrolls the grid, without animating, so a picture's whole card shows; false if it already did
     /// (set by the grid).
     @ObservationIgnored var revealPicture: ((String) -> Bool)?
-    /// Keeps the top card in place while the grid's width or column count changes (set by the grid):
-    /// from width, to width, from columns, to columns, animation (nil = instant).
-    @ObservationIgnored var keepTopCard: ((CGFloat, CGFloat, Int, Int, Animation?) -> Void)?
+    /// Keeps the top card in place while the grid's width changes (set by the grid):
+    /// from width, to width, columns.
+    @ObservationIgnored var keepTopCard: ((CGFloat, CGFloat, Int) -> Void)?
     /// Keeps the top card in place across a new layout (set by the grid; called with the old layout the
     /// moment the layout changes, so the scroll starts in the same frame and on the same spring as the
     /// cards' glide).
@@ -712,9 +712,8 @@ private struct GridScroller: View {
             .onAppear {
                 dragController.scrollToY = { y in scrollPosition.scrollTo(y: y) }
                 dragController.revealPicture = { id in reveal(id, animated: false) }
-                dragController.keepTopCard = { fromWidth, toWidth, fromColumns, toColumns, animation in
-                    keepTopCard(fromWidth: fromWidth, toWidth: toWidth,
-                                fromColumns: fromColumns, toColumns: toColumns, animation: animation)
+                dragController.keepTopCard = { fromWidth, toWidth, cols in
+                    keepTopCard(fromWidth: fromWidth, toWidth: toWidth, columns: cols)
                 }
                 dragController.keepTopCardAcrossMode = { oldMode in keepTopCard(fromMode: oldMode) }
                 dragController.crossfadeColumns = { from, to, change in
@@ -728,6 +727,14 @@ private struct GridScroller: View {
                     glideScroll(to: dragController.scrollOffsetY + after.minY - before.minY,
                                 contentHeight: currentContentHeight(), animation: spring)
                 }
+            }
+            .onDisappear {
+                dragController.scrollToY = nil
+                dragController.revealPicture = nil
+                dragController.keepTopCard = nil
+                dragController.keepTopCardAcrossMode = nil
+                dragController.crossfadeColumns = nil
+                dragController.followPicture = nil
             }
             .onChange(of: library.currentViewKey) { _, _ in
                 var t = Transaction()
@@ -763,25 +770,16 @@ private struct GridScroller: View {
         ).frames
     }
 
-    /// Window, side panel or size slider: the cards reflow, and the grid scrolls so the top card (the
+    /// Window or side panel resize: the cards reflow, and the grid scrolls so the top card (the
     /// first in order showing at the top edge) stays where it was, cut off by the same share if it was.
-    /// Before, the scroll distance stayed the same, so different cards slid into view.
-    private func keepTopCard(fromWidth: CGFloat, toWidth: CGFloat, fromColumns: Int, toColumns: Int,
-                             animation: Animation?) {
+    private func keepTopCard(fromWidth: CGFloat, toWidth: CGFloat, columns cols: Int) {
         guard fromWidth > 150, toWidth > 150, dragController.draggingID == nil, library.heroZoom == nil,
-              abs(fromWidth - toWidth) > 0.25 || fromColumns != toColumns else { return }
+              abs(fromWidth - toWidth) > 0.25 else { return }
         let items = library.filteredAssets
         guard !items.isEmpty else { return }
         let pad: CGFloat = 20 // the grid's top padding
-        if let animation, fromColumns != toColumns {
-            // A column change glides; see glideRearrange.
-            glideRearrange(old: layoutFrames(width: fromWidth, columns: fromColumns, items: items),
-                           new: layoutFrames(width: toWidth, columns: toColumns, items: items),
-                           items: items, animation: animation, fadeFar: true, glideReach: .infinity)
-            return
-        }
         if dragController.resizeAnchor == nil {
-            let old = layoutFrames(width: fromWidth, columns: fromColumns, items: items)
+            let old = layoutFrames(width: fromWidth, columns: cols, items: items)
             let top = dragController.scrollOffsetY - pad
             guard top > 0, let i = old.firstIndex(where: { $0.maxY > top }) else { return }
             dragController.resizeAnchor = (items[i].id, (top - old[i].minY) / max(old[i].height, 1))
@@ -794,24 +792,19 @@ private struct GridScroller: View {
         }
         guard let anchor = dragController.resizeAnchor,
               let idx = items.firstIndex(where: { $0.id == anchor.id }) else { return }
-        let new = layoutFrames(width: toWidth, columns: toColumns, items: items)
+        let new = layoutFrames(width: toWidth, columns: cols, items: items)
         guard idx < new.count else { return }
         let target = max(0, new[idx].minY + anchor.ratio * new[idx].height + pad)
         guard abs(target - dragController.scrollOffsetY) > 0.5 else { return }
-        if let animation {
-            glideScroll(to: target, contentHeight: (new.map(\.maxY).max() ?? 0) + 2 * pad, animation: animation)
-        } else {
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) { scrollPosition.scrollTo(y: target) }
-        }
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) { scrollPosition.scrollTo(y: target) }
     }
 
     /// A new layout glides (owner's choice, back in v0.5.150): cards on screen before and after slide to
     /// their new spots, the rest fade where they are, and the top card holds still (glideRearrange). Runs
     /// the moment the layout changes (from LibraryStore), so the page's jump and the cards' glide start
-    /// together. Crossfades, a slow dissolve and the Sort fade-in were tried instead (v0.5.141–0.5.149);
-    /// the owner preferred the glide.
+    /// together.
     private func keepTopCard(fromMode oldMode: GridViewMode) {
         guard oldMode != library.viewMode, dragController.draggingID == nil, library.heroZoom == nil else { return }
         let items = library.filteredAssets
@@ -820,22 +813,14 @@ private struct GridScroller: View {
         let cols = library.renderedGridColumns
         glideRearrange(old: layoutFrames(width: width, columns: cols, items: items, mode: oldMode),
                        new: layoutFrames(width: width, columns: cols, items: items),
-                       items: items, animation: GridContent.modeSpring, fadeFar: true, fade: GridMotion.layoutFade)
+                       items: items, animation: GridContent.modeSpring, fade: GridMotion.layoutFade)
     }
 
-    /// A column change or new layout, gliding like at the top of the page, where it looks right: there
-    /// nothing scrolls and the top-left card stays put while the rest reflow around it.
-    /// - The card held in place is the one near the top of the screen that moves sideways least (a card
-    ///   on the left edge before and after, when there is one), and its top edge keeps its height on
-    ///   screen. Holding the first card at the top edge instead made the fixed point itself jump sideways
-    ///   by about 40% of the width, so nothing on screen stayed still (ARCHITECTURE "Audit").
-    /// - Every card on screen before or after stays built for the whole glide (glideKeepBuilt).
-    /// - `fadeFar`: only cards on screen both before and after glide; the rest fade where they are.
-    ///   `glideReach` (column changes, in screen heights) also lets a card glide that is on screen at
-    ///   one end only, if it travels no further than that; at large sizes, cards that landed from
-    ///   screens away flew all the way down (v0.5.129).
+    /// A layout switch glide anchored around the top card that moves sideways least.
+    /// Cards on screen both before and after glide; the rest fade via pinned copies so nothing flies
+    /// across the top edge.
     private func glideRearrange(old: [CGRect], new: [CGRect], items: [AssetItem], animation: Animation,
-                                fadeFar: Bool, glideReach: CGFloat = 0, fade: Animation? = nil) {
+                                fade: Animation? = nil) {
         guard old.count == items.count, new.count == items.count else { return }
         let pad: CGFloat = 20 // the grid's top padding
         let from = dragController.scrollOffsetY
@@ -850,13 +835,6 @@ private struct GridScroller: View {
         let contentHeight = (new.map(\.maxY).max() ?? 0) + 2 * pad
         let to = min(max(0, target), max(0, contentHeight - viewHeight))
 
-        func onScreen(_ f: CGRect, _ scroll: CGFloat) -> Bool {
-            f.maxY + pad > scroll && f.minY + pad < scroll + viewHeight
-        }
-        // Gliding cards stay; every other card is hidden in the grid for the glide, and those on screen at
-        // either end get a copy pinned to the screen that fades out where it was or in where it lands.
-        // Nothing glides across the top edge: at the top of the page, which looks right, nothing comes
-        // from or goes above the screen.
         let padX: CGFloat = 24
         var keep = Set<String>()
         var hidden = Set<String>()
@@ -866,22 +844,11 @@ private struct GridScroller: View {
         for k in items.indices {
             let id = items[k].id
             let a = old[k].offsetBy(dx: padX, dy: pad - from), b = new[k].offsetBy(dx: padX, dy: pad - to)
-            // A little slack at the edges: a card judged just off screen was hidden with no copy, leaving
-            // a gap at the edge until the glide ended.
             let slack: CGFloat = 60
             let before = a.maxY > -slack && a.minY < viewHeight + slack
             let after = b.maxY > -slack && b.minY < viewHeight + slack
             if before || after { keep.insert(id) }
-            guard fadeFar else { continue }
-            let travel = hypot(b.midX - a.midX, b.midY - a.midY)
-            // Column changes: a card that moves more than a quarter of the width sideways (wrapping from
-            // one row's end to the next row's start) dissolves instead: gliding, it crossed the grid and
-            // left both its old and new spots empty halfway (a quarter to a third of the screen was empty
-            // mid-glide when shrinking; ARCHITECTURE "Audit").
-            let wraps = glideReach > 0 && abs(b.midX - a.midX) > dragController.gridViewport.width * 0.25
-            let glides = !wraps && ((before && after)
-                || ((before || after) && travel <= glideReach * viewHeight && a.midY > 0 && b.midY > 0))
-            if glides { continue }
+            if before && after { continue }
             hidden.insert(id)
             guard before || after else { continue }
             let image = ThumbnailCache.shared.cachedGridThumbnail(for: items[k], upTo: 4096)
@@ -1168,6 +1135,7 @@ private struct GridContent: View {
     let library: LibraryStore
     let columns: Int
     let window: GridWindow
+    @Environment(\.displayScale) private var displayScale
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
@@ -1187,7 +1155,7 @@ private struct GridContent: View {
         // Settled width, not the live one: while the sidebar/Inspector slide, the layout resizes the cards
         // itself, and nothing here rebuilds or reloads until the width stops changing.
         let colWidth = max(40, (library.previewLayoutWidth - 14 * CGFloat(cols - 1)) / CGFloat(cols))
-        let screenScale = NSScreen.main?.backingScaleFactor ?? 2
+        let screenScale = displayScale > 0 ? displayScale : 2
         let revealDate = library.gridRevealDate
 
         // Which cards to build: those near the view, plus the dragged one, which must always exist
@@ -1239,6 +1207,7 @@ private struct GridContent: View {
                     item: item,
                     library: library,
                     mosaicRole: index < tileRoles.count ? tileRoles[index] : nil,
+                    mosaicCardSize: mode == .mosaic && index < frames.count ? frames[index].size : .zero,
                     previewTier: ThumbnailCache.gridTier(
                         forCard: mode.wholePictures && index < frames.count
                             ? frames[index].size
@@ -1299,7 +1268,7 @@ private struct GridContent: View {
                     }
                     .onChange(of: layoutGeo.size.width) { oldWidth, newWidth in
                         dragController.keepTopCard?(
-                            max(100, oldWidth), max(100, newWidth), renderedColumns, renderedColumns, nil
+                            max(100, oldWidth), max(100, newWidth), renderedColumns
                         )
                         library.gridLayoutWidth = max(100, newWidth)
                     }
@@ -1310,8 +1279,6 @@ private struct GridContent: View {
         .animation(Self.modeSpring, value: mode)
     }
 
-    /// How cards glide to a new column count (the grid scrolls with the same spring, see keepTopCard).
-    static let columnSpring = Animation.spring(response: 0.36, dampingFraction: 0.92, blendDuration: 0.25)
     /// How cards glide to a new layout (the grid scrolls with the same curve, see keepTopCard(fromMode:)).
     static var modeSpring: Animation { GridMotion.layoutChange }
 
@@ -1651,6 +1618,8 @@ struct AssetTileView: View {
     @Bindable var library: LibraryStore
     /// Mosaic: this card's size (0 small, 1 medium, 2 big), shown with − and + in its name bar on hover.
     var mosaicRole: Int? = nil
+    /// Settled Mosaic card size (avoids per-frame `.onGeometryChange` invalidation on every built card).
+    var mosaicCardSize: CGSize = .zero
     /// Grid preview size this card needs to look sharp (see ThumbnailCache.gridTier).
     let previewTier: Int
     let onDragStart: (NSImage?, CGPoint) -> Void
@@ -1660,13 +1629,15 @@ struct AssetTileView: View {
     @ViewState private var thumbnail: NSImage?
     @ViewState private var isHovered: Bool = false
 
-    init(item: AssetItem, library: LibraryStore, mosaicRole: Int? = nil, previewTier: Int,
+    init(item: AssetItem, library: LibraryStore, mosaicRole: Int? = nil, mosaicCardSize: CGSize = .zero,
+         previewTier: Int,
          onDragStart: @escaping (NSImage?, CGPoint) -> Void,
          onDragMoved: @escaping (CGSize, Bool) -> Void,
          onDragEnd: @escaping (NSDragOperation) -> Void) {
         self.item = item
         self._library = Bindable(library)
         self.mosaicRole = mosaicRole
+        self.mosaicCardSize = mosaicCardSize
         self.previewTier = previewTier
         self.onDragStart = onDragStart
         self.onDragMoved = onDragMoved
@@ -1677,7 +1648,6 @@ struct AssetTileView: View {
     }
     /// Which of the − (-1) and + (1) buttons the pointer is over, for its highlight.
     @ViewState private var hoveredStep: Int? = nil
-    @ViewState private var currentCardSize: CGSize = .zero
 
     /// Hidden while a copy of it fades on screen during a rearrange (see GhostCards).
     private var isGlideHidden: Bool { library.drag.glideHidden.contains(item.id) }
@@ -1823,13 +1793,12 @@ struct AssetTileView: View {
             guard mosaicRole != nil else { return }
             switch phase {
             case .active(let point):
-                let step = SizeStepMetrics.step(at: point, cardSize: currentCardSize)
+                let step = SizeStepMetrics.step(at: point, cardSize: mosaicCardSize)
                 if step != hoveredStep { hoveredStep = step }
             case .ended:
                 if hoveredStep != nil { hoveredStep = nil }
             }
         }
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { currentCardSize = $0 }
         .onHover { hovering in
             if let frozen = library.hoverFrozenAt {
                 if NSEvent.mouseLocation == frozen {
@@ -1930,9 +1899,9 @@ struct AssetTileView: View {
                 thumbnail = img
             }
             guard !Task.isCancelled else { return }
-            // Upgrading to a sharper copy waits a moment, so cards that only fly past during a fast
-            // scroll don't load big copies at all (leaving the screen cancels the wait).
-            if tier != base, ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: tier) !== thumbnail {
+            // Upgrading to the larger copy waits 150ms if the exact tier isn't already in RAM, so cards
+            // that only fly past during a fast scroll never trigger heavy NAS reads.
+            if tier != base, ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: tier) == nil {
                 try? await Task.sleep(for: .milliseconds(150))
                 guard !Task.isCancelled else { return }
             }

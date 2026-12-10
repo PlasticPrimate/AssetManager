@@ -915,11 +915,13 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
+        context.coordinator.hostView = view
         context.coordinator.startMonitoring()
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.hostView = nsView
         context.coordinator.library = library
     }
 
@@ -930,6 +932,7 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
     @MainActor
     final class Coordinator {
         var library: LibraryStore
+        weak var hostView: NSView?
         private var keyMonitor: Any?
         private var mouseMonitor: Any?
 
@@ -937,11 +940,22 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
             self.library = library
         }
 
+        private func isMainWindowActive(for event: NSEvent) -> Bool {
+            guard let hostWindow = hostView?.window,
+                  event.window === hostWindow,
+                  hostWindow.attachedSheet == nil,
+                  NSApp.modalWindow == nil else {
+                return false
+            }
+            return true
+        }
+
         func startMonitoring() {
             if keyMonitor == nil {
                 keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                     let consumed = MainActor.assumeIsolated {
-                        self?.handleKeyDown(event) ?? false
+                        guard let self, self.isMainWindowActive(for: event) else { return false }
+                        return self.handleKeyDown(event)
                     }
                     return consumed ? nil : event
                 }
@@ -950,6 +964,7 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
                 mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { [weak self] event in
                     MainActor.assumeIsolated {
                         guard let self,
+                              self.isMainWindowActive(for: event),
                               self.library.lightboxAssetID == nil,
                               self.library.selectedAssetID != nil else { return }
 
@@ -1178,7 +1193,7 @@ private struct SortMenuView: View {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
                     // The menu stays open after a pick; click outside or press Esc to close it.
                     // No animation here: the grid plays its own fade-in for the new order.
-                    _ = library.chooseSort(kind)
+                    library.chooseSort(kind)
                 }
             }
         }

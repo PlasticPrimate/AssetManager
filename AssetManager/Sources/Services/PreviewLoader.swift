@@ -2,34 +2,46 @@ import Foundation
 
 /// Runs slow picture loads (reading the original file, often over the NAS) a few at a time.
 ///
-/// - **Lanes:** grid cards share one lane; the picture you opened (full screen, Inspector) has its
-///   own, so a click never waits behind a screenful of cards.
-/// - **Shared loads:** if two screens ask for the same picture at once, it's loaded once and both get it.
-/// - **Cancelling:** a card that scrolls away stops waiting at once. The load itself is dropped only
-///   when nobody is waiting for it any more; once started, it finishes into the cache.
+/// - **Lanes with priority promotion:** grid cards, the opened viewer, and background preparation each
+///   have their own concurrency budget. If a higher-priority caller (viewer or grid) asks for a file
+///   that is already queued in a lower lane (background prep), the existing job is promoted immediately
+///   instead of reading the NAS twice.
+/// - **Shared loads:** if two screens ask for the same picture at once, it is loaded once and both get it.
+/// - **Cancelling:** a card that scrolls away stops waiting at once. The load itself is dropped if it
+///   hasn't started yet; once started, it finishes into the disk cache.
 actor PreviewLoader {
     static let shared = PreviewLoader()
 
     enum Lane: Hashable, Sendable {
-        case grid    // grid cards, filmstrip, preloading neighbours
-        case viewer  // the picture the user is looking at (full screen, Inspector)
         case background // making small copies ahead of time for newly added pictures
+        case grid       // grid cards, filmstrip, preloading neighbours
+        case viewer     // the picture the user is looking at (full screen, Inspector)
+
+        var priority: Int {
+            switch self {
+            case .background: return 0
+            case .grid: return 1
+            case .viewer: return 2
+            }
+        }
     }
 
     private static let limits: [Lane: Int] = [.grid: 3, .viewer: 2, .background: 2]
 
     private var freeSlots: [Lane: Int] = PreviewLoader.limits
-    private var slotQueue: [Lane: [(id: UUID, cont: CheckedContinuation<Bool, Never>)]] = [:]
+    private var slotQueue: [Lane: [(id: UUID, key: String, cont: CheckedContinuation<Lane?, Never>)]] = [:]
 
     private struct Job {
         let token: UUID
+        var lane: Lane
+        var queuedSlotID: UUID?
         var task: Task<Void, Never>?
         var waiters: [UUID: CheckedContinuation<SendableImage?, Never>]
     }
     private var jobs: [String: Job] = [:]
 
-    /// Loads `key` with `work` (which should also store the result in the cache), sharing the load
-    /// with anyone else asking for the same key. Returns nil at once if the caller is cancelled.
+    /// Loads `key` with `work`, sharing the load with anyone else asking for the same key and promoting
+    /// queued lower-priority work when a higher-priority screen asks for it. Returns nil at once if cancelled.
     func load(
         key: String,
         lane: Lane,
@@ -58,15 +70,34 @@ actor PreviewLoader {
     ) {
         if jobs[key] != nil {
             jobs[key]!.waiters[id] = cont
+            promoteIfNeeded(key: key, to: lane)
             return
         }
         let token = UUID()
-        jobs[key] = Job(token: token, task: nil, waiters: [id: cont])
+        jobs[key] = Job(token: token, lane: lane, queuedSlotID: nil, task: nil, waiters: [id: cont])
         jobs[key]!.task = Task {
-            guard await self.acquire(lane) else { return }
+            guard let acquiredLane = await self.acquire(key: key, token: token, initialLane: lane) else { return }
             let result = await work()
-            self.release(lane)
+            self.release(acquiredLane)
             self.finish(key: key, token: token, result: result)
+        }
+    }
+
+    private func promoteIfNeeded(key: String, to newLane: Lane) {
+        guard let job = jobs[key], newLane.priority > job.lane.priority else { return }
+        let oldLane = job.lane
+        jobs[key]?.lane = newLane
+
+        guard let slotID = job.queuedSlotID,
+              let idx = slotQueue[oldLane]?.firstIndex(where: { $0.id == slotID }) else { return }
+        let entry = slotQueue[oldLane]!.remove(at: idx)
+
+        if let free = freeSlots[newLane], free > 0 {
+            freeSlots[newLane] = free - 1
+            jobs[key]?.queuedSlotID = nil
+            entry.cont.resume(returning: newLane)
+        } else {
+            slotQueue[newLane, default: []].append(entry)
         }
     }
 
@@ -88,39 +119,59 @@ actor PreviewLoader {
 
     // MARK: - Slots
 
-    /// Waits for a free slot in `lane`. Returns false if the load was cancelled while waiting.
-    private func acquire(_ lane: Lane) async -> Bool {
-        if Task.isCancelled { return false }
+    /// Waits for a free slot in the job's current lane (which may be promoted while queued).
+    /// Returns the lane whose slot was acquired, or nil if cancelled while waiting.
+    private func acquire(key: String, token: UUID, initialLane: Lane) async -> Lane? {
+        if Task.isCancelled { return nil }
+        let lane = (jobs[key]?.token == token ? jobs[key]?.lane : nil) ?? initialLane
         if let free = freeSlots[lane], free > 0 {
             freeSlots[lane] = free - 1
-            return true
+            return lane
         }
         let id = UUID()
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            await withCheckedContinuation { (cont: CheckedContinuation<Lane?, Never>) in
                 if Task.isCancelled {
-                    cont.resume(returning: false)
+                    cont.resume(returning: nil)
                     return
                 }
-                slotQueue[lane, default: []].append((id, cont))
+                let currentLane = (jobs[key]?.token == token ? jobs[key]?.lane : nil) ?? lane
+                if let free = freeSlots[currentLane], free > 0 {
+                    freeSlots[currentLane] = free - 1
+                    cont.resume(returning: currentLane)
+                    return
+                }
+                if jobs[key]?.token == token {
+                    jobs[key]?.queuedSlotID = id
+                }
+                slotQueue[currentLane, default: []].append((id, key, cont))
             }
         } onCancel: {
-            Task { await self.dropQueued(lane: lane, id: id) }
+            Task { await self.dropQueued(id: id) }
         }
     }
 
-    private func dropQueued(lane: Lane, id: UUID) {
-        guard let i = slotQueue[lane]?.firstIndex(where: { $0.id == id }) else { return }
-        let entry = slotQueue[lane]!.remove(at: i)
-        entry.cont.resume(returning: false)
+    private func dropQueued(id: UUID) {
+        for lane in [Lane.viewer, .grid, .background] {
+            if let i = slotQueue[lane]?.firstIndex(where: { $0.id == id }) {
+                let entry = slotQueue[lane]!.remove(at: i)
+                if jobs[entry.key]?.queuedSlotID == id {
+                    jobs[entry.key]?.queuedSlotID = nil
+                }
+                entry.cont.resume(returning: nil)
+                return
+            }
+        }
     }
 
     private func release(_ lane: Lane) {
         if var queue = slotQueue[lane], !queue.isEmpty {
-            // Hand the slot straight to the next one waiting.
             let next = queue.removeFirst()
             slotQueue[lane] = queue
-            next.cont.resume(returning: true)
+            if jobs[next.key]?.queuedSlotID == next.id {
+                jobs[next.key]?.queuedSlotID = nil
+            }
+            next.cont.resume(returning: lane)
         } else {
             freeSlots[lane, default: 0] += 1
         }

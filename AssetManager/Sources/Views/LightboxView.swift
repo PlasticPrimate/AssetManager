@@ -1,6 +1,9 @@
 import AppKit
 import AVKit
+import CoreImage
+import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct LightboxView: View {
     let asset: AssetItem
@@ -23,6 +26,9 @@ struct LightboxView: View {
     @ViewState private var rotationDegrees: Double = 0.0
     @ViewState private var cropInsetX: CGFloat = 0.1
     @ViewState private var cropInsetY: CGFloat = 0.1
+    @ViewState private var dragStartCropInsets: (x: CGFloat, y: CGFloat)? = nil
+    @ViewState private var isSavingCrop: Bool = false
+    @ViewState private var preloadTask: Task<Void, Never>?
 
     private var isHeroFlying: Bool {
         library.heroHiddenID == asset.id || library.pendingHeroOpen?.assetID == asset.id
@@ -121,9 +127,13 @@ struct LightboxView: View {
             library.lightboxBlocksZoomBack = value
         }
         .task(id: asset.id) {
+            preloadTask?.cancel()
+            preloadTask = nil
             let targetID = asset.id
             zoomScale = 1.0
             isCropping = false
+            isSavingCrop = false
+            dragStartCropInsets = nil
             brightness = 0.0
             contrast = 1.0
             saturation = 1.0
@@ -159,7 +169,7 @@ struct LightboxView: View {
                 } else {
                     videoUnsupported = true
                     if previewImage == nil {
-                        previewImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1200, lane: .viewer)?.nsImage
+                        previewImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier), lane: .viewer)?.nsImage
                     }
                 }
             } else if asset.mediaType == .image {
@@ -191,7 +201,7 @@ struct LightboxView: View {
                             fullImage = decoded
                         }
                     } else if previewImage == nil {
-                        fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1800, lane: .viewer)?.nsImage
+                        fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier), lane: .viewer)?.nsImage
                     }
                 }
             } else {
@@ -202,17 +212,19 @@ struct LightboxView: View {
                 }
                 fullImage = nil
                 loadedAssetID = targetID
-                let rendered = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 1600, lane: .viewer)?.nsImage
+                let rendered = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier), lane: .viewer)?.nsImage
                 guard !Task.isCancelled else { return }
                 withAnimation(.easeOut(duration: 0.14)) {
                     fullImage = rendered
                 }
             }
 
-            // Preload adjacent filmstrip thumbnails + neighboring full-res images in background
+            // Preload adjacent filmstrip thumbnails + neighboring full-res images in background (cancellable)
             preloadNeighbors()
         }
         .onDisappear {
+            preloadTask?.cancel()
+            preloadTask = nil
             player?.pause()
             player = nil
         }
@@ -564,10 +576,16 @@ struct LightboxView: View {
                 let fitHeight = min(availH, availW / max(0.1, aspect))
                 let fitWidth = fitHeight * max(0.1, aspect)
 
-                if !isChromeless, isCropping, let activeFull {
+                if !isChromeless, isCropping {
+                    let quarterTurn = Int(rotationDegrees.rounded()) % 180 != 0
+                    let visualAspect = quarterTurn ? (1.0 / max(0.1, aspect)) : max(0.1, aspect)
+                    let cropStageH = min(availH, availW / visualAspect)
+                    let cropStageW = cropStageH * visualAspect
+                    let drawW = quarterTurn ? cropStageH : cropStageW
+                    let drawH = quarterTurn ? cropStageW : cropStageH
                     ZStack {
-                        imageContent(displayImage, width: fitWidth, height: fitHeight, isBlurUp: isShowingPreviewOnly)
-                        cropOverlay(imageWidth: fitWidth, imageHeight: fitHeight, sourceImage: activeFull)
+                        imageContent(displayImage, width: drawW, height: drawH, isBlurUp: isShowingPreviewOnly)
+                        cropOverlay(imageWidth: cropStageW, imageHeight: cropStageH)
                     }
                     .frame(width: size.width, height: size.height)
                 } else {
@@ -618,7 +636,7 @@ struct LightboxView: View {
 
     // MARK: - Interactive Crop Overlay
 
-    private func cropOverlay(imageWidth: CGFloat, imageHeight: CGFloat, sourceImage: NSImage) -> some View {
+    private func cropOverlay(imageWidth: CGFloat, imageHeight: CGFloat) -> some View {
         let cropW = imageWidth * (1.0 - cropInsetX * 2)
         let cropH = imageHeight * (1.0 - cropInsetY * 2)
 
@@ -659,13 +677,19 @@ struct LightboxView: View {
                         }
                     }
                 }
+                .contentShape(Rectangle())
                 .gesture(
                     DragGesture()
                         .onChanged { value in
+                            let start = dragStartCropInsets ?? (cropInsetX, cropInsetY)
+                            if dragStartCropInsets == nil { dragStartCropInsets = start }
                             let dx = value.translation.width / max(1, imageWidth)
                             let dy = value.translation.height / max(1, imageHeight)
-                            cropInsetX = min(max(0.02, 0.1 - dx * 0.5), 0.42)
-                            cropInsetY = min(max(0.02, 0.1 - dy * 0.5), 0.42)
+                            cropInsetX = min(max(0.02, start.x - dx * 0.5), 0.42)
+                            cropInsetY = min(max(0.02, start.y - dy * 0.5), 0.42)
+                        }
+                        .onEnded { _ in
+                            dragStartCropInsets = nil
                         }
                 )
 
@@ -675,15 +699,17 @@ struct LightboxView: View {
                 HStack(spacing: 10) {
                     Button("Cancel") {
                         isCropping = false
+                        dragStartCropInsets = nil
                     }
                     .buttonStyle(.plain)
                     .font(StudioTheme.ui(12, weight: .medium))
                     .foregroundStyle(StudioTheme.textSecondary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
+                    .disabled(isSavingCrop)
 
-                    Button("Save") {
-                        saveCroppedCopy(from: sourceImage)
+                    Button(isSavingCrop ? "Saving…" : "Save") {
+                        saveCroppedCopy()
                     }
                     .buttonStyle(.plain)
                     .font(StudioTheme.ui(12, weight: .medium))
@@ -691,6 +717,7 @@ struct LightboxView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
                     .background(StudioTheme.textPrimary, in: Capsule())
+                    .disabled(isSavingCrop)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
@@ -705,31 +732,143 @@ struct LightboxView: View {
         }
     }
 
-    private func saveCroppedCopy(from nsImage: NSImage) {
-        guard let cg = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
-        let w = CGFloat(cg.width)
-        let h = CGFloat(cg.height)
-        let rect = CGRect(
-            x: w * cropInsetX,
-            y: h * cropInsetY,
-            width: max(10, w * (1 - cropInsetX * 2)),
-            height: max(10, h * (1 - cropInsetY * 2))
-        ).integral
+    /// Exports a full-resolution cropped copy off the main thread, preserving rotation, Quick Edit
+    /// adjustments, and PNG transparency, and never overwriting an existing file.
+    private func saveCroppedCopy() {
+        guard !isSavingCrop else { return }
+        isSavingCrop = true
+        let sourceURL = asset.url
+        let insetX = cropInsetX
+        let insetY = cropInsetY
+        let rot = rotationDegrees
+        let bright = brightness
+        let contr = contrast
+        let sat = saturation
 
-        guard let cropped = cg.cropping(to: rect) else { return }
-        let rep = NSBitmapImageRep(cgImage: cropped)
-        guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92]) else { return }
+        Task {
+            let outcome: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
+                Self.exportCroppedOriginal(
+                    from: sourceURL,
+                    insetX: insetX,
+                    insetY: insetY,
+                    rotationDegrees: rot,
+                    brightness: bright,
+                    contrast: contr,
+                    saturation: sat
+                )
+            }.value
 
-        let base = asset.url.deletingPathExtension().lastPathComponent
-        let outURL = asset.url.deletingLastPathComponent().appendingPathComponent("\(base)_cropped.jpg")
-        do {
-            try data.write(to: outURL, options: .atomic)
-            isCropping = false
-            library.showToast("Saved \(outURL.lastPathComponent)", icon: "crop")
-            Task { await library.refresh(containing: outURL) }
-        } catch {
-            library.showToast("Crop failed: \(error.localizedDescription)", icon: "exclamationmark.triangle", isError: true)
+            isSavingCrop = false
+            switch outcome {
+            case .success(let outURL):
+                isCropping = false
+                dragStartCropInsets = nil
+                library.showToast("Saved \(outURL.lastPathComponent)", icon: "crop")
+                await library.refresh(containing: outURL)
+            case .failure(let error):
+                library.showToast("Crop failed: \(error.localizedDescription)", icon: "exclamationmark.triangle", isError: true)
+            }
         }
+    }
+
+    nonisolated static func exportCroppedOriginal(
+        from sourceURL: URL,
+        insetX: CGFloat,
+        insetY: CGFloat,
+        rotationDegrees: Double,
+        brightness: Double,
+        contrast: Double,
+        saturation: Double
+    ) -> Result<URL, Error> {
+        guard var ciImage = CIImage(contentsOf: sourceURL, options: [.applyOrientationProperty: true]) else {
+            return .failure(NSError(domain: "AssetManager.Crop", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Couldn't read original image"
+            ]))
+        }
+
+        // Apply clockwise rotation matching SwiftUI's .rotationEffect(.degrees(rotationDegrees)).
+        let turns = ((Int(rotationDegrees.rounded()) % 360) + 360) % 360
+        if turns != 0 {
+            let radians = -CGFloat(turns) * .pi / 180.0
+            ciImage = ciImage.transformed(by: CGAffineTransform(rotationAngle: radians))
+        }
+        // Normalize extent origin to (0, 0).
+        let baseExtent = ciImage.extent
+        if baseExtent.origin != .zero {
+            ciImage = ciImage.transformed(by: CGAffineTransform(translationX: -baseExtent.minX, y: -baseExtent.minY))
+        }
+
+        // Apply Quick Edit adjustments if changed.
+        if abs(brightness) > 0.001 || abs(contrast - 1.0) > 0.001 || abs(saturation - 1.0) > 0.001,
+           let filter = CIFilter(name: "CIColorControls") {
+            filter.setValue(ciImage, forKey: kCIInputImageKey)
+            filter.setValue(brightness, forKey: kCIInputBrightnessKey)
+            filter.setValue(contrast, forKey: kCIInputContrastKey)
+            filter.setValue(saturation, forKey: kCIInputSaturationKey)
+            if let out = filter.outputImage {
+                ciImage = out
+            }
+        }
+
+        let extent = ciImage.extent
+        let w = extent.width
+        let h = extent.height
+        let cropRect = CGRect(
+            x: extent.minX + w * insetX,
+            y: extent.minY + h * insetY,
+            width: max(10, w * (1 - insetX * 2)),
+            height: max(10, h * (1 - insetY * 2))
+        ).integral.intersection(extent)
+
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        guard !cropRect.isEmpty, let cg = context.createCGImage(ciImage, from: cropRect) else {
+            return .failure(NSError(domain: "AssetManager.Crop", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Couldn't render cropped image"
+            ]))
+        }
+
+        let keepAlpha = ThumbnailCache.hasMeaningfulAlpha(cg)
+        let ext = keepAlpha ? "png" : "jpg"
+        let uti = keepAlpha ? UTType.png.identifier : UTType.jpeg.identifier
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, uti as CFString, 1, nil) else {
+            return .failure(NSError(domain: "AssetManager.Crop", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "Couldn't encode cropped image"
+            ]))
+        }
+        let props: CFDictionary? = keepAlpha ? nil : ([kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
+        CGImageDestinationAddImage(dest, cg, props)
+        guard CGImageDestinationFinalize(dest) else {
+            return .failure(NSError(domain: "AssetManager.Crop", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "Couldn't finalize cropped image"
+            ]))
+        }
+
+        let dir = sourceURL.deletingLastPathComponent()
+        let base = sourceURL.deletingPathExtension().lastPathComponent
+        let fm = FileManager.default
+        let payload = data as Data
+        var suffix = 1
+        while suffix < 10_000 {
+            let name = suffix == 1 ? "\(base)_cropped.\(ext)" : "\(base)_cropped_\(suffix).\(ext)"
+            let candidate = dir.appendingPathComponent(name)
+            if fm.fileExists(atPath: candidate.path) {
+                suffix += 1
+                continue
+            }
+            do {
+                try payload.write(to: candidate, options: [.withoutOverwriting])
+                return .success(candidate)
+            } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileWriteFileExistsError {
+                suffix += 1
+                continue
+            } catch {
+                return .failure(error)
+            }
+        }
+        return .failure(NSError(domain: "AssetManager.Crop", code: 5, userInfo: [
+            NSLocalizedDescriptionKey: "Couldn't allocate a unique crop filename"
+        ]))
     }
 
     // MARK: - Centered, Preloaded Bottom Filmstrip
@@ -773,6 +912,7 @@ struct LightboxView: View {
     }
 
     private func preloadNeighbors() {
+        preloadTask?.cancel()
         let items = library.filteredAssets
         guard let idx = items.firstIndex(where: { $0.id == asset.id }) else { return }
 
@@ -784,20 +924,21 @@ struct LightboxView: View {
             return items[target]
         }
 
-        let thumbStart = max(0, idx - 30)
-        let thumbEnd = min(items.count - 1, idx + 30)
+        let thumbStart = max(0, idx - 12)
+        let thumbEnd = min(items.count - 1, idx + 12)
         let thumbSlice = Array(items[thumbStart...thumbEnd])
-        let smallSize = CGFloat(ThumbnailCache.gridTiers[0])
+        let smallSize = CGFloat(ThumbnailCache.smallTier)
 
-        Task.detached(priority: .userInitiated) {
-            // Warm nearby filmstrip thumbnails into RAM straight from the Mac's saved 560px copies first
+        // Tracked & cancellable: flipping rapidly cancels old neighbor preloads immediately.
+        preloadTask = Task(priority: .utility) {
             for item in thumbSlice {
+                if Task.isCancelled { return }
                 if ThumbnailCache.shared.syncPreviewImage(for: item) == nil {
                     _ = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: smallSize, lane: .grid)
                 }
             }
-            // Decode immediate full-res neighbors so ← / → feels instant
             for item in fullNeighbors where item.mediaType == .image {
+                if Task.isCancelled { return }
                 _ = await ThumbnailCache.shared.fullImage(for: item, lane: .grid)
             }
         }

@@ -82,8 +82,13 @@ struct InspectorView: View {
                             }
 
                             HStack(spacing: 6) {
+                                let root = library.roots.first(where: { $0.id == asset.rootID })
+                                let dotColor: Color = {
+                                    guard let root, root.kind != .local else { return StudioTheme.textSecondary }
+                                    return root.isAccessible ? StudioTheme.accentOnline : StudioTheme.accentOffline
+                                }()
                                 Circle()
-                                    .fill(asset.url.path.hasPrefix("/Volumes/") ? StudioTheme.accentOnline : StudioTheme.textSecondary)
+                                    .fill(dotColor)
                                     .frame(width: 6, height: 6)
                                 Text(asset.url.deletingLastPathComponent().path)
                                     .font(StudioTheme.mono(10))
@@ -160,8 +165,19 @@ struct InspectorView: View {
                     .padding(.bottom, 24)
                 }
                 .task(id: asset.id) {
-                    previewImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: 640, lane: .viewer)?.nsImage
-                    palette = await ThumbnailCache.shared.dominantPalette(for: asset)
+                    // Clear stale thumbnail/palette immediately so the previous asset never lingers under the new name.
+                    previewImage = ThumbnailCache.shared.syncPreviewImage(for: asset)
+                    palette = []
+                    let loaded = await ThumbnailCache.shared.thumbnail(
+                        for: asset,
+                        maxPixelSize: CGFloat(ThumbnailCache.smallTier),
+                        lane: .viewer
+                    )?.nsImage
+                    guard !Task.isCancelled else { return }
+                    previewImage = loaded
+                    let colors = await ThumbnailCache.shared.dominantPalette(for: asset)
+                    guard !Task.isCancelled else { return }
+                    palette = colors
                 }
             } else {
                 VStack(spacing: 8) {

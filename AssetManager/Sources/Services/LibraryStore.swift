@@ -1,7 +1,5 @@
 import AppKit
-import AVFoundation
 import Foundation
-import ImageIO
 import Observation
 import SwiftUI
 
@@ -50,6 +48,8 @@ final class LibraryStore {
         didSet {
             listVersion &+= 1
             if oldValue != selection {
+                isSortMenuOpen = false
+                isLayoutMenuOpen = false
                 gridRevealToken += 1
                 applyViewSettings()
                 syncBoard()
@@ -68,9 +68,7 @@ final class LibraryStore {
 
     /// Each folder and view remembers its own Layout and Sort, like Finder's per-folder view options
     /// (owner, v0.5.154). Saved only when chosen there; a folder never set shows what was last on screen.
-    /// Later these move into the folder on the NAS (docs/board-layout-plan.md).
-    private struct ViewSettings: Codable { var mode: String; var sort: String }
-    @ObservationIgnored private var viewSettings: [String: ViewSettings] = [:]
+    @ObservationIgnored private var viewSettings: [String: StoredViewSettings] = [:]
     /// True while a folder's saved Layout and Sort are put back: no glide, and nothing saved.
     @ObservationIgnored private var isApplyingViewSettings = false
 
@@ -89,19 +87,13 @@ final class LibraryStore {
 
     private func saveViewSettings() {
         guard !isApplyingViewSettings else { return }
-        viewSettings[currentViewKey] = ViewSettings(mode: viewMode.rawValue, sort: sortOrder.rawValue)
+        viewSettings[currentViewKey] = StoredViewSettings(mode: viewMode.rawValue, sort: sortOrder.rawValue)
         markBoardChanged([.settings])
         persistViewSettings()
     }
 
     private func persistViewSettings() {
-        let snapshot = viewSettings
-        let target = viewSettingsFileURL
-        Task.detached(priority: .utility) {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: target, options: .atomic)
-            }
-        }
+        catalog.saveViewSettings(viewSettings)
     }
     var isSortMenuOpen = false
     var isLayoutMenuOpen = false
@@ -115,7 +107,9 @@ final class LibraryStore {
     var sortOrder: AssetSortOrder = .dateNewest {
         didSet {
             listVersion &+= 1
-            UserDefaults.standard.set(sortOrder.rawValue, forKey: sortOrderDefaultsKey)
+            if !isApplyingViewSettings {
+                persistUIState()
+            }
             if oldValue != sortOrder { saveViewSettings() }
         }
     }
@@ -126,7 +120,13 @@ final class LibraryStore {
     }
     var selectedAssetID: String?
     var lightboxAssetID: String? {
-        didSet { if pendingHeroOpen?.assetID != lightboxAssetID { pendingHeroOpen = nil } }
+        didSet {
+            if lightboxAssetID != nil {
+                isSortMenuOpen = false
+                isLayoutMenuOpen = false
+            }
+            if pendingHeroOpen?.assetID != lightboxAssetID { pendingHeroOpen = nil }
+        }
     }
     /// The picture zooming between a card and the viewer (HeroZoom.swift). Changes only at the
     /// start, a turn-around and the end of a flight, never per frame.
@@ -159,6 +159,8 @@ final class LibraryStore {
     var previewPrep: PreviewPrepProgress?
     @ObservationIgnored private var previewPrepTask: Task<Void, Never>?
     @ObservationIgnored private var scanToken = 0
+    /// Per-root scan generation so an older slow scan can never replace a newer scan's results.
+    @ObservationIgnored private var scanGenerationByRoot: [UUID: Int] = [:]
     var focusSearchTrigger: Int = 0
     var pendingSearchFocus: Bool = false
     var keyboardNavTrigger: Int = 0
@@ -328,58 +330,35 @@ final class LibraryStore {
         min(max(9 - Int(gridSizeStep.rounded()), 2), 8)
     }
 
-    private let rootsDefaultsKey = "AssetManager.StorageRoots.v1"
-    private let favoritesDefaultsKey = "AssetManager.Favorites.v1"
-    private let sortOrderDefaultsKey = "AssetManager.SortOrder.v1"
-    private let sidebarWidthDefaultsKey = "AssetManager.SidebarWidth.v1"
-    private let inspectorWidthDefaultsKey = "AssetManager.InspectorWidth.v1"
-    private let deviceNamesDefaultsKey = "AssetManager.DeviceNames.v1"
-    private let collapsedDevicesDefaultsKey = "AssetManager.CollapsedDevices.v1"
-    private let expandedFoldersDefaultsKey = "AssetManager.ExpandedFolders.v1"
-    private let expandedLibraryFoldersDefaultsKey = "AssetManager.ExpandedLibraryFolders.v1"
-    private var volumeObservers: [NSObjectProtocol] = []
-    private let indexFileURL: URL
-    private let customOrderFileURL: URL
-    private let columnMemoryFileURL: URL
-    private let mosaicRolesFileURL: URL
-    private let customNamesFileURL: URL
-    private let viewSettingsFileURL: URL
-    private let boardStampsFileURL: URL
-    private let libraryFoldersFileURL: URL
+    @ObservationIgnored private let catalog: CatalogStore
+    @ObservationIgnored nonisolated(unsafe) private var volumeObservers: [NSObjectProtocol] = []
+    @ObservationIgnored nonisolated(unsafe) private var appActiveObserver: NSObjectProtocol?
 
-    private struct PersistedIndex: Codable, Sendable {
-        let assets: [AssetItem]
-        let subfolders: [UUID: [FolderNode]]
-    }
-
-    private struct PersistedLibrarySidebar: Codable, Sendable {
-        var folders: [LibraryFolder]
-        var topLevelOrder: [String]
-        var builtInCustomNames: [String: String]
-        var hiddenBuiltIns: [String]
-    }
-
-    init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = appSupport.appendingPathComponent("AssetManager", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.indexFileURL = dir.appendingPathComponent("library_index.json")
-        self.customOrderFileURL = dir.appendingPathComponent("custom_order.json")
-        self.columnMemoryFileURL = dir.appendingPathComponent("column_memory.json")
-        self.mosaicRolesFileURL = dir.appendingPathComponent("mosaic_roles.json")
-        self.customNamesFileURL = dir.appendingPathComponent("custom_names.json")
-        self.viewSettingsFileURL = dir.appendingPathComponent("view_settings.json")
-        self.boardStampsFileURL = dir.appendingPathComponent("board_stamps.json")
-        self.libraryFoldersFileURL = dir.appendingPathComponent("library_folders.json")
+    init(catalog: CatalogStore = CatalogStore()) {
+        self.catalog = catalog
+        self.catalog.onWriteError = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.showToast("Couldn't save changes to catalog", icon: "exclamationmark.triangle", isError: true)
+            }
+        }
 
         isApplyingViewSettings = true
         loadPersistedState()
         isApplyingViewSettings = false
         applyViewSettings()
-        loadCachedIndex()
         setupVolumeMonitoring()
         Task { await refreshAll() }
         startBoardSync()
+    }
+
+    deinit {
+        boardTimer?.invalidate()
+        for obs in volumeObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        if let appActiveObserver {
+            NotificationCenter.default.removeObserver(appActiveObserver)
+        }
     }
 
     var currentViewKey: String {
@@ -668,8 +647,11 @@ final class LibraryStore {
         }
         collect(folderID)
 
-        let previousFolders = libraryFolders
-        let previousOrder = libraryTopLevelOrder
+        let removedFolders = libraryFolders.filter { toDelete.contains($0.id) }
+        let removedOrderPositions: [(key: String, index: Int)] = libraryTopLevelOrder.enumerated().compactMap { idx, key in
+            let deletedKeys = Set(toDelete.map { LibrarySidebarItemID.folder($0).persistenceKey })
+            return deletedKeys.contains(key) ? (key, idx) : nil
+        }
         let previousSelection = selection
         let wasSelected: Bool
         if case .libraryFolder(let activeID) = selection, toDelete.contains(activeID) {
@@ -690,8 +672,16 @@ final class LibraryStore {
 
         showToast("Deleted \(target.name)", icon: "folder.badge.minus", undoLabel: "Undo") { [weak self] in
             guard let self else { return }
-            self.libraryFolders = previousFolders
-            self.libraryTopLevelOrder = previousOrder
+            // Merge deleted folders back without overwriting any new folders created in the meantime.
+            let existingIDs = Set(self.libraryFolders.map(\.id))
+            for folder in removedFolders where !existingIDs.contains(folder.id) {
+                self.libraryFolders.append(folder)
+            }
+            for entry in removedOrderPositions where !self.libraryTopLevelOrder.contains(entry.key) {
+                let idx = min(entry.index, self.libraryTopLevelOrder.count)
+                self.libraryTopLevelOrder.insert(entry.key, at: idx)
+            }
+            self.reconcileLibraryTopLevelOrder()
             if wasSelected {
                 self.selection = previousSelection
             }
@@ -767,13 +757,23 @@ final class LibraryStore {
             return
         }
         favoritePaths.insert(assetPath)
-        UserDefaults.standard.set(Array(favoritePaths), forKey: favoritesDefaultsKey)
+        catalog.saveFavorites(favoritePaths)
         showToast("Added to \(favTitle)", icon: "star.fill", undoLabel: "Undo") { [weak self] in
             guard let self else { return }
             self.favoritePaths.remove(assetPath)
-            UserDefaults.standard.set(Array(self.favoritePaths), forKey: self.favoritesDefaultsKey)
+            self.catalog.saveFavorites(self.favoritePaths)
             self.showToast("Removed from \(favTitle)", icon: "star")
         }
+    }
+
+    /// Live count of favorited assets that currently exist in the library (never drifts after deletions).
+    var liveFavoriteCount: Int {
+        rebuildLookupsIfNeeded()
+        var count = 0
+        for path in favoritePaths where cachedByID[path] != nil {
+            count += 1
+        }
+        return count
     }
 
     func canNudgeLibraryItem(_ item: LibrarySidebarItemID, direction: Int) -> Bool {
@@ -973,16 +973,11 @@ final class LibraryStore {
             builtInCustomNames: builtInCustomNames,
             hiddenBuiltIns: Array(hiddenBuiltIns)
         )
-        let target = libraryFoldersFileURL
-        Task.detached(priority: .utility) {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: target, options: .atomic)
-            }
-        }
+        catalog.saveLibrarySidebar(snapshot)
     }
 
     private func persistExpandedLibraryFolders() {
-        UserDefaults.standard.set(expandedLibraryFolderIDs.map(\.uuidString), forKey: expandedLibraryFoldersDefaultsKey)
+        persistUIState()
     }
 
     // MARK: - Devices & Collapsible Folder Tree
@@ -1071,14 +1066,12 @@ final class LibraryStore {
             }
             let name = deviceDisplayName(for: devID, roots: sortedRoots, kind: kind)
             let accessibleCount = sortedRoots.filter(\.isAccessible).count
-            let isOnline = kind == .local || accessibleCount > 0
             let allOnline = kind == .local || accessibleCount == sortedRoots.count
             return StorageDevice(
                 id: devID,
                 name: name,
                 kind: kind,
                 roots: sortedRoots,
-                isOnline: isOnline,
                 allOnline: allOnline
             )
         }
@@ -1138,12 +1131,23 @@ final class LibraryStore {
     }
 
     private func persistDeviceNames() {
-        UserDefaults.standard.set(customDeviceNames, forKey: deviceNamesDefaultsKey)
+        persistUIState()
     }
 
     private func persistSidebarExpansion() {
-        UserDefaults.standard.set(Array(collapsedDeviceIDs), forKey: collapsedDevicesDefaultsKey)
-        UserDefaults.standard.set(Array(expandedFolderPaths), forKey: expandedFoldersDefaultsKey)
+        persistUIState()
+    }
+
+    private func persistUIState() {
+        catalog.saveUIState(PersistedUIState(
+            sortOrder: sortOrder.rawValue,
+            sidebarWidth: Double(sidebarWidth),
+            inspectorWidth: Double(inspectorWidth),
+            customDeviceNames: customDeviceNames,
+            collapsedDeviceIDs: Array(collapsedDeviceIDs),
+            expandedFolderPaths: Array(expandedFolderPaths),
+            expandedLibraryFolderIDs: expandedLibraryFolderIDs.map(\.uuidString)
+        ))
     }
 
     private func applyResolvedDevices(_ resolvedByRootID: [UUID: ResolvedStorageDevice]) {
@@ -1155,13 +1159,16 @@ final class LibraryStore {
             let root = roots[idx]
             guard let resolved = resolvedByRootID[root.id] else { continue }
             let previousID = root.deviceID
-            if root.deviceID != resolved.id || root.deviceName != resolved.name || root.kind != resolved.kind {
+            if root.deviceID != resolved.id || root.deviceName != resolved.name || root.kind != resolved.kind || (resolved.volumeUUID != nil && root.volumeUUID != resolved.volumeUUID) {
                 if let previousID, previousID.hasPrefix("smb-vol:"), resolved.id.hasPrefix("smb:") {
                     migratedIDs[previousID] = resolved.id
                 }
                 roots[idx].deviceID = resolved.id
                 roots[idx].deviceName = resolved.name
                 roots[idx].kind = resolved.kind
+                if let volUUID = resolved.volumeUUID {
+                    roots[idx].volumeUUID = volUUID
+                }
                 changed = true
             }
         }
@@ -1202,9 +1209,8 @@ final class LibraryStore {
         customNamesByPath[item.url.path] != nil
     }
 
-    /// Sort menu click. Returns true when the menu should stay open (the active option was flipped).
-    @discardableResult
-    func chooseSort(_ kind: SortKind) -> Bool {
+    /// Sort menu click. Choosing the active Alphabetical or Date option again flips its direction.
+    func chooseSort(_ kind: SortKind) {
         // Replay the grid's fade-in only if the order on screen actually changed (not when clicking the
         // active Custom option, or switching to Custom for the first time, which keeps the current order).
         let before = filteredAssets.map(\.id)
@@ -1213,42 +1219,51 @@ final class LibraryStore {
         case .alphabetical:
             if sortOrder.kind == .alphabetical {
                 sortOrder = sortOrder == .nameAsc ? .nameDesc : .nameAsc
-                return true
+                return
             }
             sortOrder = .nameAsc
         case .date:
             if sortOrder.kind == .date {
                 sortOrder = sortOrder == .dateNewest ? .dateOldest : .dateNewest
-                return true
+                return
             }
             sortOrder = .dateNewest
         case .custom:
-            if sortOrder == .custom { return true }
-            // Never arranged here: start from the order on screen, so nothing jumps.
+            if sortOrder == .custom { return }
+            // Never arranged here: start from the full view's current order, so nothing jumps and
+            // hidden search results aren't dropped.
             if (customOrderByView[currentViewKey] ?? []).isEmpty {
-                customOrderByView[currentViewKey] = filteredAssets.map(\.id)
+                customOrderByView[currentViewKey] = filterAndSort(allAssets, ignoreSearch: true).map(\.id)
                 persistCustomOrder()
                 markBoardChanged([.order])
             }
             sortOrder = .custom
         }
-        return false
     }
 
     /// Saves a new order for the pictures on screen (from a drag). Pictures saved in this view's order
-    /// but not on screen keep their slots; on-screen ones take the new sequence.
+    /// but not on screen (e.g. filtered out by Search) keep their slots; on-screen ones take the new sequence.
     func applyOrder(_ newVisibleOrder: [String], columns: [String: Int]? = nil, columnCount: Int = 0) {
         let key = currentViewKey
-        let currentVisibleIDs = filteredAssets.map(\.id)
         guard !newVisibleOrder.isEmpty else { return }
+        let isFilteredBySearch = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let fullViewIDs = isFilteredBySearch
+            ? filterAndSort(allAssets, ignoreSearch: true).map(\.id)
+            : filteredAssets.map(\.id)
 
         if sortOrder != .custom {
-            customOrderByView[key] = currentVisibleIDs
+            // Preserve any existing custom order when dragging during a search; otherwise seed from
+            // the full view's current order so items outside the search filter aren't wiped out.
+            if !isFilteredBySearch || (customOrderByView[key] ?? []).isEmpty {
+                customOrderByView[key] = fullViewIDs
+            }
             sortOrder = .custom
         }
-        var order = customOrderByView[key] ?? currentVisibleIDs
-        let existing = Set(order)
-        let missing = currentVisibleIDs.filter { !existing.contains($0) }
+
+        // Deduplicate order so a duplicate ID can never shift the visible slot iterator.
+        var seen = Set<String>()
+        var order = (customOrderByView[key] ?? fullViewIDs).filter { seen.insert($0).inserted }
+        let missing = fullViewIDs.filter { !seen.contains($0) }
         if !missing.isEmpty { order = missing + order }
 
         let visible = Set(newVisibleOrder)
@@ -1257,7 +1272,13 @@ final class LibraryStore {
         customOrderByView[key] = order
         persistCustomOrder()
         if let columns {
-            columnMemory["\(key)|\(columnCount)"] = columns
+            let memKey = "\(key)|\(columnCount)"
+            if isFilteredBySearch, var existingCols = columnMemory[memKey] {
+                for (id, col) in columns { existingCols[id] = col }
+                columnMemory[memKey] = existingCols
+            } else {
+                columnMemory[memKey] = columns
+            }
             persistColumnMemory()
         }
         markBoardChanged(columns == nil ? [.order] : [.order, .columns])
@@ -1269,7 +1290,8 @@ final class LibraryStore {
     @ObservationIgnored private var boardStamps: [String: [String: BoardStamp]] = [:]
     @ObservationIgnored private var boardWriteTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var boardReadInFlight = false
-    @ObservationIgnored private var boardTimer: Timer?
+    @ObservationIgnored private var boardSyncPending = false
+    @ObservationIgnored nonisolated(unsafe) private var boardTimer: Timer?
     /// Newest time seen, so a Mac whose clock runs behind still stamps its changes as newer.
     @ObservationIgnored private var boardClock: Double = 0
 
@@ -1298,11 +1320,7 @@ final class LibraryStore {
     }
 
     private func persistBoardStamps() {
-        let snapshot = boardStamps
-        let target = boardStampsFileURL
-        Task.detached(priority: .utility) {
-            if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: target, options: .atomic) }
-        }
+        catalog.saveBoardStamps(boardStamps)
     }
 
     func markBoardChanged(_ kinds: [BoardKind], key: String? = nil) {
@@ -1335,7 +1353,7 @@ final class LibraryStore {
             guard !Task.isCancelled, let self, let folder = self.boardFolder(for: key) else { return }
             let file = self.boardFile(for: key, folder: folder)
             let name = self.boardFileName
-            await Task.detached(priority: .utility) { BoardIO.write(file, named: name, folder: folder) }.value
+            _ = await Task.detached(priority: .utility) { BoardIO.write(file, named: name, folder: folder) }.value
         }
     }
 
@@ -1375,7 +1393,7 @@ final class LibraryStore {
                 self?.syncBoard()
             }
         }
-        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        appActiveObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.syncBoard() }
         }
     }
@@ -1383,15 +1401,30 @@ final class LibraryStore {
     /// Reads the open folder's `.board` files and takes any newer arrangement from another Mac.
     func syncBoard() {
         let key = currentViewKey
-        // Not mid-drag or mid-zoom: a new order arriving then would pull cards out from under the pointer.
-        guard !boardReadInFlight, drag.draggingID == nil, heroZoom == nil,
+        guard drag.draggingID == nil, heroZoom == nil,
               let folder = boardFolder(for: key) else { return }
+        if boardReadInFlight {
+            boardSyncPending = true
+            return
+        }
         boardReadInFlight = true
+        boardSyncPending = false
         Task { @MainActor [weak self] in
             let files = await Task.detached(priority: .utility) { BoardIO.read(folder: folder) }.value
             guard let self else { return }
             self.boardReadInFlight = false
-            self.mergeBoard(files, key: key, folder: folder)
+            // Re-check after the NAS read returns: never pull cards out from under a drag or zoom.
+            if self.drag.draggingID == nil, self.heroZoom == nil {
+                self.mergeBoard(files, key: key, folder: folder)
+            } else {
+                self.boardSyncPending = true
+            }
+            if self.boardSyncPending, self.drag.draggingID == nil, self.heroZoom == nil {
+                self.boardSyncPending = false
+                if self.currentViewKey != key {
+                    self.syncBoard()
+                }
+            }
         }
     }
 
@@ -1414,7 +1447,7 @@ final class LibraryStore {
         }
         var changedOnScreen = false
         if let s = newest({ $0.settings }), adopt(.settings, s.stamp) {
-            viewSettings[key] = ViewSettings(mode: s.value.mode, sort: s.value.sort)
+            viewSettings[key] = StoredViewSettings(mode: s.value.mode, sort: s.value.sort)
             persistViewSettings()
             if key == currentViewKey { applyViewSettings(); changedOnScreen = true }
         }
@@ -1501,13 +1534,7 @@ final class LibraryStore {
     }
 
     private func persistMosaicRoles() {
-        let snapshot = mosaicRoles
-        let target = mosaicRolesFileURL
-        Task.detached(priority: .utility) {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: target, options: .atomic)
-            }
-        }
+        catalog.saveMosaicRoles(mosaicRoles)
     }
 
     func columnHints(for items: [AssetItem], columns: Int) -> [Int] {
@@ -1523,18 +1550,16 @@ final class LibraryStore {
     }
 
     private func persistColumnMemory() {
-        let snapshot = columnMemory
-        let target = columnMemoryFileURL
-        Task.detached(priority: .utility) {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: target, options: .atomic)
-            }
-        }
+        catalog.saveColumnMemory(columnMemory)
     }
 
     func renameAsset(_ item: AssetItem, to rawInput: String) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if trimmed.contains("/") || trimmed.contains(":") || trimmed == "." || trimmed == ".." {
+            showToast("Name can't contain / or :", icon: "exclamationmark.triangle", isError: true)
+            return
+        }
 
         let ext = item.url.pathExtension
         let finalName: String
@@ -1611,12 +1636,18 @@ final class LibraryStore {
                 pixelHeight: old.pixelHeight,
                 durationSeconds: old.durationSeconds,
                 sourceURL: old.sourceURL,
-                sourceTool: old.sourceTool
+                sourceTool: old.sourceTool,
+                metadataProbed: old.metadataProbed
             )
+            catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
+        }
+        if let virtualName = customNamesByPath.removeValue(forKey: oldPath) {
+            customNamesByPath[newPath] = virtualName
+            persistCustomNames()
         }
         if favoritePaths.remove(oldPath) != nil {
             favoritePaths.insert(newPath)
-            UserDefaults.standard.set(Array(favoritePaths), forKey: favoritesDefaultsKey)
+            catalog.saveFavorites(favoritePaths)
         }
         for (viewKey, list) in customOrderByView {
             if list.contains(oldPath) {
@@ -1658,26 +1689,15 @@ final class LibraryStore {
     private func persistCustomOrder() {
         orderSaveTask?.cancel()
         let snapshot = customOrderByView
-        let target = customOrderFileURL
-        orderSaveTask = Task {
+        orderSaveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled else { return }
-            await Task.detached(priority: .utility) {
-                if let data = try? JSONEncoder().encode(snapshot) {
-                    try? data.write(to: target, options: .atomic)
-                }
-            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.catalog.saveCustomOrder(snapshot)
         }
     }
 
     private func persistCustomNames() {
-        let snapshot = customNamesByPath
-        let target = customNamesFileURL
-        Task.detached(priority: .utility) {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: target, options: .atomic)
-            }
-        }
+        catalog.saveCustomNames(customNamesByPath)
     }
 
     var filteredAssets: [AssetItem] {
@@ -1694,7 +1714,7 @@ final class LibraryStore {
         filterAndSort(allAssets)
     }
 
-    private func filterAndSort(_ source: [AssetItem]) -> [AssetItem] {
+    private func filterAndSort(_ source: [AssetItem], ignoreSearch: Bool = false) -> [AssetItem] {
         let base: [AssetItem]
         switch selection {
         case .allAssets:
@@ -1719,7 +1739,7 @@ final class LibraryStore {
             base = source.filter { $0.url.path.hasPrefix(prefix) }
         }
 
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = ignoreSearch ? "" : searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let matched: [AssetItem]
         if q.isEmpty {
             matched = base
@@ -1767,8 +1787,7 @@ final class LibraryStore {
     }
 
     func persistPaneWidths() {
-        UserDefaults.standard.set(Double(sidebarWidth), forKey: sidebarWidthDefaultsKey)
-        UserDefaults.standard.set(Double(inspectorWidth), forKey: inspectorWidthDefaultsKey)
+        persistUIState()
     }
 
     var selectedAsset: AssetItem? {
@@ -1783,38 +1802,23 @@ final class LibraryStore {
         return cachedByID[id]
     }
 
-    var breadcrumbTitle: (parent: String, current: String) {
+    var currentViewTitle: String {
         switch selection {
-        case .allAssets: return ("Library", builtInTitle(for: .allAssets))
-        case .recent: return ("Library", builtInTitle(for: .recent))
-        case .favorites: return ("Library", builtInTitle(for: .favorites))
-        case .downloads: return ("Downloads", "Download Center")
+        case .allAssets: return builtInTitle(for: .allAssets)
+        case .recent: return builtInTitle(for: .recent)
+        case .favorites: return builtInTitle(for: .favorites)
+        case .downloads: return "Download Center"
         case .libraryFolder(let folderID):
-            if let folder = libraryFolder(withID: folderID) {
-                if let parentID = folder.parentID, let parent = libraryFolder(withID: parentID) {
-                    return (parent.name, folder.name)
-                }
-                return ("Library", folder.name)
-            }
-            return ("Library", "Folder")
+            return libraryFolder(withID: folderID)?.name ?? "Folder"
         case .device(let deviceID):
-            let name = devices.first(where: { $0.id == deviceID })?.name ?? "Sources"
-            return ("Sources", name)
+            return devices.first(where: { $0.id == deviceID })?.name ?? "Sources"
         case .root(let id):
             if let root = roots.first(where: { $0.id == id }) {
-                let devName = device(for: root)?.name ?? "Sources"
-                return (devName, displayName(for: root))
+                return displayName(for: root)
             }
-            return ("Sources", "Folder")
-        case .folder(let url, let rootID):
-            if let root = roots.first(where: { $0.id == rootID }) {
-                let parentURL = url.deletingLastPathComponent()
-                let rootPath = StorageDeviceResolver.normalizePath(root.path)
-                let parentPath = StorageDeviceResolver.normalizePath(parentURL.path)
-                let parentName = parentPath == rootPath ? displayName(for: root) : parentURL.lastPathComponent
-                return (parentName, url.lastPathComponent)
-            }
-            return ("Sources", url.lastPathComponent)
+            return "Folder"
+        case .folder(let url, _):
+            return url.lastPathComponent
         }
     }
 
@@ -1931,19 +1935,20 @@ final class LibraryStore {
 
     func toggleFavorite(_ item: AssetItem) {
         let path = item.url.path
+        let favTitle = builtInTitle(for: .favorites)
         if favoritePaths.contains(path) {
             favoritePaths.remove(path)
-            UserDefaults.standard.set(Array(favoritePaths), forKey: favoritesDefaultsKey)
-            showToast("Removed from Favorites", icon: "star", undoLabel: "Undo") { [weak self] in
+            catalog.saveFavorites(favoritePaths)
+            showToast("Removed from \(favTitle)", icon: "star", undoLabel: "Undo") { [weak self] in
                 guard let self else { return }
                 self.favoritePaths.insert(path)
-                UserDefaults.standard.set(Array(self.favoritePaths), forKey: self.favoritesDefaultsKey)
-                self.showToast("Restored to Favorites", icon: "star.fill")
+                self.catalog.saveFavorites(self.favoritePaths)
+                self.showToast("Restored to \(favTitle)", icon: "star.fill")
             }
         } else {
             favoritePaths.insert(path)
-            UserDefaults.standard.set(Array(favoritePaths), forKey: favoritesDefaultsKey)
-            showToast("Added to Favorites", icon: "star.fill")
+            catalog.saveFavorites(favoritePaths)
+            showToast("Added to \(favTitle)", icon: "star.fill")
         }
     }
 
@@ -1980,6 +1985,8 @@ final class LibraryStore {
 
     func addStorageRoot(url: URL, customName: String? = nil) {
         let normalized = StorageDeviceResolver.normalizePath(url.standardizedFileURL.path)
+
+        // 1. Exact duplicate -> jump to it.
         if let existing = roots.first(where: { StorageDeviceResolver.normalizePath($0.path) == normalized }) {
             let devID = effectiveDeviceID(for: existing)
             if collapsedDeviceIDs.remove(devID) != nil {
@@ -1988,15 +1995,65 @@ final class LibraryStore {
             selection = .root(existing.id)
             return
         }
+
+        // 2. Subfolder of an existing root -> keep the parent as the sole owner and navigate straight to it.
+        if let parentRoot = roots.first(where: { StorageDeviceResolver.isPath(normalized, inside: $0.path) }) {
+            let devID = effectiveDeviceID(for: parentRoot)
+            if collapsedDeviceIDs.remove(devID) != nil {
+                persistSidebarExpansion()
+            }
+            expandedFolderPaths.insert(StorageDeviceResolver.normalizePath(parentRoot.path))
+            persistSidebarExpansion()
+            selection = .folder(URL(fileURLWithPath: normalized, isDirectory: true), rootID: parentRoot.id)
+            showToast("Already inside \(displayName(for: parentRoot))", icon: "folder")
+            return
+        }
+
+        // 3. Parent of one or more existing roots -> absorb child roots cleanly so no file has two owners.
+        let childRoots = roots.filter { StorageDeviceResolver.isPath($0.path, inside: normalized) }
         let name = customName ?? url.lastPathComponent
         let root = StorageRoot(name: name, path: normalized)
+
+        if !childRoots.isEmpty {
+            let childIDs = Set(childRoots.map(\.id))
+            roots.removeAll { childIDs.contains($0.id) }
+            for cid in childIDs {
+                subfoldersByRoot.removeValue(forKey: cid)
+                scanGenerationByRoot[cid, default: 0] += 1
+            }
+            // Reassign cached assets from absorbed child roots to the new parent until rescan completes.
+            allAssets = allAssets.map { item in
+                guard childIDs.contains(item.rootID) else { return item }
+                return AssetItem(
+                    url: item.url,
+                    rootID: root.id,
+                    filename: item.filename,
+                    fileExtension: item.fileExtension,
+                    mediaType: item.mediaType,
+                    fileSize: item.fileSize,
+                    dateModified: item.dateModified,
+                    dateAdded: item.dateAdded,
+                    pixelWidth: item.pixelWidth,
+                    pixelHeight: item.pixelHeight,
+                    durationSeconds: item.durationSeconds,
+                    sourceURL: item.sourceURL,
+                    sourceTool: item.sourceTool,
+                    metadataProbed: item.metadataProbed
+                )
+            }
+            catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
+        }
+
         roots.append(root)
         let devID = effectiveDeviceID(for: root)
         if collapsedDeviceIDs.remove(devID) != nil {
             persistSidebarExpansion()
         }
         persistRoots()
-        // Counts as scanning straight away, so the new (empty) view shows the loading screen, not "No assets".
+        if !childRoots.isEmpty {
+            showToast("Combined into \(displayName(for: root))", icon: "folder.badge.plus")
+        }
+        // Counts as scanning straight away, so a brand-new empty view shows the loading screen, not "No assets".
         activeScans += 1
         selection = .root(root.id)
         Task {
@@ -2024,6 +2081,7 @@ final class LibraryStore {
             shouldResetSelection = false
         }
 
+        scanGenerationByRoot[root.id, default: 0] += 1
         roots.removeAll { $0.id == root.id }
         subfoldersByRoot.removeValue(forKey: root.id)
         allAssets.removeAll { $0.rootID == root.id }
@@ -2031,21 +2089,31 @@ final class LibraryStore {
             selection = .allAssets
         }
         persistRoots()
+        catalog.saveAssets([], forRootIDs: [root.id], subfolders: subfoldersByRoot)
         if previewPrepTask != nil { prepareSmallCopies() }
 
         let rootLabel = displayName(for: root)
         showToast("Removed \(rootLabel)", icon: "folder.badge.minus", undoLabel: "Undo") { [weak self] in
             guard let self else { return }
+            let norm = StorageDeviceResolver.normalizePath(root.path)
+            let overlaps = self.roots.contains {
+                let p = StorageDeviceResolver.normalizePath($0.path)
+                return p == norm || StorageDeviceResolver.isPath(norm, inside: p) || StorageDeviceResolver.isPath(p, inside: norm)
+            }
+            guard !overlaps else { return }
             let insertAt = min(previousIndex, self.roots.count)
             self.roots.insert(root, at: insertAt)
             if let removedSubfolders {
                 self.subfoldersByRoot[root.id] = removedSubfolders
             }
-            self.allAssets = (self.allAssets + removedAssets).sorted { $0.dateModified > $1.dateModified }
+            let existingPaths = Set(self.allAssets.map(\.id))
+            let dedupedRestored = removedAssets.filter { !existingPaths.contains($0.id) }
+            self.allAssets = (self.allAssets + dedupedRestored).sorted { $0.dateModified > $1.dateModified }
             if shouldResetSelection {
                 self.selection = previousSelection
             }
             self.persistRoots()
+            self.catalog.saveAssets(dedupedRestored, forRootIDs: [root.id], subfolders: self.subfoldersByRoot)
             self.showToast("Restored \(rootLabel)", icon: "folder")
         }
     }
@@ -2065,6 +2133,10 @@ final class LibraryStore {
             var trashedURL: NSURL?
             try FileManager.default.trashItem(at: item.url, resultingItemURL: &trashedURL)
             allAssets.removeAll { $0.id == item.id }
+            let wasFavorite = favoritePaths.remove(item.url.path) != nil
+            if wasFavorite {
+                catalog.saveFavorites(favoritePaths)
+            }
             var removedFromFolderIDs: [UUID] = []
             for idx in libraryFolders.indices {
                 if libraryFolders[idx].assetPaths.contains(item.url.path) {
@@ -2073,6 +2145,7 @@ final class LibraryStore {
                 }
             }
             if !removedFromFolderIDs.isEmpty { persistLibrarySidebar() }
+            catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
             if selectedAssetID == item.id { selectedAssetID = nil }
             if lightboxAssetID == item.id { lightboxAssetID = nil }
 
@@ -2082,8 +2155,14 @@ final class LibraryStore {
                     guard let self else { return }
                     do {
                         try FileManager.default.moveItem(at: movedTo, to: originalURL)
-                        self.allAssets.append(item)
-                        self.allAssets.sort { $0.dateModified > $1.dateModified }
+                        if !self.allAssets.contains(where: { $0.id == item.id }) {
+                            self.allAssets.append(item)
+                            self.allAssets.sort { $0.dateModified > $1.dateModified }
+                        }
+                        if wasFavorite {
+                            self.favoritePaths.insert(originalURL.path)
+                            self.catalog.saveFavorites(self.favoritePaths)
+                        }
                         if !removedFromFolderIDs.isEmpty {
                             for id in removedFromFolderIDs {
                                 if let idx = self.libraryFolders.firstIndex(where: { $0.id == id }),
@@ -2093,6 +2172,7 @@ final class LibraryStore {
                             }
                             self.persistLibrarySidebar()
                         }
+                        self.catalog.replaceAllAssets(self.allAssets, subfolders: self.subfoldersByRoot)
                         self.selectedAssetID = item.id
                         self.showToast("Restored \(item.filename)", icon: "arrow.uturn.backward")
                     } catch {
@@ -2230,19 +2310,25 @@ final class LibraryStore {
     }
 
     func refreshAll() async {
+        remapRemountedVolumes()
         await refresh(roots: roots)
     }
 
     /// Re-checks the drive that holds `url` (after a download or a saved crop). Folders outside every
     /// added drive aren't in the library, so nothing is scanned.
     func refresh(containing url: URL) async {
-        let path = url.standardizedFileURL.path
-        guard let root = roots.first(where: { path == $0.path || path.hasPrefix($0.path.hasSuffix("/") ? $0.path : $0.path + "/") }) else { return }
+        let path = StorageDeviceResolver.normalizePath(url.standardizedFileURL.path)
+        guard let root = roots.first(where: {
+            let rootPath = StorageDeviceResolver.normalizePath($0.path)
+            return path == rootPath || StorageDeviceResolver.isPath(path, inside: rootPath)
+        }) else { return }
         await refresh(roots: [root])
     }
 
     /// Scans only `targets`, keeping every other drive's pictures as they are, then makes small copies
-    /// ahead of time for any new pictures.
+    /// ahead of time for any new pictures. Per-root generation tokens prevent an older scan from ever
+    /// replacing a newer scan's results, and the final merge happens *after* preview preparation so edits
+    /// made during the wait are never wiped out.
     func refresh(roots targets: [StorageRoot]) async {
         guard !targets.isEmpty else { return }
         activeScans += 1
@@ -2251,12 +2337,18 @@ final class LibraryStore {
         let token = scanToken
         scanProgress = ScanProgress(phase: .finding, done: 0, total: 0)
 
+        var expectedGenerations: [UUID: Int] = [:]
+        for root in targets {
+            let gen = (scanGenerationByRoot[root.id] ?? 0) + 1
+            scanGenerationByRoot[root.id] = gen
+            expectedGenerations[root.id] = gen
+        }
+
         let targetIDs = Set(targets.map(\.id))
         let existingAssets = allAssets.filter { targetIDs.contains($0.rootID) }
         let existingSubfolders = subfoldersByRoot.filter { targetIDs.contains($0.key) }
         let wasEmpty = filteredAssets.isEmpty
 
-        // Progress is passed back at most about 20 times a second, so the screen isn't flooded.
         let reporter = ScanReporter { [weak self] progress in
             Task { @MainActor in
                 guard let self, self.scanToken == token else { return }
@@ -2264,7 +2356,7 @@ final class LibraryStore {
             }
         }
         let scanned = await Task.detached(priority: .userInitiated) {
-            await Self.scanRoots(
+            await LibraryScanner.scanRoots(
                 targets,
                 existingAssets: existingAssets,
                 existingSubfolders: existingSubfolders,
@@ -2272,18 +2364,16 @@ final class LibraryStore {
             )
         }.value
 
-        // Merge into the current list (it may have changed during the scan, e.g. a rename or a removed drive).
-        let liveRootIDs = Set(roots.map(\.id))
-        let kept = allAssets.filter { !targetIDs.contains($0.rootID) }
-        let fresh = scanned.assets.filter { liveRootIDs.contains($0.rootID) }
-        let merged = (kept + fresh).sorted { $0.dateModified > $1.dateModified }
-
-        // If the user is waiting on the loading screen (empty view), prepare all missing previews
+        // If the user is waiting on the loading screen (empty view), prepare missing small previews
         // before revealing the grid (keeping the first 24 hot in RAM and saving the rest to SSD).
         if wasEmpty {
-            let ordered = filterAndSort(merged)
+            let previewMerged = computeFreshMerge(
+                scannedAssets: scanned.assets,
+                expectedGenerations: expectedGenerations
+            ).merged
+            let ordered = filterAndSort(previewMerged)
             let firstScreenIDs = Set(ordered.prefix(24).map(\.id))
-            let size = ThumbnailCache.gridTiers[0]
+            let size = ThumbnailCache.smallTier
             let missing = await Task.detached(priority: .userInitiated) {
                 ordered.filter { !ThumbnailCache.shared.hasSavedCopy(for: $0, size: size) }
             }.value
@@ -2343,23 +2433,41 @@ final class LibraryStore {
             }
         }
 
-        applyResolvedDevices(scanned.resolvedDevices)
-        allAssets = merged
-        for id in targetIDs where liveRootIDs.contains(id) {
-            subfoldersByRoot[id] = scanned.subfolders[id] ?? []
+        // Compute the final merge *after* all awaits against current live state, accepting only roots
+        // whose scan generation is still the newest.
+        let result = computeFreshMerge(
+            scannedAssets: scanned.assets,
+            expectedGenerations: expectedGenerations
+        )
+        let freshDevices = scanned.resolvedDevices.filter { result.acceptedRootIDs.contains($0.key) }
+        applyResolvedDevices(freshDevices)
+
+        if !result.acceptedRootIDs.isEmpty {
+            allAssets = result.merged
+            for id in result.acceptedRootIDs {
+                subfoldersByRoot[id] = scanned.subfolders[id] ?? []
+            }
+            catalog.saveAssets(result.freshAssets, forRootIDs: result.acceptedRootIDs, subfolders: subfoldersByRoot)
         }
         if scanToken == token { scanProgress = nil }
-        // A view that was empty while scanning plays the usual fade-in as its pictures arrive.
         if wasEmpty, !filteredAssets.isEmpty { gridRevealToken += 1 }
-
-        let snapshot = PersistedIndex(assets: merged, subfolders: subfoldersByRoot)
-        let targetURL = indexFileURL
-        Task.detached(priority: .utility) {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: targetURL, options: .atomic)
-            }
-        }
         prepareSmallCopies()
+    }
+
+    private func computeFreshMerge(
+        scannedAssets: [AssetItem],
+        expectedGenerations: [UUID: Int]
+    ) -> (acceptedRootIDs: Set<UUID>, freshAssets: [AssetItem], merged: [AssetItem]) {
+        let liveRootIDs = Set(roots.map(\.id))
+        let acceptedRootIDs = Set(expectedGenerations.compactMap { id, gen -> UUID? in
+            guard liveRootIDs.contains(id), scanGenerationByRoot[id] == gen else { return nil }
+            return id
+        })
+        let kept = allAssets.filter { liveRootIDs.contains($0.rootID) && !acceptedRootIDs.contains($0.rootID) }
+        var seen = Set(kept.map(\.id))
+        let fresh = scannedAssets.filter { acceptedRootIDs.contains($0.rootID) && seen.insert($0.id).inserted }
+        let merged = (kept + fresh).sorted { $0.dateModified > $1.dateModified }
+        return (acceptedRootIDs, fresh, merged)
     }
 
     /// Makes the small copy of every picture that doesn't have one saved yet, in the background, so
@@ -2369,7 +2477,7 @@ final class LibraryStore {
         previewPrepTask?.cancel()
         let reachable = Set(roots.filter(\.isAccessible).map(\.id)) // one check per drive, not per picture
         let items = allAssets.filter { reachable.contains($0.rootID) }
-        let size = ThumbnailCache.gridTiers[0]
+        let size = ThumbnailCache.smallTier
         previewPrepTask = Task { [weak self] in
             let missing = await Task.detached(priority: .utility) {
                 items.filter { !ThumbnailCache.shared.hasSavedCopy(for: $0, size: size) }
@@ -2383,7 +2491,6 @@ final class LibraryStore {
             var done = 0
             await withTaskGroup(of: Void.self) { group in
                 var next = 0
-                // A few in flight; the background lane itself limits how many run at once.
                 for _ in 0..<min(4, missing.count) {
                     let item = missing[next]; next += 1
                     group.addTask { await ThumbnailCache.shared.prepareSavedCopy(for: item, size: size) }
@@ -2404,96 +2511,187 @@ final class LibraryStore {
         }
     }
 
-    private func loadCachedIndex() {
-        guard let data = try? Data(contentsOf: indexFileURL),
-              let cached = try? JSONDecoder().decode(PersistedIndex.self, from: data) else {
-            return
-        }
-        let validRootIDs = Set(roots.map(\.id))
-        self.allAssets = cached.assets.filter { validRootIDs.contains($0.rootID) }
-        self.subfoldersByRoot = cached.subfolders.filter { validRootIDs.contains($0.key) }
-    }
-
     // MARK: - Persistence & Volume Monitoring
 
     private func loadPersistedState() {
-        if let data = UserDefaults.standard.data(forKey: rootsDefaultsKey),
-           let decoded = try? JSONDecoder().decode([StorageRoot].self, from: data),
-           !decoded.isEmpty {
-            self.roots = decoded
-        } else {
-            // Seed with user's Pictures folder if available so first launch feels alive immediately
-            if let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first {
-                self.roots = [StorageRoot(name: "Pictures", path: pictures.path, kind: .local)]
+        let snap = catalog.loadSnapshot()
+
+        if !snap.roots.isEmpty {
+            self.roots = snap.roots
+        } else if let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first {
+            self.roots = [StorageRoot(name: "Pictures", path: pictures.path, kind: .local)]
+            persistRoots()
+        }
+
+        self.favoritePaths = snap.favorites
+        self.customDeviceNames = snap.uiState.customDeviceNames
+        self.collapsedDeviceIDs = Set(snap.uiState.collapsedDeviceIDs)
+        self.expandedFolderPaths = Set(snap.uiState.expandedFolderPaths)
+        self.expandedLibraryFolderIDs = Set(snap.uiState.expandedLibraryFolderIDs.compactMap(UUID.init(uuidString:)))
+
+        if let savedSort = AssetSortOrder(rawValue: snap.uiState.sortOrder) {
+            self.sortOrder = savedSort
+        }
+        if snap.uiState.sidebarWidth >= 190 && snap.uiState.sidebarWidth <= 400 {
+            self.sidebarWidth = CGFloat(snap.uiState.sidebarWidth)
+        }
+        if snap.uiState.inspectorWidth >= 240 && snap.uiState.inspectorWidth <= 460 {
+            self.inspectorWidth = CGFloat(snap.uiState.inspectorWidth)
+        }
+
+        self.customOrderByView = snap.customOrderByView
+        self.columnMemory = snap.columnMemory
+        self.mosaicRoles = snap.mosaicRoles
+        self.viewSettings = snap.viewSettings
+        self.boardStamps = snap.boardStamps
+        self.customNamesByPath = snap.customNamesByPath
+
+        if let lib = snap.librarySidebar {
+            self.libraryFolders = lib.folders
+            self.libraryTopLevelOrder = lib.topLevelOrder
+            self.builtInCustomNames = lib.builtInCustomNames
+            self.hiddenBuiltIns = Set(lib.hiddenBuiltIns)
+            reconcileLibraryTopLevelOrder()
+        }
+
+        let validRootIDs = Set(roots.map(\.id))
+        var seenAssetPaths = Set<String>()
+        self.allAssets = snap.assets.filter { validRootIDs.contains($0.rootID) && seenAssetPaths.insert($0.id).inserted }
+        self.subfoldersByRoot = snap.subfolders.filter { validRootIDs.contains($0.key) }
+
+        deduplicateOverlappingRoots()
+        remapRemountedVolumes()
+    }
+
+    /// Cleans up any legacy overlapping roots (parent + child both saved), keeping the outermost parent.
+    private func deduplicateOverlappingRoots() {
+        var kept: [StorageRoot] = []
+        var absorbedChildIDs = Set<UUID>()
+        var remapToParent: [UUID: UUID] = [:]
+
+        // Sort shortest path first so parents are always visited before children.
+        let sorted = roots.sorted { StorageDeviceResolver.normalizePath($0.path).count < StorageDeviceResolver.normalizePath($1.path).count }
+        for root in sorted {
+            let norm = StorageDeviceResolver.normalizePath(root.path)
+            if let parent = kept.first(where: {
+                let p = StorageDeviceResolver.normalizePath($0.path)
+                return p == norm || StorageDeviceResolver.isPath(norm, inside: p)
+            }) {
+                absorbedChildIDs.insert(root.id)
+                remapToParent[root.id] = parent.id
+            } else {
+                kept.append(root)
             }
         }
 
-        if let savedDeviceNames = UserDefaults.standard.dictionary(forKey: deviceNamesDefaultsKey) as? [String: String] {
-            self.customDeviceNames = savedDeviceNames
+        guard !absorbedChildIDs.isEmpty else { return }
+        roots = kept
+        for cid in absorbedChildIDs { subfoldersByRoot.removeValue(forKey: cid) }
+        var seen = Set<String>()
+        allAssets = allAssets.compactMap { item in
+            guard seen.insert(item.id).inserted else { return nil }
+            guard let newRootID = remapToParent[item.rootID] else { return item }
+            return AssetItem(
+                url: item.url,
+                rootID: newRootID,
+                filename: item.filename,
+                fileExtension: item.fileExtension,
+                mediaType: item.mediaType,
+                fileSize: item.fileSize,
+                dateModified: item.dateModified,
+                dateAdded: item.dateAdded,
+                pixelWidth: item.pixelWidth,
+                pixelHeight: item.pixelHeight,
+                durationSeconds: item.durationSeconds,
+                sourceURL: item.sourceURL,
+                sourceTool: item.sourceTool,
+                metadataProbed: item.metadataProbed
+            )
         }
-        if let savedCollapsed = UserDefaults.standard.array(forKey: collapsedDevicesDefaultsKey) as? [String] {
-            self.collapsedDeviceIDs = Set(savedCollapsed)
-        }
-        if let savedExpanded = UserDefaults.standard.array(forKey: expandedFoldersDefaultsKey) as? [String] {
-            self.expandedFolderPaths = Set(savedExpanded)
+        persistRoots()
+        catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
+    }
+
+    /// If macOS remounted a NAS share or external drive under a new `/Volumes/<Name>-1` path, match it
+    /// by its stable `volumeUUID` and rebase the root and all saved paths cleanly.
+    private func remapRemountedVolumes() {
+        var remaps: [(oldPrefix: String, newPrefix: String)] = []
+        var changedRoots = false
+
+        for idx in roots.indices {
+            let root = roots[idx]
+            guard !root.isAccessible,
+                  let uuid = root.volumeUUID, !uuid.isEmpty,
+                  let oldVol = StorageDeviceResolver.volumeComponent(from: root.path),
+                  let liveMount = StorageDeviceResolver.mountURL(forVolumeUUID: uuid) else { continue }
+            let oldVolPrefix = "/Volumes/\(oldVol)"
+            let newVolPrefix = StorageDeviceResolver.normalizePath(liveMount.path)
+            guard oldVolPrefix != newVolPrefix, root.path.hasPrefix(oldVolPrefix) else { continue }
+            let candidatePath = newVolPrefix + String(root.path.dropFirst(oldVolPrefix.count))
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: candidatePath, isDirectory: &isDir), isDir.boolValue else { continue }
+
+            let oldRootPath = StorageDeviceResolver.normalizePath(root.path)
+            let newRootPath = StorageDeviceResolver.normalizePath(candidatePath)
+            roots[idx].path = newRootPath
+            remaps.append((oldRootPath, newRootPath))
+            changedRoots = true
         }
 
-        if let favs = UserDefaults.standard.array(forKey: favoritesDefaultsKey) as? [String] {
-            self.favoritePaths = Set(favs)
+        guard changedRoots, !remaps.isEmpty else { return }
+
+        func rebase(_ path: String) -> String {
+            for (oldP, newP) in remaps {
+                if path == oldP { return newP }
+                if path.hasPrefix(oldP + "/") {
+                    return newP + String(path.dropFirst(oldP.count))
+                }
+            }
+            return path
         }
-        if let rawSort = UserDefaults.standard.string(forKey: sortOrderDefaultsKey),
-           let savedSort = AssetSortOrder(rawValue: rawSort) {
-            self.sortOrder = savedSort
+
+        allAssets = allAssets.map { item in
+            let newPath = rebase(item.url.path)
+            guard newPath != item.url.path else { return item }
+            return AssetItem(
+                url: URL(fileURLWithPath: newPath),
+                rootID: item.rootID,
+                filename: item.filename,
+                fileExtension: item.fileExtension,
+                mediaType: item.mediaType,
+                fileSize: item.fileSize,
+                dateModified: item.dateModified,
+                dateAdded: item.dateAdded,
+                pixelWidth: item.pixelWidth,
+                pixelHeight: item.pixelHeight,
+                durationSeconds: item.durationSeconds,
+                sourceURL: item.sourceURL,
+                sourceTool: item.sourceTool,
+                metadataProbed: item.metadataProbed
+            )
         }
-        let savedSidebar = UserDefaults.standard.double(forKey: sidebarWidthDefaultsKey)
-        if savedSidebar >= 190 && savedSidebar <= 400 {
-            self.sidebarWidth = CGFloat(savedSidebar)
+        favoritePaths = Set(favoritePaths.map(rebase))
+        for idx in libraryFolders.indices {
+            libraryFolders[idx].assetPaths = libraryFolders[idx].assetPaths.map(rebase)
         }
-        let savedInspector = UserDefaults.standard.double(forKey: inspectorWidthDefaultsKey)
-        if savedInspector >= 240 && savedInspector <= 460 {
-            self.inspectorWidth = CGFloat(savedInspector)
-        }
-        if let orderData = try? Data(contentsOf: customOrderFileURL),
-           let decodedOrder = try? JSONDecoder().decode([String: [String]].self, from: orderData) {
-            self.customOrderByView = decodedOrder
-        }
-        if let columnData = try? Data(contentsOf: columnMemoryFileURL),
-           let decodedColumns = try? JSONDecoder().decode([String: [String: Int]].self, from: columnData) {
-            self.columnMemory = decodedColumns
-        }
-        if let roleData = try? Data(contentsOf: mosaicRolesFileURL),
-           let decodedRoles = try? JSONDecoder().decode([String: [String: Int]].self, from: roleData) {
-            self.mosaicRoles = decodedRoles
-        }
-        if let settingsData = try? Data(contentsOf: viewSettingsFileURL),
-           let decodedSettings = try? JSONDecoder().decode([String: ViewSettings].self, from: settingsData) {
-            self.viewSettings = decodedSettings
-        }
-        if let stampData = try? Data(contentsOf: boardStampsFileURL),
-           let decodedStamps = try? JSONDecoder().decode([String: [String: BoardStamp]].self, from: stampData) {
-            self.boardStamps = decodedStamps
-        }
-        if let namesData = try? Data(contentsOf: customNamesFileURL),
-           let decodedNames = try? JSONDecoder().decode([String: String].self, from: namesData) {
-            self.customNamesByPath = decodedNames
-        }
-        if let libData = try? Data(contentsOf: libraryFoldersFileURL),
-           let decodedLib = try? JSONDecoder().decode(PersistedLibrarySidebar.self, from: libData) {
-            self.libraryFolders = decodedLib.folders
-            self.libraryTopLevelOrder = decodedLib.topLevelOrder
-            self.builtInCustomNames = decodedLib.builtInCustomNames
-            self.hiddenBuiltIns = Set(decodedLib.hiddenBuiltIns)
-            reconcileLibraryTopLevelOrder()
-        }
-        if let savedExpandedLib = UserDefaults.standard.array(forKey: expandedLibraryFoldersDefaultsKey) as? [String] {
-            self.expandedLibraryFolderIDs = Set(savedExpandedLib.compactMap(UUID.init(uuidString:)))
-        }
+        customOrderByView = Dictionary(uniqueKeysWithValues: customOrderByView.map { k, list in
+            let nk = k.hasPrefix("folder:") ? "folder:" + rebase(String(k.dropFirst(7))) : k
+            return (nk, list.map(rebase))
+        })
+        customNamesByPath = Dictionary(uniqueKeysWithValues: customNamesByPath.map { (rebase($0.key), $0.value) })
+        expandedFolderPaths = Set(expandedFolderPaths.map(rebase))
+
+        persistRoots()
+        catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
+        catalog.saveFavorites(favoritePaths)
+        persistLibrarySidebar()
+        persistCustomOrder()
+        persistCustomNames()
+        persistUIState()
     }
 
     private func persistRoots() {
-        if let data = try? JSONEncoder().encode(roots) {
-            UserDefaults.standard.set(data, forKey: rootsDefaultsKey)
-        }
+        catalog.saveRoots(roots)
     }
 
     private func setupVolumeMonitoring() {
@@ -2505,275 +2703,5 @@ final class LibraryStore {
             Task { @MainActor in await self?.refreshAll() }
         }
         volumeObservers = [mountObs, unmountObs]
-    }
-
-    // MARK: - Background Scanner
-
-    private nonisolated static let supportedExtensions: Set<String> = [
-        "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp", "avif",
-        "dng", "cr2", "cr3", "nef", "arw", "raf", "raw",
-        "mp4", "mov", "m4v", "mkv", "webm",
-        "psd", "psb", "ai", "svg", "pdf", "fig", "sketch", "blend", "usdz"
-    ]
-
-    private nonisolated static func scanRoots(
-        _ roots: [StorageRoot],
-        existingAssets: [AssetItem],
-        existingSubfolders: [UUID: [FolderNode]],
-        reporter: ScanReporter? = nil
-    ) async -> (assets: [AssetItem], subfolders: [UUID: [FolderNode]], resolvedDevices: [UUID: ResolvedStorageDevice]) {
-        let fm = FileManager.default
-        let existingByPath = Dictionary(uniqueKeysWithValues: existingAssets.map { ($0.url.path, $0) })
-        var collectedAssets: [AssetItem] = []
-        var foldersMap: [UUID: [FolderNode]] = [:]
-        var resolvedDevices: [UUID: ResolvedStorageDevice] = [:]
-
-        for root in roots {
-            // Preserve cached assets if an SMB share or external drive is temporarily unmounted/offline
-            guard root.isAccessible else {
-                foldersMap[root.id] = existingSubfolders[root.id] ?? []
-                collectedAssets.append(contentsOf: existingAssets.filter { $0.rootID == root.id })
-                continue
-            }
-
-            resolvedDevices[root.id] = StorageDeviceResolver.resolve(path: root.path, fallbackKind: root.kind)
-
-            // Enumerate folders and files in a single pass; track any .json sidecar paths so we never probe missing ones over SMB
-            let keys: [URLResourceKey] = [
-                .isDirectoryKey,
-                .isPackageKey,
-                .isRegularFileKey,
-                .fileSizeKey,
-                .contentModificationDateKey,
-                .addedToDirectoryDateKey
-            ]
-            let keySet = Set(keys)
-            guard let enumerator = fm.enumerator(
-                at: root.url,
-                includingPropertiesForKeys: keys,
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) else {
-                foldersMap[root.id] = []
-                continue
-            }
-
-            var childDirsByParent: [String: [URL]] = [:]
-            var candidateFiles: [(url: URL, ext: String, size: Int64, modDate: Date, addDate: Date)] = []
-            var existingJSONPaths = Set<String>()
-
-            while let fileURL = enumerator.nextObject() as? URL {
-                let rv = try? fileURL.resourceValues(forKeys: keySet)
-                if rv?.isDirectory == true {
-                    if rv?.isPackage == true || fileURL.lastPathComponent.hasPrefix(".") {
-                        enumerator.skipDescendants()
-                        continue
-                    }
-                    let parentPath = StorageDeviceResolver.normalizePath(fileURL.deletingLastPathComponent().path)
-                    childDirsByParent[parentPath, default: []].append(fileURL)
-                    continue
-                }
-
-                let ext = fileURL.pathExtension.lowercased()
-                if ext == "json" {
-                    existingJSONPaths.insert(fileURL.path)
-                    continue
-                }
-                guard supportedExtensions.contains(ext) else { continue }
-                guard rv?.isRegularFile == true else { continue }
-
-                let size = Int64(rv?.fileSize ?? 0)
-                let modDate = rv?.contentModificationDate ?? .distantPast
-                let addDate = rv?.addedToDirectoryDate ?? modDate
-                candidateFiles.append((fileURL, ext, size, modDate, addDate))
-                reporter?.report(ScanProgress(phase: .finding, done: candidateFiles.count, total: 0))
-            }
-
-            var rootAssets: [AssetItem] = []
-            rootAssets.reserveCapacity(candidateFiles.count)
-
-            for (n, entry) in candidateFiles.enumerated() {
-                reporter?.report(ScanProgress(phase: .reading, done: n, total: candidateFiles.count))
-                // Fast incremental reuse: skip CGImageSource & sidecar reads if unchanged
-                // (backfill videos that were indexed before video dimensions were read)
-                if let cached = existingByPath[entry.url.path],
-                   cached.fileSize == entry.size,
-                   abs(cached.dateModified.timeIntervalSince(entry.modDate)) < 1.0,
-                   (cached.mediaType != .video || cached.pixelWidth != nil) {
-                    rootAssets.append(cached)
-                    continue
-                }
-
-                let mediaType = AssetMediaType.detect(from: entry.url)
-                var w: Int?
-                var h: Int?
-                var duration: Double?
-                if mediaType == .image, let dims = readImageDimensions(url: entry.url) {
-                    w = dims.width
-                    h = dims.height
-                } else if mediaType == .video, let meta = await readVideoMetadata(url: entry.url) {
-                    w = meta.width
-                    h = meta.height
-                    duration = meta.duration
-                }
-
-                // Only read sidecar .info.json / .json if it actually appeared in the directory listing
-                let sidecar = readSourceSidecar(for: entry.url, knownJSONPaths: existingJSONPaths)
-
-                let item = AssetItem(
-                    url: entry.url,
-                    rootID: root.id,
-                    filename: entry.url.lastPathComponent,
-                    fileExtension: entry.ext,
-                    mediaType: mediaType,
-                    fileSize: entry.size,
-                    dateModified: entry.modDate,
-                    dateAdded: entry.addDate,
-                    pixelWidth: w,
-                    pixelHeight: h,
-                    durationSeconds: duration,
-                    sourceURL: sidecar?.url,
-                    sourceTool: sidecar?.tool
-                )
-                rootAssets.append(item)
-            }
-
-            // Build full nested folder tree with recursive item counts in one pass
-            var directCountByFolder: [String: Int] = [:]
-            for item in rootAssets {
-                let parentPath = StorageDeviceResolver.normalizePath(item.url.deletingLastPathComponent().path)
-                directCountByFolder[parentPath, default: 0] += 1
-            }
-
-            let rootPath = StorageDeviceResolver.normalizePath(root.url.path)
-            var visited: Set<String> = [rootPath]
-            let tree = buildFolderTree(
-                parentPath: rootPath,
-                rootID: root.id,
-                childDirsByParent: childDirsByParent,
-                directCountByFolder: directCountByFolder,
-                visited: &visited
-            )
-
-            foldersMap[root.id] = tree
-            collectedAssets.append(contentsOf: rootAssets)
-        }
-
-        return (collectedAssets, foldersMap, resolvedDevices)
-    }
-
-    private nonisolated static func buildFolderTree(
-        parentPath: String,
-        rootID: UUID,
-        childDirsByParent: [String: [URL]],
-        directCountByFolder: [String: Int],
-        visited: inout Set<String>
-    ) -> [FolderNode] {
-        guard let childURLs = childDirsByParent[parentPath], !childURLs.isEmpty else { return [] }
-        var nodes: [FolderNode] = []
-        nodes.reserveCapacity(childURLs.count)
-
-        for url in childURLs {
-            let dirPath = StorageDeviceResolver.normalizePath(url.path)
-            guard visited.insert(dirPath).inserted else { continue }
-            let children = buildFolderTree(
-                parentPath: dirPath,
-                rootID: rootID,
-                childDirsByParent: childDirsByParent,
-                directCountByFolder: directCountByFolder,
-                visited: &visited
-            )
-            let nestedCount = children.reduce(0) { $0 + $1.itemCount }
-            let totalCount = (directCountByFolder[dirPath] ?? 0) + nestedCount
-            nodes.append(FolderNode(
-                name: url.lastPathComponent,
-                url: url,
-                rootID: rootID,
-                itemCount: totalCount,
-                children: children
-            ))
-        }
-
-        nodes.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        return nodes
-    }
-
-    private nonisolated static func readVideoMetadata(url: URL) async -> (width: Int, height: Int, duration: Double?)? {
-        let asset = AVURLAsset(url: url)
-        guard let tracks = try? await asset.loadTracks(withMediaType: .video),
-              let track = tracks.first else {
-            return nil
-        }
-        guard let naturalSize = try? await track.load(.naturalSize),
-              let transform = try? await track.load(.preferredTransform) else {
-            return nil
-        }
-        let transformed = naturalSize.applying(transform)
-        let w = Int(abs(transformed.width).rounded())
-        let h = Int(abs(transformed.height).rounded())
-        guard w > 0, h > 0 else { return nil }
-        let durSeconds: Double?
-        if let dur = try? await asset.load(.duration), dur.isNumeric, dur.seconds.isFinite, dur.seconds > 0 {
-            durSeconds = dur.seconds
-        } else {
-            durSeconds = nil
-        }
-        return (w, h, durSeconds)
-    }
-
-    private nonisolated static func readImageDimensions(url: URL) -> (width: Int, height: Int)? {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-              let pw = props[kCGImagePropertyPixelWidth] as? Int,
-              let ph = props[kCGImagePropertyPixelHeight] as? Int else {
-            return nil
-        }
-        let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
-        if orientation >= 5 && orientation <= 8 {
-            return (ph, pw)
-        }
-        return (pw, ph)
-    }
-
-    private nonisolated static func readSourceSidecar(for fileURL: URL, knownJSONPaths: Set<String>) -> (url: String, tool: String)? {
-        let ytInfoPath = fileURL.deletingPathExtension().appendingPathExtension("info.json").path
-        if knownJSONPaths.contains(ytInfoPath),
-           let data = try? Data(contentsOf: URL(fileURLWithPath: ytInfoPath)),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let webURL = (json["webpage_url"] as? String) ?? (json["original_url"] as? String) {
-            return (webURL, "yt-dlp")
-        }
-        let gdlInfoPath = fileURL.path + ".json"
-        if knownJSONPaths.contains(gdlInfoPath),
-           let data = try? Data(contentsOf: URL(fileURLWithPath: gdlInfoPath)),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let webURL = (json["url"] as? String) ?? (json["post_url"] as? String) {
-            return (webURL, "gallery-dl")
-        }
-        return nil
-    }
-}
-
-/// Passes scan progress from the scanning thread to the screen, at most about 20 times a second.
-final class ScanReporter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var lastSent: TimeInterval = 0
-    private var lastPhase: ScanProgress.Phase?
-    private let send: @Sendable (ScanProgress) -> Void
-
-    init(send: @escaping @Sendable (ScanProgress) -> Void) {
-        self.send = send
-    }
-
-    func report(_ progress: ScanProgress) {
-        let now = ProcessInfo.processInfo.systemUptime
-        lock.lock()
-        // Always pass on a change of phase; otherwise at most every 50ms.
-        let due = progress.phase != lastPhase || now - lastSent >= 0.05
-        if due {
-            lastSent = now
-            lastPhase = progress.phase
-        }
-        lock.unlock()
-        if due { send(progress) }
     }
 }

@@ -13,17 +13,19 @@ AssetManager browses pictures and videos **where they already are**, on the Mac 
 
 | File | What it does |
 |---|---|
-| `Services/LibraryStore.swift` | The app's memory: folders, files, selection, sort, custom order, scanning. |
-| `Services/ThumbnailCache.swift` | Makes and stores picture copies. |
-| `Services/PreviewLoader.swift` | Runs slow reads a few at a time, in lanes. |
-| `Services/DownloadManager.swift` | `gallery-dl` / `yt-dlp` downloads. Copies files in; never overwrites. |
-| `Views/MainWindowView.swift` | Window layout, top bar, Sort menu, keys. |
+| `Services/LibraryStore.swift` | The app's memory: folders, files, selection, sort, custom order, two-Mac `.board` sync. |
+| `Services/CatalogStore.swift` | Single local SQLite catalog (`catalog.sqlite`, WAL mode, serialized writes) migrating legacy JSON/defaults. |
+| `Services/LibraryScanner.swift` | Background folder enumerator, image/video metadata reader, and sidecar parser. |
+| `Services/ThumbnailCache.swift` | Two-tier local preview cache (560 / 1,600 px, PNG for transparent assets, JPEG for opaque). |
+| `Services/PreviewLoader.swift` | Runs slow NAS reads a few at a time in lanes with shared keys and priority promotion. |
+| `Services/DownloadManager.swift` | `gallery-dl` / `yt-dlp` downloads. Stages locally, copies safely with unique names; never overwrites. |
+| `Views/MainWindowView.swift` | Window layout, top bar, Sort/Layout menus, main-window-scoped keyboard/mouse shortcuts. |
 | `Views/AssetGridViews.swift` | Grid layout, cards, dragging, edge scrolling, fade-in. The most delicate file. |
 | `Views/LoadingViews.swift` | Loading screen and the "preparing previews" bar. |
-| `Views/LightboxView.swift` | Full-screen viewer: zoom, video, filmstrip. |
+| `Views/LightboxView.swift` | Full-screen viewer: zoom, video, filmstrip, full-resolution crop export with edits/rotation. |
 | `Design/WindowChrome.swift` | Hidden title bar and traffic lights. |
 
-The app's own data lives in `~/Library/Application Support/AssetManager/`. Picture copies live in `~/Library/Caches/com.atelier.AssetManager/Thumbnails/`; macOS may clear them, and they're rebuilt when needed.
+The app's own data lives in a single local SQLite database at `~/Library/Application Support/AssetManager/catalog.sqlite` (originals stay on the NAS; legacy JSON files are imported once on upgrade and kept as a backup). Roots track macOS `volumeUUID` so NAS remounts (`/Volumes/Media-1`) rebase cleanly, and overlapping folders are absorbed into the outermost parent so each file has one owner. Picture copies live in `~/Library/Caches/com.atelier.AssetManager/Thumbnails/`; macOS may clear them, and they're rebuilt when needed.
 
 ### Release build cache (`scripts/build.sh`)
 Swift 6.4's `swiftbuild` engine on Command Line Tools alternates its synthesized `TOOLCHAINS` identifier between `com.apple.dt.toolchain.XcodeDefault` and `org.swift.CommandLineTools` across runs, invalidating `.build`'s build description and forcing a full ~28s recompile on unchanged code. `scripts/build.sh` hashes `Package.swift` and `AssetManager/Sources/` into `.build/<config>/.source-fingerprint` and reuses the existing binary when unchanged (`FORCE_BUILD=1` forces a recompile).
@@ -34,22 +36,21 @@ Swift 6.4's `swiftbuild` engine on Command Line Tools alternates its synthesized
   - The loading screen lists the files and reads each one's shape, including each video's real size and length.
   - It makes a 560-pixel copy of every picture, so the grid opens fully filled in.
 - **Later refreshes** (after a download, a crop or a drive reconnecting) do the same quietly, with a slim bar over the grid. Only the affected drive is rescanned.
-- **Card sizes:** each card uses a copy sized for how big it's drawn: 560, 1,024, 1,600 or 2,400 pixels, as JPEG. Copies are saved on the Mac, so after the first time they load in milliseconds.
-- **Full screen** reads the original into a viewer copy capped at 3,200 pixels on its longest side.
-- **Agreed direction:** two copies only, small (about 560) and large (about 1,600), kept permanently.
-  - This is what Apple Photos does.
-  - Lightroom's many sizes bloat its preview folder. Bridge wipes its cache, and browsing gets slow again.
+- **Two permanent local copy sizes (like Apple Photos):** small (`560` px) for grid cards, filmstrip, Inspector, and color palette; large (`1,600` px) for big grid tiles and fast viewer previews. Pre-v2 multi-tier cache files are swept quietly in the background.
+- **Transparency preserved:** previews with real see-through pixels save as PNG; opaque images (including opaque PNG screenshots) save as 90% JPEG. Checking alpha uses an RGBA `CGContext` cleared to 0 with `.copy` blend mode (`.alphaOnly` with `DeviceGray` fails in Core Graphics).
+- **Full screen & Crop:** full screen reads the original into a RAM-only viewer copy capped at 3,200 px (with cancellable neighbor preloading so rapid arrow presses never pile up NAS reads). Saving a crop decodes the **full-resolution original** off the main thread, applies rotation and Quick Edit adjustments, preserves PNG transparency, and allocates a fresh filename with `.withoutOverwriting`.
 - **`PreviewLoader`:**
   - Memory and saved copies are checked at once. Only reading the original waits, in lanes:
     - **Grid:** 3 at a time, the sweet spot for a NAS.
     - **The opened picture:** 2, so a click never waits behind cards.
     - **Background preparation:** 2.
-  - When two screens ask for the same picture, it's loaded once.
-  - A card that scrolls away stops waiting.
-  - Cards just off screen only use copies that are already saved.
+  - Background prep and grid cards share the exact same load key; when a higher-priority screen asks for a queued item, `PreviewLoader` promotes it immediately so the NAS is never read twice.
+  - Fast-scrolling waits 150 ms before upgrading a `560` card to `1,600` whenever the exact `1,600` copy isn't already in RAM (checking `upTo: tier` matched the `560` copy and bypassed the guard).
+  - A card that scrolls away stops waiting; cards just off screen only use copies already saved.
 
-## Clicks
+## Clicks and window focus
 - **Never add and remove a view that takes clicks in response to its own click.** The toolbar menus' click-outside layer was inserted with each menu and removed by the click that closed it; SwiftUI then lost the next click, so Sort and Layout needed two clicks (v0.5.148). Keep such a layer in place and toggle `.allowsHitTesting` instead (v0.5.149, confirmed by the owner). The owner's earlier "freezing, can't click anything" report was this (owner confirmed).
+- **Scope global `NSEvent` monitors to the main window:** always require `event.window === hostWindow && hostWindow.attachedSheet == nil && NSApp.modalWindow == nil` so clicking or typing in a Rename sheet, folder picker, or update dialog never clears grid selection or fires main-window shortcuts behind it.
 
 ## Grid
 

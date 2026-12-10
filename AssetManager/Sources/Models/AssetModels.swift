@@ -8,14 +8,6 @@ enum StorageKind: String, Codable, Sendable {
     case smb
     case external
 
-    var label: String {
-        switch self {
-        case .local: return "Local"
-        case .smb: return "SMB"
-        case .external: return "External"
-        }
-    }
-
     var systemImage: String {
         switch self {
         case .local: return StorageDeviceResolver.localMacSymbolName
@@ -29,6 +21,14 @@ struct ResolvedStorageDevice: Hashable, Sendable {
     let id: String
     let name: String
     let kind: StorageKind
+    let volumeUUID: String?
+
+    init(id: String, name: String, kind: StorageKind, volumeUUID: String? = nil) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.volumeUUID = volumeUUID
+    }
 }
 
 /// Resolves which physical/network device a folder path lives on (this Mac, a NAS/SMB server,
@@ -102,7 +102,7 @@ enum StorageDeviceResolver {
             ]
             if let rv = try? url.resourceValues(forKeys: keys) {
                 if rv.volumeIsRootFileSystem == true || !normalized.hasPrefix("/Volumes/") {
-                    return ResolvedStorageDevice(id: localDeviceID, name: localComputerName(), kind: .local)
+                    return ResolvedStorageDevice(id: localDeviceID, name: localComputerName(), kind: .local, volumeUUID: rv.volumeUUIDString)
                 }
 
                 if rv.volumeIsLocal == false {
@@ -112,18 +112,18 @@ enum StorageDeviceResolver {
                         let cleaned = cleanServerHost(rawHost)
                         if !cleaned.isEmpty {
                             let name = friendlyServerName(cleanHost: cleaned, volumeName: volumeName)
-                            return ResolvedStorageDevice(id: "smb:\(cleaned.lowercased())", name: name, kind: .smb)
+                            return ResolvedStorageDevice(id: "smb:\(cleaned.lowercased())", name: name, kind: .smb, volumeUUID: rv.volumeUUIDString)
                         }
                     }
                     let fallbackVol = volumeName ?? "Network Server"
                     let name = fallbackVol.lowercased().contains("zimaos") ? "ZimaOS Server" : fallbackVol
-                    return ResolvedStorageDevice(id: "smb-vol:\(fallbackVol.lowercased())", name: name, kind: .smb)
+                    return ResolvedStorageDevice(id: "smb-vol:\(fallbackVol.lowercased())", name: name, kind: .smb, volumeUUID: rv.volumeUUIDString)
                 }
 
                 // Local non-root volume (USB/Thunderbolt SSD, SD card, secondary APFS volume)
                 let volName = rv.volumeLocalizedName ?? rv.volumeName ?? volumeComponent(from: normalized) ?? "External Drive"
                 let volKey = rv.volumeUUIDString ?? volName.lowercased()
-                return ResolvedStorageDevice(id: "external:\(volKey)", name: volName, kind: .external)
+                return ResolvedStorageDevice(id: "external:\(volKey)", name: volName, kind: .external, volumeUUID: rv.volumeUUIDString)
             }
         }
 
@@ -217,6 +217,30 @@ enum StorageDeviceResolver {
             }
             .joined(separator: " ")
     }
+    /// Finds a currently mounted volume matching `targetUUID` (handles macOS remounting `/Volumes/Media` as `/Volumes/Media-1`).
+    static func mountURL(forVolumeUUID targetUUID: String) -> URL? {
+        let keys: [URLResourceKey] = [.volumeUUIDStringKey]
+        guard let mounted = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: keys,
+            options: [.skipHiddenVolumes]
+        ) else { return nil }
+        for url in mounted {
+            if let uuid = (try? url.resourceValues(forKeys: Set(keys)))?.volumeUUIDString,
+               uuid == targetUUID {
+                return url
+            }
+        }
+        return nil
+    }
+
+    /// True if `childPath` is strictly inside `parentPath` (normalized).
+    static func isPath(_ childPath: String, inside parentPath: String) -> Bool {
+        let child = normalizePath(childPath)
+        let parent = normalizePath(parentPath)
+        guard child != parent else { return false }
+        let prefix = parent == "/" ? "/" : parent + "/"
+        return child.hasPrefix(prefix)
+    }
 }
 
 struct StorageRoot: Identifiable, Codable, Hashable, Sendable {
@@ -226,6 +250,7 @@ struct StorageRoot: Identifiable, Codable, Hashable, Sendable {
     var kind: StorageKind
     var deviceID: String?
     var deviceName: String?
+    var volumeUUID: String?
 
     init(
         id: UUID = UUID(),
@@ -233,20 +258,23 @@ struct StorageRoot: Identifiable, Codable, Hashable, Sendable {
         path: String,
         kind: StorageKind? = nil,
         deviceID: String? = nil,
-        deviceName: String? = nil
+        deviceName: String? = nil,
+        volumeUUID: String? = nil
     ) {
         self.id = id
         self.name = name
         self.path = path
-        if let kind, let deviceID, let deviceName {
+        if let kind, let deviceID, let deviceName, volumeUUID != nil {
             self.kind = kind
             self.deviceID = deviceID
             self.deviceName = deviceName
+            self.volumeUUID = volumeUUID
         } else {
             let resolved = StorageDeviceResolver.resolve(path: path, fallbackKind: kind)
             self.kind = kind ?? resolved.kind
             self.deviceID = deviceID ?? resolved.id
             self.deviceName = deviceName ?? resolved.name
+            self.volumeUUID = volumeUUID ?? resolved.volumeUUID
         }
     }
 
@@ -263,7 +291,6 @@ struct StorageDevice: Identifiable, Hashable, Sendable {
     let name: String
     let kind: StorageKind
     let roots: [StorageRoot]
-    let isOnline: Bool
     let allOnline: Bool
 }
 
@@ -473,16 +500,6 @@ enum AssetSortOrder: String, CaseIterable, Identifiable, Sendable {
 
     /// Z→A or oldest first (the second click).
     var isReversed: Bool { self == .nameDesc || self == .dateOldest }
-
-    var shortLabel: String {
-        switch self {
-        case .dateNewest: return "Newest"
-        case .dateOldest: return "Oldest"
-        case .nameAsc: return "A → Z"
-        case .nameDesc: return "Z → A"
-        case .custom: return "Custom"
-        }
-    }
 }
 
 enum AssetMediaType: String, Codable, Sendable {
@@ -521,6 +538,9 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
     var durationSeconds: Double?
     var sourceURL: String?
     var sourceTool: String?
+    /// True once metadata (like video dimensions) has been probed, so unreadable/audio-only videos
+    /// aren't re-read over the NAS on every refresh unless their size or modified date changes.
+    var metadataProbed: Bool? = nil
 
     var aspectRatio: CGFloat {
         if let w = pixelWidth, let h = pixelHeight, w > 0, h > 0 {
@@ -644,7 +664,6 @@ enum DownloadJobStatus: String, Sendable {
 struct DownloadJob: Identifiable, Sendable {
     let id: UUID
     let sourceURL: String
-    let requestedEngine: DownloadEngine
     var resolvedEngine: DownloadEngine
     let destinationFolder: URL
     let stageLocally: Bool
@@ -658,12 +677,10 @@ struct DownloadJob: Identifiable, Sendable {
     var totalFiles: Int? = nil
     var detailText: String
     var logs: String
-    var createdAt: Date
 
     init(
         id: UUID = UUID(),
         sourceURL: String,
-        requestedEngine: DownloadEngine,
         resolvedEngine: DownloadEngine,
         destinationFolder: URL,
         stageLocally: Bool,
@@ -673,7 +690,6 @@ struct DownloadJob: Identifiable, Sendable {
     ) {
         self.id = id
         self.sourceURL = sourceURL
-        self.requestedEngine = requestedEngine
         self.resolvedEngine = resolvedEngine
         self.destinationFolder = destinationFolder
         self.stageLocally = stageLocally
@@ -688,6 +704,5 @@ struct DownloadJob: Identifiable, Sendable {
         self.progress = 0
         self.detailText = "Queued..."
         self.logs = ""
-        self.createdAt = Date()
     }
 }

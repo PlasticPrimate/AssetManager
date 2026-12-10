@@ -478,53 +478,6 @@ struct SidebarView: View {
             }
         }
     }
-
-    private func sidebarRow(
-        title: String,
-        icon: String,
-        count: Int?,
-        isSelected: Bool,
-        indent: CGFloat = 0,
-        statusColor: Color? = nil,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .font(.system(size: 12.5, weight: .regular))
-                    .foregroundStyle(isSelected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                    .frame(width: 16, alignment: .center)
-
-                Text(title)
-                    .font(StudioTheme.ui(12.5, weight: isSelected ? .medium : .regular))
-                    .foregroundStyle(isSelected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                    .lineLimit(1)
-
-                if let statusColor {
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 6, height: 6)
-                }
-
-                Spacer(minLength: 4)
-
-                if let count, count > 0 {
-                    Text("\(count)")
-                        .font(StudioTheme.mono(10.5))
-                        .foregroundStyle(StudioTheme.textMuted)
-                }
-            }
-            .padding(.vertical, 6)
-            .padding(.leading, 8 + indent)
-            .padding(.trailing, 8)
-            .background(
-                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                    .fill(isSelected ? StudioTheme.bgSurfaceHover : Color.clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
 }
 
 private struct SidebarTreeRow: View {
@@ -638,7 +591,7 @@ private struct LibrarySidebarRowView: View {
         switch row.kind {
         case .builtIn(.allAssets): return library.allAssets.count
         case .builtIn(.recent): return nil
-        case .builtIn(.favorites): return library.favoritePaths.count
+        case .builtIn(.favorites): return library.liveFavoriteCount
         case .folder(let folder): return library.assetCount(forLibraryFolder: folder.id)
         }
     }

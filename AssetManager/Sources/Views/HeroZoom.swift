@@ -93,8 +93,7 @@ extension LibraryStore {
     func openLightboxZooming(_ item: AssetItem, cardImage: NSImage?) {
         selectedAssetID = item.id
         if HeroZoom.isAllowed, item.mediaType != .video,
-           let image = ThumbnailCache.shared.syncPreviewImage(for: item) ?? cardImage
-               ?? ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: ThumbnailCache.gridTiers.last ?? 560),
+           let image = ThumbnailCache.shared.syncPreviewImage(for: item) ?? cardImage,
            let from = TileFrames.visibleFrame(for: item.id) {
             pendingHeroOpen = PendingHeroOpen(assetID: item.id, image: image, from: from)
         }

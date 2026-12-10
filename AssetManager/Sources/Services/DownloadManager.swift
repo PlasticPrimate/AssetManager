@@ -30,6 +30,12 @@ final class DownloadManager {
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         managedBinDir = appSupport.appendingPathComponent("AssetManager/bin", isDirectory: true)
         try? fm.createDirectory(at: managedBinDir, withIntermediateDirectories: true)
+
+        // Sweep abandoned staging directories left behind by crashes or force-quits (>24h old).
+        let staging = stagingRoot
+        Task.detached(priority: .background) {
+            Self.cleanupStaleStaging(in: staging)
+        }
     }
 
     var activeJobCount: Int {
@@ -111,7 +117,10 @@ final class DownloadManager {
         }
         try fm.moveItem(at: tempURL, to: destination)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destination.path)
-        Self.clearQuarantine(at: destination.path)
+        let destPath = destination.path
+        await Task.detached(priority: .userInitiated) {
+            Self.clearQuarantine(at: destPath)
+        }.value
     }
 
     private func downloadAndExtractZipBinary(from remoteURL: URL, binaryName: String, into binDir: URL) async throws {
@@ -121,30 +130,37 @@ final class DownloadManager {
                 NSLocalizedDescriptionKey: "HTTP \(http.statusCode) downloading \(binaryName)"
             ])
         }
-        let fm = FileManager.default
-        let extractDir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: extractDir) }
+        try await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let extractDir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+            defer {
+                try? fm.removeItem(at: extractDir)
+                try? fm.removeItem(at: tempZip)
+            }
 
-        let unzip = Process()
-        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        unzip.arguments = ["-xk", tempZip.path, extractDir.path]
-        try unzip.run()
-        unzip.waitUntilExit()
+            let unzip = Process()
+            unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            unzip.arguments = ["-xk", tempZip.path, extractDir.path]
+            unzip.standardOutput = FileHandle.nullDevice
+            unzip.standardError = FileHandle.nullDevice
+            try unzip.run()
+            unzip.waitUntilExit()
 
-        guard let extractedBinary = Self.findExtractedBinary(named: binaryName, in: extractDir) else {
-            throw NSError(domain: "ToolInstaller", code: -2, userInfo: [
-                NSLocalizedDescriptionKey: "\(binaryName) not found inside downloaded archive"
-            ])
-        }
+            guard let extractedBinary = Self.findExtractedBinary(named: binaryName, in: extractDir) else {
+                throw NSError(domain: "ToolInstaller", code: -2, userInfo: [
+                    NSLocalizedDescriptionKey: "\(binaryName) not found inside downloaded archive"
+                ])
+            }
 
-        let destination = binDir.appendingPathComponent(binaryName)
-        if fm.fileExists(atPath: destination.path) {
-            try fm.removeItem(at: destination)
-        }
-        try fm.moveItem(at: extractedBinary, to: destination)
-        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destination.path)
-        Self.clearQuarantine(at: destination.path)
+            let destination = binDir.appendingPathComponent(binaryName)
+            if fm.fileExists(atPath: destination.path) {
+                try fm.removeItem(at: destination)
+            }
+            try fm.moveItem(at: extractedBinary, to: destination)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destination.path)
+            Self.clearQuarantine(at: destination.path)
+        }.value
     }
 
     private nonisolated static func findExtractedBinary(named binaryName: String, in directory: URL) -> URL? {
@@ -159,14 +175,30 @@ final class DownloadManager {
         return nil
     }
 
-    private static func clearQuarantine(at path: String) {
+    private nonisolated static func clearQuarantine(at path: String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
         proc.arguments = ["-d", "com.apple.quarantine", path]
-        proc.standardOutput = Pipe()
-        proc.standardError = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         try? proc.run()
         proc.waitUntilExit()
+    }
+
+    private nonisolated static func cleanupStaleStaging(in root: URL) {
+        let fm = FileManager.default
+        let cutoff = Date().addingTimeInterval(-24 * 3600)
+        guard let items = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        for dir in items {
+            let mod = (try? dir.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            if mod < cutoff {
+                try? fm.removeItem(at: dir)
+            }
+        }
     }
 
     func detectEngine(for urlString: String) -> DownloadEngine {
@@ -196,7 +228,6 @@ final class DownloadManager {
             let resolved = engine == .auto ? detectEngine(for: urlStr) : engine
             let job = DownloadJob(
                 sourceURL: urlStr,
-                requestedEngine: engine,
                 resolvedEngine: resolved,
                 destinationFolder: destination,
                 stageLocally: stageLocally,
@@ -227,13 +258,18 @@ final class DownloadManager {
             activeProcesses.removeValue(forKey: id)
         }
         if let idx = jobs.firstIndex(where: { $0.id == id }) {
+            let staged = jobs[idx].stageLocally
             jobs[idx].status = .cancelled
             jobs[idx].detailText = "Cancelled"
+            if staged {
+                let dir = stagingRoot.appendingPathComponent(id.uuidString, isDirectory: true)
+                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: dir) }
+            }
         }
     }
 
     func clearCompleted() {
-        jobs.removeAll { $0.status == .completed || $0.status == .cancelled }
+        jobs.removeAll { $0.status == .completed || $0.status == .cancelled || $0.status == .failed }
     }
 
     // MARK: - Process Execution
@@ -379,7 +415,7 @@ final class DownloadManager {
 
             let outPipe = Pipe()
             proc.standardOutput = outPipe
-            proc.standardError = Pipe()
+            proc.standardError = FileHandle.nullDevice
 
             do {
                 try proc.run()
@@ -387,7 +423,12 @@ final class DownloadManager {
                 return (nil, nil)
             }
 
-            // Cap probe at 8 seconds so slow sites never stall a download
+            // Drain stdout concurrently on a background thread so >64 KB gallery metadata never deadlocks the pipe.
+            let readerTask = Task.detached(priority: .userInitiated) {
+                outPipe.fileHandleForReading.readDataToEndOfFile()
+            }
+
+            // Cap probe at 8 seconds so slow sites never stall a download.
             let deadline = Date().addingTimeInterval(8)
             while proc.isRunning && Date() < deadline {
                 try? await Task.sleep(for: .milliseconds(100))
@@ -397,7 +438,7 @@ final class DownloadManager {
                 return (nil, nil)
             }
 
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let data = await readerTask.value
             guard !data.isEmpty,
                   let root = try? JSONSerialization.jsonObject(with: data) else {
                 return (nil, nil)
@@ -519,37 +560,77 @@ final class DownloadManager {
     private func handleCompletion(id: UUID, exitCode: Int32, workDir: URL) async {
         activeProcesses.removeValue(forKey: id)
         ytDlpStreamStage.removeValue(forKey: id)
-        guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
-        if jobs[idx].status == .cancelled { return }
-
-        guard exitCode == 0 else {
-            jobs[idx].status = .failed
-            jobs[idx].detailText = "Exited with code \(exitCode) — check logs"
+        guard let initialIdx = jobs.firstIndex(where: { $0.id == id }) else {
+            if workDir.path.hasPrefix(stagingRoot.path) {
+                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: workDir) }
+            }
+            return
+        }
+        if jobs[initialIdx].status == .cancelled {
+            if jobs[initialIdx].stageLocally {
+                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: workDir) }
+            }
             return
         }
 
-        let job = jobs[idx]
+        let job = jobs[initialIdx]
+        guard exitCode == 0 else {
+            jobs[initialIdx].status = .failed
+            jobs[initialIdx].detailText = "Exited with code \(exitCode) — check logs"
+            if job.stageLocally {
+                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: workDir) }
+            }
+            return
+        }
+
         if job.stageLocally {
-            jobs[idx].status = .movingToDestination
-            jobs[idx].progress = 0.95
-            jobs[idx].detailText = "Moving staged files → \(job.destinationFolder.lastPathComponent)..."
+            jobs[initialIdx].status = .movingToDestination
+            jobs[initialIdx].progress = 0.95
+            jobs[initialIdx].detailText = "Moving staged files → \(job.destinationFolder.lastPathComponent)..."
 
             let dest = job.destinationFolder
             let moveError: String? = await Task.detached(priority: .userInitiated) {
                 Self.moveContents(from: workDir, to: dest)
             }.value
 
+            // Re-lookup by permanent ID: adding jobs or clicking Clear Finished shifts array indices during the await.
+            guard let currentIdx = jobs.firstIndex(where: { $0.id == id }) else { return }
+            if jobs[currentIdx].status == .cancelled { return }
+
             if let moveError {
-                jobs[idx].status = .failed
-                jobs[idx].detailText = "Move failed: \(moveError)"
+                jobs[currentIdx].status = .failed
+                jobs[currentIdx].detailText = "Move failed: \(moveError)"
                 return
             }
+
+            jobs[currentIdx].status = .completed
+            jobs[currentIdx].progress = 1.0
+            jobs[currentIdx].detailText = "Completed · \(job.destinationFolder.lastPathComponent)"
+            onDownloadCompleted?(job.destinationFolder)
+            return
         }
 
-        jobs[idx].status = .completed
-        jobs[idx].progress = 1.0
-        jobs[idx].detailText = "Completed · \(job.destinationFolder.lastPathComponent)"
+        guard let currentIdx = jobs.firstIndex(where: { $0.id == id }),
+              jobs[currentIdx].status != .cancelled else { return }
+        jobs[currentIdx].status = .completed
+        jobs[currentIdx].progress = 1.0
+        jobs[currentIdx].detailText = "Completed · \(job.destinationFolder.lastPathComponent)"
         onDownloadCompleted?(job.destinationFolder)
+    }
+
+    nonisolated static func uniqueDestinationURL(for filename: String, in destDir: URL) -> URL {
+        let fm = FileManager.default
+        let initial = destDir.appendingPathComponent(filename)
+        if !fm.fileExists(atPath: initial.path) { return initial }
+        let base = initial.deletingPathExtension().lastPathComponent
+        let ext = initial.pathExtension
+        var counter = 2
+        while true {
+            let candidateName = ext.isEmpty ? "\(base)_\(counter)" : "\(base)_\(counter).\(ext)"
+            let candidate = destDir.appendingPathComponent(candidateName)
+            if !fm.fileExists(atPath: candidate.path) { return candidate }
+            counter += 1
+        }
     }
 
     private nonisolated static func moveContents(from sourceDir: URL, to destDir: URL) -> String? {
@@ -558,17 +639,19 @@ final class DownloadManager {
             try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
             let items = try fm.contentsOfDirectory(at: sourceDir, includingPropertiesForKeys: nil)
             for src in items {
-                var target = destDir.appendingPathComponent(src.lastPathComponent)
-                if fm.fileExists(atPath: target.path) {
-                    let stamp = Int(Date().timeIntervalSince1970)
-                    let base = src.deletingPathExtension().lastPathComponent
-                    let ext = src.pathExtension
-                    let renamed = ext.isEmpty ? "\(base)_\(stamp)" : "\(base)_\(stamp).\(ext)"
-                    target = destDir.appendingPathComponent(renamed)
+                var attempts = 0
+                while true {
+                    let target = uniqueDestinationURL(for: src.lastPathComponent, in: destDir)
+                    do {
+                        // Cross-volume move (Local SSD -> ZimaOS SMB) uses copy + remove safely.
+                        try fm.copyItem(at: src, to: target)
+                        try? fm.removeItem(at: src)
+                        break
+                    } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileWriteFileExistsError && attempts < 10 {
+                        attempts += 1
+                        continue
+                    }
                 }
-                // Cross-volume move (Local SSD -> ZimaOS SMB) uses copy + remove safely
-                try fm.copyItem(at: src, to: target)
-                try? fm.removeItem(at: src)
             }
             try? fm.removeItem(at: sourceDir)
             return nil

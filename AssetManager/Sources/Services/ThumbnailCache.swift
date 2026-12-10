@@ -11,7 +11,7 @@ struct SendableImage: @unchecked Sendable {
     let nsImage: NSImage
 }
 
-/// Thread-safe `NSCache` wrapper for Swift 6 strict concurrency (NSCache is thread-safe per Foundation docs).
+/// Thread-safe `NSCache` wrapper for Swift 6 strict concurrency (`NSCache` is thread-safe per Foundation docs).
 private final class SendableImageCache: @unchecked Sendable {
     private let cache = NSCache<NSString, NSImage>()
 
@@ -33,26 +33,45 @@ private final class SendableImageCache: @unchecked Sendable {
     }
 }
 
-/// Memory + disk cache of picture previews, so browsing NAS shares feels instant.
+/// Two-tier local preview cache (small 560px + large 1,600px, with PNG transparency preservation)
+/// backed by memory + SSD so browsing NAS shares stays instant.
 ///
-/// Memory and the Mac's saved copies are checked straight away, outside any queue. Only slow work
-/// (reading the original file) goes through `PreviewLoader`, a few at a time, so one slow NAS file
-/// never holds up pictures that are already saved on the Mac.
+/// - Grid cards, filmstrip, Inspector, and palette share the two permanent sizes (never 10 separate sizes).
+/// - Background preparation and grid cards share the exact same `PreviewLoader` key, so a file is never
+///   read twice over the NAS and queued background work is promoted immediately when a card appears.
 actor ThumbnailCache {
     static let shared = ThumbnailCache()
 
+    /// Two permanent saved preview sizes (longest side, pixels), like Apple Photos.
+    nonisolated static let smallTier = 560
+    nonisolated static let largeTier = 1600
+    nonisolated static let gridTiers = [smallTier, largeTier]
+    private nonisolated static let cacheFilePrefix = "v2_"
+
     private nonisolated let memoryCache = SendableImageCache(countLimit: 600, totalCostLimit: 400 * 1024 * 1024)
+    private nonisolated let fullImageCache = SendableImageCache(countLimit: 14, totalCostLimit: 180 * 1024 * 1024)
+    private nonisolated let diskCacheDir: URL
+    private let paletteCache = NSCache<NSString, NSArray>()
 
-    /// Grid preview sizes (longest side, pixels). A card uses the smallest one that covers it on screen.
-    nonisolated static let gridTiers = [560, 1024, 1600, 2400]
+    init() {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        diskCacheDir = caches.appendingPathComponent("com.atelier.AssetManager/Thumbnails", isDirectory: true)
+        try? FileManager.default.createDirectory(at: diskCacheDir, withIntermediateDirectories: true)
 
-    /// Smallest grid tier that fills a card of `size` points at `scale` (Retina = 2) without stretching.
+        // Quietly clean up pre-v2 multi-tier cache files left on disk after upgrading.
+        let dir = diskCacheDir
+        Task.detached(priority: .background) {
+            try? await Task.sleep(for: .seconds(15))
+            Self.cleanupLegacyFiles(in: dir)
+        }
+    }
+
+    /// Smallest permanent tier that fills a card of `size` points at `scale` (Retina = 2) without stretching.
     nonisolated static func gridTier(forCard size: CGSize, aspectRatio: CGFloat, scale: CGFloat) -> Int {
         let r = max(0.05, aspectRatio)
         let w = size.width * scale, h = size.height * scale
-        // The cap applies to the image's longest side; work out what that side must be for the card to be covered.
         let needed = r >= 1 ? max(w, h * r) : max(h, w / r)
-        return gridTiers.first { CGFloat($0) >= needed } ?? gridTiers.last!
+        return needed <= CGFloat(smallTier) ? smallTier : largeTier
     }
 
     /// Instant RAM lookup: the sharpest grid preview already decoded, up to `tier`.
@@ -62,45 +81,39 @@ actor ThumbnailCache {
         }
         return nil
     }
-    private nonisolated let fullImageCache = SendableImageCache(countLimit: 14, totalCostLimit: 180 * 1024 * 1024)
-    private nonisolated let diskCacheDir: URL
-    private let paletteCache = NSCache<NSString, NSArray>()
 
-    init() {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-        diskCacheDir = caches.appendingPathComponent("com.atelier.AssetManager/Thumbnails", isDirectory: true)
-        try? FileManager.default.createDirectory(at: diskCacheDir, withIntermediateDirectories: true)
+    /// Instant RAM lookup for an *exact* preview tier (used by the fast-scroll debounce check).
+    nonisolated func cachedExactGridThumbnail(for item: AssetItem, tier: Int) -> NSImage? {
+        memoryCache.object(forKey: cacheKey(for: item, size: tier))
     }
 
-    /// Synchronous 0ms RAM lookup for an already-decoded full-res image (safe from MainActor, NSCache is thread-safe).
+    /// Synchronous 0ms RAM lookup for an already-decoded full-screen image (3,200px RAM-only copy).
     nonisolated func syncFullImage(for item: AssetItem) -> NSImage? {
         let key = cacheKey(for: item, size: 3200)
         return fullImageCache.object(forKey: key)
     }
 
-    /// Synchronous 0ms RAM lookup for the best already-cached preview thumbnail (grid sizes, largest first, then the 180px filmstrip).
+    /// Synchronous 0ms RAM lookup for the best already-cached preview image (largest first).
     nonisolated func syncPreviewImage(for item: AssetItem) -> NSImage? {
         if let full = syncFullImage(for: item) {
             return full
         }
-        for size in Self.gridTiers.reversed() + [180] {
-            let key = cacheKey(for: item, size: size)
-            if let mem = memoryCache.object(forKey: key) {
+        for size in Self.gridTiers.reversed() {
+            if let mem = memoryCache.object(forKey: cacheKey(for: item, size: size)) {
                 return mem
             }
         }
         return nil
     }
 
-    /// Returns the best already-cached preview image (memory first, then local disk cache) for instant Lightbox blur-up.
+    /// Returns the best already-cached preview image (memory first, then local disk cache) for instant blur-up.
     nonisolated func cachedPreview(for item: AssetItem) async -> SendableImage? {
         if let mem = syncPreviewImage(for: item) {
             return SendableImage(nsImage: mem)
         }
-        for size in Self.gridTiers.reversed() + [180] {
+        for size in Self.gridTiers.reversed() {
             let key = cacheKey(for: item, size: size)
-            let diskURL = diskCacheDir.appendingPathComponent("\(key).jpg")
-            if let diskImage = Self.decodedImage(at: diskURL) {
+            if let diskImage = loadFromDisk(key: key) {
                 memoryCache.setObject(diskImage, forKey: key, cost: Self.cost(of: diskImage))
                 return SendableImage(nsImage: diskImage)
             }
@@ -108,7 +121,7 @@ actor ThumbnailCache {
         return nil
     }
 
-    /// Decodes a crisp full-screen image off the main thread and keeps it in memory.
+    /// Decodes a crisp full-screen viewer image (RAM-only, capped at 3,200px) off the main thread.
     nonisolated func fullImage(
         for item: AssetItem,
         maxPixelSize: Int = 3200,
@@ -120,93 +133,79 @@ actor ThumbnailCache {
         }
         return await PreviewLoader.shared.load(key: "full|" + key, lane: lane) { [self] in
             if let mem = fullImageCache.object(forKey: key) { return SendableImage(nsImage: mem) }
-            // Decode with EXIF orientation applied so drawing on the main thread never stutters.
             if let decoded = Self.generateImageThumbnail(url: item.url, maxPixelSize: CGFloat(maxPixelSize)) {
                 fullImageCache.setObject(decoded, forKey: key, cost: Self.cost(of: decoded))
                 return SendableImage(nsImage: decoded)
             }
             if let fallback = NSImage(contentsOf: item.url) {
-                fullImageCache.setObject(fallback, forKey: key)
+                fullImageCache.setObject(fallback, forKey: key, cost: Self.cost(of: fallback))
                 return SendableImage(nsImage: fallback)
             }
             return nil
         }
     }
 
-    nonisolated func fullImage(for url: URL) async -> SendableImage? {
-        guard let img = NSImage(contentsOf: url) else { return nil }
-        return SendableImage(nsImage: img)
-    }
-
-    /// A preview of `item` whose longest side is `maxPixelSize`: from memory, then the Mac's saved
-    /// copy, then (in `lane`, a few at a time) made from the original file and saved for next time.
+    /// A preview of `item` quantized to the two permanent tiers (`smallTier` or `largeTier`):
+    /// checks RAM, then saved SSD copy, then generates through the shared `PreviewLoader`.
     nonisolated func thumbnail(
         for item: AssetItem,
-        maxPixelSize: CGFloat = 560,
+        maxPixelSize: CGFloat = CGFloat(smallTier),
         lane: PreviewLoader.Lane = .grid,
         generate: Bool = true
     ) async -> SendableImage? {
-        let key = cacheKey(for: item, size: Int(maxPixelSize))
+        let tier = Int(maxPixelSize) <= Self.smallTier ? Self.smallTier : Self.largeTier
+        let key = cacheKey(for: item, size: tier)
         if let mem = memoryCache.object(forKey: key) {
             return SendableImage(nsImage: mem)
         }
 
-        let diskURL = diskCacheDir.appendingPathComponent("\(key).jpg")
-        if let diskImage = Self.decodedImage(at: diskURL) {
+        if let diskImage = loadFromDisk(key: key) {
             memoryCache.setObject(diskImage, forKey: key, cost: Self.cost(of: diskImage))
             return SendableImage(nsImage: diskImage)
         }
-        // `generate: false` only uses copies already saved on the Mac (no slow read of the original).
         if Task.isCancelled || !generate { return nil }
 
-        return await PreviewLoader.shared.load(key: key, lane: lane) { [self] in
-            // Another load may have finished while this one waited.
+        let loaded = await PreviewLoader.shared.load(key: key, lane: lane) { [self] in
             if let mem = memoryCache.object(forKey: key) { return SendableImage(nsImage: mem) }
-            guard let generated = await Self.generate(for: item, maxPixelSize: maxPixelSize) else { return nil }
-            memoryCache.setObject(generated, forKey: key, cost: Self.cost(of: generated))
-            Self.saveToDisk(image: generated, at: diskURL)
+            if let diskImage = loadFromDisk(key: key) { return SendableImage(nsImage: diskImage) }
+            guard let generated = await Self.generate(for: item, maxPixelSize: CGFloat(tier)) else { return nil }
+            saveToDisk(image: generated, key: key)
+            return SendableImage(nsImage: generated)
+        }
+        if let loaded {
+            memoryCache.setObject(loaded.nsImage, forKey: key, cost: Self.cost(of: loaded.nsImage))
+        }
+        return loaded
+    }
+
+    /// True if a copy of this tier is already saved on the Mac (PNG or JPEG).
+    nonisolated func hasSavedCopy(for item: AssetItem, size: Int) -> Bool {
+        let tier = size <= Self.smallTier ? Self.smallTier : Self.largeTier
+        return existingDiskURL(forKey: cacheKey(for: item, size: tier)) != nil
+    }
+
+    /// Makes and saves a copy ahead of time in the background lane without filling RAM.
+    /// Shares the exact same load key as `thumbnail(...)` so a visible card promotes this job instead of
+    /// reading the NAS twice.
+    nonisolated func prepareSavedCopy(for item: AssetItem, size: Int, lane: PreviewLoader.Lane = .background) async {
+        let tier = size <= Self.smallTier ? Self.smallTier : Self.largeTier
+        let key = cacheKey(for: item, size: tier)
+        guard existingDiskURL(forKey: key) == nil else { return }
+        _ = await PreviewLoader.shared.load(key: key, lane: lane) { [self] in
+            if let existing = loadFromDisk(key: key) { return SendableImage(nsImage: existing) }
+            guard let generated = await Self.generate(for: item, maxPixelSize: CGFloat(tier)) else { return nil }
+            saveToDisk(image: generated, key: key)
             return SendableImage(nsImage: generated)
         }
     }
 
-    /// True if a copy of this size is already saved on the Mac.
-    nonisolated func hasSavedCopy(for item: AssetItem, size: Int) -> Bool {
-        let key = cacheKey(for: item, size: size)
-        return FileManager.default.fileExists(atPath: diskCacheDir.appendingPathComponent("\(key).jpg").path)
-    }
-
-    /// Makes and saves a copy ahead of time (when pictures are added), in the background lane so it
-    /// never slows what's on screen. Not kept in memory: thousands at once would push out what you're viewing.
-    nonisolated func prepareSavedCopy(for item: AssetItem, size: Int, lane: PreviewLoader.Lane = .background) async {
-        let key = cacheKey(for: item, size: size)
-        let diskURL = diskCacheDir.appendingPathComponent("\(key).jpg")
-        guard !FileManager.default.fileExists(atPath: diskURL.path) else { return }
-        _ = await PreviewLoader.shared.load(key: "prep|" + key, lane: lane) {
-            guard !FileManager.default.fileExists(atPath: diskURL.path),
-                  let generated = await Self.generate(for: item, maxPixelSize: CGFloat(size)) else { return nil }
-            Self.saveToDisk(image: generated, at: diskURL)
-            return nil
-        }
-    }
-
-    /// Makes a copy from the original file (the slow part, especially on the NAS).
-    private nonisolated static func generate(for item: AssetItem, maxPixelSize: CGFloat) async -> NSImage? {
-        switch item.mediaType {
-        case .image:
-            return generateImageThumbnail(url: item.url, maxPixelSize: maxPixelSize)
-        case .video:
-            return await generateVideoThumbnail(url: item.url, maxPixelSize: maxPixelSize)
-        case .design, .other:
-            return await generateQuickLookThumbnail(url: item.url, maxPixelSize: maxPixelSize)
-        }
-    }
-
+    /// Extracts dominant colors by reusing the saved `smallTier` copy (never generating a separate tiny file).
     func dominantPalette(for item: AssetItem) async -> [Color] {
         let key = "pal_\(item.url.path)_\(item.dateModified.timeIntervalSince1970)" as NSString
         if let cached = paletteCache.object(forKey: key) as? [NSColor] {
             return cached.map { Color(nsColor: $0) }
         }
-        guard let thumb = await thumbnail(for: item, maxPixelSize: 160)?.nsImage,
+        guard let thumb = await thumbnail(for: item, maxPixelSize: CGFloat(Self.smallTier), lane: .viewer)?.nsImage,
               let cgImage = thumb.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return []
         }
@@ -216,11 +215,99 @@ actor ThumbnailCache {
         return colors.map { Color(nsColor: $0) }
     }
 
+    // MARK: - Disk & Transparency Helpers
+
     private nonisolated func cacheKey(for item: AssetItem, size: Int) -> String {
-        // "q90": previews are saved at 90% quality; older 78% ones are regenerated once.
-        let raw = "\(item.url.path)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSince1970))|\(size)|q90"
+        let raw = "\(item.url.path)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSince1970))|\(size)|v2"
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private nonisolated func diskURL(forKey key: String, ext: String) -> URL {
+        diskCacheDir.appendingPathComponent("\(Self.cacheFilePrefix)\(key).\(ext)")
+    }
+
+    private nonisolated func existingDiskURL(forKey key: String) -> URL? {
+        let fm = FileManager.default
+        let png = diskURL(forKey: key, ext: "png")
+        if fm.fileExists(atPath: png.path) { return png }
+        let jpg = diskURL(forKey: key, ext: "jpg")
+        if fm.fileExists(atPath: jpg.path) { return jpg }
+        return nil
+    }
+
+    private nonisolated func loadFromDisk(key: String) -> NSImage? {
+        guard let url = existingDiskURL(forKey: key) else { return nil }
+        return Self.decodedImage(at: url)
+    }
+
+    /// Saves transparent images as PNG (preserving see-through areas on PNGs/stickers/WebPs) and opaque
+    /// images as compact 90% JPEG.
+    private nonisolated func saveToDisk(image: NSImage, key: String) {
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        let keepAlpha = Self.hasMeaningfulAlpha(cg)
+        let ext = keepAlpha ? "png" : "jpg"
+        let uti = keepAlpha ? UTType.png.identifier : UTType.jpeg.identifier
+        let url = diskURL(forKey: key, ext: ext)
+
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, uti as CFString, 1, nil) else { return }
+        let props: CFDictionary? = keepAlpha ? nil : ([kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        CGImageDestinationAddImage(dest, cg, props)
+        guard CGImageDestinationFinalize(dest) else { return }
+        try? (data as Data).write(to: url, options: .atomic)
+    }
+
+    /// Fast (<0.2ms) check for whether an image actually has see-through pixels, so opaque PNG screenshots
+    /// stay compact JPEGs while stickers and transparent PNGs stay transparent.
+    nonisolated static func hasMeaningfulAlpha(_ cgImage: CGImage) -> Bool {
+        switch cgImage.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast:
+            return false
+        default:
+            break
+        }
+        let sampleW = min(cgImage.width, 128)
+        let sampleH = min(cgImage.height, 128)
+        guard sampleW > 0, sampleH > 0 else { return false }
+        var pixels = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: sampleW,
+            height: sampleH,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return false }
+        ctx.interpolationQuality = .low
+        ctx.setBlendMode(.copy)
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+        for i in stride(from: 3, to: pixels.count, by: 4) {
+            if pixels[i] < 250 { return true }
+        }
+        return false
+    }
+
+    private nonisolated static func cleanupLegacyFiles(in dir: URL) {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return }
+        for name in names where !name.hasPrefix(cacheFilePrefix) && !name.hasPrefix(".") {
+            try? fm.removeItem(at: dir.appendingPathComponent(name))
+        }
+    }
+
+    // MARK: - Generation
+
+    private nonisolated static func generate(for item: AssetItem, maxPixelSize: CGFloat) async -> NSImage? {
+        switch item.mediaType {
+        case .image:
+            return generateImageThumbnail(url: item.url, maxPixelSize: maxPixelSize)
+        case .video:
+            return await generateVideoThumbnail(url: item.url, maxPixelSize: maxPixelSize)
+        case .design, .other:
+            return await generateQuickLookThumbnail(url: item.url, maxPixelSize: maxPixelSize)
+        }
     }
 
     private nonisolated static func generateImageThumbnail(url: URL, maxPixelSize: CGFloat) -> NSImage? {
@@ -275,8 +362,6 @@ actor ThumbnailCache {
         return result?.nsImage
     }
 
-    /// Reads a saved preview and unpacks it right away, off the main thread. (`NSImage(contentsOf:)` would
-    /// postpone the unpacking until the picture is first drawn, on the main thread, which stutters scrolling.)
     private nonisolated static func decodedImage(at url: URL) -> NSImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let cg = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
@@ -286,17 +371,6 @@ actor ThumbnailCache {
 
     private nonisolated static func cost(of image: NSImage) -> Int {
         max(1, Int(image.size.width * image.size.height * 4))
-    }
-
-    /// Encodes the copy straight to JPEG with ImageIO (Apple's standard image writer), instead of first
-    /// making a full-size uncompressed TIFF in memory just to convert it.
-    private nonisolated static func saveToDisk(image: NSImage, at url: URL) {
-        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
-        let data = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return }
-        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else { return }
-        try? (data as Data).write(to: url, options: .atomic)
     }
 
     private func extractPalette(from cgImage: CGImage, count: Int) -> [NSColor] {
@@ -319,6 +393,8 @@ actor ThumbnailCache {
 
         var buckets: [UInt32: (r: Int, g: Int, b: Int, n: Int)] = [:]
         for i in stride(from: 0, to: pixels.count, by: 4) {
+            let alpha = pixels[i + 3]
+            if alpha < 32 { continue } // ignore transparent pixels on stickers/PNGs
             let r = Int(pixels[i])
             let g = Int(pixels[i + 1])
             let b = Int(pixels[i + 2])

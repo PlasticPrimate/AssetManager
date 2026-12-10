@@ -12,7 +12,7 @@ struct ScanLoadingView: View {
     var body: some View {
         let progress = library.scanProgress
         VStack(spacing: 16) {
-            Text(library.breadcrumbTitle.current)
+            Text(library.currentViewTitle)
                 .font(StudioTheme.ui(15, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
                 .lineLimit(1)

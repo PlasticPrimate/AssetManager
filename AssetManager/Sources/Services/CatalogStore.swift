@@ -1,0 +1,633 @@
+import Foundation
+import SQLite3
+
+/// Shared persisted types owned by the local SQLite catalog.
+struct StoredViewSettings: Codable, Sendable, Equatable {
+    var mode: String
+    var sort: String
+}
+
+struct PersistedLibrarySidebar: Codable, Sendable {
+    var folders: [LibraryFolder]
+    var topLevelOrder: [String]
+    var builtInCustomNames: [String: String]
+    var hiddenBuiltIns: [String]
+}
+
+struct PersistedUIState: Codable, Sendable {
+    var sortOrder: String = AssetSortOrder.dateNewest.rawValue
+    var sidebarWidth: Double = 240
+    var inspectorWidth: Double = 296
+    var customDeviceNames: [String: String] = [:]
+    var collapsedDeviceIDs: [String] = []
+    var expandedFolderPaths: [String] = []
+    var expandedLibraryFolderIDs: [String] = []
+}
+
+struct CatalogSnapshot: Sendable {
+    var roots: [StorageRoot] = []
+    var assets: [AssetItem] = []
+    var subfolders: [UUID: [FolderNode]] = [:]
+    var favorites: Set<String> = []
+    var customOrderByView: [String: [String]] = [:]
+    var columnMemory: [String: [String: Int]] = [:]
+    var mosaicRoles: [String: [String: Int]] = [:]
+    var customNamesByPath: [String: String] = [:]
+    var viewSettings: [String: StoredViewSettings] = [:]
+    var boardStamps: [String: [String: BoardStamp]] = [:]
+    var librarySidebar: PersistedLibrarySidebar?
+    var uiState: PersistedUIState = PersistedUIState()
+}
+
+private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+/// Single local SQLite catalog (`catalog.sqlite`) replacing 17 separate JSON files and preference keys.
+///
+/// - **Local SSD only:** originals stay on the NAS; the catalog stays on this Mac in WAL mode.
+/// - **Serialized writes:** every write runs in strict FIFO order on one serial queue inside an atomic
+///   transaction, so rapid edits can never finish out of order or revert earlier changes.
+/// - **Zero data loss on upgrade:** on first launch, imports all legacy JSON + UserDefaults state into
+///   `catalog.sqlite` and leaves the old files untouched as a rollback backup.
+final class CatalogStore: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.atelier.AssetManager.catalog", qos: .utility)
+    private let appSupportDir: URL
+    private let dbURL: URL
+    private let userDefaults: UserDefaults
+    private var db: OpaquePointer?
+
+    /// Called on the main queue if a database write fails so the app can notify the user instead of failing silently.
+    var onWriteError: (@Sendable (String) -> Void)?
+
+    init(directory: URL? = nil, userDefaults: UserDefaults = .standard) {
+        let dir: URL
+        if let directory {
+            dir = directory
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            dir = appSupport.appendingPathComponent("AssetManager", isDirectory: true)
+        }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.appSupportDir = dir
+        self.dbURL = dir.appendingPathComponent("catalog.sqlite")
+        self.userDefaults = userDefaults
+
+        queue.sync {
+            openAndPrepareSchema()
+            migrateLegacyDataIfNeeded()
+        }
+    }
+
+    deinit {
+        let handle = db
+        db = nil
+        if let handle {
+            sqlite3_close_v2(handle)
+        }
+    }
+
+    // MARK: - Synchronous Initial Load & Flush
+
+    func loadSnapshot() -> CatalogSnapshot {
+        queue.sync {
+            readSnapshotLocked()
+        }
+    }
+
+    func flush() {
+        queue.sync {}
+    }
+
+    // MARK: - Serialized Asynchronous Writes
+
+    func saveRoots(_ roots: [StorageRoot]) {
+        queue.async { [weak self] in
+            self?.writeRootsLocked(roots)
+        }
+    }
+
+    func saveAssets(_ assets: [AssetItem], forRootIDs rootIDs: Set<UUID>, subfolders: [UUID: [FolderNode]]) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                for rootID in rootIDs {
+                    try self.execute("DELETE FROM assets WHERE root_id = ?;", bindings: [.text(rootID.uuidString)])
+                }
+                for item in assets {
+                    try self.upsertAssetLocked(item)
+                }
+                try self.setKVJSONLocked("subfolders", value: subfolders)
+            }
+        }
+    }
+
+    func replaceAllAssets(_ assets: [AssetItem], subfolders: [UUID: [FolderNode]]) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                try self.execute("DELETE FROM assets;")
+                for item in assets {
+                    try self.upsertAssetLocked(item)
+                }
+                try self.setKVJSONLocked("subfolders", value: subfolders)
+            }
+        }
+    }
+
+    func saveFavorites(_ favorites: Set<String>) {
+        let list = Array(favorites)
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                try self.execute("DELETE FROM favorites;")
+                for path in list {
+                    try self.execute("INSERT OR IGNORE INTO favorites(path) VALUES (?);", bindings: [.text(path)])
+                }
+            }
+        }
+    }
+
+    func saveLibrarySidebar(_ sidebar: PersistedLibrarySidebar) {
+        queue.async { [weak self] in
+            self?.writeKVLocked("library_sidebar", value: sidebar)
+        }
+    }
+
+    func saveCustomOrder(_ order: [String: [String]]) {
+        queue.async { [weak self] in
+            self?.writeKVLocked("custom_order", value: order)
+        }
+    }
+
+    func saveColumnMemory(_ memory: [String: [String: Int]]) {
+        queue.async { [weak self] in
+            self?.writeKVLocked("column_memory", value: memory)
+        }
+    }
+
+    func saveMosaicRoles(_ roles: [String: [String: Int]]) {
+        queue.async { [weak self] in
+            self?.writeKVLocked("mosaic_roles", value: roles)
+        }
+    }
+
+    func saveCustomNames(_ names: [String: String]) {
+        queue.async { [weak self] in
+            self?.writeKVLocked("custom_names", value: names)
+        }
+    }
+
+    func saveViewSettings(_ settings: [String: StoredViewSettings]) {
+        queue.async { [weak self] in
+            self?.writeKVLocked("view_settings", value: settings)
+        }
+    }
+
+    func saveBoardStamps(_ stamps: [String: [String: BoardStamp]]) {
+        queue.async { [weak self] in
+            self?.writeKVLocked("board_stamps", value: stamps)
+        }
+    }
+
+    func saveUIState(_ state: PersistedUIState) {
+        queue.async { [weak self] in
+            self?.writeKVLocked("ui_state", value: state)
+        }
+    }
+
+    // MARK: - Schema & Migration
+
+    private func openAndPrepareSchema() {
+        var handle: OpaquePointer?
+        let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+        guard sqlite3_open_v2(dbURL.path, &handle, flags, nil) == SQLITE_OK, let handle else {
+            let msg = handle.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "Could not open catalog.sqlite"
+            if let handle { sqlite3_close_v2(handle) }
+            reportError(msg)
+            return
+        }
+        self.db = handle
+
+        let pragmas = """
+        PRAGMA journal_mode=WAL;
+        PRAGMA synchronous=NORMAL;
+        PRAGMA busy_timeout=5000;
+        PRAGMA foreign_keys=ON;
+        """
+        sqlite3_exec(handle, pragmas, nil, nil, nil)
+
+        let schema = """
+        CREATE TABLE IF NOT EXISTS kv (
+            key TEXT PRIMARY KEY,
+            value BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS roots (
+            sort_order INTEGER NOT NULL,
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            path TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            device_id TEXT,
+            device_name TEXT,
+            volume_uuid TEXT
+        );
+        CREATE TABLE IF NOT EXISTS assets (
+            path TEXT PRIMARY KEY,
+            root_id TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            file_ext TEXT NOT NULL,
+            media_type TEXT NOT NULL,
+            file_size INTEGER NOT NULL,
+            date_modified REAL NOT NULL,
+            date_added REAL NOT NULL,
+            pixel_width INTEGER,
+            pixel_height INTEGER,
+            duration REAL,
+            source_url TEXT,
+            source_tool TEXT,
+            metadata_probed INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_assets_root_id ON assets(root_id);
+        CREATE TABLE IF NOT EXISTS favorites (
+            path TEXT PRIMARY KEY
+        );
+        """
+        if sqlite3_exec(handle, schema, nil, nil, nil) != SQLITE_OK {
+            reportError(lastErrorMessage())
+        }
+    }
+
+    private struct LegacyPersistedIndex: Codable {
+        let assets: [AssetItem]
+        let subfolders: [UUID: [FolderNode]]
+    }
+
+    private func migrateLegacyDataIfNeeded() {
+        guard db != nil else { return }
+        if readKVDataLocked("migrated_v1") != nil { return }
+
+        var snapshot = CatalogSnapshot()
+        let decoder = JSONDecoder()
+
+        if let data = userDefaults.data(forKey: "AssetManager.StorageRoots.v1"),
+           let decoded = try? decoder.decode([StorageRoot].self, from: data) {
+            snapshot.roots = decoded
+        }
+        if let favs = userDefaults.array(forKey: "AssetManager.Favorites.v1") as? [String] {
+            snapshot.favorites = Set(favs)
+        }
+        if let rawSort = userDefaults.string(forKey: "AssetManager.SortOrder.v1") {
+            snapshot.uiState.sortOrder = rawSort
+        }
+        let savedSidebar = userDefaults.double(forKey: "AssetManager.SidebarWidth.v1")
+        if savedSidebar >= 190 && savedSidebar <= 400 {
+            snapshot.uiState.sidebarWidth = savedSidebar
+        }
+        let savedInspector = userDefaults.double(forKey: "AssetManager.InspectorWidth.v1")
+        if savedInspector >= 240 && savedInspector <= 460 {
+            snapshot.uiState.inspectorWidth = savedInspector
+        }
+        if let names = userDefaults.dictionary(forKey: "AssetManager.DeviceNames.v1") as? [String: String] {
+            snapshot.uiState.customDeviceNames = names
+        }
+        if let collapsed = userDefaults.array(forKey: "AssetManager.CollapsedDevices.v1") as? [String] {
+            snapshot.uiState.collapsedDeviceIDs = collapsed
+        }
+        if let expanded = userDefaults.array(forKey: "AssetManager.ExpandedFolders.v1") as? [String] {
+            snapshot.uiState.expandedFolderPaths = expanded
+        }
+        if let expandedLib = userDefaults.array(forKey: "AssetManager.ExpandedLibraryFolders.v1") as? [String] {
+            snapshot.uiState.expandedLibraryFolderIDs = expandedLib
+        }
+
+        func readLegacyJSON<T: Decodable>(_ filename: String, as type: T.Type) -> T? {
+            let url = appSupportDir.appendingPathComponent(filename)
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return try? decoder.decode(type, from: data)
+        }
+
+        if let idx = readLegacyJSON("library_index.json", as: LegacyPersistedIndex.self) {
+            snapshot.assets = idx.assets
+            snapshot.subfolders = idx.subfolders
+        }
+        if let order = readLegacyJSON("custom_order.json", as: [String: [String]].self) {
+            snapshot.customOrderByView = order
+        }
+        if let cols = readLegacyJSON("column_memory.json", as: [String: [String: Int]].self) {
+            snapshot.columnMemory = cols
+        }
+        if let roles = readLegacyJSON("mosaic_roles.json", as: [String: [String: Int]].self) {
+            snapshot.mosaicRoles = roles
+        }
+        if let names = readLegacyJSON("custom_names.json", as: [String: String].self) {
+            snapshot.customNamesByPath = names
+        }
+        if let settings = readLegacyJSON("view_settings.json", as: [String: StoredViewSettings].self) {
+            snapshot.viewSettings = settings
+        }
+        if let stamps = readLegacyJSON("board_stamps.json", as: [String: [String: BoardStamp]].self) {
+            snapshot.boardStamps = stamps
+        }
+        if let sidebar = readLegacyJSON("library_folders.json", as: PersistedLibrarySidebar.self) {
+            snapshot.librarySidebar = sidebar
+        }
+
+        inTransactionLocked {
+            try self.replaceRootsRawLocked(snapshot.roots)
+            for item in snapshot.assets {
+                try self.upsertAssetLocked(item)
+            }
+            for path in snapshot.favorites {
+                try self.execute("INSERT OR IGNORE INTO favorites(path) VALUES (?);", bindings: [.text(path)])
+            }
+            try self.setKVJSONLocked("subfolders", value: snapshot.subfolders)
+            try self.setKVJSONLocked("custom_order", value: snapshot.customOrderByView)
+            try self.setKVJSONLocked("column_memory", value: snapshot.columnMemory)
+            try self.setKVJSONLocked("mosaic_roles", value: snapshot.mosaicRoles)
+            try self.setKVJSONLocked("custom_names", value: snapshot.customNamesByPath)
+            try self.setKVJSONLocked("view_settings", value: snapshot.viewSettings)
+            try self.setKVJSONLocked("board_stamps", value: snapshot.boardStamps)
+            if let sidebar = snapshot.librarySidebar {
+                try self.setKVJSONLocked("library_sidebar", value: sidebar)
+            }
+            try self.setKVJSONLocked("ui_state", value: snapshot.uiState)
+            try self.execute("INSERT OR REPLACE INTO kv(key, value) VALUES (?, ?);",
+                             bindings: [.text("migrated_v1"), .blob(Data("1".utf8))])
+        }
+    }
+
+    // MARK: - Internal SQLite Helpers
+
+    private enum Binding {
+        case text(String)
+        case optionalText(String?)
+        case int64(Int64)
+        case optionalInt(Int?)
+        case double(Double)
+        case optionalDouble(Double?)
+        case blob(Data)
+    }
+
+    private struct SQLiteError: Error {
+        let message: String
+    }
+
+    private func inTransactionLocked(_ body: () throws -> Void) {
+        guard let db else { return }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
+            reportError(lastErrorMessage())
+            return
+        }
+        do {
+            try body()
+            if sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK {
+                let err = lastErrorMessage()
+                sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+                reportError(err)
+            }
+        } catch let err as SQLiteError {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            reportError(err.message)
+        } catch {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            reportError(error.localizedDescription)
+        }
+    }
+
+    private func writeRootsLocked(_ roots: [StorageRoot]) {
+        inTransactionLocked {
+            try replaceRootsRawLocked(roots)
+        }
+    }
+
+    private func replaceRootsRawLocked(_ roots: [StorageRoot]) throws {
+        try execute("DELETE FROM roots;")
+        for (idx, root) in roots.enumerated() {
+            try execute(
+                """
+                INSERT OR REPLACE INTO roots(sort_order, id, name, path, kind, device_id, device_name, volume_uuid)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                bindings: [
+                    .int64(Int64(idx)),
+                    .text(root.id.uuidString),
+                    .text(root.name),
+                    .text(root.path),
+                    .text(root.kind.rawValue),
+                    .optionalText(root.deviceID),
+                    .optionalText(root.deviceName),
+                    .optionalText(root.volumeUUID)
+                ]
+            )
+        }
+    }
+
+    private func upsertAssetLocked(_ item: AssetItem) throws {
+        try execute(
+            """
+            INSERT OR REPLACE INTO assets(
+                path, root_id, filename, file_ext, media_type, file_size,
+                date_modified, date_added, pixel_width, pixel_height, duration,
+                source_url, source_tool, metadata_probed
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            bindings: [
+                .text(item.url.path),
+                .text(item.rootID.uuidString),
+                .text(item.filename),
+                .text(item.fileExtension),
+                .text(item.mediaType.rawValue),
+                .int64(item.fileSize),
+                .double(item.dateModified.timeIntervalSinceReferenceDate),
+                .double(item.dateAdded.timeIntervalSinceReferenceDate),
+                .optionalInt(item.pixelWidth),
+                .optionalInt(item.pixelHeight),
+                .optionalDouble(item.durationSeconds),
+                .optionalText(item.sourceURL),
+                .optionalText(item.sourceTool),
+                .optionalInt(item.metadataProbed.map { $0 ? 1 : 0 })
+            ]
+        )
+    }
+
+    private func writeKVLocked<T: Encodable>(_ key: String, value: T) {
+        inTransactionLocked {
+            try setKVJSONLocked(key, value: value)
+        }
+    }
+
+    private func setKVJSONLocked<T: Encodable>(_ key: String, value: T) throws {
+        let data = try JSONEncoder().encode(value)
+        try execute("INSERT OR REPLACE INTO kv(key, value) VALUES (?, ?);", bindings: [.text(key), .blob(data)])
+    }
+
+    private func readKVDataLocked(_ key: String) -> Data? {
+        guard let db else { return nil }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "SELECT value FROM kv WHERE key = ?;", -1, &stmt, nil) == SQLITE_OK else {
+            return nil
+        }
+        sqlite3_bind_text(stmt, 1, key, -1, sqliteTransient)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        let len = Int(sqlite3_column_bytes(stmt, 0))
+        guard len > 0, let ptr = sqlite3_column_blob(stmt, 0) else { return Data() }
+        return Data(bytes: ptr, count: len)
+    }
+
+    private func readKVJSONLocked<T: Decodable>(_ key: String, as type: T.Type) -> T? {
+        guard let data = readKVDataLocked(key) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    private func readSnapshotLocked() -> CatalogSnapshot {
+        var snap = CatalogSnapshot()
+        guard let db else { return snap }
+
+        // Roots
+        do {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            if sqlite3_prepare_v2(db, "SELECT id, name, path, kind, device_id, device_name, volume_uuid FROM roots ORDER BY sort_order ASC;", -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    guard let idStr = columnString(stmt, 0), let id = UUID(uuidString: idStr),
+                          let name = columnString(stmt, 1),
+                          let path = columnString(stmt, 2),
+                          let kindStr = columnString(stmt, 3),
+                          let kind = StorageKind(rawValue: kindStr) else { continue }
+                    let devID = columnString(stmt, 4)
+                    let devName = columnString(stmt, 5)
+                    let volUUID = columnString(stmt, 6)
+                    snap.roots.append(StorageRoot(
+                        id: id, name: name, path: path, kind: kind,
+                        deviceID: devID, deviceName: devName, volumeUUID: volUUID
+                    ))
+                }
+            }
+        }
+
+        // Assets
+        do {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            let sql = """
+            SELECT path, root_id, filename, file_ext, media_type, file_size,
+                   date_modified, date_added, pixel_width, pixel_height, duration,
+                   source_url, source_tool, metadata_probed
+            FROM assets;
+            """
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    guard let path = columnString(stmt, 0),
+                          let rootStr = columnString(stmt, 1), let rootID = UUID(uuidString: rootStr),
+                          let filename = columnString(stmt, 2),
+                          let ext = columnString(stmt, 3),
+                          let mediaStr = columnString(stmt, 4),
+                          let mediaType = AssetMediaType(rawValue: mediaStr) else { continue }
+                    let fileSize = sqlite3_column_int64(stmt, 5)
+                    let dateMod = Date(timeIntervalSinceReferenceDate: sqlite3_column_double(stmt, 6))
+                    let dateAdd = Date(timeIntervalSinceReferenceDate: sqlite3_column_double(stmt, 7))
+                    let pw: Int? = sqlite3_column_type(stmt, 8) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(stmt, 8))
+                    let ph: Int? = sqlite3_column_type(stmt, 9) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(stmt, 9))
+                    let dur: Double? = sqlite3_column_type(stmt, 10) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 10)
+                    let srcURL = columnString(stmt, 11)
+                    let srcTool = columnString(stmt, 12)
+                    let probed: Bool? = sqlite3_column_type(stmt, 13) == SQLITE_NULL ? nil : (sqlite3_column_int64(stmt, 13) != 0)
+                    snap.assets.append(AssetItem(
+                        url: URL(fileURLWithPath: path),
+                        rootID: rootID,
+                        filename: filename,
+                        fileExtension: ext,
+                        mediaType: mediaType,
+                        fileSize: fileSize,
+                        dateModified: dateMod,
+                        dateAdded: dateAdd,
+                        pixelWidth: pw,
+                        pixelHeight: ph,
+                        durationSeconds: dur,
+                        sourceURL: srcURL,
+                        sourceTool: srcTool,
+                        metadataProbed: probed
+                    ))
+                }
+            }
+        }
+
+        // Favorites
+        do {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            if sqlite3_prepare_v2(db, "SELECT path FROM favorites;", -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let path = columnString(stmt, 0) {
+                        snap.favorites.insert(path)
+                    }
+                }
+            }
+        }
+
+        snap.subfolders = readKVJSONLocked("subfolders", as: [UUID: [FolderNode]].self) ?? [:]
+        snap.customOrderByView = readKVJSONLocked("custom_order", as: [String: [String]].self) ?? [:]
+        snap.columnMemory = readKVJSONLocked("column_memory", as: [String: [String: Int]].self) ?? [:]
+        snap.mosaicRoles = readKVJSONLocked("mosaic_roles", as: [String: [String: Int]].self) ?? [:]
+        snap.customNamesByPath = readKVJSONLocked("custom_names", as: [String: String].self) ?? [:]
+        snap.viewSettings = readKVJSONLocked("view_settings", as: [String: StoredViewSettings].self) ?? [:]
+        snap.boardStamps = readKVJSONLocked("board_stamps", as: [String: [String: BoardStamp]].self) ?? [:]
+        snap.librarySidebar = readKVJSONLocked("library_sidebar", as: PersistedLibrarySidebar.self)
+        snap.uiState = readKVJSONLocked("ui_state", as: PersistedUIState.self) ?? PersistedUIState()
+        return snap
+    }
+
+    private func execute(_ sql: String, bindings: [Binding] = []) throws {
+        guard let db else { throw SQLiteError(message: "Catalog database is closed") }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteError(message: lastErrorMessage())
+        }
+        for (i, binding) in bindings.enumerated() {
+            let idx = Int32(i + 1)
+            switch binding {
+            case .text(let s):
+                sqlite3_bind_text(stmt, idx, s, -1, sqliteTransient)
+            case .optionalText(let s):
+                if let s { sqlite3_bind_text(stmt, idx, s, -1, sqliteTransient) }
+                else { sqlite3_bind_null(stmt, idx) }
+            case .int64(let n):
+                sqlite3_bind_int64(stmt, idx, n)
+            case .optionalInt(let n):
+                if let n { sqlite3_bind_int64(stmt, idx, Int64(n)) }
+                else { sqlite3_bind_null(stmt, idx) }
+            case .double(let d):
+                sqlite3_bind_double(stmt, idx, d)
+            case .optionalDouble(let d):
+                if let d { sqlite3_bind_double(stmt, idx, d) }
+                else { sqlite3_bind_null(stmt, idx) }
+            case .blob(let data):
+                _ = data.withUnsafeBytes { raw in
+                    sqlite3_bind_blob(stmt, idx, raw.baseAddress, Int32(data.count), sqliteTransient)
+                }
+            }
+        }
+        let stepResult = sqlite3_step(stmt)
+        guard stepResult == SQLITE_DONE || stepResult == SQLITE_ROW else {
+            throw SQLiteError(message: lastErrorMessage())
+        }
+    }
+
+    private func columnString(_ stmt: OpaquePointer?, _ idx: Int32) -> String? {
+        guard let cStr = sqlite3_column_text(stmt, idx) else { return nil }
+        return String(cString: cStr)
+    }
+
+    private func lastErrorMessage() -> String {
+        guard let db else { return "Unknown SQLite error" }
+        return String(cString: sqlite3_errmsg(db))
+    }
+
+    private func reportError(_ message: String) {
+        let handler = onWriteError
+        DispatchQueue.main.async {
+            handler?(message)
+        }
+    }
+}

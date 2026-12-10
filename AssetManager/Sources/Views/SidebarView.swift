@@ -102,21 +102,6 @@ struct SidebarView: View {
                             }
                         }
                     }
-
-                    // ATELIER ROADMAP HOOK
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("ATELIER · SOON")
-                            .font(StudioTheme.eyebrow(10))
-                            .tracking(0.9)
-                            .foregroundStyle(StudioTheme.textMuted)
-                            .padding(.horizontal, 8)
-                            .padding(.bottom, 2)
-                        Text("Smart Tags & Atelier Bridge")
-                            .font(StudioTheme.ui(11.5))
-                            .foregroundStyle(StudioTheme.textMuted)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 4)

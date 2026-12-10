@@ -193,11 +193,16 @@ struct LightboxView: View {
                         loadedAssetID = targetID
                     }
 
-                    // 3. Eagerly decode full-res off main thread and smoothly sharpen in
+                    // 3. Eagerly decode 3,200px full-res off main thread in parallel with the hero flight,
+                    // then wait until the zoom settles before swapping onto the GPU (zero mid-flight stutter).
                     let decoded = await ThumbnailCache.shared.fullImage(for: asset)?.nsImage
                     guard !Task.isCancelled else { return }
+                    await library.waitForHeroFlightToSettle()
+                    guard !Task.isCancelled else { return }
                     if let decoded {
-                        withAnimation(.easeOut(duration: 0.14)) {
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) {
                             fullImage = decoded
                         }
                     } else if previewImage == nil {
@@ -214,12 +219,18 @@ struct LightboxView: View {
                 loadedAssetID = targetID
                 let rendered = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier), lane: .viewer)?.nsImage
                 guard !Task.isCancelled else { return }
-                withAnimation(.easeOut(duration: 0.14)) {
+                await library.waitForHeroFlightToSettle()
+                guard !Task.isCancelled else { return }
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) {
                     fullImage = rendered
                 }
             }
 
-            // Preload adjacent filmstrip thumbnails + neighboring full-res images in background (cancellable)
+            // Wait for any open zoom flight to finish before warming neighbor textures.
+            await library.waitForHeroFlightToSettle()
+            guard !Task.isCancelled else { return }
             preloadNeighbors()
         }
         .onDisappear {
@@ -246,12 +257,14 @@ struct LightboxView: View {
 
                 Button("") {
                     guard !isCropping else { return }
+                    library.endHeroZoomNow()
                     library.stepLightbox(by: -1)
                 }
                 .keyboardShortcut(.leftArrow, modifiers: [])
 
                 Button("") {
                     guard !isCropping else { return }
+                    library.endHeroZoomNow()
                     library.stepLightbox(by: 1)
                 }
                 .keyboardShortcut(.rightArrow, modifiers: [])
@@ -287,6 +300,7 @@ struct LightboxView: View {
     }
 
     private func setChromeless(_ active: Bool) {
+        library.endHeroZoomNow()
         var t = Transaction()
         t.disablesAnimations = true
         withTransaction(t) {
@@ -569,14 +583,17 @@ struct LightboxView: View {
                 : nil
             let activeFull = (loadedAssetID == asset.id ? fullImage : nil) ?? syncFull
             let displayImage = activeFull ?? (loadedAssetID == asset.id ? previewImage : nil) ?? syncPreview
-            let isShowingPreviewOnly = (activeFull == nil && displayImage != nil)
 
             if let displayImage {
-                let imgSize = displayImage.size
-                let aspect = (imgSize.width > 0 && imgSize.height > 0) ? (imgSize.width / imgSize.height) : asset.aspectRatio
-                // Fit tightly to full vertical height first, clamping only if wider than viewport
-                let fitHeight = min(availH, availW / max(0.1, aspect))
-                let fitWidth = fitHeight * max(0.1, aspect)
+                // Exact same aspect + pixel-rounded fitted size as HeroZoom.fittedRect so handoff is 0.0px seamless.
+                let aspect = HeroZoom.aspectRatio(for: asset, fallbackImage: displayImage)
+                let fitted = HeroZoom.fittedRect(
+                    in: CGRect(origin: .zero, size: size),
+                    aspect: aspect,
+                    chromeless: isChromeless
+                )
+                let fitWidth = fitted.width
+                let fitHeight = fitted.height
 
                 if !isChromeless, isCropping {
                     let quarterTurn = Int(rotationDegrees.rounded()) % 180 != 0
@@ -586,7 +603,7 @@ struct LightboxView: View {
                     let drawW = quarterTurn ? cropStageH : cropStageW
                     let drawH = quarterTurn ? cropStageW : cropStageH
                     ZStack {
-                        imageContent(displayImage, width: drawW, height: drawH, isBlurUp: isShowingPreviewOnly)
+                        imageContent(displayImage, width: drawW, height: drawH)
                         cropOverlay(imageWidth: cropStageW, imageHeight: cropStageH)
                     }
                     .frame(width: size.width, height: size.height)
@@ -597,7 +614,6 @@ struct LightboxView: View {
                         contentSize: CGSize(width: fitWidth, height: fitHeight),
                         assetID: asset.id,
                         isChromeless: isChromeless,
-                        isBlurUp: isShowingPreviewOnly,
                         brightness: brightness,
                         contrast: contrast,
                         saturation: saturation,
@@ -618,14 +634,13 @@ struct LightboxView: View {
         }
     }
 
-    private func imageContent(_ nsImage: NSImage, width: CGFloat, height: CGFloat, isBlurUp: Bool = false) -> some View {
+    private func imageContent(_ nsImage: NSImage, width: CGFloat, height: CGFloat) -> some View {
         Image(nsImage: nsImage)
             .resizable()
             .aspectRatio(contentMode: .fit)
             .frame(width: width, height: height)
             .id(asset.id)
             .animation(nil, value: asset.id)
-            .blur(radius: isBlurUp ? 2.5 : 0)
             .brightness(brightness)
             .contrast(contrast)
             .saturation(saturation)
@@ -1007,7 +1022,6 @@ private struct ZoomableImageScrollView: NSViewRepresentable {
     let contentSize: CGSize
     let assetID: String
     let isChromeless: Bool
-    let isBlurUp: Bool
     let brightness: Double
     let contrast: Double
     let saturation: Double
@@ -1063,18 +1077,19 @@ private struct ZoomableImageScrollView: NSViewRepresentable {
                 imageView.image = image
             }
             let targetSize = NSSize(width: max(1, contentSize.width), height: max(1, contentSize.height))
-            if abs(imageView.frame.width - targetSize.width) > 0.5 || abs(imageView.frame.height - targetSize.height) > 0.5 {
+            if abs(imageView.frame.width - targetSize.width) > 0.25 || abs(imageView.frame.height - targetSize.height) > 0.25 {
                 imageView.setFrameSize(targetSize)
+            }
+            if !context.coordinator.isLiveMagnifying, scrollView.magnification <= 1.001 {
                 let constrained = scrollView.contentView.constrainBoundsRect(scrollView.contentView.bounds)
-                scrollView.contentView.scroll(to: constrained.origin)
+                if abs(scrollView.contentView.bounds.origin.x - constrained.origin.x) > 0.25
+                    || abs(scrollView.contentView.bounds.origin.y - constrained.origin.y) > 0.25 {
+                    scrollView.contentView.scroll(to: constrained.origin)
+                }
             }
 
-            // Apply Core Image filters only when actively adjusting or during blur-up
+            // Apply Core Image filters only when actively adjusting Quick Edit sliders (no blur-up jolt at handoff).
             var filters: [CIFilter] = []
-            if isBlurUp, let blur = CIFilter(name: "CIGaussianBlur") {
-                blur.setValue(2.5, forKey: kCIInputRadiusKey)
-                filters.append(blur)
-            }
             if abs(brightness) > 0.001 || abs(contrast - 1.0) > 0.001 || abs(saturation - 1.0) > 0.001,
                let color = CIFilter(name: "CIColorControls") {
                 color.setValue(brightness, forKey: kCIInputBrightnessKey)
@@ -1218,15 +1233,23 @@ private final class ClickableImageView: NSImageView {
 
 /// Keeps the document view centered inside the scroll view whenever it is smaller than the viewport.
 private final class CenteringClipView: NSClipView {
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        let constrained = constrainBoundsRect(bounds)
+        if bounds.origin != constrained.origin {
+            scroll(to: constrained.origin)
+        }
+    }
+
     override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
         var rect = super.constrainBoundsRect(proposedBounds)
         guard let docView = documentView else { return rect }
         let docFrame = docView.frame
         if rect.width > docFrame.width {
-            rect.origin.x = (docFrame.width - rect.width) / 2.0
+            rect.origin.x = ((docFrame.width - rect.width) / 2.0 * 2).rounded() / 2
         }
         if rect.height > docFrame.height {
-            rect.origin.y = (docFrame.height - rect.height) / 2.0
+            rect.origin.y = ((docFrame.height - rect.height) / 2.0 * 2).rounded() / 2
         }
         return rect
     }

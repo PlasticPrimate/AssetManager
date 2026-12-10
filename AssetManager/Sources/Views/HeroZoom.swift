@@ -29,17 +29,34 @@ struct HeroZoom: Equatable {
         !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
 
-    /// Where the viewer draws a picture: fit to the stage minus its margins. `LightboxView.mediaStage`
-    /// uses the same numbers, so the flight lands exactly on the real picture.
+    /// Consistent true aspect ratio shared by `HeroZoom` and `LightboxView.mediaStage` so the flying
+    /// copy and the real viewer image always target the exact same rectangle (zero sub-pixel handoff jump).
+    static func aspectRatio(for asset: AssetItem, fallbackImage: NSImage) -> CGFloat {
+        if let w = asset.pixelWidth, let h = asset.pixelHeight, w > 0, h > 0 {
+            return CGFloat(w) / CGFloat(h)
+        }
+        let s = fallbackImage.size
+        if s.width > 0, s.height > 0 {
+            return s.width / s.height
+        }
+        return asset.aspectRatio
+    }
+
+    /// Where the viewer draws a picture: fit to the stage minus its margins, rounded to exact half-point
+    /// Retina pixel boundaries so `HeroZoomLayer` and `ZoomableImageScrollView` align to 0.0 pixels.
     static func fittedRect(in stage: CGRect, aspect rawAspect: CGFloat, chromeless: Bool) -> CGRect {
         let padV: CGFloat = chromeless ? 0 : 10
         let padH: CGFloat = chromeless ? 0 : 56
         let availW = max(100, stage.width - padH * 2)
         let availH = max(100, stage.height - padV * 2)
         let aspect = max(0.1, rawAspect)
-        let h = min(availH, availW / aspect)
-        let w = h * aspect
-        return CGRect(x: stage.midX - w / 2, y: stage.midY - h / 2, width: w, height: h)
+        let rawH = min(availH, availW / aspect)
+        let rawW = rawH * aspect
+        let w = (rawW * 2).rounded() / 2
+        let h = (rawH * 2).rounded() / 2
+        let x = ((stage.midX - w / 2) * 2).rounded() / 2
+        let y = ((stage.midY - h / 2) * 2).rounded() / 2
+        return CGRect(x: x, y: y, width: w, height: h)
     }
 
     static func == (a: HeroZoom, b: HeroZoom) -> Bool {
@@ -50,6 +67,7 @@ struct HeroZoom: Equatable {
 /// An open that waits for the viewer's first layout, to know where the picture lands.
 struct PendingHeroOpen {
     let assetID: String
+    let aspect: CGFloat
     let image: NSImage
     let from: CGRect
 }
@@ -91,7 +109,8 @@ extension LibraryStore {
         if HeroZoom.isAllowed, item.mediaType != .video,
            let image = ThumbnailCache.shared.syncPreviewImage(for: item) ?? cardImage,
            let from = TileFrames.visibleFrame(for: item.id) {
-            pendingHeroOpen = PendingHeroOpen(assetID: item.id, image: image, from: from)
+            let aspect = HeroZoom.aspectRatio(for: item, fallbackImage: image)
+            pendingHeroOpen = PendingHeroOpen(assetID: item.id, aspect: aspect, image: image, from: from)
         }
         lightboxAssetID = item.id
     }
@@ -100,8 +119,7 @@ extension LibraryStore {
     func beginHeroOpen(stage: CGRect) {
         guard let pending = pendingHeroOpen, pending.assetID == lightboxAssetID else { return }
         pendingHeroOpen = nil
-        let size = pending.image.size
-        let to = HeroZoom.fittedRect(in: stage, aspect: size.width / max(1, size.height), chromeless: false)
+        let to = HeroZoom.fittedRect(in: stage, aspect: pending.aspect, chromeless: false)
         flyHero(assetID: pending.assetID, image: pending.image, from: pending.from, to: to, corner: 0,
                 drawSize: to.size, cardRect: pending.from)
     }
@@ -145,8 +163,8 @@ extension LibraryStore {
                 flyHero(assetID: id, image: zoom.image, from: .zero, to: to, corner: StudioTheme.radiusCard,
                         drawSize: zoom.drawSize, cardRect: to)
             } else if let stage = lightboxStageFrame,
-                      let image = ThumbnailCache.shared.syncPreviewImage(for: asset) {
-                let aspect = image.size.width / max(1, image.size.height)
+                      let image = ThumbnailCache.shared.syncPreviewImage(for: asset) ?? ThumbnailCache.shared.cachedMicroThumbnail(for: asset) {
+                let aspect = HeroZoom.aspectRatio(for: asset, fallbackImage: image)
                 let from = HeroZoom.fittedRect(in: stage, aspect: aspect, chromeless: lightboxIsChromeless)
                 flyHero(assetID: id, image: image, from: from, to: to, corner: StudioTheme.radiusCard,
                         drawSize: from.size, cardRect: to)
@@ -158,12 +176,38 @@ extension LibraryStore {
     /// Ends a flight on the spot: the flying copy and the patch over the card go, and the card shows.
     func endHeroZoomNow() {
         heroScrollStart = nil
+        pendingHeroOpen = nil
+        let waiters = heroFlightWaiters
+        heroFlightWaiters.removeAll()
+        for cont in waiters.values { cont.resume() }
         guard heroZoom != nil || heroHiddenID != nil else { return }
         var t = Transaction()
         t.disablesAnimations = true
         withTransaction(t) {
             heroZoom = nil
             heroHiddenID = nil
+        }
+    }
+
+    /// Suspends until the active hero open flight has completely settled (cancellation-safe) so heavy
+    /// 3,200px GPU uploads and neighbor preloading never stutter mid-animation.
+    func waitForHeroFlightToSettle() async {
+        guard heroZoom != nil || pendingHeroOpen != nil else { return }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled || (heroZoom == nil && pendingHeroOpen == nil) {
+                    cont.resume()
+                    return
+                }
+                heroFlightWaiters[id] = cont
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                if let cont = self?.heroFlightWaiters.removeValue(forKey: id) {
+                    cont.resume()
+                }
+            }
         }
     }
 
@@ -188,50 +232,81 @@ extension LibraryStore {
             zoom.cornerRadius = corner
             zoom.token = token
             // Only a flight back into the grid can be scrolled under (the viewer covers it on the way out).
-            self.heroScrollStart = self.lightboxAssetID == nil ? self.drag.scrollOffsetY : nil
-            // Logically complete, not removed: a spring takes a long tail to fully settle, and the copy
-            // lingered over the card that long, showing when you scrolled.
-            withAnimation(HeroZoom.spring, completionCriteria: .logicallyComplete) {
+            let isOpening = self.lightboxAssetID != nil
+            self.heroScrollStart = isOpening ? nil : self.drag.scrollOffsetY
+            // On open: wait for `.removed` (100% settled, 0.0px residual) so the image never jumps the
+            // last few pixels at handoff. On close: `.logicallyComplete` keeps closing snappy, and any
+            // scroll immediately hands over via `endHeroZoomNow()`.
+            let criteria: AnimationCompletionCriteria = isOpening ? .removed : .logicallyComplete
+            withAnimation(HeroZoom.spring, completionCriteria: criteria) {
                 self.heroZoom = zoom
             } completion: { [weak self] in
                 guard let self, self.heroZoom?.token == token else { return }
-                self.heroScrollStart = nil
-                var t = Transaction()
-                t.disablesAnimations = true
-                withTransaction(t) {
-                    self.heroZoom = nil
-                    self.heroHiddenID = nil
-                }
+                self.endHeroZoomNow()
             }
         }
     }
 }
 
-/// Draws the flying picture above the whole window. It keeps one drawn size and is only scaled,
-/// moved and cropped, so each frame is a cheap graphics-card transform (no redraw, no layout).
+/// Draws the flying picture above the whole window using a single `Animatable` rect + corner radius
+/// and a GPU rounded-rect clip (no offscreen `.mask` pass, no coupled-property aspect warp mid-flight).
 struct HeroZoomLayer: View {
     let zoom: HeroZoom
 
     var body: some View {
         GeometryReader { geo in
             let origin = geo.frame(in: .global).origin
-            let draw = CGSize(width: max(1, zoom.drawSize.width), height: max(1, zoom.drawSize.height))
-            // Fill the target rectangle (a card crops its picture), then crop to it.
-            let scale = max(zoom.rect.width / draw.width, zoom.rect.height / draw.height)
-            let s = max(scale, 0.0001)
-            Image(nsImage: zoom.image)
-                .resizable()
-                .interpolation(.high)
-                .frame(width: draw.width, height: draw.height)
-                .mask {
-                    RoundedRectangle(cornerRadius: zoom.cornerRadius / s)
-                        .frame(width: zoom.rect.width / s, height: zoom.rect.height / s)
-                }
-                .scaleEffect(s)
-                .position(x: zoom.rect.midX - origin.x, y: zoom.rect.midY - origin.y)
+            AnimatedHeroImage(
+                image: zoom.image,
+                drawSize: zoom.drawSize,
+                origin: origin,
+                rect: zoom.rect,
+                cornerRadius: zoom.cornerRadius
+            )
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
+    }
+}
+
+private struct AnimatedHeroImage: View, @preconcurrency Animatable {
+    let image: NSImage
+    let drawSize: CGSize
+    let origin: CGPoint
+    var rect: CGRect
+    var cornerRadius: CGFloat
+
+    var animatableData: AnimatablePair<AnimatablePair<CGFloat, CGFloat>, AnimatablePair<AnimatablePair<CGFloat, CGFloat>, CGFloat>> {
+        get {
+            AnimatablePair(
+                AnimatablePair(rect.origin.x, rect.origin.y),
+                AnimatablePair(AnimatablePair(rect.size.width, rect.size.height), cornerRadius)
+            )
+        }
+        set {
+            rect = CGRect(
+                x: newValue.first.first,
+                y: newValue.first.second,
+                width: newValue.second.first.first,
+                height: newValue.second.first.second
+            )
+            cornerRadius = newValue.second.second
+        }
+    }
+
+    var body: some View {
+        let draw = CGSize(width: max(1, drawSize.width), height: max(1, drawSize.height))
+        let w = max(1, rect.width)
+        let h = max(1, rect.height)
+        let s = max(max(w / draw.width, h / draw.height), 0.0001)
+        Image(nsImage: image)
+            .resizable()
+            .interpolation(.high)
+            .frame(width: draw.width, height: draw.height)
+            .scaleEffect(s)
+            .frame(width: w, height: h)
+            .clipShape(RoundedRectangle(cornerRadius: max(0, cornerRadius), style: .continuous))
+            .position(x: rect.midX - origin.x, y: rect.midY - origin.y)
     }
 }
 

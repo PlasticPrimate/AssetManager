@@ -142,6 +142,8 @@ final class LibraryStore {
     var heroHiddenID: String?
     /// Grid scroll position when a closing flight began; scrolling away from it ends the flight.
     @ObservationIgnored var heroScrollStart: CGFloat?
+    /// Continuations waiting for the open hero flight to settle before uploading 3,200px full-res textures.
+    @ObservationIgnored var heroFlightWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     var pendingHeroOpen: PendingHeroOpen?
     /// Written by the viewer so a close knows where its picture is. Not watched by any view.
     @ObservationIgnored var lightboxStageFrame: CGRect?

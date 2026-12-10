@@ -113,7 +113,7 @@ Each folder keeps its Layout, Sort, custom order, remembered columns and Mosaic 
 - **Building:** every position is worked out with cheap maths, but only cards within about 1.5 screens are built.
   - `GridScroller` turns the scroll position into a `GridWindow` that changes every half screen.
   - The dragged card is always built.
-- **Resizing:** cards are picked from the settled-width layout, with the live scroll position scaled by settled ÷ live page height. Without this, cards showed as black gaps.
+- **Resizing:** cards are picked from the settled-width layout, with the live scroll position scaled by settled ÷ live page height (and window height scaled by `max(1, scale)` when shrinking). During a window resize or maximize, `keepTopCard` pins the visible card indices around the target scroll offset (`resizeKeepIndices`) and uses `followGlideScroll` retries if the jump exceeds the old page height, so separate SwiftUI `contentSize` / `contentOffset` passes can never momentarily unmount every visible card and black out the grid.
 - **Arrow keys:** they scroll using layout maths (`computeFrames`), never by asking a card, which may not exist yet.
 - **One rearrange per slider drag:** while the slider is held, the grid waits for a ~0.2s pause or the release; it used to rearrange at nearly every mark of one drag. Clicks and ⌘− / ⌘= still rearrange after 55 ms.
 - **Rejected: size slider zooms, then settles (v0.5.118).** While held, the grid scaled as one piece and rearranged once on release, like pinching in Photos on iPhone. The owner didn't like it and it was reverted; the slider glides straight to each new arrangement.

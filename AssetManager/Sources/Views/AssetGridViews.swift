@@ -127,6 +127,10 @@ final class GridDragController {
     /// The card held in place during a resize, and how far down its own height the view's top edge sits
     /// (negative: the card starts below the edge). Kept until the resizing stops, so it can't drift.
     @ObservationIgnored var resizeAnchor: (id: String, ratio: CGFloat)?
+    /// Card indices kept mounted around the resize anchor while the window changes size so separate
+    /// contentSize / contentOffset passes during maximize or full screen can never black out the grid.
+    @ObservationIgnored var resizeKeepIndices: Set<Int> = []
+    @ObservationIgnored var resizeKeepUntil: Date = .distantPast
 
     /// Per-list layout inputs computed ONCE per `listVersion`, reused across all column counts,
     /// widths, and layout modes so scaling never remaps or hashes thousands of items.
@@ -997,7 +1001,7 @@ private struct GridScroller: View {
                 let liveHeight = max(1, geo.contentSize.height)
                 let settled = dragController.settledContentHeight
                 let scale = settled > 0 ? settled / liveHeight : 1
-                let h = (max(300, geo.containerSize.height) / 200).rounded(.up) * 200
+                let h = (max(300, geo.containerSize.height * max(1, scale)) / 200).rounded(.up) * 200
                 let step = h / 2
                 let top = max(0, geo.contentOffset.y) * scale
                 return GridWindow(top: (top / step).rounded(.down) * step, height: h, basis: settled)
@@ -1169,10 +1173,12 @@ private struct GridScroller: View {
             try? await Task.sleep(for: .milliseconds(450))
             guard !Task.isCancelled else { return }
             dragController.resizeAnchor = nil
+            dragController.resizeKeepIndices = []
+            dragController.resizeKeepUntil = .distantPast
         }
         guard let anchor = dragController.resizeAnchor,
               let idx = inputs.indexByID[anchor.id] else { return }
-        let new = AssetGalleryLayout.computeFrames(
+        let newResult = AssetGalleryLayout.computeFrames(
             containerWidth: toWidth,
             columns: cols,
             spacing: 14,
@@ -1184,13 +1190,49 @@ private struct GridScroller: View {
             columnHints: hints,
             fastMosaicCacheKey: mosaicKey,
             count: items.count
-        ).frames
+        )
+        let new = newResult.frames
         guard idx < new.count else { return }
-        let target = max(0, new[idx].minY + anchor.ratio * new[idx].height + pad)
+        let viewH = max(300, dragController.gridViewport.height)
+        let newContentHeight = newResult.totalHeight + 2 * pad
+        let newMaxScroll = max(0, newContentHeight - viewH)
+        let rawTarget = new[idx].minY + anchor.ratio * new[idx].height + pad
+        let target = min(max(0, rawTarget), newMaxScroll)
+        // Pin the visible cards around `target` so separate contentSize/contentOffset passes during
+        // maximize or full-screen transitions can never momentarily unmount everything and black out.
+        var keepIndices = Set<Int>()
+        keepIndices.reserveCapacity(96)
+        let keepLow = target - viewH * 0.5
+        let keepHigh = target + viewH * 1.5
+        for k in 0..<new.count {
+            let f = new[k]
+            if f.maxY + pad >= keepLow && f.minY + pad <= keepHigh {
+                keepIndices.insert(k)
+            }
+        }
+        dragController.resizeKeepIndices = keepIndices
+        dragController.resizeKeepUntil = Date().addingTimeInterval(0.6)
         guard abs(target - dragController.scrollOffsetY) > 0.5 else { return }
+        let settled = dragController.settledContentHeight
+        let scale = (settled > 0 && newContentHeight > 1) ? settled / newContentHeight : 1
+        let winH = (max(300, viewH * max(1, scale)) / 200).rounded(.up) * 200
+        let winStep = winH / 2
+        let nextWindow = GridWindow(
+            top: (max(0, target) * scale / winStep).rounded(.down) * winStep,
+            height: winH,
+            basis: settled > 0 ? settled : newContentHeight
+        )
+        dragController.glideFromY = dragController.scrollOffsetY
+        dragController.glideToY = target
+        dragController.glideExpectedMaxY = newMaxScroll
+        dragController.glideUntil = Date().addingTimeInterval(0.6)
+        dragController.glideRetriesLeft = 3
         var t = Transaction()
         t.disablesAnimations = true
-        withTransaction(t) { scrollPosition.scrollTo(y: target) }
+        withTransaction(t) {
+            window = nextWindow
+            scrollPosition.scrollTo(y: target)
+        }
     }
 
     /// A new layout glides (owner's choice, back in v0.5.150): cards on screen before and after slide to
@@ -1471,11 +1513,13 @@ private struct GridScroller: View {
     /// page is tall enough, the landing spot is asked for once more.
     private func followGlideScroll(offset: CGFloat, maxOffset: CGFloat) {
         guard Date() < dragController.glideUntil else { return }
-        let real = offset - dragController.glideFromY
-        if abs(real - glideDelta) > 0.5 {
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) { glideDelta = real }
+        if glidePhase != glideTarget {
+            let real = offset - dragController.glideFromY
+            if abs(real - glideDelta) > 0.5 {
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) { glideDelta = real }
+            }
         }
         let to = dragController.glideToY
         let hasNewHeight = abs(maxOffset - dragController.glideExpectedMaxY) < 40
@@ -1633,10 +1677,11 @@ private struct GridContent: View {
             ? Set([dragController.draggingID, dragController.hiddenID].compactMap { $0 })
             : []
         let keep: Set<String> = Date() < dragController.switchUntil ? dragController.glideKeepBuilt : []
+        let resizeKeep: Set<Int> = Date() < dragController.resizeKeepUntil ? dragController.resizeKeepIndices : []
         let built: [Int] = (isCrossfading && !dragController.crossfadeBuiltIndices.isEmpty && (dragController.crossfadeBuiltIndices.last ?? -1) < items.count)
             ? dragController.crossfadeBuiltIndices
             : visibleBuiltIndices(
-                items: items, frames: frames, low: low, high: high, pinned: pinned, keep: keep
+                items: items, frames: frames, low: low, high: high, pinned: pinned, keep: keep, resizeKeep: resizeKeep
             )
 
         let liveTop = max(0, (window.basis > 0 ? dragController.scrollOffsetY * settledHeight / window.basis : dragController.scrollOffsetY) - 20)
@@ -1758,10 +1803,12 @@ private struct GridContent: View {
         low: CGFloat,
         high: CGFloat,
         pinned: Set<String>,
-        keep: Set<String>
+        keep: Set<String>,
+        resizeKeep: Set<Int> = []
     ) -> [Int] {
         let hasPinned = !pinned.isEmpty
         let hasKeep = !keep.isEmpty
+        let hasResizeKeep = !resizeKeep.isEmpty
         var built: [Int] = []
         built.reserveCapacity(128)
         for i in 0..<items.count {
@@ -1772,7 +1819,9 @@ private struct GridContent: View {
                     continue
                 }
             }
-            if (hasPinned && pinned.contains(items[i].id)) || (hasKeep && keep.contains(items[i].id)) {
+            if (hasResizeKeep && resizeKeep.contains(i))
+                || (hasPinned && pinned.contains(items[i].id))
+                || (hasKeep && keep.contains(items[i].id)) {
                 built.append(i)
             }
         }

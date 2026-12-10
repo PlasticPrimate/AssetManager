@@ -60,13 +60,33 @@ private actor DiskDecodeQueue {
     }
 
     /// Rolling window update (like PHCachingImageManager): keeps in-flight decodes running, prunes
-    /// stale queued prefetches that fell behind the scroll position, promotes visible cards to high
-    /// priority, and appends newly upcoming lookahead cards without cancelling anything in progress.
+    /// stale queued prefetches from BOTH high and low queues when you scroll past them, puts current
+    /// visible cards at the very front of `highQueue`, and queues upcoming lookahead cards in `lowQueue`.
     func updatePrefetch(
         high: [(key: String, work: @Sendable () -> SendableImage?)],
         low: [(key: String, work: @Sendable () -> SendableImage?)]
     ) {
+        let desiredHighKeys = Set(high.map(\.key))
         let desiredLowKeys = Set(low.map(\.key))
+
+        // Prune stale high-priority prefetch cards that scrolled off screen so fast scrollbar drags
+        // never pile hundreds of dead cards in front of the screen you stop on.
+        highQueue.removeAll { key in
+            guard !desiredHighKeys.contains(key),
+                  let job = jobs[key],
+                  !job.isRunning,
+                  job.waiters.isEmpty else { return false }
+            if desiredLowKeys.contains(key) {
+                var demoted = job
+                demoted.isHighPriority = false
+                jobs[key] = demoted
+                lowQueue.append(key)
+            } else {
+                jobs.removeValue(forKey: key)
+            }
+            return true
+        }
+
         lowQueue.removeAll { key in
             guard !desiredLowKeys.contains(key),
                   let job = jobs[key],
@@ -76,13 +96,22 @@ private actor DiskDecodeQueue {
             return true
         }
 
+        // Insert current visible cards at the FRONT of highQueue in screen order so whatever is on
+        // screen right now always decodes before anything else.
+        var promotedFront: [String] = []
+        promotedFront.reserveCapacity(high.count)
         for (key, work) in high {
             if var existing = jobs[key] {
                 existing.isPrefetch = true
-                if !existing.isRunning && !existing.isHighPriority {
-                    existing.isHighPriority = true
-                    if let idx = lowQueue.firstIndex(of: key) { lowQueue.remove(at: idx) }
-                    highQueue.append(key)
+                if !existing.isRunning {
+                    if !existing.isHighPriority {
+                        existing.isHighPriority = true
+                        if let idx = lowQueue.firstIndex(of: key) { lowQueue.remove(at: idx) }
+                        promotedFront.append(key)
+                    } else if let idx = highQueue.firstIndex(of: key) {
+                        highQueue.remove(at: idx)
+                        promotedFront.append(key)
+                    }
                 }
                 jobs[key] = existing
             } else {
@@ -93,8 +122,11 @@ private actor DiskDecodeQueue {
                     waiters: [:],
                     work: work
                 )
-                highQueue.append(key)
+                promotedFront.append(key)
             }
+        }
+        if !promotedFront.isEmpty {
+            highQueue.insert(contentsOf: promotedFront, at: 0)
         }
 
         for (key, work) in low {
@@ -169,7 +201,10 @@ private actor DiskDecodeQueue {
     private func cancelWaiter(key: String, id: UUID) {
         guard let cont = jobs[key]?.waiters.removeValue(forKey: id) else { return }
         cont.resume(returning: nil)
-        if let job = jobs[key], job.waiters.isEmpty, !job.isPrefetch, !job.isRunning {
+        guard let job = jobs[key], job.waiters.isEmpty, !job.isRunning else { return }
+        // If a card scrolled away and cancelled its high-priority wait, drop it from highQueue
+        // even if a previous prefetch had touched it so it never blocks newly visible cards.
+        if !job.isPrefetch || job.isHighPriority {
             jobs.removeValue(forKey: key)
             if job.isHighPriority {
                 if let idx = highQueue.firstIndex(of: key) { highQueue.remove(at: idx) }
@@ -225,13 +260,16 @@ private actor DiskDecodeQueue {
 actor ThumbnailCache {
     static let shared = ThumbnailCache()
 
-    /// Two permanent saved preview sizes (longest side, pixels), like Apple Photos.
+    /// Two permanent saved preview sizes (longest side, pixels), plus tiny ~112px micro-thumbnails
+    /// kept in memory for the whole library so rapid scrollbar drags never show a wall of placeholders.
+    nonisolated static let microTier = MicroThumbnailStore.maxPixelSize
     nonisolated static let smallTier = 560
     nonisolated static let largeTier = 1600
     nonisolated static let gridTiers = [smallTier, largeTier]
     private nonisolated static let cacheFilePrefix = "v2_"
     private nonisolated static let hexTable: [UInt8] = Array("0123456789abcdef".utf8)
 
+    private nonisolated let microMemoryCache = SendableImageCache(countLimit: 8000, totalCostLimit: 300 * 1024 * 1024)
     private nonisolated let smallMemoryCache = SendableImageCache(countLimit: 1600, totalCostLimit: 500 * 1024 * 1024)
     private nonisolated let largeMemoryCache = SendableImageCache(countLimit: 64, totalCostLimit: 240 * 1024 * 1024)
     private nonisolated let fullImageCache = SendableImageCache(countLimit: 14, totalCostLimit: 180 * 1024 * 1024)
@@ -239,6 +277,7 @@ actor ThumbnailCache {
     private nonisolated let smallDiskQueue = DiskDecodeQueue(maxConcurrent: 6)
     private nonisolated let largeDiskQueue = DiskDecodeQueue(maxConcurrent: 2)
     private nonisolated let diskCacheDir: URL
+    private nonisolated let microStore: MicroThumbnailStore
     private let paletteCache = NSCache<NSString, NSArray>()
 
     private nonisolated func memoryCache(for tier: Int) -> SendableImageCache {
@@ -251,8 +290,10 @@ actor ThumbnailCache {
 
     init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-        diskCacheDir = caches.appendingPathComponent("com.atelier.AssetManager/Thumbnails", isDirectory: true)
+        let appCacheDir = caches.appendingPathComponent("com.atelier.AssetManager", isDirectory: true)
+        diskCacheDir = appCacheDir.appendingPathComponent("Thumbnails", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskCacheDir, withIntermediateDirectories: true)
+        microStore = MicroThumbnailStore(cacheDirectory: appCacheDir)
 
         // Quietly clean up pre-v2 multi-tier cache files left on disk after upgrading.
         let dir = diskCacheDir
@@ -270,10 +311,29 @@ actor ThumbnailCache {
         return needed <= CGFloat(smallTier) ? smallTier : largeTier
     }
 
-    /// Instant RAM lookup: the sharpest grid preview already decoded, up to `tier`.
+    /// Instant RAM lookup: the sharpest grid preview already decoded, up to `tier` (560 or 1,600).
     nonisolated func cachedGridThumbnail(for item: AssetItem, upTo tier: Int) -> NSImage? {
         for size in Self.gridTiers.reversed() where size <= tier {
             if let mem = memoryCache(for: size).object(forKey: cacheKey(for: item, size: size)) { return mem }
+        }
+        return nil
+    }
+
+    /// Instant RAM lookup for the tiny ~112px micro-thumbnail (0ms fallback during fast scrollbar drags).
+    nonisolated func cachedMicroThumbnail(for item: AssetItem) -> NSImage? {
+        microMemoryCache.object(forKey: cacheKey(for: item, size: Self.smallTier))
+    }
+
+    /// Instant RAM lookup returning the sharpest image currently in memory (1,600 -> 560 -> 112 micro)
+    /// along with its tier so grid cards know whether to keep upgrading to 560/1,600.
+    nonisolated func cachedBestGridThumbnail(for item: AssetItem, upTo tier: Int) -> (image: NSImage, tier: Int)? {
+        for size in Self.gridTiers.reversed() where size <= tier {
+            if let mem = memoryCache(for: size).object(forKey: cacheKey(for: item, size: size)) {
+                return (mem, size)
+            }
+        }
+        if let micro = cachedMicroThumbnail(for: item) {
+            return (micro, Self.microTier)
         }
         return nil
     }
@@ -365,7 +425,7 @@ actor ThumbnailCache {
             if let mem = cache.object(forKey: key) { return SendableImage(nsImage: mem) }
             if let diskImage = loadFromDisk(key: key) { return SendableImage(nsImage: diskImage) }
             guard let generated = await Self.generate(for: item, maxPixelSize: CGFloat(tier)) else { return nil }
-            saveToDisk(image: generated, key: key)
+            saveToDisk(image: generated, key: key, saveMicro: tier == Self.smallTier)
             return SendableImage(nsImage: generated)
         }
         if let loaded {
@@ -414,6 +474,124 @@ actor ThumbnailCache {
         )
     }
 
+    /// Warms ~112px micro-thumbnails into RAM for the entire library in the background (100% local SSD,
+    /// zero NAS reads): loads existing blobs from `micro_thumbs.sqlite` in one sequential pass and quietly
+    /// backfills any missing ones from already-saved local 560px previews.
+    nonisolated func warmMicroThumbnails(for items: [AssetItem]) async {
+        guard !items.isEmpty else { return }
+        let smallTier = Self.smallTier
+        var seen = Set<String>()
+        seen.reserveCapacity(items.count)
+        var targetKeys: [String] = []
+        targetKeys.reserveCapacity(items.count)
+        for item in items {
+            let key = cacheKey(for: item, size: smallTier)
+            if microMemoryCache.object(forKey: key) != nil { continue }
+            if seen.insert(key).inserted {
+                targetKeys.append(key)
+            }
+        }
+        guard !targetKeys.isEmpty else { return }
+
+        let storedBlobs = microStore.readAllBlobs()
+        var toDecode: [(key: String, data: Data)] = []
+        var missingFromDB: [String] = []
+        toDecode.reserveCapacity(targetKeys.count)
+        for key in targetKeys {
+            if let blob = storedBlobs[key] {
+                toDecode.append((key, blob))
+            } else {
+                missingFromDB.append(key)
+            }
+        }
+
+        // Phase 1: Decode already-stored micro-thumbnails into RAM (6 parallel workers, ~0.3s for 3,000).
+        if !toDecode.isEmpty {
+            let decodeList = toDecode
+            await withTaskGroup(of: Void.self) { group in
+                var next = 0
+                let concurrency = min(6, decodeList.count)
+                for _ in 0..<concurrency {
+                    let entry = decodeList[next]; next += 1
+                    group.addTask { [self] in
+                        if let img = MicroThumbnailStore.decodeBlob(entry.data) {
+                            self.microMemoryCache.setObject(img, forKey: entry.key, cost: Self.cost(of: img))
+                        }
+                    }
+                }
+                while await group.next() != nil {
+                    if Task.isCancelled { group.cancelAll(); break }
+                    if next < decodeList.count {
+                        let entry = decodeList[next]; next += 1
+                        group.addTask { [self] in
+                            if let img = MicroThumbnailStore.decodeBlob(entry.data) {
+                                self.microMemoryCache.setObject(img, forKey: entry.key, cost: Self.cost(of: img))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        guard !Task.isCancelled, !missingFromDB.isEmpty else { return }
+
+        // Phase 2: One-time local backfill from already-saved 560px SSD files (zero NAS traffic).
+        let existingFiles = savedDiskFilenames()
+        var localSources: [(key: String, url: URL)] = []
+        localSources.reserveCapacity(missingFromDB.count)
+        for key in missingFromDB {
+            let jpgName = "\(Self.cacheFilePrefix)\(key).jpg"
+            if existingFiles.contains(jpgName) {
+                localSources.append((key, diskCacheDir.appendingPathComponent(jpgName)))
+            } else {
+                let pngName = "\(Self.cacheFilePrefix)\(key).png"
+                if existingFiles.contains(pngName) {
+                    localSources.append((key, diskCacheDir.appendingPathComponent(pngName)))
+                }
+            }
+        }
+        guard !localSources.isEmpty else { return }
+
+        let sources = localSources
+        await withTaskGroup(of: (String, Data)?.self) { group in
+            var next = 0
+            let concurrency = min(4, sources.count)
+            var pendingWrites: [(String, Data)] = []
+            pendingWrites.reserveCapacity(100)
+
+            for _ in 0..<concurrency {
+                let src = sources[next]; next += 1
+                group.addTask { [self] in
+                    guard let made = MicroThumbnailStore.makeMicro(fromLocalPreviewURL: src.url) else { return nil }
+                    self.microMemoryCache.setObject(made.image, forKey: src.key, cost: Self.cost(of: made.image))
+                    return (src.key, made.data)
+                }
+            }
+
+            while let produced = await group.next() {
+                if let entry = produced {
+                    pendingWrites.append(entry)
+                    if pendingWrites.count >= 100 {
+                        microStore.saveBatch(pendingWrites)
+                        pendingWrites.removeAll(keepingCapacity: true)
+                    }
+                }
+                if Task.isCancelled { group.cancelAll(); break }
+                if next < sources.count {
+                    let src = sources[next]; next += 1
+                    group.addTask { [self] in
+                        guard let made = MicroThumbnailStore.makeMicro(fromLocalPreviewURL: src.url) else { return nil }
+                        self.microMemoryCache.setObject(made.image, forKey: src.key, cost: Self.cost(of: made.image))
+                        return (src.key, made.data)
+                    }
+                }
+            }
+            if !pendingWrites.isEmpty {
+                microStore.saveBatch(pendingWrites)
+            }
+        }
+    }
+
     /// Snapshot of all filenames currently saved in the local disk cache (one directory read instead of
     /// thousands of per-file `stat()` calls when checking which assets need background preparation).
     nonisolated func savedDiskFilenames() -> Set<String> {
@@ -447,7 +625,7 @@ actor ThumbnailCache {
         _ = await PreviewLoader.shared.load(key: key, lane: lane) { [self] in
             if let existing = loadFromDisk(key: key) { return SendableImage(nsImage: existing) }
             guard let generated = await Self.generate(for: item, maxPixelSize: CGFloat(tier)) else { return nil }
-            saveToDisk(image: generated, key: key)
+            saveToDisk(image: generated, key: key, saveMicro: tier == Self.smallTier)
             return SendableImage(nsImage: generated)
         }
     }
@@ -521,8 +699,8 @@ actor ThumbnailCache {
     }
 
     /// Saves transparent images as PNG (preserving see-through areas on PNGs/stickers/WebPs) and opaque
-    /// images as compact 90% JPEG.
-    private nonisolated func saveToDisk(image: NSImage, key: String) {
+    /// images as compact 90% JPEG. For 560px previews, also saves a ~112px micro-thumbnail locally.
+    private nonisolated func saveToDisk(image: NSImage, key: String, saveMicro: Bool = false) {
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
         let keepAlpha = Self.hasMeaningfulAlpha(cg)
         let ext = keepAlpha ? "png" : "jpg"
@@ -535,6 +713,11 @@ actor ThumbnailCache {
         CGImageDestinationAddImage(dest, cg, props)
         guard CGImageDestinationFinalize(dest) else { return }
         try? (data as Data).write(to: url, options: .atomic)
+
+        if saveMicro, let micro = MicroThumbnailStore.encodeMicro(from: cg, preserveAlpha: keepAlpha) {
+            microMemoryCache.setObject(micro.image, forKey: key, cost: Self.cost(of: micro.image))
+            microStore.save(key: key, data: micro.data)
+        }
     }
 
     /// Fast (<0.2ms) check for whether an image actually has see-through pixels, so opaque PNG screenshots

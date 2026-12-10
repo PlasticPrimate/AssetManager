@@ -144,6 +144,8 @@ final class GridDragController {
     }
     @ObservationIgnored var cachedLayout: CachedGridLayout?
     @ObservationIgnored var lastScrollYForPreheat: CGFloat = -.infinity
+    @ObservationIgnored var lastPreheatTime: TimeInterval = 0
+    @ObservationIgnored var preheatTrailingTask: Task<Void, Never>?
     @ObservationIgnored var scrollDirection: CGFloat = 1
 
     /// The layout the grid last showed, so a new sort or layout can keep the same top card in place.
@@ -747,7 +749,7 @@ private struct GridScroller: View {
                 followGlideScroll(offset: value.x, maxOffset: value.y)
                 if abs(value.x - dragController.lastScrollYForPreheat) >= 180 {
                     dragController.lastScrollYForPreheat = value.x
-                    updateRollingPreheat(offsetY: value.x)
+                    scheduleThrottledPreheat(offsetY: value.x)
                 }
             }
             // Coarse version of the scroll position: changes every half screen, not every frame.
@@ -765,7 +767,7 @@ private struct GridScroller: View {
                 return GridWindow(top: (top / step).rounded(.down) * step, height: h, basis: settled)
             } action: { _, newWindow in
                 window = newWindow
-                updateRollingPreheat(offsetY: dragController.scrollOffsetY)
+                scheduleThrottledPreheat(offsetY: dragController.scrollOffsetY)
             }
             .onAppear {
                 dragController.scrollToY = { y in scrollPosition.scrollTo(y: y) }
@@ -787,6 +789,8 @@ private struct GridScroller: View {
                 }
             }
             .onDisappear {
+                dragController.preheatTrailingTask?.cancel()
+                dragController.preheatTrailingTask = nil
                 dragController.scrollToY = nil
                 dragController.revealPicture = nil
                 dragController.keepTopCard = nil
@@ -813,6 +817,24 @@ private struct GridScroller: View {
                 guard old != nil, let new else { return }
                 reveal(new, animated: false)
             }
+    }
+
+    /// Throttles rolling preheat updates during rapid scrollbar drags (~12/sec max instead of 275/sec)
+    /// while always firing a trailing update 60ms after scrolling stops so the exact resting screen
+    /// jumps straight to the front of the decode queue.
+    private func scheduleThrottledPreheat(offsetY: CGFloat) {
+        let now = ProcessInfo.processInfo.systemUptime
+        dragController.preheatTrailingTask?.cancel()
+        if now - dragController.lastPreheatTime >= 0.08 {
+            dragController.lastPreheatTime = now
+            updateRollingPreheat(offsetY: offsetY)
+        }
+        dragController.preheatTrailingTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+            dragController.lastPreheatTime = ProcessInfo.processInfo.systemUptime
+            updateRollingPreheat(offsetY: dragController.scrollOffsetY)
+        }
     }
 
     /// Rolling SSD-to-RAM prefetch window (like PHCachingImageManager): keeps in-flight decodes
@@ -960,7 +982,7 @@ private struct GridScroller: View {
             if before && after { continue }
             hidden.insert(id)
             guard before || after else { continue }
-            let image = ThumbnailCache.shared.cachedGridThumbnail(for: items[k], upTo: 4096)
+            let image = ThumbnailCache.shared.cachedBestGridThumbnail(for: items[k], upTo: 4096)?.image
             if before { copies.append(GhostCard(id: id + "<", rect: a, image: image, fadesIn: false, selected: id == selected)) }
             if after { copies.append(GhostCard(id: id + ">", rect: b, image: image, fadesIn: true, selected: id == selected)) }
             if image == nil, after { missing.append((id + ">", items[k])) }
@@ -1055,7 +1077,7 @@ private struct GridScroller: View {
             let item = items[idx]
             copies.append(GhostCard(
                 id: item.id, rect: r,
-                image: ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: 4096),
+                image: ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: 4096)?.image,
                 fadesIn: false, selected: library.selectedAssetID == item.id
             ))
         }
@@ -1824,6 +1846,8 @@ struct AssetTileView: View, Equatable {
     let initialZone: TileLoadZone
 
     @ViewState private var thumbnail: NSImage?
+    /// Current decoded tier held in `thumbnail` (0 = none, 112 = micro, 560 = small, 1600 = large).
+    @ViewState private var loadedTier: Int = 0
     @ViewState private var isHovered: Bool = false
 
     nonisolated static func == (lhs: AssetTileView, rhs: AssetTileView) -> Bool {
@@ -1843,8 +1867,14 @@ struct AssetTileView: View, Equatable {
         self.previewTier = previewTier
         self.isSelected = isSelected
         self.initialZone = initialZone
-        // Pure 0ms RAM lookup on frame 1 (never reads disk or decodes images on the main thread).
-        _thumbnail = SwiftUI.State(initialValue: ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: previewTier))
+        // Pure 0ms RAM lookup on frame 1 (1,600 -> 560 -> 112 micro), never decoding on the main thread.
+        if let best = ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: previewTier) {
+            _thumbnail = SwiftUI.State(initialValue: best.image)
+            _loadedTier = SwiftUI.State(initialValue: best.tier)
+        } else {
+            _thumbnail = SwiftUI.State(initialValue: nil)
+            _loadedTier = SwiftUI.State(initialValue: 0)
+        }
     }
     /// Which of the − (-1) and + (1) buttons the pointer is over, for its highlight.
     @ViewState private var hoveredStep: Int? = nil
@@ -2069,28 +2099,33 @@ struct AssetTileView: View, Equatable {
         }
         .onScrollVisibilityChange(threshold: 0.01) { visible in
             if isOnScreen != visible {
-                if visible && thumbnail == nil,
-                   let quick = ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: previewTier) {
-                    thumbnail = quick
+                if visible,
+                   let best = ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: previewTier),
+                   best.tier > loadedTier {
+                    thumbnail = best.image
+                    loadedTier = best.tier
                 }
                 isOnScreen = visible
             }
         }
-        // Stable base-preview load: never cancelled when the card crosses from offscreen onto screen.
+        // Stable base-preview load (upgrades micro/empty -> 560px): never cancelled when crossing onto screen.
         // Cards built behind the scroll direction skip decoding so they never steal slots from visible cards.
         .task(id: item.id) {
-            if thumbnail != nil { return }
-            if initialZone == .behind && !isOnScreen { return }
             let base = ThumbnailCache.smallTier
-            if let quick = ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: previewTier) {
-                thumbnail = quick
-                return
+            if loadedTier >= base { return }
+            if initialZone == .behind && !isOnScreen { return }
+            if let best = ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: previewTier),
+               best.tier > loadedTier {
+                thumbnail = best.image
+                loadedTier = best.tier
+                if loadedTier >= base { return }
             }
             if let img = await ThumbnailCache.shared.thumbnail(
                 for: item, maxPixelSize: CGFloat(base), generate: false,
                 highPriority: isOnScreen || initialZone == .visible
-            )?.nsImage, !Task.isCancelled, thumbnail == nil {
+            )?.nsImage, !Task.isCancelled, loadedTier < base {
                 thumbnail = img
+                loadedTier = base
             }
         }
         .task(id: "\(item.id)|\(isOnScreen ? previewTier : 0)") {
@@ -2098,27 +2133,30 @@ struct AssetTileView: View, Equatable {
             guard isOnScreen else {
                 // Card left the viewport: only downgrade from a large 1,600px copy if the small copy
                 // is already hot in RAM (never kick off an SSD read for a card scrolling away).
-                if let current = thumbnail,
-                   max(current.size.width, current.size.height) > CGFloat(base),
+                if loadedTier > base,
                    let quick = ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: base),
-                   quick !== current {
+                   quick !== thumbnail {
                     thumbnail = quick
+                    loadedTier = base
                 }
                 return
             }
             let tier = previewTier
-            // Show the best copy already in memory at once (no blank flash), then load the right size.
-            if let quick = ThumbnailCache.shared.cachedGridThumbnail(for: item, upTo: tier), quick !== thumbnail {
-                thumbnail = quick
+            // Immediately show the best copy already in RAM (1,600 -> 560 -> 112 micro).
+            if let best = ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: tier),
+               best.tier > loadedTier {
+                thumbnail = best.image
+                loadedTier = best.tier
             }
-            if thumbnail == nil,
+            if loadedTier < base,
                let img = await ThumbnailCache.shared.thumbnail(
                    for: item, maxPixelSize: CGFloat(base), highPriority: true
                )?.nsImage,
-               !Task.isCancelled, thumbnail == nil {
+               !Task.isCancelled, loadedTier < base {
                 thumbnail = img
+                loadedTier = base
             }
-            guard !Task.isCancelled, tier != base else { return }
+            guard !Task.isCancelled, tier > base, loadedTier < tier else { return }
             // Upgrading to the larger copy waits 150ms if the exact tier isn't already in RAM, so cards
             // that only fly past during a fast scroll never trigger heavy NAS reads.
             if ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: tier) == nil {
@@ -2129,6 +2167,7 @@ struct AssetTileView: View, Equatable {
                 for: item, maxPixelSize: CGFloat(tier), highPriority: true
             )?.nsImage, !Task.isCancelled {
                 thumbnail = img
+                loadedTier = tier
             }
         }
     }

@@ -165,6 +165,7 @@ final class LibraryStore {
     /// Progress of making small copies ahead of time. Only the slim bar watches this.
     var previewPrep: PreviewPrepProgress?
     @ObservationIgnored private var previewPrepTask: Task<Void, Never>?
+    @ObservationIgnored private var microWarmTask: Task<Void, Never>?
     @ObservationIgnored private var scanToken = 0
     /// Per-root scan generation so an older slow scan can never replace a newer scan's results.
     @ObservationIgnored private var scanGenerationByRoot: [UUID: Int] = [:]
@@ -360,14 +361,16 @@ final class LibraryStore {
         isApplyingViewSettings = false
         applyViewSettings()
         setupVolumeMonitoring()
-        // Start decoding the first screenful of saved SSD thumbnails into RAM immediately so the grid
-        // opens filled in instead of waiting for SwiftUI tile tasks to wake up.
+        // Start decoding the first screenful of saved SSD thumbnails into RAM immediately, and warm
+        // ~112px micro-thumbnails for the entire library in the background (100% local SSD, zero NAS reads)
+        // so even rapid scrollbar drags never show a wall of placeholders.
         let initialPreheat = Array(filteredAssets.prefix(40))
         if !initialPreheat.isEmpty {
             Task.detached(priority: .userInitiated) {
-                await ThumbnailCache.shared.preheatSmallThumbnails(for: initialPreheat)
+                await ThumbnailCache.shared.preheatSmallThumbnails(for: initialPreheat, highPriority: true)
             }
         }
+        warmMicroThumbnails()
         Task { await refreshAll() }
         startBoardSync()
     }
@@ -2515,6 +2518,7 @@ final class LibraryStore {
         if scanToken == token { scanProgress = nil }
         if wasEmpty, !filteredAssets.isEmpty { gridRevealToken += 1 }
         prepareSmallCopies()
+        warmMicroThumbnails()
     }
 
     private func computeFreshMerge(
@@ -2536,6 +2540,27 @@ final class LibraryStore {
     /// Makes the small copy of every picture that doesn't have one saved yet, in the background, so
     /// browsing is instant afterwards (what Photos and Lightroom do on import). Runs again after each scan;
     /// pictures that already have a copy are skipped, so each copy is only ever made once.
+    /// Warms ~112px micro-thumbnails into RAM for the entire library (current view first), reading
+    /// solely from local SSD caches so rapid scrollbar drags never hit a wall of placeholders.
+    private func warmMicroThumbnails() {
+        microWarmTask?.cancel()
+        var seen = Set<String>()
+        seen.reserveCapacity(allAssets.count)
+        var ordered: [AssetItem] = []
+        ordered.reserveCapacity(allAssets.count)
+        for item in filteredAssets where seen.insert(item.id).inserted {
+            ordered.append(item)
+        }
+        for item in allAssets where seen.insert(item.id).inserted {
+            ordered.append(item)
+        }
+        let batch = ordered
+        guard !batch.isEmpty else { return }
+        microWarmTask = Task.detached(priority: .utility) {
+            await ThumbnailCache.shared.warmMicroThumbnails(for: batch)
+        }
+    }
+
     private func prepareSmallCopies() {
         previewPrepTask?.cancel()
         let reachable = Set(roots.filter { isRootAccessible($0) }.map(\.id))

@@ -17,6 +17,7 @@ AssetManager browses pictures and videos **where they already are**, on the Mac 
 | `Services/CatalogStore.swift` | Single local SQLite catalog (`catalog.sqlite`, WAL mode, serialized writes) migrating legacy JSON/defaults. |
 | `Services/LibraryScanner.swift` | Background folder enumerator, image/video metadata reader, and sidecar parser. |
 | `Services/ThumbnailCache.swift` | Two-tier local preview cache (560 / 1,600 px, PNG for transparent assets, JPEG for opaque). |
+| `Services/MicroThumbnailStore.swift` | Packed local SQLite cache of ~112 px micro-thumbnails derived from local 560 px previews. |
 | `Services/PreviewLoader.swift` | Runs slow NAS reads a few at a time in lanes with shared keys and priority promotion. |
 | `Services/DownloadManager.swift` | `gallery-dl` / `yt-dlp` downloads. Stages locally, copies safely with unique names; never overwrites. |
 | `Views/MainWindowView.swift` | Window layout, top bar, Sort/Layout menus, main-window-scoped keyboard/mouse shortcuts. |
@@ -37,7 +38,10 @@ Swift 6.4's `swiftbuild` engine on Command Line Tools alternates its synthesized
   - It makes a 560-pixel copy of every picture, so the grid opens fully filled in.
 - **Later refreshes** (after a download, a crop or a drive reconnecting) do the same quietly, with a slim bar over the grid. Only the affected drive is rescanned.
 - **Two permanent local copy sizes (like Apple Photos):** small (`560` px) for grid cards, filmstrip, Inspector, and color palette; large (`1,600` px) for big grid tiles and fast viewer previews. Pre-v2 multi-tier cache files are swept quietly in the background.
-- **Split RAM caches & prioritized SSD decoding (`ThumbnailCache`):** `560` px (up to 1,600 / 500 MB in RAM) and `1,600` px (up to 64 / 240 MB) use separate memory caches AND separate background SSD decode lanes (`6` concurrent for `560`, `2` for `1,600`) so large upgrades never block basic grid cards. All disk reads and image decodes stay strictly off the main thread; scrolling updates a rolling ~3.5-screen lookahead window without cancelling in-flight decodes, promoting visible cards and pruning stale behind-you prefetches.
+- **Split RAM caches, Apple Photos–style micro-thumbnails & prioritized SSD decoding (`ThumbnailCache`, `MicroThumbnailStore`):**
+  - Tiny `112` px micro-thumbnails (~30–40 KB each in RAM, up to 8,000 / 300 MB) live in a single local SQLite cache (`Caches/com.atelier.AssetManager/micro_thumbs.sqlite`), derived purely from local `560` px previews (zero NAS traffic). They warm into RAM at launch in one sequential pass so even rapid scrollbar drags through thousands of items show real images immediately before snapping crisp to `560` px.
+  - `560` px (up to 1,600 / 500 MB in RAM) and `1,600` px (up to 64 / 240 MB) use separate memory caches AND separate background SSD decode lanes (`6` concurrent for `560`, `2` for `1,600`). All disk reads and image decodes stay strictly off the main thread.
+  - Rolling prefetch is throttled during scrollbar drags and prunes **both** `highQueue` and `lowQueue` of scrolled-past cards (v0.5.163 forgot to prune `highQueue`, causing hundreds of passed cards to pile up ahead of the resting screen).
 - **Transparency preserved:** previews with real see-through pixels save as PNG; opaque images (including opaque PNG screenshots) save as 90% JPEG. Checking alpha uses an RGBA `CGContext` cleared to 0 with `.copy` blend mode (`.alphaOnly` with `DeviceGray` fails in Core Graphics).
 - **Full screen & Crop:** full screen reads the original into a RAM-only viewer copy capped at 3,200 px (with cancellable neighbor preloading so rapid arrow presses never pile up NAS reads). Saving a crop decodes the **full-resolution original** off the main thread, applies rotation and Quick Edit adjustments, preserves PNG transparency, and allocates a fresh filename with `.withoutOverwriting`.
 - **`PreviewLoader`:**

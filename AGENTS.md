@@ -12,6 +12,7 @@
 - Find the cause before changing code. Never release a guess.
 - Ship one change per release, with a short "what to check" list.
 - Ask before changing anything the owner has signed off: sliders, traffic lights, the loading screen.
+- When asked to change one visual property (like font size), change only that property — never alter font family, capitalization or color unasked.
 - Record failed attempts under their HANDOFF item while the work is open, then move them to ARCHITECTURE.md once it ships.
 
 ## Testing

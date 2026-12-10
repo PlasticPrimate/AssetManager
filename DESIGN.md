@@ -30,8 +30,8 @@ The Figma source is at https://www.figma.com/design/ma6nSyZ6tA7BBXMHOi1scX. It d
 | `accentFocus` | `#E8E8EE` | Selection ring |
 
 ## Type
-- **Interface text** uses SF Pro (Geist in Figma). Titles are 13.5pt medium, sidebar section headers (`LIBRARY`, `SOURCES`) are uppercase at 13pt medium to match the top bar's size (owner's preference), sidebar items are 12.5pt, and controls 12pt.
-- **Metadata** uses SF Mono with even-width digits for sizes, paths, speeds and shortcuts, at 10.5–11.5pt.
+- **Interface text** uses SF Pro (Geist in Figma). Titles are 13.5pt medium, top-bar parent labels 13pt, sidebar items 12.5pt, and controls 12pt.
+- **Metadata** uses SF Mono with even-width digits for sizes, paths, speeds and shortcuts, at 10.5–11.5pt. Sidebar section headers (`LIBRARY`, `SOURCES`) stay uppercase SF Mono (`eyebrow`) in `textMuted` at 13pt to match the top bar's size while staying distinct from row items (owner's preference).
 
 ## Shapes
 - Cards and controls have a 6pt corner radius. Menus have 10pt.

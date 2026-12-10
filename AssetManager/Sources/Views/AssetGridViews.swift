@@ -2560,6 +2560,11 @@ private struct GridInteractionOverlay: NSViewRepresentable {
             return frames
         }
 
+        var gridViewportInWindow: CGRect? {
+            guard let vp = library?.drag.gridViewport, vp.width > 50, vp.height > 50 else { return nil }
+            return vp
+        }
+
         func cardFrameInGrid(for id: String) -> CGRect? {
             guard let library else { return nil }
             let items = library.filteredAssets

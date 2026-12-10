@@ -74,6 +74,15 @@ struct PendingHeroOpen {
     let from: CGRect
 }
 
+/// Target waiting for `HeroZoomLayer` to actually mount at `from` before starting its animated flight.
+struct PendingHeroFlight {
+    let assetID: String
+    let to: CGRect
+    let corner: CGFloat
+    let cardRect: CGRect
+    let token: UUID
+}
+
 /// Reads a card's on-screen window frame from the single grid interaction view at open/close,
 /// without per-card AppKit views or per-frame geometry tracking (see "Smoothness rules").
 @MainActor
@@ -91,13 +100,8 @@ enum TileFrames {
               let cardRect = view.cardFrameInGrid(for: id) else { return nil }
         let r = view.convert(cardRect, to: nil)
         let frame = CGRect(x: r.minX, y: content.bounds.height - r.maxY, width: r.width, height: r.height)
-        let gridArea: CGRect
-        if let clip = view.enclosingScrollView?.contentView {
-            let vr = clip.convert(clip.bounds, to: nil)
-            gridArea = CGRect(x: vr.minX, y: content.bounds.height - vr.maxY, width: vr.width, height: vr.height)
-        } else {
-            gridArea = CGRect(x: 0, y: 48, width: content.bounds.width, height: content.bounds.height - 48)
-        }
+        let gridArea = view.gridViewportInWindow
+            ?? CGRect(x: 0, y: 48, width: content.bounds.width, height: content.bounds.height - 48)
         let shown = frame.intersection(gridArea)
         guard !shown.isNull, shown.width * shown.height >= frame.width * frame.height * share else { return nil }
         return frame
@@ -107,6 +111,7 @@ enum TileFrames {
 /// Implemented by the single grid-level interaction view so HeroZoom can read any card's frame on demand.
 @MainActor
 protocol GridCardFrameProviding: AnyObject {
+    var gridViewportInWindow: CGRect? { get }
     func cardFrameInGrid(for id: String) -> CGRect?
 }
 
@@ -127,7 +132,8 @@ extension LibraryStore {
 
     /// Called by the viewer once it knows its stage, to start the flight into it.
     func beginHeroOpen(stage: CGRect) {
-        guard let pending = pendingHeroOpen, pending.assetID == lightboxAssetID else { return }
+        guard stage.width >= 100, stage.height >= 100,
+              let pending = pendingHeroOpen, pending.assetID == lightboxAssetID else { return }
         pendingHeroOpen = nil
         let to = HeroZoom.fittedRect(in: stage, aspect: pending.aspect, chromeless: false)
         flyHero(assetID: pending.assetID, image: pending.image, from: pending.from, to: to, corner: 0,
@@ -141,6 +147,12 @@ extension LibraryStore {
     func closeLightbox() {
         guard let id = lightboxAssetID, !isClosingLightbox else { return }
         if heroZoom?.assetID == id {
+            if pendingHeroFlight?.assetID == id {
+                // Open flight hasn't even left the card yet: cancel cleanly.
+                endHeroZoomNow()
+                lightboxAssetID = nil
+                return
+            }
             finishClosingLightbox(id)
             return
         }
@@ -198,6 +210,7 @@ extension LibraryStore {
     func endHeroZoomNow() {
         heroScrollStart = nil
         pendingHeroOpen = nil
+        pendingHeroFlight = nil
         let waiters = heroFlightWaiters
         heroFlightWaiters.removeAll()
         for cont in waiters.values { cont.resume() }
@@ -237,41 +250,60 @@ extension LibraryStore {
                          drawSize: CGSize, cardRect: CGRect) {
         if heroZoom?.assetID != assetID {
             let startCorner: CGFloat = corner == 0 ? StudioTheme.radiusCard : 0
+            let mountToken = UUID()
+            pendingHeroFlight = PendingHeroFlight(
+                assetID: assetID, to: to, corner: corner, cardRect: cardRect, token: mountToken
+            )
             var t = Transaction()
             t.disablesAnimations = true
             withTransaction(t) {
                 heroZoom = HeroZoom(assetID: assetID, image: image, rect: from, cornerRadius: startCorner,
-                                    drawSize: drawSize, cardRect: cardRect)
+                                    drawSize: drawSize, cardRect: cardRect, token: mountToken)
                 heroHiddenID = assetID
             }
+            // Wait for `HeroZoomLayer.onAppear` -> `launchPendingHeroFlight(token:)` instead of firing
+            // `DispatchQueue.main.async` right away: when `beginHeroOpen` runs inside `.onGeometryChange`,
+            // `DispatchQueue.main.async` can run before the next display commit, overwriting `rect` to
+            // `to` before `HeroZoomLayer` ever renders at `from` and skipping the animation completely.
+            return
         }
-        // Next turn of the run loop, so the start position is drawn before it moves.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, var zoom = self.heroZoom, zoom.assetID == assetID else { return }
-            let token = UUID()
-            zoom.rect = to
-            zoom.cornerRadius = corner
-            zoom.cardRect = cardRect
-            zoom.token = token
-            // Only a flight back into the grid can be scrolled under (the viewer covers it on the way out).
-            let isOpening = self.lightboxAssetID != nil
-            self.heroScrollStart = isOpening ? nil : self.drag.scrollOffsetY
-            // On open: finite 0.34s ease-out-quint reaches 0.0px residual cleanly with `.removed`,
-            // so full-res swaps and neighbor preloading start immediately at 0.34s (no ~1s spring tail).
-            // On close: critically damped spring keeps reversals velocity-preserving and snappy.
-            let animation = isOpening ? HeroZoom.openCurve : HeroZoom.spring
-            let criteria: AnimationCompletionCriteria = isOpening ? .removed : .logicallyComplete
-            withAnimation(animation, completionCriteria: criteria) {
-                self.heroZoom = zoom
-            } completion: { [weak self] in
-                guard let self, self.heroZoom?.token == token else { return }
-                let settledOpenID = isOpening && self.lightboxAssetID == assetID ? assetID : nil
-                self.endHeroZoomNow()
-                // Once the dark viewer is fully settled on top, quietly scroll any partially-visible
-                // opening card into full view behind it so closing flies straight to a settled spot.
-                if let settledOpenID {
-                    _ = self.drag.revealPicture?(settledOpenID)
-                }
+        pendingHeroFlight = nil
+        animateHeroTo(assetID: assetID, to: to, corner: corner, cardRect: cardRect)
+    }
+
+    /// Called by `HeroZoomLayer` once it has mounted at `from`, so SwiftUI always sees a real
+    /// `from -> to` transition in the committed view tree.
+    func launchPendingHeroFlight(token: UUID) {
+        guard let pending = pendingHeroFlight, pending.token == token else { return }
+        pendingHeroFlight = nil
+        animateHeroTo(assetID: pending.assetID, to: pending.to, corner: pending.corner, cardRect: pending.cardRect)
+    }
+
+    private func animateHeroTo(assetID: String, to: CGRect, corner: CGFloat, cardRect: CGRect) {
+        guard var zoom = self.heroZoom, zoom.assetID == assetID else { return }
+        let token = UUID()
+        zoom.rect = to
+        zoom.cornerRadius = corner
+        zoom.cardRect = cardRect
+        zoom.token = token
+        // Only a flight back into the grid can be scrolled under (the viewer covers it on the way out).
+        let isOpening = self.lightboxAssetID != nil
+        self.heroScrollStart = isOpening ? nil : self.drag.scrollOffsetY
+        // On open: finite 0.34s ease-out-quint reaches 0.0px residual cleanly with `.removed`,
+        // so full-res swaps and neighbor preloading start immediately at 0.34s (no ~1s spring tail).
+        // On close: critically damped spring keeps reversals velocity-preserving and snappy.
+        let animation = isOpening ? HeroZoom.openCurve : HeroZoom.spring
+        let criteria: AnimationCompletionCriteria = isOpening ? .removed : .logicallyComplete
+        withAnimation(animation, completionCriteria: criteria) {
+            self.heroZoom = zoom
+        } completion: { [weak self] in
+            guard let self, self.heroZoom?.token == token else { return }
+            let settledOpenID = isOpening && self.lightboxAssetID == assetID ? assetID : nil
+            self.endHeroZoomNow()
+            // Once the dark viewer is fully settled on top, quietly scroll any partially-visible
+            // opening card into full view behind it so closing flies straight to a settled spot.
+            if let settledOpenID {
+                _ = self.drag.revealPicture?(settledOpenID)
             }
         }
     }
@@ -281,6 +313,7 @@ extension LibraryStore {
 /// and a GPU rounded-rect clip (no offscreen `.mask` pass, no coupled-property aspect warp mid-flight).
 struct HeroZoomLayer: View {
     let zoom: HeroZoom
+    let onMounted: () -> Void
 
     var body: some View {
         GeometryReader { geo in
@@ -295,6 +328,12 @@ struct HeroZoomLayer: View {
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
+        .onAppear {
+            // Defer past this commit's frame so Core Animation renders `from` before animating to `to`.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.008) {
+                onMounted()
+            }
+        }
     }
 }
 

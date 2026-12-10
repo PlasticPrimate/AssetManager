@@ -153,9 +153,12 @@ struct MainWindowView: View {
 
             // The picture zooming between its card and the viewer (HeroZoom.swift)
             if let hero = library.heroZoom {
-                HeroZoomLayer(zoom: hero)
-                    .transition(.identity)
-                    .zIndex(25)
+                HeroZoomLayer(zoom: hero) {
+                    library.launchPendingHeroFlight(token: hero.token)
+                }
+                .id(hero.assetID)
+                .transition(.identity)
+                .zIndex(25)
             }
 
             // Quiet Bottom-Center Studio Dark Confirmation / Undo Toast

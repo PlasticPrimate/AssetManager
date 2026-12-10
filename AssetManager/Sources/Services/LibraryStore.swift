@@ -144,6 +144,8 @@ final class LibraryStore {
     @ObservationIgnored var heroScrollStart: CGFloat?
     /// Continuations waiting for the open hero flight to settle before uploading 3,200px full-res textures.
     @ObservationIgnored var heroFlightWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    /// Pending target waiting for `HeroZoomLayer` to mount at `from` before starting the animated flight.
+    @ObservationIgnored var pendingHeroFlight: PendingHeroFlight?
     var pendingHeroOpen: PendingHeroOpen?
     /// Written by the viewer so a close knows where its picture is. Not watched by any view.
     @ObservationIgnored var lightboxStageFrame: CGRect?

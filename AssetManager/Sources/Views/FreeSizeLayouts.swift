@@ -98,9 +98,12 @@ extension AssetGalleryLayout {
         spacing: CGFloat,
         aspectRatios: [CGFloat],
         pixelSizes: [CGSize],
+        precomputedTrueRatios: [CGFloat]? = nil,
         count: Int
     ) -> LayoutResult {
-        let ratios = trueRatios(pixelSizes: pixelSizes, aspectRatios: aspectRatios, count: count)
+        let ratios = (precomputedTrueRatios?.count == count)
+            ? precomputedTrueRatios!
+            : trueRatios(pixelSizes: pixelSizes, aspectRatios: aspectRatios, count: count)
         let target = unit * 0.85
         var frames = [CGRect](repeating: .zero, count: count)
         var y: CGFloat = 0
@@ -147,9 +150,12 @@ extension AssetGalleryLayout {
         sizeSeeds: [UInt64] = [],
         sizeRoles: [Int] = [],
         fastCacheKey: Int? = nil,
+        precomputedTrueRatios: [CGFloat]? = nil,
         count: Int
     ) -> LayoutResult {
-        let ratios = trueRatios(pixelSizes: pixelSizes, aspectRatios: aspectRatios, count: count)
+        let ratios = (precomputedTrueRatios?.count == count)
+            ? precomputedTrueRatios!
+            : trueRatios(pixelSizes: pixelSizes, aspectRatios: aspectRatios, count: count)
         let key: Int
         if let fastCacheKey {
             key = fastCacheKey

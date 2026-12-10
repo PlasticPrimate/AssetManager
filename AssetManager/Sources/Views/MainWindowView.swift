@@ -1,11 +1,16 @@
 import SwiftUI
 
+/// Non-observed holder for toolbar button frames so window resizing never rebuilds `MainWindowView`.
+private final class ToolbarButtonFrames {
+    var sort: CGRect = .zero
+    var layout: CGRect = .zero
+}
+
 struct MainWindowView: View {
     @Bindable var library: LibraryStore
     @Bindable var downloads: DownloadManager
-    /// Sort and Layout buttons' positions (global), to place each menu under its button.
-    @ViewState private var sortButtonFrame: CGRect = .zero
-    @ViewState private var layoutButtonFrame: CGRect = .zero
+    /// Sort and Layout buttons' positions (global), read only when a menu opens (never invalidates body on resize).
+    @ViewState private var buttonFrames = ToolbarButtonFrames()
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -106,12 +111,12 @@ struct MainWindowView: View {
                 // needed (menus stay open after a pick, so it happened often).
                 .onTapGesture(coordinateSpace: .global) { location in
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
-                    if library.isLayoutMenuOpen, sortButtonFrame.contains(location) {
+                    if library.isLayoutMenuOpen, buttonFrames.sort.contains(location) {
                         withAnimation(Self.sortMenuAnimation) {
                             library.isLayoutMenuOpen = false
                             library.isSortMenuOpen = true
                         }
-                    } else if library.isSortMenuOpen, layoutButtonFrame.contains(location) {
+                    } else if library.isSortMenuOpen, buttonFrames.layout.contains(location) {
                         withAnimation(Self.sortMenuAnimation) {
                             library.isSortMenuOpen = false
                             library.isLayoutMenuOpen = true
@@ -128,11 +133,11 @@ struct MainWindowView: View {
 
             // The holders stay put; only the menu itself appears/leaves, so it grows out of its
             // button (its own top-right corner) rather than out of the window corner.
-            toolbarMenuHolder(isOpen: library.isSortMenuOpen, buttonFrame: sortButtonFrame) {
+            toolbarMenuHolder(isOpen: library.isSortMenuOpen, buttonFrame: { buttonFrames.sort }) {
                 SortMenuView(library: library)
             }
             .zIndex(18)
-            toolbarMenuHolder(isOpen: library.isLayoutMenuOpen, buttonFrame: layoutButtonFrame) {
+            toolbarMenuHolder(isOpen: library.isLayoutMenuOpen, buttonFrame: { buttonFrames.layout }) {
                 LayoutMenuView(library: library)
             }
             .zIndex(18)
@@ -332,7 +337,7 @@ struct MainWindowView: View {
         .onGeometryChange(for: CGRect.self) { geo in
             geo.frame(in: .global)
         } action: { frame in
-            sortButtonFrame = frame
+            buttonFrames.sort = frame
         }
     }
 
@@ -343,24 +348,29 @@ struct MainWindowView: View {
         }
     }
 
-    /// Places a toolbar menu under its button's right edge.
+    /// Places a toolbar menu under its button's right edge without evaluating a GeometryReader while closed.
     private func toolbarMenuHolder<Menu: View>(
         isOpen: Bool,
-        buttonFrame: CGRect,
+        buttonFrame: @escaping () -> CGRect,
         @ViewBuilder menu: @escaping () -> Menu
     ) -> some View {
-        GeometryReader { geo in
-            let origin = geo.frame(in: .global).origin
-            ZStack(alignment: .topTrailing) {
-                if isOpen {
-                    menu()
-                        .transition(Self.sortMenuTransition)
+        ZStack(alignment: .topTrailing) {
+            if isOpen {
+                GeometryReader { geo in
+                    let origin = geo.frame(in: .global).origin
+                    let frame = buttonFrame()
+                    ZStack(alignment: .topTrailing) {
+                        menu()
+                            .transition(Self.sortMenuTransition)
+                    }
+                    .padding(.top, max(0, frame.maxY - origin.y + 6))
+                    .padding(.trailing, max(8, geo.size.width - (frame.maxX - origin.x)))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 }
+                .transition(.identity)
             }
-            .padding(.top, max(0, buttonFrame.maxY - origin.y + 6))
-            .padding(.trailing, max(8, geo.size.width - (buttonFrame.maxX - origin.x)))
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         .ignoresSafeArea()
         .allowsHitTesting(isOpen)
     }
@@ -393,7 +403,7 @@ struct MainWindowView: View {
         .onGeometryChange(for: CGRect.self) { geo in
             geo.frame(in: .global)
         } action: { frame in
-            layoutButtonFrame = frame
+            buttonFrames.layout = frame
         }
     }
 }

@@ -131,15 +131,48 @@ final class GridDragController {
     /// contentSize / contentOffset passes during maximize or full screen can never black out the grid.
     @ObservationIgnored var resizeKeepIndices: Set<Int> = []
     @ObservationIgnored var resizeKeepUntil: Date = .distantPast
+    @ObservationIgnored var resizeKeepWidth: CGFloat = 0
+
+    /// Shared 1-slot live-width layout cache between `keepTopCard` and `AssetGalleryLayout` so
+    /// Mosaic/Justified never compute all N frames twice on the same window-resize frame.
+    final class LiveResizeLayoutBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var listVersion: Int = -1
+        private var mode: GridViewMode = .masonry
+        private var columns: Int = 0
+        private var width: CGFloat = -1
+        private var result = AssetGalleryLayout.LayoutResult(frames: [], totalHeight: 0)
+
+        func lookup(listVersion: Int, mode: GridViewMode, columns: Int, width: CGFloat, count: Int) -> AssetGalleryLayout.LayoutResult? {
+            lock.lock(); defer { lock.unlock() }
+            guard self.listVersion == listVersion,
+                  self.mode == mode,
+                  self.columns == columns,
+                  abs(self.width - width) < 0.25,
+                  self.result.frames.count == count else { return nil }
+            return result
+        }
+
+        func store(listVersion: Int, mode: GridViewMode, columns: Int, width: CGFloat, result: AssetGalleryLayout.LayoutResult) {
+            lock.lock(); defer { lock.unlock() }
+            self.listVersion = listVersion
+            self.mode = mode
+            self.columns = columns
+            self.width = width
+            self.result = result
+        }
+    }
+    @ObservationIgnored let liveResizeBox = LiveResizeLayoutBox()
 
     /// Per-list layout inputs computed ONCE per `listVersion`, reused across all column counts,
-    /// widths, and layout modes so scaling never remaps or hashes thousands of items.
+    /// widths, and layout modes so scaling and resizing never remap or hash thousands of items.
     final class ItemLayoutInputs {
         let listVersion: Int
         let ids: [String]
         let indexByID: [String: Int]
         let ratios: [CGFloat]
         var pixelSizes: [CGSize]?
+        var trueRatios: [CGFloat]?
         var seeds: [UInt64]?
 
         init(items: [AssetItem], listVersion: Int) {
@@ -167,6 +200,14 @@ final class GridDragController {
             return computed
         }
 
+        func ensuredTrueRatios(for items: [AssetItem]) -> [CGFloat] {
+            if let trueRatios, trueRatios.count == items.count { return trueRatios }
+            let sizes = ensuredPixelSizes(for: items)
+            let computed = AssetGalleryLayout.trueRatios(pixelSizes: sizes, aspectRatios: ratios, count: items.count)
+            self.trueRatios = computed
+            return computed
+        }
+
         func ensuredSeeds(for items: [AssetItem]) -> [UInt64] {
             if let seeds, seeds.count == items.count { return seeds }
             let computed = items.map(\.layoutSeed)
@@ -189,12 +230,14 @@ final class GridDragController {
         let key: Key
         let indexByID: [String: Int]
         let ratios: [CGFloat]
+        let trueRatios: [CGFloat]
         let sizes: [CGSize]
         let seeds: [UInt64]
         let roles: [Int]
         let tileRoles: [Int]
         let hints: [Int]
         let fastMosaicCacheKey: Int?
+        let masonryPlan: AssetGalleryLayout.MasonryResizePlan?
         let result: AssetGalleryLayout.LayoutResult
     }
     @ObservationIgnored var cachedLayout: CachedGridLayout?
@@ -268,6 +311,7 @@ final class GridDragController {
 
         let inputs = layoutInputs(for: items, listVersion: listVersion)
         let ratios = inputs.ratios
+        let trueRatios = mode.wholePictures ? inputs.ensuredTrueRatios(for: items) : []
         let sizes = mode.wholePictures ? inputs.ensuredPixelSizes(for: items) : []
         let seeds = mode == .mosaic ? inputs.ensuredSeeds(for: items) : []
         let roles = mode == .mosaic ? library.mosaicRoleOverrides(for: items) : []
@@ -278,19 +322,36 @@ final class GridDragController {
         let mosaicKey: Int? = mode == .mosaic
             ? Self.mosaicCacheKey(listVersion: listVersion, columns: columns, mosaicRolesVersion: rolesVersion)
             : nil
-        let layout = AssetGalleryLayout.computeFrames(
-            containerWidth: width,
-            columns: columns,
-            spacing: 14,
-            mode: mode,
-            aspectRatios: ratios,
-            pixelSizes: sizes,
-            sizeSeeds: seeds,
-            sizeRoles: roles,
-            columnHints: hints,
-            fastMosaicCacheKey: mosaicKey,
-            count: items.count
-        )
+        let layout: AssetGalleryLayout.LayoutResult
+        let masonryPlan: AssetGalleryLayout.MasonryResizePlan?
+        if mode == .masonry {
+            let builtMasonry = AssetGalleryLayout.computeMasonryWithPlan(
+                containerWidth: width,
+                columns: columns,
+                spacing: 14,
+                aspectRatios: ratios,
+                columnHints: hints,
+                count: items.count
+            )
+            layout = builtMasonry.result
+            masonryPlan = builtMasonry.plan
+        } else {
+            layout = AssetGalleryLayout.computeFrames(
+                containerWidth: width,
+                columns: columns,
+                spacing: 14,
+                mode: mode,
+                aspectRatios: ratios,
+                pixelSizes: sizes,
+                sizeSeeds: seeds,
+                sizeRoles: roles,
+                columnHints: hints,
+                fastMosaicCacheKey: mosaicKey,
+                precomputedTrueRatios: trueRatios,
+                count: items.count
+            )
+            masonryPlan = nil
+        }
         let key = CachedGridLayout.Key(
             listVersion: listVersion,
             mode: mode,
@@ -303,12 +364,14 @@ final class GridDragController {
             key: key,
             indexByID: inputs.indexByID,
             ratios: ratios,
+            trueRatios: trueRatios,
             sizes: sizes,
             seeds: seeds,
             roles: roles,
             tileRoles: tileRoles,
             hints: hints,
             fastMosaicCacheKey: mosaicKey,
+            masonryPlan: masonryPlan,
             result: layout
         )
         cachedLayoutLRU.insert(built, at: 0)
@@ -987,7 +1050,8 @@ private struct GridScroller: View {
                     t.disablesAnimations = true
                     withTransaction(t) { crossfade = nil }
                 }
-                if abs(value.x - dragController.lastScrollYForPreheat) >= 180 {
+                if Date() >= dragController.resizeKeepUntil,
+                   abs(value.x - dragController.lastScrollYForPreheat) >= 180 {
                     dragController.lastScrollYForPreheat = value.x
                     scheduleThrottledPreheat(offsetY: value.x)
                 }
@@ -1142,6 +1206,8 @@ private struct GridScroller: View {
 
     /// Window or side panel resize: the cards reflow, and the grid scrolls so the top card (the
     /// first in order showing at the top edge) stays where it was, cut off by the same share if it was.
+    /// Uses O(1) closed-form math for Uniform & Masonry and shares `liveResizeBox` with `AssetGalleryLayout`
+    /// for Mosaic & Justified so live dragging never computes all N frames twice per frame.
     private func keepTopCard(fromWidth: CGFloat, toWidth: CGFloat, columns cols: Int) {
         guard fromWidth > 150, toWidth > 150, dragController.draggingID == nil, library.heroZoom == nil,
               abs(fromWidth - toWidth) > 0.25 else { return }
@@ -1150,15 +1216,7 @@ private struct GridScroller: View {
         let pad: CGFloat = 20 // the grid's top padding
         let inputs = dragController.layoutInputs(for: items, listVersion: library.listVersion)
         let mode = library.viewMode
-        let sizes = mode.wholePictures ? inputs.ensuredPixelSizes(for: items) : []
-        let seeds = mode == .mosaic ? inputs.ensuredSeeds(for: items) : []
-        let roles = mode == .mosaic ? library.mosaicRoleOverrides(for: items) : []
-        let hints = mode == .masonry ? library.columnHints(for: items, columns: cols) : []
-        let mosaicKey: Int? = mode == .mosaic
-            ? GridDragController.mosaicCacheKey(
-                listVersion: library.listVersion, columns: cols, mosaicRolesVersion: library.mosaicRolesVersion
-            )
-            : nil
+        let colCount = max(1, cols)
 
         if dragController.resizeAnchor == nil {
             let old = dragController.resolveLayout(
@@ -1167,6 +1225,7 @@ private struct GridScroller: View {
             let top = dragController.scrollOffsetY - pad
             guard top > 0, let i = old.firstIndex(where: { $0.maxY > top }) else { return }
             dragController.resizeAnchor = (items[i].id, (top - old[i].minY) / max(old[i].height, 1))
+            dragController.resizeKeepWidth = 0
         }
         dragController.resizeAnchorClear?.cancel()
         dragController.resizeAnchorClear = Task { @MainActor [dragController] in
@@ -1175,63 +1234,134 @@ private struct GridScroller: View {
             dragController.resizeAnchor = nil
             dragController.resizeKeepIndices = []
             dragController.resizeKeepUntil = .distantPast
+            dragController.resizeKeepWidth = 0
         }
         guard let anchor = dragController.resizeAnchor,
               let idx = inputs.indexByID[anchor.id] else { return }
-        let newResult = AssetGalleryLayout.computeFrames(
-            containerWidth: toWidth,
-            columns: cols,
-            spacing: 14,
-            mode: mode,
-            aspectRatios: inputs.ratios,
-            pixelSizes: sizes,
-            sizeSeeds: seeds,
-            sizeRoles: roles,
-            columnHints: hints,
-            fastMosaicCacheKey: mosaicKey,
-            count: items.count
-        )
-        let new = newResult.frames
-        guard idx < new.count else { return }
-        let viewH = max(300, dragController.gridViewport.height)
-        let newContentHeight = newResult.totalHeight + 2 * pad
-        let newMaxScroll = max(0, newContentHeight - viewH)
-        let rawTarget = new[idx].minY + anchor.ratio * new[idx].height + pad
-        let target = min(max(0, rawTarget), newMaxScroll)
-        // Pin the visible cards around `target` so separate contentSize/contentOffset passes during
-        // maximize or full-screen transitions can never momentarily unmount everything and black out.
-        var keepIndices = Set<Int>()
-        keepIndices.reserveCapacity(96)
-        let keepLow = target - viewH * 0.5
-        let keepHigh = target + viewH * 1.5
-        for k in 0..<new.count {
-            let f = new[k]
-            if f.maxY + pad >= keepLow && f.minY + pad <= keepHigh {
-                keepIndices.insert(k)
+
+        let anchorFrame: CGRect
+        let newTotalHeight: CGFloat
+        var fullFramesForKeep: [CGRect]? = nil
+        let cachedMasonryPlan: AssetGalleryLayout.MasonryResizePlan? = (mode == .masonry
+            && dragController.cachedLayout?.key.listVersion == library.listVersion
+            && dragController.cachedLayout?.key.mode == .masonry
+            && dragController.cachedLayout?.key.columns == cols)
+            ? dragController.cachedLayout?.masonryPlan
+            : nil
+
+        if mode == .uniform {
+            anchorFrame = AssetGalleryLayout.uniformFrame(at: idx, containerWidth: toWidth, columns: colCount, spacing: 14)
+            newTotalHeight = AssetGalleryLayout.uniformTotalHeight(count: items.count, containerWidth: toWidth, columns: colCount, spacing: 14)
+        } else if let plan = cachedMasonryPlan, idx < plan.slots.count {
+            anchorFrame = plan.frame(at: idx, containerWidth: toWidth)
+            newTotalHeight = plan.totalHeight(for: toWidth)
+        } else {
+            let newResult: AssetGalleryLayout.LayoutResult
+            if let hit = dragController.liveResizeBox.lookup(
+                listVersion: library.listVersion, mode: mode, columns: cols, width: toWidth, count: items.count
+            ) {
+                newResult = hit
+            } else {
+                let trueRatios = mode.wholePictures ? inputs.ensuredTrueRatios(for: items) : []
+                let sizes = mode.wholePictures ? inputs.ensuredPixelSizes(for: items) : []
+                let seeds = mode == .mosaic ? inputs.ensuredSeeds(for: items) : []
+                let roles = mode == .mosaic ? library.mosaicRoleOverrides(for: items) : []
+                let hints = mode == .masonry ? library.columnHints(for: items, columns: cols) : []
+                let mosaicKey: Int? = mode == .mosaic
+                    ? GridDragController.mosaicCacheKey(
+                        listVersion: library.listVersion, columns: cols, mosaicRolesVersion: library.mosaicRolesVersion
+                    )
+                    : nil
+                let computed = AssetGalleryLayout.computeFrames(
+                    containerWidth: toWidth,
+                    columns: cols,
+                    spacing: 14,
+                    mode: mode,
+                    aspectRatios: inputs.ratios,
+                    pixelSizes: sizes,
+                    sizeSeeds: seeds,
+                    sizeRoles: roles,
+                    columnHints: hints,
+                    fastMosaicCacheKey: mosaicKey,
+                    precomputedTrueRatios: trueRatios,
+                    count: items.count
+                )
+                dragController.liveResizeBox.store(
+                    listVersion: library.listVersion, mode: mode, columns: cols, width: toWidth, result: computed
+                )
+                newResult = computed
             }
+            guard idx < newResult.frames.count else { return }
+            anchorFrame = newResult.frames[idx]
+            newTotalHeight = newResult.totalHeight
+            fullFramesForKeep = newResult.frames
         }
-        dragController.resizeKeepIndices = keepIndices
+
+        let viewH = max(300, dragController.gridViewport.height)
+        let newContentHeight = newTotalHeight + 2 * pad
+        let newMaxScroll = max(0, newContentHeight - viewH)
+        let rawTarget = anchorFrame.minY + anchor.ratio * anchorFrame.height + pad
+        let target = min(max(0, rawTarget), newMaxScroll)
+
+        // Pin the visible cards around `target` on resize start or big jumps (maximize/full screen)
+        // without rebuilding a Set<Int> across 10,000 items on every 1px drag tick.
+        let isJump = abs(toWidth - fromWidth) > 80
+        if dragController.resizeKeepIndices.isEmpty || abs(toWidth - dragController.resizeKeepWidth) > 80 {
+            var keepIndices = Set<Int>()
+            keepIndices.reserveCapacity(96)
+            let keepLow = target - viewH * 0.5
+            let keepHigh = target + viewH * 1.5
+            if mode == .uniform {
+                let cw = max(40, (toWidth - 14 * CGFloat(colCount - 1)) / CGFloat(colCount))
+                let stepY = cw + 14
+                let firstRow = max(0, Int(floor((keepLow - pad) / max(1, stepY))))
+                let lastRow = max(firstRow, Int(ceil((keepHigh - pad) / max(1, stepY))))
+                let lo = min(items.count, firstRow * colCount)
+                let hi = min(items.count, (lastRow + 1) * colCount)
+                for k in lo..<hi { keepIndices.insert(k) }
+            } else if let plan = cachedMasonryPlan {
+                for k in 0..<plan.slots.count {
+                    let f = plan.frame(at: k, containerWidth: toWidth)
+                    if f.maxY + pad >= keepLow && f.minY + pad <= keepHigh { keepIndices.insert(k) }
+                }
+            } else if let frames = fullFramesForKeep {
+                for k in 0..<frames.count {
+                    let f = frames[k]
+                    if f.maxY + pad >= keepLow && f.minY + pad <= keepHigh { keepIndices.insert(k) }
+                }
+            }
+            dragController.resizeKeepIndices = keepIndices
+            dragController.resizeKeepWidth = toWidth
+        }
         dragController.resizeKeepUntil = Date().addingTimeInterval(0.6)
+
         guard abs(target - dragController.scrollOffsetY) > 0.5 else { return }
-        let settled = dragController.settledContentHeight
-        let scale = (settled > 0 && newContentHeight > 1) ? settled / newContentHeight : 1
-        let winH = (max(300, viewH * max(1, scale)) / 200).rounded(.up) * 200
-        let winStep = winH / 2
-        let nextWindow = GridWindow(
-            top: (max(0, target) * scale / winStep).rounded(.down) * winStep,
-            height: winH,
-            basis: settled > 0 ? settled : newContentHeight
-        )
-        dragController.glideFromY = dragController.scrollOffsetY
-        dragController.glideToY = target
-        dragController.glideExpectedMaxY = newMaxScroll
-        dragController.glideUntil = Date().addingTimeInterval(0.6)
-        dragController.glideRetriesLeft = 3
-        var t = Transaction()
-        t.disablesAnimations = true
-        withTransaction(t) {
-            window = nextWindow
-            scrollPosition.scrollTo(y: target)
+        let needsRetry = isJump || target > dragController.maxScrollOffsetY - 1
+        if needsRetry {
+            let settled = dragController.settledContentHeight
+            let scale = (settled > 0 && newContentHeight > 1) ? settled / newContentHeight : 1
+            let winH = (max(300, viewH * max(1, scale)) / 200).rounded(.up) * 200
+            let winStep = winH / 2
+            let nextWindow = GridWindow(
+                top: (max(0, target) * scale / winStep).rounded(.down) * winStep,
+                height: winH,
+                basis: settled > 0 ? settled : newContentHeight
+            )
+            dragController.glideFromY = dragController.scrollOffsetY
+            dragController.glideToY = target
+            dragController.glideExpectedMaxY = newMaxScroll
+            dragController.glideUntil = Date().addingTimeInterval(0.6)
+            dragController.glideRetriesLeft = 3
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
+                window = nextWindow
+                scrollPosition.scrollTo(y: target)
+            }
+        } else {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { scrollPosition.scrollTo(y: target) }
         }
     }
 
@@ -1699,6 +1829,10 @@ private struct GridContent: View {
             sizeRoles: cached.roles,
             columnHints: cached.hints,
             fastMosaicCacheKey: cached.fastMosaicCacheKey,
+            precomputedTrueRatios: cached.trueRatios,
+            masonryPlan: cached.masonryPlan,
+            liveResizeBox: dragController.liveResizeBox,
+            listVersion: library.listVersion,
             builtIndices: built,
             precomputedWidth: settledWidth,
             precomputedResult: cached.result
@@ -1754,20 +1888,14 @@ private struct GridContent: View {
         } action: { origin in
             dragController.layoutMoved(to: origin)
         }
-        .background(
-            GeometryReader { layoutGeo in
-                Color.clear
-                    .onAppear {
-                        library.gridLayoutWidth = max(100, layoutGeo.size.width)
-                    }
-                    .onChange(of: layoutGeo.size.width) { oldWidth, newWidth in
-                        dragController.keepTopCard?(
-                            max(100, oldWidth), max(100, newWidth), renderedColumns
-                        )
-                        library.gridLayoutWidth = max(100, newWidth)
-                    }
+        .onGeometryChange(for: CGFloat.self) { geo in
+            max(100, geo.size.width)
+        } action: { oldWidth, newWidth in
+            if oldWidth > 100, abs(newWidth - oldWidth) > 0.25 {
+                dragController.keepTopCard?(oldWidth, newWidth, renderedColumns)
             }
-        )
+            library.gridLayoutWidth = newWidth
+        }
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
         .animation(Self.modeSpring, value: mode)
@@ -2012,6 +2140,13 @@ struct AssetGalleryLayout: Layout {
     var columnHints: [Int] = []
     /// O(1) cache key for Mosaic slice trees so width/column layout passes skip hashing all items.
     var fastMosaicCacheKey: Int? = nil
+    /// Precomputed true aspect ratios for Justified/Mosaic so live resizes skip remapping N items.
+    var precomputedTrueRatios: [CGFloat] = []
+    /// Precomputed column assignments & cumulative inverse ratios for O(1)/O(visible) Masonry resizes.
+    var masonryPlan: MasonryResizePlan? = nil
+    /// Shared 1-slot live-width cache so `keepTopCard` and `AssetGalleryLayout` never compute twice.
+    var liveResizeBox: GridDragController.LiveResizeLayoutBox? = nil
+    var listVersion: Int = -1
     /// Which pictures the subviews are (in order). nil = every picture is built.
     var builtIndices: [Int]? = nil
     /// Settled-width frames already computed by `GridContent`, so scrolling never runs `computeFrames` twice.
@@ -2021,6 +2156,111 @@ struct AssetGalleryLayout: Layout {
     struct LayoutResult {
         let frames: [CGRect]
         let totalHeight: CGFloat
+    }
+
+    /// Column assignments in Masonry never change with width (judged at fixed 240pt), so each card's
+    /// frame at any live width `W` is an O(1) linear formula: `y = colWidth(W) * invSumAbove + spacing * countAbove`.
+    struct MasonryResizePlan {
+        struct Slot {
+            let col: Int
+            let invRatio: CGFloat
+            let invSumAbove: CGFloat
+            let countAbove: Int
+        }
+        let columns: Int
+        let spacing: CGFloat
+        let slots: [Slot]
+        let colTotalInvSum: [CGFloat]
+        let colTotalCount: [Int]
+
+        func colWidth(for containerWidth: CGFloat) -> CGFloat {
+            let colCount = max(1, columns)
+            return max(40, (containerWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
+        }
+
+        func totalHeight(for containerWidth: CGFloat) -> CGFloat {
+            let cw = colWidth(for: containerWidth)
+            var maxH: CGFloat = 0
+            for c in 0..<colTotalInvSum.count {
+                let h = cw * colTotalInvSum[c] + spacing * CGFloat(colTotalCount[c])
+                if h > maxH { maxH = h }
+            }
+            return max(0, maxH - spacing)
+        }
+
+        func frame(at idx: Int, containerWidth: CGFloat) -> CGRect {
+            let cw = colWidth(for: containerWidth)
+            let s = slots[idx]
+            let x = CGFloat(s.col) * (cw + spacing)
+            let y = cw * s.invSumAbove + spacing * CGFloat(s.countAbove)
+            return CGRect(x: x, y: y, width: cw, height: cw * s.invRatio)
+        }
+    }
+
+    static func uniformTotalHeight(count: Int, containerWidth: CGFloat, columns: Int, spacing: CGFloat) -> CGFloat {
+        guard count > 0, containerWidth > 0 else { return 0 }
+        let colCount = max(1, columns)
+        let cw = max(40, (containerWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
+        let rows = (count + colCount - 1) / colCount
+        return CGFloat(rows) * cw + CGFloat(max(0, rows - 1)) * spacing
+    }
+
+    static func uniformFrame(at idx: Int, containerWidth: CGFloat, columns: Int, spacing: CGFloat) -> CGRect {
+        let colCount = max(1, columns)
+        let cw = max(40, (containerWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
+        let col = idx % colCount
+        let row = idx / colCount
+        return CGRect(x: CGFloat(col) * (cw + spacing), y: CGFloat(row) * (cw + spacing), width: cw, height: cw)
+    }
+
+    static func computeMasonryWithPlan(
+        containerWidth: CGFloat,
+        columns: Int,
+        spacing: CGFloat,
+        aspectRatios: [CGFloat],
+        columnHints: [Int] = [],
+        count: Int
+    ) -> (result: LayoutResult, plan: MasonryResizePlan) {
+        let colCount = max(1, columns)
+        guard count > 0, containerWidth > 0 else {
+            return (
+                LayoutResult(frames: [], totalHeight: 0),
+                MasonryResizePlan(columns: colCount, spacing: spacing, slots: [], colTotalInvSum: [], colTotalCount: [])
+            )
+        }
+        let colWidth = max(40, (containerWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
+        var frames: [CGRect] = []
+        frames.reserveCapacity(count)
+        var slots: [MasonryResizePlan.Slot] = []
+        slots.reserveCapacity(count)
+        var colInvSum = Array(repeating: CGFloat(0), count: colCount)
+        var colCountSoFar = Array(repeating: 0, count: colCount)
+        var refHeights = Array(repeating: CGFloat(0), count: colCount)
+        let refWidth: CGFloat = 240
+        for idx in 0..<count {
+            let base = idx % colCount
+            var col = base
+            if base > 0, refHeights[base - 1] < refHeights[col] - 0.5 { col = base - 1 }
+            if base + 1 < colCount, refHeights[base + 1] < refHeights[col] - 0.5 { col = base + 1 }
+            if idx < columnHints.count, columnHints[idx] >= 0, columnHints[idx] < colCount { col = columnHints[idx] }
+            let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
+            let invRatio = 1.0 / max(0.35, ratio)
+            let invAbove = colInvSum[col]
+            let cntAbove = colCountSoFar[col]
+            slots.append(MasonryResizePlan.Slot(col: col, invRatio: invRatio, invSumAbove: invAbove, countAbove: cntAbove))
+            let x = CGFloat(col) * (colWidth + spacing)
+            let y = colWidth * invAbove + spacing * CGFloat(cntAbove)
+            let tileH = colWidth * invRatio
+            frames.append(CGRect(x: x, y: y, width: colWidth, height: tileH))
+            colInvSum[col] = invAbove + invRatio
+            colCountSoFar[col] = cntAbove + 1
+            refHeights[col] += refWidth * invRatio + spacing
+        }
+        let plan = MasonryResizePlan(
+            columns: colCount, spacing: spacing, slots: slots,
+            colTotalInvSum: colInvSum, colTotalCount: colCountSoFar
+        )
+        return (LayoutResult(frames: frames, totalHeight: plan.totalHeight(for: containerWidth)), plan)
     }
 
     static func computeFrames(
@@ -2034,6 +2274,7 @@ struct AssetGalleryLayout: Layout {
         sizeRoles: [Int] = [],
         columnHints: [Int] = [],
         fastMosaicCacheKey: Int? = nil,
+        precomputedTrueRatios: [CGFloat]? = nil,
         count: Int
     ) -> LayoutResult {
         guard count > 0, containerWidth > 0 else {
@@ -2054,20 +2295,23 @@ struct AssetGalleryLayout: Layout {
             return computeFrames(
                 containerWidth: fallback, columns: columns, spacing: spacing, mode: mode,
                 aspectRatios: aspectRatios, pixelSizes: pixelSizes, sizeSeeds: sizeSeeds, sizeRoles: sizeRoles,
-                columnHints: columnHints, fastMosaicCacheKey: fastMosaicCacheKey, count: count
+                columnHints: columnHints, fastMosaicCacheKey: fastMosaicCacheKey,
+                precomputedTrueRatios: precomputedTrueRatios, count: count
             )
         }
         if mode == .justified {
             return justifiedFrames(
                 containerWidth: containerWidth, unit: colWidth, spacing: spacing,
-                aspectRatios: aspectRatios, pixelSizes: pixelSizes, count: count
+                aspectRatios: aspectRatios, pixelSizes: pixelSizes,
+                precomputedTrueRatios: precomputedTrueRatios, count: count
             )
         }
         if mode == .mosaic {
             return mosaicFrames(
                 containerWidth: containerWidth, columns: colCount, unit: colWidth, spacing: spacing,
                 aspectRatios: aspectRatios, pixelSizes: pixelSizes, sizeSeeds: sizeSeeds,
-                sizeRoles: sizeRoles, fastCacheKey: fastMosaicCacheKey, count: count
+                sizeRoles: sizeRoles, fastCacheKey: fastMosaicCacheKey,
+                precomputedTrueRatios: precomputedTrueRatios, count: count
             )
         } else if mode == .uniform {
             for idx in 0..<count {
@@ -2126,6 +2370,7 @@ struct AssetGalleryLayout: Layout {
             sizeRoles: sizeRoles,
             columnHints: columnHints,
             fastMosaicCacheKey: fastMosaicCacheKey,
+            precomputedTrueRatios: precomputedTrueRatios.isEmpty ? nil : precomputedTrueRatios,
             count: count
         )
     }
@@ -2141,23 +2386,67 @@ struct AssetGalleryLayout: Layout {
     func makeCache(subviews: Subviews) -> Cache { Cache() }
 
     private func frames(for width: CGFloat, subviews: Subviews, cache: inout Cache) -> LayoutResult {
+        let count = builtIndices == nil ? subviews.count : aspectRatios.count
         if let precomputedResult, abs(width - precomputedWidth) < 0.5,
-           precomputedResult.frames.count == (builtIndices == nil ? subviews.count : aspectRatios.count) {
+           precomputedResult.frames.count == count {
             return precomputedResult
         }
-        if cache.width == width { return cache.result }
-        let count = builtIndices == nil ? subviews.count : aspectRatios.count
+        if abs(cache.width - width) < 0.25, cache.result.frames.count == count {
+            return cache.result
+        }
+        if let liveResizeBox, listVersion >= 0,
+           let shared = liveResizeBox.lookup(listVersion: listVersion, mode: mode, columns: columns, width: width, count: count) {
+            cache = Cache(width: width, result: shared)
+            return shared
+        }
         let result = computeFrames(containerWidth: width, count: count)
+        if let liveResizeBox, listVersion >= 0 {
+            liveResizeBox.store(listVersion: listVersion, mode: mode, columns: columns, width: width, result: result)
+        }
         cache = Cache(width: width, result: result)
         return result
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
         let width = proposal.width ?? 1000
+        let count = builtIndices == nil ? subviews.count : aspectRatios.count
+        if mode == .uniform, width.isFinite {
+            return CGSize(width: width, height: Self.uniformTotalHeight(count: count, containerWidth: width, columns: columns, spacing: spacing))
+        }
+        if mode == .masonry, width.isFinite, let plan = masonryPlan, plan.columns == max(1, columns), plan.slots.count == count {
+            return CGSize(width: width, height: plan.totalHeight(for: width))
+        }
         return CGSize(width: width, height: frames(for: width, subviews: subviews, cache: &cache).totalHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        let count = builtIndices == nil ? subviews.count : aspectRatios.count
+        if mode == .uniform, bounds.width.isFinite {
+            for (k, subview) in subviews.enumerated() {
+                let idx = builtIndices.map { k < $0.count ? $0[k] : -1 } ?? k
+                guard idx >= 0, idx < count else { continue }
+                let f = Self.uniformFrame(at: idx, containerWidth: bounds.width, columns: columns, spacing: spacing)
+                subview.place(
+                    at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: f.width, height: f.height)
+                )
+            }
+            return
+        }
+        if mode == .masonry, bounds.width.isFinite, let plan = masonryPlan, plan.columns == max(1, columns), plan.slots.count == count {
+            for (k, subview) in subviews.enumerated() {
+                let idx = builtIndices.map { k < $0.count ? $0[k] : -1 } ?? k
+                guard idx >= 0, idx < count else { continue }
+                let f = plan.frame(at: idx, containerWidth: bounds.width)
+                subview.place(
+                    at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: f.width, height: f.height)
+                )
+            }
+            return
+        }
         let result = frames(for: bounds.width, subviews: subviews, cache: &cache)
         for (k, subview) in subviews.enumerated() {
             let idx = builtIndices.map { k < $0.count ? $0[k] : -1 } ?? k

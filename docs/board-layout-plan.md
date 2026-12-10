@@ -8,7 +8,7 @@ The folder on the NAS is the source of truth. Each folder keeps its own arrangem
 ## Where it lives
 - Each folder gets a hidden `.board/` folder.
 - Each Mac writes only its own file (`.board/mac-studio.json`, `.board/macbook-air.json`): write to a temp file, then rename. It reads the others and merges them. One file per Mac avoids conflict copies.
-- Views with no folder (All Assets, Recent, Favorites, Downloads) save to `.board/views/<view>/<mac>.json` at the top of the first library folder.
+- Views with no folder (All Assets, Recent, Favorites, Downloads) save to `.board/views/<view>/<mac>.json` at the top of the first library folder (owner approved).
 - A folder the app can't write to keeps its layout on this Mac only.
 
 ## Saved per folder, shared between Macs
@@ -37,6 +37,7 @@ The folder on the NAS is the source of truth. Each folder keeps its own arrangem
 - Within a few seconds: while a folder is open, the app re-reads that folder's small `.board` files every few seconds, plus on opening a folder and on switching back to the app. (Macs aren't told when a file on the NAS changes, so they must look.)
 - Newest change wins, per card and per kind (spot, size, favourite), like Figma. A move on the Air and a resize on the Studio both survive.
 - Times use a clock with a counter, so a Mac whose clock runs off can't beat a newer change.
+- Saved columns drift from Uniform after drags in Custom (see ARCHITECTURE.md, Masonry); Tidy Columns then applies on both Macs (owner accepted).
 - If the NAS is offline, nothing is written and nothing is treated as deleted. A file gone for 90 days loses its saved spot.
 
 ## Moving over from today

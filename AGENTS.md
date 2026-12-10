@@ -9,7 +9,7 @@
 
 ## Working rules
 - `git pull` first, because the other agent may have shipped.
-- Find the cause before changing code. Never release a guess.
+- **No backtracking, no guesses:** prove the exact cause before changing code—if reading code alone isn't 100% conclusive, ask the owner to approve one targeted local diagnostic instead of shipping a guess (v0.5.166–173 backtracked on working zoom and full-res loading via rapid unverified patches). Audit working behavior in the touched area before shipping so nothing regresses.
 - Ship one change per release, with a short "what to check" list.
 - Ask before changing anything the owner has signed off: sliders, traffic lights, the loading screen.
 - When asked to change one visual property (like font size), change only that property — never alter font family, capitalization or color unasked.

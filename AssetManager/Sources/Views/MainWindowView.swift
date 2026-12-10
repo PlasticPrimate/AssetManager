@@ -203,6 +203,9 @@ struct MainWindowView: View {
         .sheet(item: $library.renamingAsset) { asset in
             RenameAssetSheet(asset: asset, library: library)
         }
+        .sheet(item: $library.renamingDevice) { device in
+            RenameDeviceSheet(device: device, library: library)
+        }
         .onAppear {
             let store = library
             downloads.onDownloadCompleted = { [weak store] folder in
@@ -223,15 +226,29 @@ struct MainWindowView: View {
 
             // Breadcrumb + count chip (aligned dead-center with traffic lights)
             HStack(spacing: 7) {
-                Text(library.breadcrumbTitle.parent)
-                    .font(StudioTheme.ui(13))
-                    .foregroundStyle(StudioTheme.textSecondary)
-                Text("/")
-                    .font(StudioTheme.ui(13))
-                    .foregroundStyle(StudioTheme.textMuted)
-                Text(library.breadcrumbTitle.current)
-                    .font(StudioTheme.ui(13.5, weight: .medium))
-                    .foregroundStyle(StudioTheme.textPrimary)
+                let segments = library.breadcrumbSegments
+                ForEach(Array(segments.enumerated()), id: \.offset) { idx, segment in
+                    if idx > 0 {
+                        Text("/")
+                            .font(StudioTheme.ui(13))
+                            .foregroundStyle(StudioTheme.textMuted)
+                    }
+                    let isLast = idx == segments.count - 1
+                    if let target = segment.selection, !isLast {
+                        Button {
+                            library.selection = target
+                        } label: {
+                            Text(segment.title)
+                                .font(StudioTheme.ui(13))
+                                .foregroundStyle(StudioTheme.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Text(segment.title)
+                            .font(isLast ? StudioTheme.ui(13.5, weight: .medium) : StudioTheme.ui(13))
+                            .foregroundStyle(isLast ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                    }
+                }
 
                 Text("\(library.filteredAssets.count)")
                     .font(StudioTheme.mono(10.5))
@@ -578,6 +595,94 @@ private struct RenameAssetSheet: View {
 
     private func commitRename() {
         library.renameAsset(asset, to: draftName)
+        dismiss()
+    }
+}
+
+private struct RenameDeviceSheet: View {
+    let device: StorageDevice
+    @Bindable var library: LibraryStore
+    @Environment(\.dismiss) private var dismiss
+    @ViewState private var draftName: String = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Rename Device")
+                .font(StudioTheme.ui(14, weight: .semibold))
+                .foregroundStyle(StudioTheme.textPrimary)
+
+            Text("Changes how this device is shown in Sources without touching any files.")
+                .font(StudioTheme.ui(12))
+                .foregroundStyle(StudioTheme.textSecondary)
+
+            TextField("Device name", text: $draftName)
+                .textFieldStyle(.plain)
+                .font(StudioTheme.ui(13))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .focused($isFocused)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(StudioTheme.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                        )
+                )
+                .onSubmit {
+                    commitRename()
+                }
+
+            HStack {
+                if library.hasCustomDeviceName(device.id) {
+                    Button("Reset") {
+                        library.renameDevice(device, to: "")
+                        dismiss()
+                    }
+                    .buttonStyle(.plain)
+                    .font(StudioTheme.ui(12, weight: .medium))
+                    .foregroundStyle(StudioTheme.textSecondary)
+                }
+
+                Spacer()
+
+                Button("Cancel") {
+                    dismiss()
+                }
+                .buttonStyle(.plain)
+                .font(StudioTheme.ui(12, weight: .medium))
+                .foregroundStyle(StudioTheme.textSecondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+
+                Button("Save") {
+                    commitRename()
+                }
+                .buttonStyle(.plain)
+                .font(StudioTheme.ui(12, weight: .medium))
+                .foregroundStyle(StudioTheme.bgCanvas)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
+                .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 360)
+        .background(StudioTheme.bgSidebar)
+        .preferredColorScheme(.dark)
+        .onAppear {
+            draftName = device.name
+            DispatchQueue.main.async {
+                isFocused = true
+            }
+        }
+    }
+
+    private func commitRename() {
+        library.renameDevice(device, to: draftName)
         dismiss()
     }
 }

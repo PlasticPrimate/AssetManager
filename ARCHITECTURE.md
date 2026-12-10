@@ -152,6 +152,9 @@ Cards rebuild whenever something they watch changes. Scroll position (while edge
 ### Top bar spans the whole window
 The Inspector used to squeeze the top bar, so buttons slid out from under the mouse. Its buttons are plain icons that show a box only while active.
 
+### Sources: grouped by device with a collapsible folder tree
+Added folders are grouped by physical or network device (e.g. ZimaOS Server, this Mac, external drives) using macOS volume metadata (`StorageDeviceResolver`), persisted on each root so offline NAS shares keep their device grouping and status dot. Clicking a device shows all its assets; clicking a chevron collapses or expands independently. The full nested folder tree is collected during the existing single directory enumerator pass (zero extra NAS round-trips) with folders collapsed by default and expand/collapse state + custom device names persisted locally.
+
 ### Traffic lights and full screen (v0.5.88–v0.5.94)
 - **Placement:** centered in the 48pt top bar, at x 16/36/56.
 - **During resizes:** macOS resets them on every frame. `ChromeTrackingView` corrects them inside the same update.

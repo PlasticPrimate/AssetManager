@@ -1,22 +1,221 @@
 import Foundation
+import IOKit.ps
 import SwiftUI
+import SystemConfiguration
 
 enum StorageKind: String, Codable, Sendable {
     case local
     case smb
+    case external
 
     var label: String {
         switch self {
         case .local: return "Local"
         case .smb: return "SMB"
+        case .external: return "External"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .local: return "laptopcomputer"
-        case .smb: return "externaldrive.connected.to.line.below"
+        case .local: return StorageDeviceResolver.localMacSymbolName
+        case .smb: return "server.rack"
+        case .external: return "externaldrive"
         }
+    }
+}
+
+struct ResolvedStorageDevice: Hashable, Sendable {
+    let id: String
+    let name: String
+    let kind: StorageKind
+}
+
+/// Resolves which physical/network device a folder path lives on (this Mac, a NAS/SMB server,
+/// or an external drive) so Sources can group added folders by device even across shares.
+enum StorageDeviceResolver {
+    static let localDeviceID = "local"
+
+    static let localMacSymbolName: String = {
+        let lower = localComputerName().lowercased()
+        if lower.contains("macbook") { return "laptopcomputer" }
+        if lower.contains("studio") { return "macstudio" }
+        if lower.contains("mini") { return "macmini" }
+        if lower.contains("mac pro") { return "macpro.gen3" }
+        if lower.contains("imac") { return "desktopcomputer" }
+        return hasInternalBattery() ? "laptopcomputer" : "desktopcomputer"
+    }()
+
+    static func localComputerName() -> String {
+        if let name = SCDynamicStoreCopyComputerName(nil, nil) as String?,
+           !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return name
+        }
+        if let host = Host.current().localizedName,
+           !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return host
+        }
+        return "This Mac"
+    }
+
+    private static func hasInternalBattery() -> Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else {
+            return false
+        }
+        for source in list {
+            if let desc = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
+               let type = desc[kIOPSTypeKey as String] as? String,
+               type == (kIOPSInternalBatteryType as String) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func normalizePath(_ path: String) -> String {
+        guard path.count > 1, path.hasSuffix("/") else { return path }
+        return String(path.dropLast())
+    }
+
+    static func volumeComponent(from path: String) -> String? {
+        let parts = path.split(separator: "/")
+        guard parts.count >= 2, parts[0] == "Volumes" else { return nil }
+        return String(parts[1])
+    }
+
+    static func resolve(path: String, fallbackKind: StorageKind? = nil) -> ResolvedStorageDevice {
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        let normalized = normalizePath(url.path)
+
+        var isDir: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: normalized, isDirectory: &isDir)
+
+        if exists {
+            let keys: Set<URLResourceKey> = [
+                .volumeIsLocalKey,
+                .volumeIsRootFileSystemKey,
+                .volumeURLForRemountingKey,
+                .volumeNameKey,
+                .volumeLocalizedNameKey,
+                .volumeUUIDStringKey
+            ]
+            if let rv = try? url.resourceValues(forKeys: keys) {
+                if rv.volumeIsRootFileSystem == true || !normalized.hasPrefix("/Volumes/") {
+                    return ResolvedStorageDevice(id: localDeviceID, name: localComputerName(), kind: .local)
+                }
+
+                if rv.volumeIsLocal == false {
+                    let volumeName = rv.volumeLocalizedName ?? rv.volumeName ?? volumeComponent(from: normalized)
+                    let rawHost = rv.volumeURLForRemounting?.host ?? statfsRemoteHost(for: normalized)
+                    if let rawHost, !rawHost.isEmpty {
+                        let cleaned = cleanServerHost(rawHost)
+                        if !cleaned.isEmpty {
+                            let name = friendlyServerName(cleanHost: cleaned, volumeName: volumeName)
+                            return ResolvedStorageDevice(id: "smb:\(cleaned.lowercased())", name: name, kind: .smb)
+                        }
+                    }
+                    let fallbackVol = volumeName ?? "Network Server"
+                    let name = fallbackVol.lowercased().contains("zimaos") ? "ZimaOS Server" : fallbackVol
+                    return ResolvedStorageDevice(id: "smb-vol:\(fallbackVol.lowercased())", name: name, kind: .smb)
+                }
+
+                // Local non-root volume (USB/Thunderbolt SSD, SD card, secondary APFS volume)
+                let volName = rv.volumeLocalizedName ?? rv.volumeName ?? volumeComponent(from: normalized) ?? "External Drive"
+                let volKey = rv.volumeUUIDString ?? volName.lowercased()
+                return ResolvedStorageDevice(id: "external:\(volKey)", name: volName, kind: .external)
+            }
+        }
+
+        // Offline / unmounted fallback
+        if !normalized.hasPrefix("/Volumes/") || fallbackKind == .local {
+            return ResolvedStorageDevice(id: localDeviceID, name: localComputerName(), kind: .local)
+        }
+
+        let vol = volumeComponent(from: normalized) ?? "Network Server"
+        if fallbackKind == .external {
+            return ResolvedStorageDevice(id: "external:\(vol.lowercased())", name: vol, kind: .external)
+        }
+        let name = vol.lowercased().contains("zimaos") ? "ZimaOS Server" : vol
+        return ResolvedStorageDevice(id: "smb-vol:\(vol.lowercased())", name: name, kind: .smb)
+    }
+
+    private static func statfsRemoteHost(for path: String) -> String? {
+        var fs = statfs()
+        guard statfs(path, &fs) == 0 else { return nil }
+        let raw = withUnsafePointer(to: &fs.f_mntfromname) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) {
+                String(cString: $0)
+            }
+        }
+        // Typical SMB f_mntfromname: "//user@zimaos.local/Media" or "//192.168.1.50/Share"
+        var trimmed = raw
+        if trimmed.hasPrefix("//") {
+            trimmed = String(trimmed.dropFirst(2))
+        }
+        if let slash = trimmed.firstIndex(of: "/") {
+            trimmed = String(trimmed[..<slash])
+        }
+        if let at = trimmed.lastIndex(of: "@") {
+            trimmed = String(trimmed[trimmed.index(after: at)...])
+        }
+        // Strip port if present (not IPv6)
+        if let colon = trimmed.firstIndex(of: ":"), trimmed.filter({ $0 == ":" }).count == 1 {
+            trimmed = String(trimmed[..<colon])
+        }
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func cleanServerHost(_ rawHost: String) -> String {
+        var host = (rawHost.removingPercentEncoding ?? rawHost)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        let suffixes = [
+            "._smb._tcp.local",
+            "._afpovertcp._tcp.local",
+            "._nfs._tcp.local",
+            "._smb._tcp",
+            ".local",
+            ".lan",
+            ".home"
+        ]
+        let lower = host.lowercased()
+        for suffix in suffixes {
+            if lower.hasSuffix(suffix) {
+                host = String(host.dropLast(suffix.count))
+                break
+            }
+        }
+        return host.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func friendlyServerName(cleanHost: String, volumeName: String?) -> String {
+        let lower = cleanHost.lowercased()
+        let lowerVol = (volumeName ?? "").lowercased()
+        if lower.contains("zimaos") || lower == "zima" || lowerVol.contains("zimaos") {
+            return "ZimaOS Server"
+        }
+        let isIP = cleanHost.allSatisfy { $0.isNumber || $0 == "." || $0 == ":" }
+        if isIP {
+            return "Server (\(cleanHost))"
+        }
+        if cleanHost.contains(" ") || cleanHost != lower {
+            return cleanHost.replacingOccurrences(of: "-", with: " ")
+        }
+        return cleanHost
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .split(separator: " ")
+            .map { word in
+                let s = String(word)
+                if ["nas", "smb", "mac", "pc", "ssd", "hd"].contains(s.lowercased()) {
+                    return s.uppercased()
+                }
+                return s.prefix(1).uppercased() + s.dropFirst()
+            }
+            .joined(separator: " ")
     }
 }
 
@@ -25,15 +224,29 @@ struct StorageRoot: Identifiable, Codable, Hashable, Sendable {
     var name: String
     var path: String
     var kind: StorageKind
+    var deviceID: String?
+    var deviceName: String?
 
-    init(id: UUID = UUID(), name: String, path: String, kind: StorageKind? = nil) {
+    init(
+        id: UUID = UUID(),
+        name: String,
+        path: String,
+        kind: StorageKind? = nil,
+        deviceID: String? = nil,
+        deviceName: String? = nil
+    ) {
         self.id = id
         self.name = name
         self.path = path
-        if let kind {
+        if let kind, let deviceID, let deviceName {
             self.kind = kind
+            self.deviceID = deviceID
+            self.deviceName = deviceName
         } else {
-            self.kind = path.hasPrefix("/Volumes/") ? .smb : .local
+            let resolved = StorageDeviceResolver.resolve(path: path, fallbackKind: kind)
+            self.kind = kind ?? resolved.kind
+            self.deviceID = deviceID ?? resolved.id
+            self.deviceName = deviceName ?? resolved.name
         }
     }
 
@@ -45,12 +258,48 @@ struct StorageRoot: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+struct StorageDevice: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let kind: StorageKind
+    let roots: [StorageRoot]
+    let isOnline: Bool
+    let allOnline: Bool
+}
+
 struct FolderNode: Identifiable, Hashable, Codable, Sendable {
     var id: String { url.path }
     let name: String
     let url: URL
     let rootID: UUID
     var itemCount: Int
+    var children: [FolderNode]
+
+    init(name: String, url: URL, rootID: UUID, itemCount: Int, children: [FolderNode] = []) {
+        self.name = name
+        self.url = url
+        self.rootID = rootID
+        self.itemCount = itemCount
+        self.children = children
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, url, rootID, itemCount, children
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.url = try container.decode(URL.self, forKey: .url)
+        self.rootID = try container.decode(UUID.self, forKey: .rootID)
+        self.itemCount = try container.decode(Int.self, forKey: .itemCount)
+        self.children = try container.decodeIfPresent([FolderNode].self, forKey: .children) ?? []
+    }
+}
+
+struct BreadcrumbSegment: Hashable, Sendable {
+    let title: String
+    let selection: SidebarSelection?
 }
 
 enum SidebarSelection: Hashable, Sendable {
@@ -58,6 +307,7 @@ enum SidebarSelection: Hashable, Sendable {
     case recent
     case favorites
     case downloads
+    case device(String)
     case root(UUID)
     case folder(URL, rootID: UUID)
 }

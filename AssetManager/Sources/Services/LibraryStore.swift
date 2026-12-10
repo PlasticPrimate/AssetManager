@@ -199,6 +199,10 @@ final class LibraryStore {
     let drag = GridDragController()
     var lastSelectionPreservingTap: TimeInterval = 0
     var renamingAsset: AssetItem?
+    var renamingDevice: StorageDevice?
+    var customDeviceNames: [String: String] = [:]
+    var collapsedDeviceIDs: Set<String> = []
+    var expandedFolderPaths: Set<String> = []
     var customOrderByView: [String: [String]] = [:] {
         didSet { listVersion &+= 1 }
     }
@@ -216,19 +220,40 @@ final class LibraryStore {
     @ObservationIgnored private var cachedLookupVersion = -1
     @ObservationIgnored private var cachedByID: [String: AssetItem] = [:]
     @ObservationIgnored private var cachedCountByRoot: [UUID: Int] = [:]
+    @ObservationIgnored private var cachedCountByFolder: [String: Int] = [:]
 
     private func rebuildLookupsIfNeeded() {
         _ = allAssets // keep screens that read the lookups updating when files change
         guard cachedLookupVersion != assetsVersion else { return }
         var byID: [String: AssetItem] = [:]
         var counts: [UUID: Int] = [:]
+        var folderCounts: [String: Int] = [:]
+        var rootPathByID: [UUID: String] = [:]
+        for root in roots {
+            rootPathByID[root.id] = StorageDeviceResolver.normalizePath(root.path)
+        }
         byID.reserveCapacity(allAssets.count)
         for item in allAssets {
             byID[item.id] = item
             counts[item.rootID, default: 0] += 1
+            if let rootPath = rootPathByID[item.rootID] {
+                var dirURL = item.url.deletingLastPathComponent()
+                var dirPath = StorageDeviceResolver.normalizePath(dirURL.path)
+                var guardDepth = 0
+                while dirPath != rootPath && dirPath.hasPrefix(rootPath + "/") && guardDepth < 64 {
+                    folderCounts[dirPath, default: 0] += 1
+                    let parent = dirURL.deletingLastPathComponent()
+                    let parentPath = StorageDeviceResolver.normalizePath(parent.path)
+                    if parentPath == dirPath { break }
+                    dirURL = parent
+                    dirPath = parentPath
+                    guardDepth += 1
+                }
+            }
         }
         cachedByID = byID
         cachedCountByRoot = counts
+        cachedCountByFolder = folderCounts
         cachedLookupVersion = assetsVersion
     }
     var activeToast: ToastNotice?
@@ -297,6 +322,9 @@ final class LibraryStore {
     private let sortOrderDefaultsKey = "AssetManager.SortOrder.v1"
     private let sidebarWidthDefaultsKey = "AssetManager.SidebarWidth.v1"
     private let inspectorWidthDefaultsKey = "AssetManager.InspectorWidth.v1"
+    private let deviceNamesDefaultsKey = "AssetManager.DeviceNames.v1"
+    private let collapsedDevicesDefaultsKey = "AssetManager.CollapsedDevices.v1"
+    private let expandedFoldersDefaultsKey = "AssetManager.ExpandedFolders.v1"
     private var volumeObservers: [NSObjectProtocol] = []
     private let indexFileURL: URL
     private let customOrderFileURL: URL
@@ -339,8 +367,218 @@ final class LibraryStore {
         case .recent: return "recent"
         case .favorites: return "favorites"
         case .downloads: return "downloads"
+        case .device(let id): return "device:\(id)"
         case .root(let id): return "root:\(id.uuidString)"
         case .folder(let url, _): return "folder:\(url.path)"
+        }
+    }
+
+    // MARK: - Devices & Collapsible Folder Tree
+
+    func effectiveDeviceID(for root: StorageRoot) -> String {
+        if let id = root.deviceID, !id.isEmpty {
+            return id
+        }
+        return StorageDeviceResolver.resolve(path: root.path, fallbackKind: root.kind).id
+    }
+
+    func displayName(for root: StorageRoot) -> String {
+        if root.kind == .local && root.name == "Pictures (Local)" {
+            return "Pictures"
+        }
+        return root.name
+    }
+
+    func defaultDeviceName(for deviceID: String, roots deviceRoots: [StorageRoot], kind: StorageKind) -> String {
+        if deviceID == StorageDeviceResolver.localDeviceID || kind == .local {
+            return StorageDeviceResolver.localComputerName()
+        }
+        if let stored = deviceRoots.compactMap(\.deviceName).first(where: { !$0.isEmpty }) {
+            return stored
+        }
+        if let first = deviceRoots.first {
+            return StorageDeviceResolver.resolve(path: first.path, fallbackKind: first.kind).name
+        }
+        return "Device"
+    }
+
+    func deviceDisplayName(for deviceID: String, roots deviceRoots: [StorageRoot], kind: StorageKind) -> String {
+        if let custom = customDeviceNames[deviceID], !custom.isEmpty {
+            return custom
+        }
+        return defaultDeviceName(for: deviceID, roots: deviceRoots, kind: kind)
+    }
+
+    func hasCustomDeviceName(_ deviceID: String) -> Bool {
+        if let custom = customDeviceNames[deviceID], !custom.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    func renameDevice(_ device: StorageDevice, to rawInput: String) {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultName = defaultDeviceName(for: device.id, roots: device.roots, kind: device.kind)
+        if trimmed.isEmpty || trimmed == defaultName {
+            customDeviceNames.removeValue(forKey: device.id)
+            persistDeviceNames()
+            showToast("Reset device name to \(defaultName)", icon: "arrow.uturn.backward")
+        } else {
+            customDeviceNames[device.id] = trimmed
+            persistDeviceNames()
+            showToast("Renamed device to \(trimmed)", icon: "pencil")
+        }
+    }
+
+    private func deviceSortRank(_ kind: StorageKind) -> Int {
+        switch kind {
+        case .smb: return 0
+        case .local: return 1
+        case .external: return 2
+        }
+    }
+
+    var devices: [StorageDevice] {
+        var grouped: [String: [StorageRoot]] = [:]
+        for root in roots {
+            grouped[effectiveDeviceID(for: root), default: []].append(root)
+        }
+        let list: [StorageDevice] = grouped.map { devID, deviceRoots in
+            let sortedRoots = deviceRoots.sorted {
+                displayName(for: $0).localizedStandardCompare(displayName(for: $1)) == .orderedAscending
+            }
+            let kind: StorageKind
+            if devID == StorageDeviceResolver.localDeviceID {
+                kind = .local
+            } else if deviceRoots.contains(where: { $0.kind == .smb }) {
+                kind = .smb
+            } else if deviceRoots.contains(where: { $0.kind == .external }) {
+                kind = .external
+            } else {
+                kind = deviceRoots.first?.kind ?? .local
+            }
+            let name = deviceDisplayName(for: devID, roots: sortedRoots, kind: kind)
+            let accessibleCount = sortedRoots.filter(\.isAccessible).count
+            let isOnline = kind == .local || accessibleCount > 0
+            let allOnline = kind == .local || accessibleCount == sortedRoots.count
+            return StorageDevice(
+                id: devID,
+                name: name,
+                kind: kind,
+                roots: sortedRoots,
+                isOnline: isOnline,
+                allOnline: allOnline
+            )
+        }
+        return list.sorted { a, b in
+            let ra = deviceSortRank(a.kind)
+            let rb = deviceSortRank(b.kind)
+            if ra != rb { return ra < rb }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+
+    func roots(forDevice deviceID: String) -> [StorageRoot] {
+        roots.filter { effectiveDeviceID(for: $0) == deviceID }
+    }
+
+    func device(for root: StorageRoot) -> StorageDevice? {
+        let id = effectiveDeviceID(for: root)
+        return devices.first(where: { $0.id == id })
+    }
+
+    func assetCount(forDevice deviceID: String) -> Int {
+        rebuildLookupsIfNeeded()
+        return roots(forDevice: deviceID).reduce(0) { $0 + (cachedCountByRoot[$1.id] ?? 0) }
+    }
+
+    func assetCount(forFolder url: URL, fallback: Int = 0) -> Int {
+        rebuildLookupsIfNeeded()
+        let key = StorageDeviceResolver.normalizePath(url.path)
+        return cachedCountByFolder[key] ?? fallback
+    }
+
+    func isDeviceExpanded(_ deviceID: String) -> Bool {
+        !collapsedDeviceIDs.contains(deviceID)
+    }
+
+    func toggleDeviceExpanded(_ deviceID: String) {
+        if collapsedDeviceIDs.contains(deviceID) {
+            collapsedDeviceIDs.remove(deviceID)
+        } else {
+            collapsedDeviceIDs.insert(deviceID)
+        }
+        persistSidebarExpansion()
+    }
+
+    func isFolderExpanded(_ path: String) -> Bool {
+        expandedFolderPaths.contains(StorageDeviceResolver.normalizePath(path))
+    }
+
+    func toggleFolderExpanded(_ path: String) {
+        let key = StorageDeviceResolver.normalizePath(path)
+        if expandedFolderPaths.contains(key) {
+            expandedFolderPaths.remove(key)
+        } else {
+            expandedFolderPaths.insert(key)
+        }
+        persistSidebarExpansion()
+    }
+
+    private func persistDeviceNames() {
+        UserDefaults.standard.set(customDeviceNames, forKey: deviceNamesDefaultsKey)
+    }
+
+    private func persistSidebarExpansion() {
+        UserDefaults.standard.set(Array(collapsedDeviceIDs), forKey: collapsedDevicesDefaultsKey)
+        UserDefaults.standard.set(Array(expandedFolderPaths), forKey: expandedFoldersDefaultsKey)
+    }
+
+    private func applyResolvedDevices(_ resolvedByRootID: [UUID: ResolvedStorageDevice]) {
+        guard !resolvedByRootID.isEmpty else { return }
+        var changed = false
+        var migratedIDs: [String: String] = [:]
+
+        for idx in roots.indices {
+            let root = roots[idx]
+            guard let resolved = resolvedByRootID[root.id] else { continue }
+            let previousID = root.deviceID
+            if root.deviceID != resolved.id || root.deviceName != resolved.name || root.kind != resolved.kind {
+                if let previousID, previousID.hasPrefix("smb-vol:"), resolved.id.hasPrefix("smb:") {
+                    migratedIDs[previousID] = resolved.id
+                }
+                roots[idx].deviceID = resolved.id
+                roots[idx].deviceName = resolved.name
+                roots[idx].kind = resolved.kind
+                changed = true
+            }
+        }
+
+        if !migratedIDs.isEmpty {
+            var expansionChanged = false
+            var namesChanged = false
+            for (oldID, newID) in migratedIDs {
+                if case .device(let currentID) = selection, currentID == oldID {
+                    selection = .device(newID)
+                }
+                if collapsedDeviceIDs.remove(oldID) != nil {
+                    collapsedDeviceIDs.insert(newID)
+                    expansionChanged = true
+                }
+                if let customName = customDeviceNames.removeValue(forKey: oldID) {
+                    if customDeviceNames[newID] == nil {
+                        customDeviceNames[newID] = customName
+                    }
+                    namesChanged = true
+                }
+            }
+            if expansionChanged { persistSidebarExpansion() }
+            if namesChanged { persistDeviceNames() }
+        }
+
+        if changed {
+            listVersion &+= 1
+            persistRoots()
         }
     }
 
@@ -848,6 +1086,9 @@ final class LibraryStore {
             base = source.filter { favoritePaths.contains($0.url.path) }
         case .downloads:
             base = []
+        case .device(let deviceID):
+            let rootIDs = Set(roots(forDevice: deviceID).map(\.id))
+            base = source.filter { rootIDs.contains($0.rootID) }
         case .root(let rootID):
             base = source.filter { $0.rootID == rootID }
         case .folder(let folderURL, _):
@@ -925,12 +1166,89 @@ final class LibraryStore {
         case .recent: return ("Library", "Recent")
         case .favorites: return ("Library", "Favorites")
         case .downloads: return ("Downloads", "Download Center")
-        case .root(let id):
-            let name = roots.first(where: { $0.id == id })?.name ?? "Sources"
+        case .device(let deviceID):
+            let name = devices.first(where: { $0.id == deviceID })?.name ?? "Sources"
             return ("Sources", name)
+        case .root(let id):
+            if let root = roots.first(where: { $0.id == id }) {
+                let devName = device(for: root)?.name ?? "Sources"
+                return (devName, displayName(for: root))
+            }
+            return ("Sources", "Folder")
         case .folder(let url, let rootID):
-            let rootName = roots.first(where: { $0.id == rootID })?.name ?? "Sources"
-            return (rootName, url.lastPathComponent)
+            if let root = roots.first(where: { $0.id == rootID }) {
+                let parentURL = url.deletingLastPathComponent()
+                let rootPath = StorageDeviceResolver.normalizePath(root.path)
+                let parentPath = StorageDeviceResolver.normalizePath(parentURL.path)
+                let parentName = parentPath == rootPath ? displayName(for: root) : parentURL.lastPathComponent
+                return (parentName, url.lastPathComponent)
+            }
+            return ("Sources", url.lastPathComponent)
+        }
+    }
+
+    var breadcrumbSegments: [BreadcrumbSegment] {
+        switch selection {
+        case .allAssets:
+            return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: "All Assets", selection: nil)]
+        case .recent:
+            return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: "Recent", selection: nil)]
+        case .favorites:
+            return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: "Favorites", selection: nil)]
+        case .downloads:
+            return [BreadcrumbSegment(title: "Downloads", selection: nil), BreadcrumbSegment(title: "Download Center", selection: nil)]
+        case .device(let deviceID):
+            let name = devices.first(where: { $0.id == deviceID })?.name ?? "Sources"
+            return [BreadcrumbSegment(title: "Sources", selection: nil), BreadcrumbSegment(title: name, selection: nil)]
+        case .root(let id):
+            guard let root = roots.first(where: { $0.id == id }) else {
+                return [BreadcrumbSegment(title: "Sources", selection: nil), BreadcrumbSegment(title: "Folder", selection: nil)]
+            }
+            let devID = effectiveDeviceID(for: root)
+            let devName = device(for: root)?.name ?? "Sources"
+            return [
+                BreadcrumbSegment(title: devName, selection: .device(devID)),
+                BreadcrumbSegment(title: displayName(for: root), selection: nil)
+            ]
+        case .folder(let url, let rootID):
+            guard let root = roots.first(where: { $0.id == rootID }) else {
+                return [BreadcrumbSegment(title: "Sources", selection: nil), BreadcrumbSegment(title: url.lastPathComponent, selection: nil)]
+            }
+            let devID = effectiveDeviceID(for: root)
+            let devName = device(for: root)?.name ?? "Sources"
+            let rootPath = StorageDeviceResolver.normalizePath(root.path)
+            let targetPath = StorageDeviceResolver.normalizePath(url.path)
+
+            var full: [BreadcrumbSegment] = [
+                BreadcrumbSegment(title: devName, selection: .device(devID)),
+                BreadcrumbSegment(title: displayName(for: root), selection: .root(rootID))
+            ]
+
+            if targetPath.hasPrefix(rootPath + "/") {
+                let relative = String(targetPath.dropFirst(rootPath.count + 1))
+                let parts = relative.split(separator: "/").map(String.init)
+                var runningURL = URL(fileURLWithPath: rootPath, isDirectory: true)
+                for (index, part) in parts.enumerated() {
+                    runningURL.appendPathComponent(part, isDirectory: true)
+                    let isLast = index == parts.count - 1
+                    full.append(BreadcrumbSegment(
+                        title: part,
+                        selection: isLast ? nil : .folder(runningURL, rootID: rootID)
+                    ))
+                }
+            } else {
+                full.append(BreadcrumbSegment(title: url.lastPathComponent, selection: nil))
+            }
+
+            if full.count > 4 {
+                return [
+                    full[0],
+                    BreadcrumbSegment(title: "…", selection: nil),
+                    full[full.count - 2],
+                    full[full.count - 1]
+                ]
+            }
+            return full
         }
     }
 
@@ -940,6 +1258,9 @@ final class LibraryStore {
             return url
         case .root(let id):
             return roots.first(where: { $0.id == id })?.url
+        case .device(let deviceID):
+            let deviceRoots = roots(forDevice: deviceID)
+            return deviceRoots.first(where: { $0.isAccessible })?.url ?? deviceRoots.first?.url
         default:
             return roots.first(where: { $0.isAccessible })?.url
                 ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
@@ -1001,14 +1322,22 @@ final class LibraryStore {
     }
 
     func addStorageRoot(url: URL, customName: String? = nil) {
-        let normalized = url.standardizedFileURL.path
-        if let existing = roots.first(where: { $0.path == normalized }) {
+        let normalized = StorageDeviceResolver.normalizePath(url.standardizedFileURL.path)
+        if let existing = roots.first(where: { StorageDeviceResolver.normalizePath($0.path) == normalized }) {
+            let devID = effectiveDeviceID(for: existing)
+            if collapsedDeviceIDs.remove(devID) != nil {
+                persistSidebarExpansion()
+            }
             selection = .root(existing.id)
             return
         }
         let name = customName ?? url.lastPathComponent
         let root = StorageRoot(name: name, path: normalized)
         roots.append(root)
+        let devID = effectiveDeviceID(for: root)
+        if collapsedDeviceIDs.remove(devID) != nil {
+            persistSidebarExpansion()
+        }
         persistRoots()
         // Counts as scanning straight away, so the new (empty) view shows the loading screen, not "No assets".
         activeScans += 1
@@ -1023,23 +1352,32 @@ final class LibraryStore {
         let previousIndex = roots.firstIndex(where: { $0.id == root.id }) ?? roots.count
         let removedSubfolders = subfoldersByRoot[root.id]
         let removedAssets = allAssets.filter { $0.rootID == root.id }
-        let wasSelected: Bool
-        if case .root(let id) = selection, id == root.id {
-            wasSelected = true
-        } else {
-            wasSelected = false
+        let removedDeviceID = effectiveDeviceID(for: root)
+        let previousSelection = selection
+        let remainingOnSameDevice = roots.filter { $0.id != root.id && effectiveDeviceID(for: $0) == removedDeviceID }
+        let shouldResetSelection: Bool
+        switch selection {
+        case .root(let id) where id == root.id:
+            shouldResetSelection = true
+        case .folder(_, let rootID) where rootID == root.id:
+            shouldResetSelection = true
+        case .device(let devID) where devID == removedDeviceID && remainingOnSameDevice.isEmpty:
+            shouldResetSelection = true
+        default:
+            shouldResetSelection = false
         }
 
         roots.removeAll { $0.id == root.id }
         subfoldersByRoot.removeValue(forKey: root.id)
         allAssets.removeAll { $0.rootID == root.id }
-        if wasSelected {
+        if shouldResetSelection {
             selection = .allAssets
         }
         persistRoots()
         if previewPrepTask != nil { prepareSmallCopies() }
 
-        showToast("Removed \(root.name)", icon: "folder.badge.minus", undoLabel: "Undo") { [weak self] in
+        let rootLabel = displayName(for: root)
+        showToast("Removed \(rootLabel)", icon: "folder.badge.minus", undoLabel: "Undo") { [weak self] in
             guard let self else { return }
             let insertAt = min(previousIndex, self.roots.count)
             self.roots.insert(root, at: insertAt)
@@ -1047,11 +1385,11 @@ final class LibraryStore {
                 self.subfoldersByRoot[root.id] = removedSubfolders
             }
             self.allAssets = (self.allAssets + removedAssets).sorted { $0.dateModified > $1.dateModified }
-            if wasSelected {
-                self.selection = .root(root.id)
+            if shouldResetSelection {
+                self.selection = previousSelection
             }
             self.persistRoots()
-            self.showToast("Restored \(root.name)", icon: "folder")
+            self.showToast("Restored \(rootLabel)", icon: "folder")
         }
     }
 
@@ -1331,6 +1669,7 @@ final class LibraryStore {
             }
         }
 
+        applyResolvedDevices(scanned.resolvedDevices)
         allAssets = merged
         for id in targetIDs where liveRootIDs.contains(id) {
             subfoldersByRoot[id] = scanned.subfolders[id] ?? []
@@ -1411,8 +1750,18 @@ final class LibraryStore {
         } else {
             // Seed with user's Pictures folder if available so first launch feels alive immediately
             if let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first {
-                self.roots = [StorageRoot(name: "Pictures (Local)", path: pictures.path, kind: .local)]
+                self.roots = [StorageRoot(name: "Pictures", path: pictures.path, kind: .local)]
             }
+        }
+
+        if let savedDeviceNames = UserDefaults.standard.dictionary(forKey: deviceNamesDefaultsKey) as? [String: String] {
+            self.customDeviceNames = savedDeviceNames
+        }
+        if let savedCollapsed = UserDefaults.standard.array(forKey: collapsedDevicesDefaultsKey) as? [String] {
+            self.collapsedDeviceIDs = Set(savedCollapsed)
+        }
+        if let savedExpanded = UserDefaults.standard.array(forKey: expandedFoldersDefaultsKey) as? [String] {
+            self.expandedFolderPaths = Set(savedExpanded)
         }
 
         if let favs = UserDefaults.standard.array(forKey: favoritesDefaultsKey) as? [String] {
@@ -1487,63 +1836,69 @@ final class LibraryStore {
         existingAssets: [AssetItem],
         existingSubfolders: [UUID: [FolderNode]],
         reporter: ScanReporter? = nil
-    ) async -> (assets: [AssetItem], subfolders: [UUID: [FolderNode]]) {
+    ) async -> (assets: [AssetItem], subfolders: [UUID: [FolderNode]], resolvedDevices: [UUID: ResolvedStorageDevice]) {
         let fm = FileManager.default
         let existingByPath = Dictionary(uniqueKeysWithValues: existingAssets.map { ($0.url.path, $0) })
         var collectedAssets: [AssetItem] = []
         var foldersMap: [UUID: [FolderNode]] = [:]
+        var resolvedDevices: [UUID: ResolvedStorageDevice] = [:]
 
         for root in roots {
-            // Preserve cached assets if an SMB share is temporarily unmounted/offline
+            // Preserve cached assets if an SMB share or external drive is temporarily unmounted/offline
             guard root.isAccessible else {
                 foldersMap[root.id] = existingSubfolders[root.id] ?? []
                 collectedAssets.append(contentsOf: existingAssets.filter { $0.rootID == root.id })
                 continue
             }
 
-            // First-level subfolders for clean sidebar navigation
-            var topFolders: [FolderNode] = []
-            if let children = try? fm.contentsOfDirectory(
-                at: root.url,
-                includingPropertiesForKeys: [.isDirectoryKey, .isHiddenKey],
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) {
-                for child in children {
-                    let values = try? child.resourceValues(forKeys: [.isDirectoryKey])
-                    if values?.isDirectory == true {
-                        topFolders.append(FolderNode(name: child.lastPathComponent, url: child, rootID: root.id, itemCount: 0))
-                    }
-                }
-            }
-            topFolders.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            resolvedDevices[root.id] = StorageDeviceResolver.resolve(path: root.path, fallbackKind: root.kind)
 
-            // Enumerate files in a single pass; track any .json sidecar paths so we never probe missing ones over SMB
-            let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey, .addedToDirectoryDateKey]
+            // Enumerate folders and files in a single pass; track any .json sidecar paths so we never probe missing ones over SMB
+            let keys: [URLResourceKey] = [
+                .isDirectoryKey,
+                .isPackageKey,
+                .isRegularFileKey,
+                .fileSizeKey,
+                .contentModificationDateKey,
+                .addedToDirectoryDateKey
+            ]
+            let keySet = Set(keys)
             guard let enumerator = fm.enumerator(
                 at: root.url,
                 includingPropertiesForKeys: keys,
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             ) else {
-                foldersMap[root.id] = topFolders
+                foldersMap[root.id] = []
                 continue
             }
 
+            var childDirsByParent: [String: [URL]] = [:]
             var candidateFiles: [(url: URL, ext: String, size: Int64, modDate: Date, addDate: Date)] = []
             var existingJSONPaths = Set<String>()
 
             while let fileURL = enumerator.nextObject() as? URL {
+                let rv = try? fileURL.resourceValues(forKeys: keySet)
+                if rv?.isDirectory == true {
+                    if rv?.isPackage == true || fileURL.lastPathComponent.hasPrefix(".") {
+                        enumerator.skipDescendants()
+                        continue
+                    }
+                    let parentPath = StorageDeviceResolver.normalizePath(fileURL.deletingLastPathComponent().path)
+                    childDirsByParent[parentPath, default: []].append(fileURL)
+                    continue
+                }
+
                 let ext = fileURL.pathExtension.lowercased()
                 if ext == "json" {
                     existingJSONPaths.insert(fileURL.path)
                     continue
                 }
                 guard supportedExtensions.contains(ext) else { continue }
-                guard let rv = try? fileURL.resourceValues(forKeys: Set(keys)),
-                      rv.isRegularFile == true else { continue }
+                guard rv?.isRegularFile == true else { continue }
 
-                let size = Int64(rv.fileSize ?? 0)
-                let modDate = rv.contentModificationDate ?? .distantPast
-                let addDate = rv.addedToDirectoryDate ?? modDate
+                let size = Int64(rv?.fileSize ?? 0)
+                let modDate = rv?.contentModificationDate ?? .distantPast
+                let addDate = rv?.addedToDirectoryDate ?? modDate
                 candidateFiles.append((fileURL, ext, size, modDate, addDate))
                 reporter?.report(ScanProgress(phase: .finding, done: candidateFiles.count, total: 0))
             }
@@ -1597,17 +1952,64 @@ final class LibraryStore {
                 rootAssets.append(item)
             }
 
-            // Populate subfolder counts
-            for idx in topFolders.indices {
-                let prefix = topFolders[idx].url.path + "/"
-                topFolders[idx].itemCount = rootAssets.filter { $0.url.path.hasPrefix(prefix) }.count
+            // Build full nested folder tree with recursive item counts in one pass
+            var directCountByFolder: [String: Int] = [:]
+            for item in rootAssets {
+                let parentPath = StorageDeviceResolver.normalizePath(item.url.deletingLastPathComponent().path)
+                directCountByFolder[parentPath, default: 0] += 1
             }
 
-            foldersMap[root.id] = topFolders
+            let rootPath = StorageDeviceResolver.normalizePath(root.url.path)
+            var visited: Set<String> = [rootPath]
+            let tree = buildFolderTree(
+                parentPath: rootPath,
+                rootID: root.id,
+                childDirsByParent: childDirsByParent,
+                directCountByFolder: directCountByFolder,
+                visited: &visited
+            )
+
+            foldersMap[root.id] = tree
             collectedAssets.append(contentsOf: rootAssets)
         }
 
-        return (collectedAssets, foldersMap)
+        return (collectedAssets, foldersMap, resolvedDevices)
+    }
+
+    private nonisolated static func buildFolderTree(
+        parentPath: String,
+        rootID: UUID,
+        childDirsByParent: [String: [URL]],
+        directCountByFolder: [String: Int],
+        visited: inout Set<String>
+    ) -> [FolderNode] {
+        guard let childURLs = childDirsByParent[parentPath], !childURLs.isEmpty else { return [] }
+        var nodes: [FolderNode] = []
+        nodes.reserveCapacity(childURLs.count)
+
+        for url in childURLs {
+            let dirPath = StorageDeviceResolver.normalizePath(url.path)
+            guard visited.insert(dirPath).inserted else { continue }
+            let children = buildFolderTree(
+                parentPath: dirPath,
+                rootID: rootID,
+                childDirsByParent: childDirsByParent,
+                directCountByFolder: directCountByFolder,
+                visited: &visited
+            )
+            let nestedCount = children.reduce(0) { $0 + $1.itemCount }
+            let totalCount = (directCountByFolder[dirPath] ?? 0) + nestedCount
+            nodes.append(FolderNode(
+                name: url.lastPathComponent,
+                url: url,
+                rootID: rootID,
+                itemCount: totalCount,
+                children: children
+            ))
+        }
+
+        nodes.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return nodes
     }
 
     private nonisolated static func readVideoMetadata(url: URL) async -> (width: Int, height: Int, duration: Double?)? {

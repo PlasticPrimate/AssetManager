@@ -79,7 +79,7 @@ struct SidebarView: View {
                         .padding(.trailing, 4)
 
                         if isSourcesExpanded {
-                            if library.roots.isEmpty {
+                            if library.devices.isEmpty {
                                 Button {
                                     library.addStorageRootViaPanel()
                                 } label: {
@@ -94,46 +94,9 @@ struct SidebarView: View {
                                 }
                                 .buttonStyle(.plain)
                             } else {
-                                ForEach(library.roots) { root in
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        sidebarRow(
-                                            title: root.name,
-                                            icon: root.kind.systemImage,
-                                            count: library.assetCount(for: root.id),
-                                            isSelected: library.selection == .root(root.id),
-                                            statusColor: root.kind == .smb
-                                                ? (root.isAccessible ? StudioTheme.accentOnline : StudioTheme.accentOffline)
-                                                : nil
-                                        ) {
-                                            library.selection = .root(root.id)
-                                        }
-                                        .contextMenu {
-                                            Button("Reveal in Finder") {
-                                                NSWorkspace.shared.open(root.url)
-                                            }
-                                            Button("Refresh Folder") {
-                                                Task { await library.refresh(roots: [root]) }
-                                            }
-                                            Divider()
-                                            Button("Remove from Sidebar", role: .destructive) {
-                                                library.removeStorageRoot(root)
-                                            }
-                                        }
-
-                                        // Nested subfolders
-                                        if let subfolders = library.subfoldersByRoot[root.id], !subfolders.isEmpty {
-                                            ForEach(subfolders) { folder in
-                                                sidebarRow(
-                                                    title: folder.name,
-                                                    icon: "folder",
-                                                    count: folder.itemCount,
-                                                    isSelected: library.selection == .folder(folder.url, rootID: root.id),
-                                                    indent: 14
-                                                ) {
-                                                    library.selection = .folder(folder.url, rootID: root.id)
-                                                }
-                                            }
-                                        }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(library.devices) { device in
+                                        deviceTreeSection(device)
                                     }
                                 }
                             }
@@ -318,6 +281,141 @@ struct SidebarView: View {
         .buttonStyle(.plain)
     }
 
+    // MARK: - Device & Nested Folder Tree
+
+    private struct VisibleFolderRow: Identifiable {
+        let id: String
+        let folder: FolderNode
+        let depth: Int
+    }
+
+    private func visibleFolders(from nodes: [FolderNode], depth: Int) -> [VisibleFolderRow] {
+        var rows: [VisibleFolderRow] = []
+        for node in nodes {
+            rows.append(VisibleFolderRow(id: node.id, folder: node, depth: depth))
+            if !node.children.isEmpty && library.isFolderExpanded(node.url.path) {
+                rows.append(contentsOf: visibleFolders(from: node.children, depth: depth + 1))
+            }
+        }
+        return rows
+    }
+
+    private func deviceTreeSection(_ device: StorageDevice) -> some View {
+        let isExpanded = library.isDeviceExpanded(device.id)
+        let statusColor: Color? = device.kind == .local
+            ? nil
+            : (device.allOnline ? StudioTheme.accentOnline : StudioTheme.accentOffline)
+
+        return VStack(alignment: .leading, spacing: 1) {
+            SidebarTreeRow(
+                title: device.name,
+                icon: device.kind.systemImage,
+                count: library.assetCount(forDevice: device.id),
+                isSelected: library.selection == .device(device.id),
+                isProminent: true,
+                indent: 0,
+                hasChildren: !device.roots.isEmpty,
+                isExpanded: isExpanded,
+                statusColor: statusColor,
+                onToggleExpand: {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        library.toggleDeviceExpanded(device.id)
+                    }
+                },
+                onSelect: {
+                    library.selection = .device(device.id)
+                }
+            )
+            .contextMenu {
+                Button("Rename Device…") {
+                    library.renamingDevice = device
+                }
+                Button("Refresh Device") {
+                    Task { await library.refresh(roots: device.roots) }
+                }
+                Divider()
+                Button("Add Folder…") {
+                    library.addStorageRootViaPanel()
+                }
+            }
+
+            if isExpanded {
+                ForEach(device.roots) { root in
+                    let subfolders = library.subfoldersByRoot[root.id] ?? []
+                    let rootExpanded = library.isFolderExpanded(root.path)
+
+                    SidebarTreeRow(
+                        title: library.displayName(for: root),
+                        icon: "folder",
+                        count: library.assetCount(for: root.id),
+                        isSelected: library.selection == .root(root.id),
+                        isProminent: false,
+                        indent: 12,
+                        hasChildren: !subfolders.isEmpty,
+                        isExpanded: rootExpanded,
+                        statusColor: (root.kind != .local && !root.isAccessible) ? StudioTheme.accentOffline : nil,
+                        onToggleExpand: {
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                library.toggleFolderExpanded(root.path)
+                            }
+                        },
+                        onSelect: {
+                            library.selection = .root(root.id)
+                        }
+                    )
+                    .contextMenu {
+                        Button("Reveal in Finder") {
+                            NSWorkspace.shared.open(root.url)
+                        }
+                        Button("Refresh Folder") {
+                            Task { await library.refresh(roots: [root]) }
+                        }
+                        Divider()
+                        Button("Remove from Sidebar", role: .destructive) {
+                            library.removeStorageRoot(root)
+                        }
+                    }
+
+                    if rootExpanded && !subfolders.isEmpty {
+                        ForEach(visibleFolders(from: subfolders, depth: 2)) { row in
+                            let folder = row.folder
+                            let folderHasChildren = !folder.children.isEmpty
+                            let folderExpanded = library.isFolderExpanded(folder.url.path)
+
+                            SidebarTreeRow(
+                                title: folder.name,
+                                icon: "folder",
+                                count: library.assetCount(forFolder: folder.url, fallback: folder.itemCount),
+                                isSelected: library.selection == .folder(folder.url, rootID: root.id),
+                                isProminent: false,
+                                indent: CGFloat(min(row.depth, 6)) * 12,
+                                hasChildren: folderHasChildren,
+                                isExpanded: folderExpanded,
+                                statusColor: nil,
+                                onToggleExpand: {
+                                    withAnimation(.easeOut(duration: 0.15)) {
+                                        library.toggleFolderExpanded(folder.url.path)
+                                    }
+                                },
+                                onSelect: {
+                                    library.selection = .folder(folder.url, rootID: root.id)
+                                }
+                            )
+                            .contextMenu {
+                                Button("Reveal in Finder") {
+                                    NSWorkspace.shared.open(folder.url)
+                                }
+                                Button("Refresh Folder") {
+                                    Task { await library.refresh(roots: [root]) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func sidebarRow(
         title: String,
         icon: String,
@@ -363,6 +461,91 @@ struct SidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+private struct SidebarTreeRow: View {
+    let title: String
+    let icon: String
+    let count: Int
+    let isSelected: Bool
+    let isProminent: Bool
+    let indent: CGFloat
+    let hasChildren: Bool
+    let isExpanded: Bool
+    let statusColor: Color?
+    let onToggleExpand: () -> Void
+    let onSelect: () -> Void
+
+    @ViewState private var isHovered: Bool = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if indent > 0 {
+                Spacer().frame(width: indent)
+            }
+
+            if hasChildren {
+                Button(action: onToggleExpand) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(isHovered || isSelected ? StudioTheme.textSecondary : StudioTheme.textMuted)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 16, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Color.clear
+                    .frame(width: 16, height: 26)
+            }
+
+            Button(action: onSelect) {
+                HStack(spacing: 7) {
+                    Image(systemName: icon)
+                        .font(.system(size: 12.5, weight: .regular))
+                        .foregroundStyle(isSelected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                        .frame(width: 16, alignment: .center)
+
+                    Text(title)
+                        .font(StudioTheme.ui(12.5, weight: (isSelected || isProminent) ? .medium : .regular))
+                        .foregroundStyle(isSelected ? StudioTheme.textPrimary : (isProminent ? StudioTheme.textPrimary.opacity(0.88) : StudioTheme.textSecondary))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if let statusColor {
+                        Circle()
+                            .fill(statusColor)
+                            .frame(width: 6, height: 6)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if count > 0 {
+                        Text("\(count)")
+                            .font(StudioTheme.mono(10.5))
+                            .foregroundStyle(StudioTheme.textMuted)
+                    }
+                }
+                .padding(.vertical, 5)
+                .padding(.leading, 2)
+                .padding(.trailing, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.leading, 4)
+        .background(
+            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                .fill(
+                    isSelected
+                        ? StudioTheme.bgSurfaceHover
+                        : (isHovered ? StudioTheme.bgSurfaceHover.opacity(0.45) : Color.clear)
+                )
+        )
+        .onHover { hovering in
+            isHovered = hovering
+        }
     }
 }
 

@@ -44,15 +44,73 @@ private actor DiskDecodeQueue {
     private struct Job {
         var isRunning: Bool
         var isHighPriority: Bool
+        var isPrefetch: Bool
         var waiters: [UUID: CheckedContinuation<SendableImage?, Never>]
         let work: @Sendable () -> SendableImage?
     }
 
-    private let maxConcurrent = 4
+    private let maxConcurrent: Int
     private var activeCount = 0
     private var highQueue: [String] = []
     private var lowQueue: [String] = []
     private var jobs: [String: Job] = [:]
+
+    init(maxConcurrent: Int) {
+        self.maxConcurrent = maxConcurrent
+    }
+
+    /// Rolling window update (like PHCachingImageManager): keeps in-flight decodes running, prunes
+    /// stale queued prefetches that fell behind the scroll position, promotes visible cards to high
+    /// priority, and appends newly upcoming lookahead cards without cancelling anything in progress.
+    func updatePrefetch(
+        high: [(key: String, work: @Sendable () -> SendableImage?)],
+        low: [(key: String, work: @Sendable () -> SendableImage?)]
+    ) {
+        let desiredLowKeys = Set(low.map(\.key))
+        lowQueue.removeAll { key in
+            guard !desiredLowKeys.contains(key),
+                  let job = jobs[key],
+                  !job.isRunning,
+                  job.waiters.isEmpty else { return false }
+            jobs.removeValue(forKey: key)
+            return true
+        }
+
+        for (key, work) in high {
+            if var existing = jobs[key] {
+                existing.isPrefetch = true
+                if !existing.isRunning && !existing.isHighPriority {
+                    existing.isHighPriority = true
+                    if let idx = lowQueue.firstIndex(of: key) { lowQueue.remove(at: idx) }
+                    highQueue.append(key)
+                }
+                jobs[key] = existing
+            } else {
+                jobs[key] = Job(
+                    isRunning: false,
+                    isHighPriority: true,
+                    isPrefetch: true,
+                    waiters: [:],
+                    work: work
+                )
+                highQueue.append(key)
+            }
+        }
+
+        for (key, work) in low {
+            if jobs[key] != nil { continue }
+            jobs[key] = Job(
+                isRunning: false,
+                isHighPriority: false,
+                isPrefetch: true,
+                waiters: [:],
+                work: work
+            )
+            lowQueue.append(key)
+        }
+
+        pump()
+    }
 
     func decode(
         key: String,
@@ -96,6 +154,7 @@ private actor DiskDecodeQueue {
         jobs[key] = Job(
             isRunning: false,
             isHighPriority: priority == .high,
+            isPrefetch: false,
             waiters: [id: cont],
             work: work
         )
@@ -110,7 +169,7 @@ private actor DiskDecodeQueue {
     private func cancelWaiter(key: String, id: UUID) {
         guard let cont = jobs[key]?.waiters.removeValue(forKey: id) else { return }
         cont.resume(returning: nil)
-        if let job = jobs[key], job.waiters.isEmpty, !job.isRunning {
+        if let job = jobs[key], job.waiters.isEmpty, !job.isPrefetch, !job.isRunning {
             jobs.removeValue(forKey: key)
             if job.isHighPriority {
                 if let idx = highQueue.firstIndex(of: key) { highQueue.remove(at: idx) }
@@ -130,7 +189,8 @@ private actor DiskDecodeQueue {
             } else {
                 break
             }
-            guard var job = jobs[nextKey], !job.isRunning, !job.waiters.isEmpty else { continue }
+            guard var job = jobs[nextKey], !job.isRunning,
+                  (!job.waiters.isEmpty || job.isPrefetch) else { continue }
             job.isRunning = true
             jobs[nextKey] = job
             activeCount += 1
@@ -172,15 +232,21 @@ actor ThumbnailCache {
     private nonisolated static let cacheFilePrefix = "v2_"
     private nonisolated static let hexTable: [UInt8] = Array("0123456789abcdef".utf8)
 
-    private nonisolated let smallMemoryCache = SendableImageCache(countLimit: 2000, totalCostLimit: 400 * 1024 * 1024)
-    private nonisolated let largeMemoryCache = SendableImageCache(countLimit: 64, totalCostLimit: 260 * 1024 * 1024)
+    private nonisolated let smallMemoryCache = SendableImageCache(countLimit: 1600, totalCostLimit: 500 * 1024 * 1024)
+    private nonisolated let largeMemoryCache = SendableImageCache(countLimit: 64, totalCostLimit: 240 * 1024 * 1024)
     private nonisolated let fullImageCache = SendableImageCache(countLimit: 14, totalCostLimit: 180 * 1024 * 1024)
-    private nonisolated let diskQueue = DiskDecodeQueue()
+    /// Separate SSD decode lanes so slow 1,600px upgrades never block fast 560px grid cards.
+    private nonisolated let smallDiskQueue = DiskDecodeQueue(maxConcurrent: 6)
+    private nonisolated let largeDiskQueue = DiskDecodeQueue(maxConcurrent: 2)
     private nonisolated let diskCacheDir: URL
     private let paletteCache = NSCache<NSString, NSArray>()
 
     private nonisolated func memoryCache(for tier: Int) -> SendableImageCache {
         tier <= Self.smallTier ? smallMemoryCache : largeMemoryCache
+    }
+
+    private nonisolated func diskQueue(for tier: Int) -> DiskDecodeQueue {
+        tier <= Self.smallTier ? smallDiskQueue : largeDiskQueue
     }
 
     init() {
@@ -308,28 +374,44 @@ actor ThumbnailCache {
         return loaded
     }
 
-    /// Proactively decodes saved `smallTier` SSD previews into RAM ahead of the scroll position.
-    /// Runs at low priority (never delays visible cards) and never reads originals from the NAS.
-    nonisolated func preheatSmallThumbnails(for items: [AssetItem]) async {
-        guard !items.isEmpty else { return }
+    /// Updates the rolling SSD-to-RAM prefetch window without cancelling in-flight decodes.
+    /// Visible cards are promoted to high priority; lookahead cards fill the low-priority lane;
+    /// stale queued prefetches behind the scroll position are pruned automatically.
+    nonisolated func updateRollingSmallPreheat(visible: [AssetItem], ahead: [AssetItem]) {
+        guard !visible.isEmpty || !ahead.isEmpty else { return }
         let tier = Self.smallTier
-        await withTaskGroup(of: Void.self) { group in
-            var pending = 0
-            for item in items {
-                if Task.isCancelled { break }
+        func makeEntries(_ list: [AssetItem]) -> [(key: String, work: @Sendable () -> SendableImage?)] {
+            var entries: [(key: String, work: @Sendable () -> SendableImage?)] = []
+            entries.reserveCapacity(list.count)
+            for item in list {
                 let key = cacheKey(for: item, size: tier)
                 if smallMemoryCache.object(forKey: key) != nil { continue }
-                if pending >= 4 {
-                    _ = await group.next()
-                    pending -= 1
-                }
-                if Task.isCancelled { break }
-                pending += 1
-                group.addTask { [self] in
-                    _ = await self.loadFromDiskQueued(key: key, tier: tier, priority: .low)
-                }
+                entries.append((key: key, work: { [self] in
+                    if let mem = smallMemoryCache.object(forKey: key) {
+                        return SendableImage(nsImage: mem)
+                    }
+                    guard let img = loadFromDisk(key: key) else { return nil }
+                    smallMemoryCache.setObject(img, forKey: key, cost: Self.cost(of: img))
+                    return SendableImage(nsImage: img)
+                }))
             }
+            return entries
         }
+        let highEntries = makeEntries(visible)
+        let lowEntries = makeEntries(ahead)
+        guard !highEntries.isEmpty || !lowEntries.isEmpty else { return }
+        Task(priority: .utility) {
+            await smallDiskQueue.updatePrefetch(high: highEntries, low: lowEntries)
+        }
+    }
+
+    /// One-shot background preheat (used at startup and folder switch) through the rolling queue.
+    nonisolated func preheatSmallThumbnails(for items: [AssetItem], highPriority: Bool = false) async {
+        guard !items.isEmpty else { return }
+        updateRollingSmallPreheat(
+            visible: highPriority ? items : [],
+            ahead: highPriority ? [] : items
+        )
     }
 
     /// Snapshot of all filenames currently saved in the local disk cache (one directory read instead of
@@ -428,7 +510,7 @@ actor ThumbnailCache {
         if let mem = cache.object(forKey: key) {
             return SendableImage(nsImage: mem)
         }
-        return await diskQueue.decode(key: key, priority: priority) { [self] in
+        return await diskQueue(for: tier).decode(key: key, priority: priority) { [self] in
             if let mem = cache.object(forKey: key) {
                 return SendableImage(nsImage: mem)
             }

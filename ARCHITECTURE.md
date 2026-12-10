@@ -39,9 +39,9 @@ Swift 6.4's `swiftbuild` engine on Command Line Tools alternates its synthesized
 - **Later refreshes** (after a download, a crop or a drive reconnecting) do the same quietly, with a slim bar over the grid. Only the affected drive is rescanned.
 - **Two permanent local copy sizes (like Apple Photos):** small (`560` px) for grid cards, filmstrip, Inspector, and color palette; large (`1,600` px) for big grid tiles and fast viewer previews. Pre-v2 multi-tier cache files are swept quietly in the background.
 - **Split RAM caches, Apple Photos–style micro-thumbnails & prioritized SSD decoding (`ThumbnailCache`, `MicroThumbnailStore`):**
-  - Tiny `112` px micro-thumbnails (~30–40 KB each in RAM, up to 8,000 / 300 MB) live in a single local SQLite cache (`Caches/com.atelier.AssetManager/micro_thumbs.sqlite`), derived purely from local `560` px previews (zero NAS traffic). They warm into RAM at launch in one sequential pass so even rapid scrollbar drags through thousands of items show real images immediately before snapping crisp to `560` px.
+  - Tiny `80` px micro-thumbnails (~20 KB each in RAM, deterministic `MicroImageMap` up to 10,000 items—never arbitrarily evicted by `NSCache`, only cleared on `.critical` OS memory pressure) live in a single local SQLite cache (`Caches/com.atelier.AssetManager/micro_thumbs.sqlite`), derived purely from local `560` px previews (zero NAS traffic). They warm into RAM at `.userInitiated` priority (P-cores, never cancelled by a no-op refresh) so rapid scrollbar drags show real images immediately before snapping crisp to `560` px.
   - `560` px (up to 1,600 / 500 MB in RAM) and `1,600` px (up to 64 / 240 MB) use separate memory caches AND separate background SSD decode lanes (`6` concurrent for `560`, `2` for `1,600`). All disk reads and image decodes stay strictly off the main thread.
-  - Rolling prefetch is throttled during scrollbar drags and prunes **both** `highQueue` and `lowQueue` of scrolled-past cards (v0.5.163 forgot to prune `highQueue`, causing hundreds of passed cards to pile up ahead of the resting screen).
+  - Rolling prefetch runs at `.userInitiated` priority (never starved on E-cores), is throttled during scrollbar drags, and prunes **both** `highQueue` and `lowQueue` of scrolled-past cards (v0.5.163 forgot to prune `highQueue`).
 - **Transparency preserved:** previews with real see-through pixels save as PNG; opaque images (including opaque PNG screenshots) save as 90% JPEG. Checking alpha uses an RGBA `CGContext` cleared to 0 with `.copy` blend mode (`.alphaOnly` with `DeviceGray` fails in Core Graphics).
 - **Full screen & Crop:** full screen reads the original into a RAM-only viewer copy capped at 3,200 px (with cancellable neighbor preloading so rapid arrow presses never pile up NAS reads). Saving a crop decodes the **full-resolution original** off the main thread, applies rotation and Quick Edit adjustments, preserves PNG transparency, and allocates a fresh filename with `.withoutOverwriting`.
 - **`PreviewLoader`:**
@@ -147,7 +147,7 @@ Each folder keeps its Layout, Sort, custom order, remembered columns and Mosaic 
 Cards rebuild whenever something they watch changes. Scroll position (while edge scrolling) and grid width (while a panel slides) change **every frame**. If cards watch those, the grid rebuilds 60–120 times a second.
 
 1. **Cards never watch per-frame values.** Keep them in a separate piece (`GridScroller`), mark them unwatched, or use a settled version (`previewLayoutWidth`).
-2. **Cost grows with what's on screen, not folder size.** Never make every picture load, track or rebuild at once. Cache the settled layout (`CachedGridLayout`) and pass precomputed frames into `AssetGalleryLayout` so scrolling half a screen does zero full-folder layout math. Keep `AssetTileView` `Equatable` (no fresh closures per scroll step) and pass `isSelected` down so scrolling and clicking only rebuild the tiles that actually changed.
+2. **Cost grows with what's on screen, not folder size.** Never make every picture load, track or rebuild at once. Cache the settled layout (`CachedGridLayout`) and pass precomputed frames into `AssetGalleryLayout` so scrolling half a screen does zero full-folder layout math. Keep `AssetTileView` featherweight and `Equatable`—**zero per-card `NSViewRepresentable`, `.onHover`, `.contextMenu`, or `.onScrollVisibilityChange`**; one single `GridInteractionOverlay` `NSView` handles all clicks, hover, dragging, right-click menus, and HeroZoom frames for the whole grid via the cached frames array.
 3. **Don't redo work on every read.** `filteredAssets`, `devices`, and `AssetItem.id` (stored path, avoiding repeated `URL.path` bridging) are cached; never check NAS reachability (`FileManager.fileExists`) on the main thread during rendering or startup, and skip `allAssets`/SQLite rewrites when a refresh finds zero changes.
 4. **"Slightly less smooth" is an early warning.** Fix it while it's small.
 5. **Every "what to check" for a grid change covers motion:**
@@ -182,7 +182,7 @@ Custom folders in Library (`library_folders.json`) are virtual collections refer
   - SwiftUI's pinch gesture missed trackpad pinches and snapped to the corner.
   - Keys zoom by ×1.18, and the slider is logarithmic, so zoom speed feels even.
 - **One click on the photo** hides all chrome.
-- **The filmstrip** reuses the 560 copies.
+- **The filmstrip** reuses the 560 copies and only builds a ±40 window around the active picture (`scrollTo` on a full `LazyHStack` synchronously laid out every thumbnail from 0..N, stalling Lightbox open for images deep in big folders).
 
 ### Viewer zoom (HeroZoom.swift, on trial)
 - **What:** double-click, Space, Return or "Open Lightbox" zooms the picture out of its card; closing shrinks it back into its card.

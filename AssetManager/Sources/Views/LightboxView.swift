@@ -564,7 +564,9 @@ struct LightboxView: View {
         case .image, .design, .other:
             // Synchronous Frame-0 RAM lookup eliminates any blank frame or spinner flash
             let syncFull = ThumbnailCache.shared.syncFullImage(for: asset)
-            let syncPreview = syncFull == nil ? ThumbnailCache.shared.syncPreviewImage(for: asset) : nil
+            let syncPreview = syncFull == nil
+                ? (ThumbnailCache.shared.syncPreviewImage(for: asset) ?? ThumbnailCache.shared.cachedMicroThumbnail(for: asset))
+                : nil
             let activeFull = (loadedAssetID == asset.id ? fullImage : nil) ?? syncFull
             let displayImage = activeFull ?? (loadedAssetID == asset.id ? previewImage : nil) ?? syncPreview
             let isShowingPreviewOnly = (activeFull == nil && displayImage != nil)
@@ -871,16 +873,25 @@ struct LightboxView: View {
         ]))
     }
 
-    // MARK: - Centered, Preloaded Bottom Filmstrip
+    // MARK: - Centered, Windowed Bottom Filmstrip
 
     private var filmstripView: some View {
         let items = library.filteredAssets
+        // Window to ±40 neighbors around the active image: calling `proxy.scrollTo(id)` on a LazyHStack
+        // with thousands of items forced SwiftUI to synchronously create and measure every thumbnail from
+        // index 0..N on the main thread, causing a noticeable delay when opening images lower in big folders.
+        let activeIdx = library.drag.cachedLayout?.indexByID[asset.id]
+            ?? items.firstIndex(where: { $0.id == asset.id })
+            ?? 0
+        let start = max(0, activeIdx - 40)
+        let end = min(items.count - 1, activeIdx + 40)
+        let visibleSlice: [AssetItem] = items.isEmpty ? [] : Array(items[start...end])
 
         return GeometryReader { stripGeo in
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 8) {
-                        ForEach(items) { item in
+                        ForEach(visibleSlice) { item in
                             FilmstripThumb(
                                 item: item,
                                 isActive: item.id == asset.id
@@ -1254,7 +1265,9 @@ private struct FilmstripThumb: View {
     @ViewState private var thumb: NSImage?
 
     var body: some View {
-        let displayThumb = thumb ?? ThumbnailCache.shared.syncPreviewImage(for: item)
+        let displayThumb = thumb
+            ?? ThumbnailCache.shared.syncPreviewImage(for: item)
+            ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item)
 
         Button(action: action) {
             Color.clear
@@ -1285,8 +1298,10 @@ private struct FilmstripThumb: View {
                 thumb = hot
                 return
             }
-            let smallSize = CGFloat(ThumbnailCache.gridTiers[0])
-            thumb = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: smallSize, lane: .grid)?.nsImage
+            let smallSize = CGFloat(ThumbnailCache.smallTier)
+            thumb = await ThumbnailCache.shared.thumbnail(
+                for: item, maxPixelSize: smallSize, lane: .grid, highPriority: isActive
+            )?.nsImage
         }
     }
 }

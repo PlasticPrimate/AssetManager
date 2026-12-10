@@ -2497,8 +2497,10 @@ final class LibraryStore {
         let freshDevices = scanned.resolvedDevices.filter { result.acceptedRootIDs.contains($0.key) }
         applyResolvedDevices(freshDevices)
 
+        var didAssetsChange = false
         if !result.acceptedRootIDs.isEmpty {
             let assetsChanged = allAssets != result.merged
+            didAssetsChange = assetsChanged
             var subfoldersChanged = false
             for id in result.acceptedRootIDs {
                 let nextFolders = scanned.subfolders[id] ?? []
@@ -2518,7 +2520,9 @@ final class LibraryStore {
         if scanToken == token { scanProgress = nil }
         if wasEmpty, !filteredAssets.isEmpty { gridRevealToken += 1 }
         prepareSmallCopies()
-        warmMicroThumbnails()
+        if didAssetsChange || microWarmTask == nil {
+            warmMicroThumbnails()
+        }
     }
 
     private func computeFreshMerge(
@@ -2556,7 +2560,7 @@ final class LibraryStore {
         }
         let batch = ordered
         guard !batch.isEmpty else { return }
-        microWarmTask = Task.detached(priority: .utility) {
+        microWarmTask = Task.detached(priority: .userInitiated) {
             await ThumbnailCache.shared.warmMicroThumbnails(for: batch)
         }
     }

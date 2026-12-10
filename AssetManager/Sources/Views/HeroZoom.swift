@@ -54,26 +54,22 @@ struct PendingHeroOpen {
     let from: CGRect
 }
 
-/// Grid cards' click views, so a card's place on screen can be read at the moment of opening or
-/// closing, without cards tracking their position every frame (see "Smoothness rules").
+/// Reads a card's on-screen window frame from the single grid interaction view at open/close,
+/// without per-card AppKit views or per-frame geometry tracking (see "Smoothness rules").
 @MainActor
 enum TileFrames {
-    private final class Box { weak var view: NSView? }
-    private static var boxes: [String: Box] = [:]
+    private static weak var gridView: (NSView & GridCardFrameProviding)?
 
-    static func register(_ view: NSView, for id: String) {
-        if boxes.count > 400 { boxes = boxes.filter { $0.value.view != nil } }
-        let box = Box()
-        box.view = view
-        boxes[id] = box
+    static func registerGrid(_ view: NSView & GridCardFrameProviding) {
+        gridView = view
     }
 
     /// The card's frame in window coordinates, if at least `share` of it is showing below the top bar.
     static func visibleFrame(for id: String, share: CGFloat = 0.5) -> CGRect? {
-        guard let view = boxes[id]?.view,
-              (view as? TileIdentifying)?.tileID == id,
-              let content = view.window?.contentView else { return nil }
-        let r = view.convert(view.bounds, to: nil)
+        guard let view = gridView,
+              let content = view.window?.contentView,
+              let cardRect = view.cardFrameInGrid(for: id) else { return nil }
+        let r = view.convert(cardRect, to: nil)
         let frame = CGRect(x: r.minX, y: content.bounds.height - r.maxY, width: r.width, height: r.height)
         let gridArea = CGRect(x: 0, y: 48, width: content.bounds.width, height: content.bounds.height - 48)
         let shown = frame.intersection(gridArea)
@@ -82,10 +78,10 @@ enum TileFrames {
     }
 }
 
-/// A card's click view says which picture it currently shows (views are reused as you scroll).
+/// Implemented by the single grid-level interaction view so HeroZoom can read any card's frame on demand.
 @MainActor
-protocol TileIdentifying: AnyObject {
-    var tileID: String? { get }
+protocol GridCardFrameProviding: AnyObject {
+    func cardFrameInGrid(for id: String) -> CGRect?
 }
 
 extension LibraryStore {

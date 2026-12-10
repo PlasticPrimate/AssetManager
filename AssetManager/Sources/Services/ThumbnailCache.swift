@@ -33,6 +33,54 @@ private final class SendableImageCache: @unchecked Sendable {
     }
 }
 
+/// Deterministic, thread-safe in-memory store for tiny ~80px micro-thumbnails.
+/// Unlike `NSCache` (which macOS `libcache` can evict unpredictably alongside larger image caches),
+/// this keeps the library's micro-thumbnails reliably pinned in RAM (~20 KB each; 5,000 ≈ 100 MB)
+/// and only clears on genuine `.critical` OS memory pressure.
+private final class MicroImageMap: @unchecked Sendable {
+    private let lock = NSLock()
+    private var map: [String: NSImage] = [:]
+    private let maxCount: Int
+    private var pressureSource: DispatchSourceMemoryPressure?
+
+    init(maxCount: Int = 10_000) {
+        self.maxCount = maxCount
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: .critical, queue: .global(qos: .utility))
+        source.setEventHandler { [weak self] in
+            self?.removeAll()
+        }
+        source.resume()
+        self.pressureSource = source
+    }
+
+    deinit {
+        pressureSource?.cancel()
+    }
+
+    func object(forKey key: String) -> NSImage? {
+        lock.lock()
+        let img = map[key]
+        lock.unlock()
+        return img
+    }
+
+    func setObject(_ image: NSImage, forKey key: String) {
+        lock.lock()
+        if map.count >= maxCount && map[key] == nil {
+            lock.unlock()
+            return
+        }
+        map[key] = image
+        lock.unlock()
+    }
+
+    func removeAll() {
+        lock.lock()
+        map.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+}
+
 /// Priority-bounded, deduplicated local SSD image decoder so scrolling a huge folder never
 /// saturates all CPU cores with 80 simultaneous JPEG decodes and visible cards always decode first.
 private actor DiskDecodeQueue {
@@ -269,7 +317,7 @@ actor ThumbnailCache {
     private nonisolated static let cacheFilePrefix = "v2_"
     private nonisolated static let hexTable: [UInt8] = Array("0123456789abcdef".utf8)
 
-    private nonisolated let microMemoryCache = SendableImageCache(countLimit: 8000, totalCostLimit: 300 * 1024 * 1024)
+    private nonisolated let microMemoryCache = MicroImageMap(maxCount: 10_000)
     private nonisolated let smallMemoryCache = SendableImageCache(countLimit: 1600, totalCostLimit: 500 * 1024 * 1024)
     private nonisolated let largeMemoryCache = SendableImageCache(countLimit: 64, totalCostLimit: 240 * 1024 * 1024)
     private nonisolated let fullImageCache = SendableImageCache(countLimit: 14, totalCostLimit: 180 * 1024 * 1024)
@@ -460,7 +508,7 @@ actor ThumbnailCache {
         let highEntries = makeEntries(visible)
         let lowEntries = makeEntries(ahead)
         guard !highEntries.isEmpty || !lowEntries.isEmpty else { return }
-        Task(priority: .utility) {
+        Task(priority: .userInitiated) {
             await smallDiskQueue.updatePrefetch(high: highEntries, low: lowEntries)
         }
     }
@@ -505,17 +553,17 @@ actor ThumbnailCache {
             }
         }
 
-        // Phase 1: Decode already-stored micro-thumbnails into RAM (6 parallel workers, ~0.3s for 3,000).
+        // Phase 1: Decode already-stored micro-thumbnails into RAM (8 parallel workers on P-cores).
         if !toDecode.isEmpty {
             let decodeList = toDecode
             await withTaskGroup(of: Void.self) { group in
                 var next = 0
-                let concurrency = min(6, decodeList.count)
+                let concurrency = min(8, decodeList.count)
                 for _ in 0..<concurrency {
                     let entry = decodeList[next]; next += 1
                     group.addTask { [self] in
                         if let img = MicroThumbnailStore.decodeBlob(entry.data) {
-                            self.microMemoryCache.setObject(img, forKey: entry.key, cost: Self.cost(of: img))
+                            self.microMemoryCache.setObject(img, forKey: entry.key)
                         }
                     }
                 }
@@ -525,7 +573,7 @@ actor ThumbnailCache {
                         let entry = decodeList[next]; next += 1
                         group.addTask { [self] in
                             if let img = MicroThumbnailStore.decodeBlob(entry.data) {
-                                self.microMemoryCache.setObject(img, forKey: entry.key, cost: Self.cost(of: img))
+                                self.microMemoryCache.setObject(img, forKey: entry.key)
                             }
                         }
                     }
@@ -555,7 +603,7 @@ actor ThumbnailCache {
         let sources = localSources
         await withTaskGroup(of: (String, Data)?.self) { group in
             var next = 0
-            let concurrency = min(4, sources.count)
+            let concurrency = min(6, sources.count)
             var pendingWrites: [(String, Data)] = []
             pendingWrites.reserveCapacity(100)
 
@@ -563,7 +611,7 @@ actor ThumbnailCache {
                 let src = sources[next]; next += 1
                 group.addTask { [self] in
                     guard let made = MicroThumbnailStore.makeMicro(fromLocalPreviewURL: src.url) else { return nil }
-                    self.microMemoryCache.setObject(made.image, forKey: src.key, cost: Self.cost(of: made.image))
+                    self.microMemoryCache.setObject(made.image, forKey: src.key)
                     return (src.key, made.data)
                 }
             }
@@ -581,7 +629,7 @@ actor ThumbnailCache {
                     let src = sources[next]; next += 1
                     group.addTask { [self] in
                         guard let made = MicroThumbnailStore.makeMicro(fromLocalPreviewURL: src.url) else { return nil }
-                        self.microMemoryCache.setObject(made.image, forKey: src.key, cost: Self.cost(of: made.image))
+                        self.microMemoryCache.setObject(made.image, forKey: src.key)
                         return (src.key, made.data)
                     }
                 }
@@ -715,7 +763,7 @@ actor ThumbnailCache {
         try? (data as Data).write(to: url, options: .atomic)
 
         if saveMicro, let micro = MicroThumbnailStore.encodeMicro(from: cg, preserveAlpha: keepAlpha) {
-            microMemoryCache.setObject(micro.image, forKey: key, cost: Self.cost(of: micro.image))
+            microMemoryCache.setObject(micro.image, forKey: key)
             microStore.save(key: key, data: micro.data)
         }
     }

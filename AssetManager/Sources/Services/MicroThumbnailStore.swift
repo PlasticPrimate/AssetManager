@@ -14,7 +14,7 @@ private let microSQLiteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type
 /// - **One sequential read on launch:** loads thousands of micro-thumbnails into RAM in a fraction of a second.
 /// - **Lives in `Caches/`:** macOS may reclaim it under low disk space, and it rebuilds silently from local previews.
 final class MicroThumbnailStore: @unchecked Sendable {
-    static let maxPixelSize: Int = 112
+    static let maxPixelSize: Int = 80
 
     private let queue = DispatchQueue(label: "com.atelier.AssetManager.microthumbs", qos: .utility)
     private var db: OpaquePointer?

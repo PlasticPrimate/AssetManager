@@ -30,7 +30,7 @@ The Figma source is at https://www.figma.com/design/ma6nSyZ6tA7BBXMHOi1scX. It d
 | `accentFocus` | `#E8E8EE` | Selection ring |
 
 ## Type
-- **Interface text** uses SF Pro (Geist in Figma). Titles are 13.5pt medium, sidebar section headers (`Library`, `Sources`) match the top bar at 13pt medium, sidebar items are 12.5pt, and controls 12pt.
+- **Interface text** uses SF Pro (Geist in Figma). Titles are 13.5pt medium, sidebar section headers (`LIBRARY`, `SOURCES`) are uppercase at 13pt medium to match the top bar's size (owner's preference), sidebar items are 12.5pt, and controls 12pt.
 - **Metadata** uses SF Mono with even-width digits for sizes, paths, speeds and shortcuts, at 10.5–11.5pt.
 
 ## Shapes

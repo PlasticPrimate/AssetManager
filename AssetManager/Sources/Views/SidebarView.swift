@@ -24,7 +24,7 @@ struct SidebarView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 4) {
                             collapsibleSectionHeader(
-                                title: "Library",
+                                title: "LIBRARY",
                                 icon: "square.stack",
                                 isExpanded: $isLibraryExpanded
                             )
@@ -86,7 +86,7 @@ struct SidebarView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 4) {
                             collapsibleSectionHeader(
-                                title: "Sources",
+                                title: "SOURCES",
                                 icon: "externaldrive",
                                 isExpanded: $isSourcesExpanded
                             )
@@ -278,6 +278,7 @@ struct SidebarView: View {
 
                 Text(title)
                     .font(StudioTheme.ui(13, weight: .medium))
+                    .tracking(0.6)
                     .foregroundStyle(StudioTheme.textMuted)
 
                 Image(systemName: "chevron.right")

@@ -120,8 +120,9 @@ final class GridDragController {
     /// when, and whether the landing spot has been asked for again after the page grew.
     @ObservationIgnored var glideFromY: CGFloat = 0
     @ObservationIgnored var glideToY: CGFloat = 0
+    @ObservationIgnored var glideExpectedMaxY: CGFloat = 0
     @ObservationIgnored var glideUntil: Date = .distantPast
-    @ObservationIgnored var glideRetried = false
+    @ObservationIgnored var glideRetriesLeft: Int = 0
 
     /// The card held in place during a resize, and how far down its own height the view's top edge sits
     /// (negative: the card starts below the edge). Kept until the resizing stops, so it can't drift.
@@ -1306,13 +1307,15 @@ private struct GridScroller: View {
             items: items, mode: mode, columns: to, width: width, library: library, makeActive: true
         )
         crossfadeLayouts(old: oldLayout.result.frames,
+                         oldTotalHeight: oldLayout.result.totalHeight,
                          new: newLayout.result.frames,
                          newTotalHeight: newLayout.result.totalHeight,
                          items: items, change: change)
     }
 
     /// The crossfade behind column changes, scaled so the top card maps exactly onto itself.
-    private func crossfadeLayouts(old: [CGRect], new: [CGRect], newTotalHeight: CGFloat,
+    private func crossfadeLayouts(old: [CGRect], oldTotalHeight: CGFloat,
+                                  new: [CGRect], newTotalHeight: CGFloat,
                                   items: [AssetItem], change: () -> Void) {
         let view = dragController.gridViewport
         var t0 = Transaction()
@@ -1321,22 +1324,57 @@ private struct GridScroller: View {
               library.heroZoom == nil else { return withTransaction(t0) { change() } }
         let padX: CGFloat = 24, padY: CGFloat = 20
         guard old.count == items.count, new.count == items.count else { return withTransaction(t0) { change() } }
-        let scroll = dragController.scrollOffsetY
+        // If a previous scale's scroll hasn't reported back yet, start from its intended landing offset
+        // rather than the stale pre-scroll offset (which could exceed `old`'s height), and clamp to `old`'s
+        // scrollable range so rubber-band overscroll never leaves `candidates` empty.
+        let rawScroll = Date() < dragController.glideUntil ? dragController.glideToY : dragController.scrollOffsetY
+        let oldMaxScroll = max(0, oldTotalHeight + 2 * padY - view.height)
+        let scroll = min(max(0, rawScroll), oldMaxScroll)
         // The card held in place: near the top of the screen, moving sideways least (see glideRearrange;
         // at the very top that's the first card), its top edge kept at its height on screen. It is the
         // point the zoom happens around, so a card that jumped sideways would swing the whole grid.
         let top = scroll - padY
-        let candidates = items.indices.filter { old[$0].maxY > top && old[$0].minY < top + view.height * 0.4 }
+        let topCandidates = items.indices.filter { old[$0].maxY > top && old[$0].minY < top + view.height * 0.4 }
+        let candidates = !topCandidates.isEmpty
+            ? topCandidates
+            : items.indices.filter { old[$0].maxY > top && old[$0].minY < top + view.height }
         func cost(_ k: Int) -> CGFloat { abs(new[k].minX - old[k].minX) + 0.25 * max(0, old[k].minY - top) }
-        let i = candidates.min(by: { cost($0) < cost($1) }) ?? 0
+        let i: Int
+        if let picked = candidates.min(by: { cost($0) < cost($1) }) {
+            i = picked
+        } else {
+            // Never fall back to index 0 (`new[0] - (old[0] - scroll) == scroll`, which jumps straight to
+            // the bottom when shrinking): pick the card nearest `top`.
+            i = items.indices.min(by: { abs(old[$0].midY - top) < abs(old[$1].midY - top) }) ?? 0
+        }
         let contentHeight = newTotalHeight + 2 * padY
+        let newMaxScroll = max(0, contentHeight - view.height)
         let target = new[i].minY - (old[i].minY - scroll)
-        let landed = min(max(0, target), max(0, contentHeight - view.height))
+        let landed = min(max(0, target), newMaxScroll)
         // The top card on screen before and after; the scale and the fixed point that map one onto the other.
         let o = old[i].offsetBy(dx: padX, dy: padY - scroll)
         let n = new[i].offsetBy(dx: padX, dy: padY - landed)
         let k = n.width / max(o.width, 1)
-        guard abs(1 - k) > 0.01 else { return withTransaction(t0) { change() } }
+        let winH = (max(300, view.height) / 200).rounded(.up) * 200
+        let winStep = winH / 2
+        let nextWindow = GridWindow(
+            top: (max(0, landed) / winStep).rounded(.down) * winStep,
+            height: winH,
+            basis: contentHeight
+        )
+        guard abs(1 - k) > 0.01 else {
+            dragController.settledContentHeight = contentHeight
+            dragController.glideFromY = scroll
+            dragController.glideToY = landed
+            dragController.glideExpectedMaxY = newMaxScroll
+            dragController.glideUntil = Date().addingTimeInterval(0.7)
+            dragController.glideRetriesLeft = 3
+            return withTransaction(t0) {
+                change()
+                window = nextWindow
+                scrollPosition.scrollTo(y: landed)
+            }
+        }
         let pivot = CGPoint(x: (n.minX - k * o.minX) / (1 - k), y: (n.minY - k * o.minY) / (1 - k))
         // The copies: every card showing now, with whatever picture is already in memory.
         var copies: [GhostCard] = []
@@ -1367,19 +1405,13 @@ private struct GridScroller: View {
         }
         dragController.crossfadeBuiltIndices = visibleIndices
         dragController.settledContentHeight = contentHeight
-        let winH = (max(300, view.height) / 200).rounded(.up) * 200
-        let winStep = winH / 2
-        let nextWindow = GridWindow(
-            top: (max(0, landed) / winStep).rounded(.down) * winStep,
-            height: winH,
-            basis: contentHeight
-        )
-        // If the scroll view can't take the spot yet (the page grows), ask again once it can
-        // (see followGlideScroll).
+        // If the scroll view can't take the spot yet (or shrinks and clamps before landing), ask again
+        // once it adopts the new height (see followGlideScroll).
         dragController.glideFromY = scroll
         dragController.glideToY = landed
+        dragController.glideExpectedMaxY = newMaxScroll
         dragController.glideUntil = Date().addingTimeInterval(0.7)
-        dragController.glideRetried = false
+        dragController.glideRetriesLeft = 3
         let next = fadeTarget + 1
         var t = Transaction()
         t.disablesAnimations = true
@@ -1417,8 +1449,9 @@ private struct GridScroller: View {
         let next = glideTarget + 1
         dragController.glideFromY = dragController.scrollOffsetY
         dragController.glideToY = to
+        dragController.glideExpectedMaxY = maxOffset
         dragController.glideUntil = Date().addingTimeInterval(0.8)
-        dragController.glideRetried = false
+        dragController.glideRetriesLeft = 3
         withTransaction(t) {
             scrollPosition.scrollTo(y: to)
             glideDelta = delta
@@ -1445,13 +1478,17 @@ private struct GridScroller: View {
             withTransaction(t) { glideDelta = real }
         }
         let to = dragController.glideToY
-        // Landed: stop following, so scrolling by hand straight after isn't cancelled out by the shift.
-        if abs(offset - to) <= 0.5 {
+        let hasNewHeight = abs(maxOffset - dragController.glideExpectedMaxY) < 40
+        // Only mark landed once the scroll view has ALSO adopted the new page height; otherwise a later
+        // shrink pass can clamp the scroll offset to the bottom after we stopped watching.
+        if abs(offset - to) <= 0.5, hasNewHeight {
             dragController.glideUntil = .distantPast
             return
         }
-        if !dragController.glideRetried, maxOffset >= to - 0.5 {
-            dragController.glideRetried = true
+        // Only consume a retry once the scroll view actually has the new height (never burn the retry
+        // on the old pre-shrink maxOffset, which left shrinking pages clamped at the very bottom).
+        if dragController.glideRetriesLeft > 0, hasNewHeight, maxOffset >= to - 0.5, abs(offset - to) > 0.5 {
+            dragController.glideRetriesLeft -= 1
             var t = Transaction()
             t.disablesAnimations = true
             withTransaction(t) { scrollPosition.scrollTo(y: to) }

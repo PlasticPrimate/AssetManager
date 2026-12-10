@@ -88,6 +88,7 @@ Every picture whole, sized by real pixel size (compared within the folder on a l
 
 ### Sort and fade-in
 - **The menu:** Alphabetical, Date added or Custom (remembered per folder). Clicking the active option again flips the direction.
+- **Each folder remembers its Layout and Sort** (owner, v0.5.154), like Finder's view options, in `view_settings.json`. Saved only when chosen there; an unset folder shows what was last on screen. Opening a folder puts them back without the layout glide (it would move the old folder's cards); the folder's fade-in covers it.
 - **A new order fades in row by row** instead of cards flying, which looked chaotic with hundreds of cards (Emil Kowalski's guidance). The fade is a gentle 0.55s ease in and out with a 5pt rise and rows only 25ms apart, so it reads as one smooth crossfade; the earlier 12pt rise and 50ms waves felt busy.
 
 ### Only cards near the screen are built (v0.5.65)

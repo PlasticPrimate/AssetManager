@@ -3,6 +3,7 @@ import AVFoundation
 import Foundation
 import ImageIO
 import Observation
+import SwiftUI
 
 enum GridNavDirection {
     case left, right, up, down
@@ -48,11 +49,53 @@ final class LibraryStore {
     var selection: SidebarSelection = .allAssets {
         didSet {
             listVersion &+= 1
-            if oldValue != selection { gridRevealToken += 1 }
+            if oldValue != selection {
+                gridRevealToken += 1
+                applyViewSettings()
+            }
         }
     }
     var viewMode: GridViewMode = .masonry {
-        didSet { if oldValue != viewMode { drag.keepTopCardAcrossMode?(oldValue) } }
+        didSet {
+            guard oldValue != viewMode, !isApplyingViewSettings else { return }
+            drag.keepTopCardAcrossMode?(oldValue)
+            saveViewSettings()
+        }
+    }
+
+    // MARK: Layout and Sort per folder
+
+    /// Each folder and view remembers its own Layout and Sort, like Finder's per-folder view options
+    /// (owner, v0.5.154). Saved only when chosen there; a folder never set shows what was last on screen.
+    /// Later these move into the folder on the NAS (docs/board-layout-plan.md).
+    private struct ViewSettings: Codable { var mode: String; var sort: String }
+    @ObservationIgnored private var viewSettings: [String: ViewSettings] = [:]
+    /// True while a folder's saved Layout and Sort are put back: no glide, and nothing saved.
+    @ObservationIgnored private var isApplyingViewSettings = false
+
+    private func applyViewSettings() {
+        guard let saved = viewSettings[currentViewKey] else { return }
+        isApplyingViewSettings = true
+        // The folder's own fade-in shows the change; the layout glide would move the old folder's cards.
+        var quiet = Transaction()
+        quiet.disablesAnimations = true
+        withTransaction(quiet) {
+            if let mode = GridViewMode(rawValue: saved.mode) { viewMode = mode }
+            if let sort = AssetSortOrder(rawValue: saved.sort) { sortOrder = sort }
+        }
+        isApplyingViewSettings = false
+    }
+
+    private func saveViewSettings() {
+        guard !isApplyingViewSettings else { return }
+        viewSettings[currentViewKey] = ViewSettings(mode: viewMode.rawValue, sort: sortOrder.rawValue)
+        let snapshot = viewSettings
+        let target = viewSettingsFileURL
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: target, options: .atomic)
+            }
+        }
     }
     var isSortMenuOpen = false
     var isLayoutMenuOpen = false
@@ -67,6 +110,7 @@ final class LibraryStore {
         didSet {
             listVersion &+= 1
             UserDefaults.standard.set(sortOrder.rawValue, forKey: sortOrderDefaultsKey)
+            if oldValue != sortOrder { saveViewSettings() }
         }
     }
     var sidebarWidth: CGFloat = 240
@@ -253,6 +297,7 @@ final class LibraryStore {
     private let columnMemoryFileURL: URL
     private let mosaicRolesFileURL: URL
     private let customNamesFileURL: URL
+    private let viewSettingsFileURL: URL
 
     private struct PersistedIndex: Codable, Sendable {
         let assets: [AssetItem]
@@ -268,8 +313,12 @@ final class LibraryStore {
         self.columnMemoryFileURL = dir.appendingPathComponent("column_memory.json")
         self.mosaicRolesFileURL = dir.appendingPathComponent("mosaic_roles.json")
         self.customNamesFileURL = dir.appendingPathComponent("custom_names.json")
+        self.viewSettingsFileURL = dir.appendingPathComponent("view_settings.json")
 
+        isApplyingViewSettings = true
         loadPersistedState()
+        isApplyingViewSettings = false
+        applyViewSettings()
         loadCachedIndex()
         setupVolumeMonitoring()
         Task { await refreshAll() }
@@ -1176,6 +1225,10 @@ final class LibraryStore {
         if let roleData = try? Data(contentsOf: mosaicRolesFileURL),
            let decodedRoles = try? JSONDecoder().decode([String: [String: Int]].self, from: roleData) {
             self.mosaicRoles = decodedRoles
+        }
+        if let settingsData = try? Data(contentsOf: viewSettingsFileURL),
+           let decodedSettings = try? JSONDecoder().decode([String: ViewSettings].self, from: settingsData) {
+            self.viewSettings = decodedSettings
         }
         if let namesData = try? Data(contentsOf: customNamesFileURL),
            let decodedNames = try? JSONDecoder().decode([String: String].self, from: namesData) {

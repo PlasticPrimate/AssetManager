@@ -15,7 +15,7 @@ struct HeroZoom: Equatable {
     /// (cheap for the graphics card), instead of being redrawn at a new size every frame.
     let drawSize: CGSize
     /// The card's place, covered by a blank patch while the picture is out of it.
-    let cardRect: CGRect
+    var cardRect: CGRect
     /// Changes on every retarget, so an older flight finishing can't remove a newer one.
     var token = UUID()
 
@@ -89,7 +89,13 @@ enum TileFrames {
               let cardRect = view.cardFrameInGrid(for: id) else { return nil }
         let r = view.convert(cardRect, to: nil)
         let frame = CGRect(x: r.minX, y: content.bounds.height - r.maxY, width: r.width, height: r.height)
-        let gridArea = CGRect(x: 0, y: 48, width: content.bounds.width, height: content.bounds.height - 48)
+        let gridArea: CGRect
+        if let clip = view.enclosingScrollView?.contentView {
+            let vr = clip.convert(clip.bounds, to: nil)
+            gridArea = CGRect(x: vr.minX, y: content.bounds.height - vr.maxY, width: vr.width, height: vr.height)
+        } else {
+            gridArea = CGRect(x: 0, y: 48, width: content.bounds.width, height: content.bounds.height - 48)
+        }
         let shown = frame.intersection(gridArea)
         guard !shown.isNull, shown.width * shown.height >= frame.width * frame.height * share else { return nil }
         return frame
@@ -124,33 +130,44 @@ extension LibraryStore {
                 drawSize: to.size, cardRect: pending.from)
     }
 
-    /// Close the viewer, shrinking the picture back into its card. The grid first scrolls (hidden behind
-    /// the viewer) so the whole card shows, as Apple Photos does; flying into a half-hidden card drew the
-    /// hidden part over the top bar, and a card scrolled away only faded.
+    /// Close the viewer, shrinking the picture back into its card. If the open flight is still settling,
+    /// reverse straight back into its current card without scrolling the grid (scrolling mid-open moved
+    /// the card out from under the flying copy). Otherwise, if the card still needs scrolling into view,
+    /// wait until the scroll offset actually reaches the target so the landing spot always matches.
     func closeLightbox() {
         guard let id = lightboxAssetID, !isClosingLightbox else { return }
-        let flies = HeroZoom.isAllowed && !lightboxBlocksZoomBack && heroZoom?.assetID != id
-            && lightboxAsset?.mediaType != .video
-        let scrolled = drag.revealPicture?(id) ?? false
-        guard flies, scrolled else {
+        if heroZoom?.assetID == id {
             finishClosingLightbox(id)
             return
         }
-        // Wait for the card to be built and placed at its new spot (a few frames at most).
+        let flies = HeroZoom.isAllowed && !lightboxBlocksZoomBack && lightboxAsset?.mediaType != .video
+        guard let targetY = drag.revealPicture?(id), flies else {
+            finishClosingLightbox(id)
+            return
+        }
+        // Wait until the scroll view actually reaches `targetY` (never check `share: 0.99`, which passes
+        // before small edge scrolls apply and causes a target mismatch).
         isClosingLightbox = true
         func attempt(_ left: Int) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
                 guard let self else { return }
                 guard self.lightboxAssetID == id else { self.isClosingLightbox = false; return }
-                if TileFrames.visibleFrame(for: id, share: 0.99) != nil || left == 0 {
+                let reached = abs(self.drag.scrollOffsetY - targetY) < 1.5
+                    || (targetY <= 1 && self.drag.scrollOffsetY <= 1)
+                    || (targetY >= self.drag.maxScrollOffsetY - 1 && self.drag.scrollOffsetY >= self.drag.maxScrollOffsetY - 1)
+                if reached && TileFrames.visibleFrame(for: id) != nil {
                     self.isClosingLightbox = false
                     self.finishClosingLightbox(id)
+                } else if left == 0 {
+                    // Scroll didn't settle in time: close with a clean fade instead of flying to a stale spot.
+                    self.isClosingLightbox = false
+                    self.lightboxAssetID = nil
                 } else {
                     attempt(left - 1)
                 }
             }
         }
-        attempt(8)
+        attempt(12)
     }
 
     private func finishClosingLightbox(_ id: String) {
@@ -230,6 +247,7 @@ extension LibraryStore {
             let token = UUID()
             zoom.rect = to
             zoom.cornerRadius = corner
+            zoom.cardRect = cardRect
             zoom.token = token
             // Only a flight back into the grid can be scrolled under (the viewer covers it on the way out).
             let isOpening = self.lightboxAssetID != nil
@@ -242,7 +260,13 @@ extension LibraryStore {
                 self.heroZoom = zoom
             } completion: { [weak self] in
                 guard let self, self.heroZoom?.token == token else { return }
+                let settledOpenID = isOpening && self.lightboxAssetID == assetID ? assetID : nil
                 self.endHeroZoomNow()
+                // Once the dark viewer is fully settled on top, quietly scroll any partially-visible
+                // opening card into full view behind it so closing flies straight to a settled spot.
+                if let settledOpenID {
+                    _ = self.drag.revealPicture?(settledOpenID)
+                }
             }
         }
     }

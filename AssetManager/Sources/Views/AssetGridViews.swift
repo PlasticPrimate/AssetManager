@@ -86,9 +86,9 @@ final class GridDragController {
     /// Runs a change that re-cuts the grid (Mosaic − and +) and scrolls along with the picture, so it
     /// keeps its height on screen and you never lose sight of it (set by the grid).
     @ObservationIgnored var followPicture: ((String, () -> Void) -> Void)?
-    /// Scrolls the grid, without animating, so a picture's whole card shows; false if it already did
-    /// (set by the grid).
-    @ObservationIgnored var revealPicture: ((String) -> Bool)?
+    /// Scrolls the grid, without animating, so a picture's whole card shows; returns target scroll Y
+    /// if a scroll started, or nil if it already showed (set by the grid).
+    @ObservationIgnored var revealPicture: ((String) -> CGFloat?)?
     /// Keeps the top card in place while the grid's width changes (set by the grid):
     /// from width, to width, columns.
     @ObservationIgnored var keepTopCard: ((CGFloat, CGFloat, Int) -> Void)?
@@ -1234,15 +1234,15 @@ private struct GridScroller: View {
         reveal(id, animated: true)
     }
 
-    /// Scrolls just enough to show a picture's whole card; false if it was already in full view. Its
-    /// position comes from the same maths as the layout, not from the card itself, which may only just
-    /// have been built (asking the card made the scroll jump now and then).
+    /// Scrolls just enough to show a picture's whole card; returns target scroll Y if a scroll started,
+    /// or nil if it was already in full view. Its position comes from the same maths as the layout, not
+    /// from the card itself, which may only just have been built (asking the card made the scroll jump now and then).
     @discardableResult
-    private func reveal(_ id: String, animated: Bool) -> Bool {
-        guard let frame = layoutFrame(of: id) else { return false }
+    private func reveal(_ id: String, animated: Bool) -> CGFloat? {
+        guard let frame = layoutFrame(of: id) else { return nil }
         let card = frame.offsetBy(dx: 0, dy: 20) // the grid's top padding
         let viewHeight = dragController.gridViewport.height
-        guard viewHeight > 0 else { return false }
+        guard viewHeight > 0 else { return nil }
         let top = dragController.scrollOffsetY
         let gap: CGFloat = 14
         var target = top
@@ -1252,7 +1252,7 @@ private struct GridScroller: View {
             target = card.maxY + gap - viewHeight
         }
         target = min(max(0, target), dragController.maxScrollOffsetY)
-        guard abs(target - top) > 0.5 else { return false }
+        guard abs(target - top) > 0.5 else { return nil }
         if animated {
             withAnimation(.easeOut(duration: 0.14)) { scrollPosition.scrollTo(y: target) }
         } else {
@@ -1260,7 +1260,7 @@ private struct GridScroller: View {
             t.disablesAnimations = true
             withTransaction(t) { scrollPosition.scrollTo(y: target) }
         }
-        return true
+        return target
     }
 }
 

@@ -19,8 +19,10 @@ struct HeroZoom: Equatable {
     /// Changes on every retarget, so an older flight finishing can't remove a newer one.
     var token = UUID()
 
-    /// Critically damped (no overshoot: nothing was flicked) and interruptible: a new target picks up
-    /// from where the picture is on screen, carrying its speed. Apple's "move" spring is 0.4s.
+    /// Smooth ease-out-quint for opening: matches a 0.32s critically damped spring's feel while
+    /// reaching 0.0px residual at exactly 0.34s (no ~1s invisible spring tail holding back full-res).
+    static let openCurve = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.34)
+    /// Critically damped (no overshoot) and velocity-preserving for closing / mid-open reversals.
     static let spring = Animation.spring(duration: 0.32, bounce: 0)
     /// The viewer's dark background fades with a strong ease-out, so it's mostly there by mid-flight.
     static let backdropFade = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.25)
@@ -113,7 +115,9 @@ extension LibraryStore {
     func openLightboxZooming(_ item: AssetItem, cardImage: NSImage?) {
         selectedAssetID = item.id
         if HeroZoom.isAllowed, item.mediaType != .video,
-           let image = ThumbnailCache.shared.syncPreviewImage(for: item) ?? cardImage,
+           let image = ThumbnailCache.shared.syncFullImage(for: item)
+               ?? ThumbnailCache.shared.syncPreviewImage(for: item)
+               ?? cardImage,
            let from = TileFrames.visibleFrame(for: item.id) {
             let aspect = HeroZoom.aspectRatio(for: item, fallbackImage: image)
             pendingHeroOpen = PendingHeroOpen(assetID: item.id, aspect: aspect, image: image, from: from)
@@ -252,11 +256,12 @@ extension LibraryStore {
             // Only a flight back into the grid can be scrolled under (the viewer covers it on the way out).
             let isOpening = self.lightboxAssetID != nil
             self.heroScrollStart = isOpening ? nil : self.drag.scrollOffsetY
-            // On open: wait for `.removed` (100% settled, 0.0px residual) so the image never jumps the
-            // last few pixels at handoff. On close: `.logicallyComplete` keeps closing snappy, and any
-            // scroll immediately hands over via `endHeroZoomNow()`.
+            // On open: finite 0.34s ease-out-quint reaches 0.0px residual cleanly with `.removed`,
+            // so full-res swaps and neighbor preloading start immediately at 0.34s (no ~1s spring tail).
+            // On close: critically damped spring keeps reversals velocity-preserving and snappy.
+            let animation = isOpening ? HeroZoom.openCurve : HeroZoom.spring
             let criteria: AnimationCompletionCriteria = isOpening ? .removed : .logicallyComplete
-            withAnimation(HeroZoom.spring, completionCriteria: criteria) {
+            withAnimation(animation, completionCriteria: criteria) {
                 self.heroZoom = zoom
             } completion: { [weak self] in
                 guard let self, self.heroZoom?.token == token else { return }

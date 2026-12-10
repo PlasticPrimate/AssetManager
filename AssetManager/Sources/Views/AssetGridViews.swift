@@ -789,11 +789,11 @@ private struct GridScroller: View {
         }
     }
 
-    /// A new layout glides (owner's choice, v0.5.150): cards on screen before and after slide to their new
-    /// spots and the rest fade where they are (glideRearrange). The page stays at the same distance down
-    /// (owner, v0.5.151), as before v0.5.121; it only moves if the new layout is too short to stay there.
-    /// Holding the top card instead (unlike window resizing, which does hold it) made the page scroll
-    /// around. Crossfades, a slow dissolve and the Sort fade-in were tried instead (v0.5.141–0.5.149).
+    /// A new layout glides (owner's choice, back in v0.5.150): cards on screen before and after slide to
+    /// their new spots, the rest fade where they are, and the top card holds still (glideRearrange). Runs
+    /// the moment the layout changes (from LibraryStore), so the page's jump and the cards' glide start
+    /// together. Crossfades, a slow dissolve and the Sort fade-in were tried instead (v0.5.141–0.5.149);
+    /// the owner preferred the glide.
     private func keepTopCard(fromMode oldMode: GridViewMode) {
         guard oldMode != library.viewMode, dragController.draggingID == nil, library.heroZoom == nil else { return }
         let items = library.filteredAssets
@@ -802,8 +802,7 @@ private struct GridScroller: View {
         let cols = library.renderedGridColumns
         glideRearrange(old: layoutFrames(width: width, columns: cols, items: items, mode: oldMode),
                        new: layoutFrames(width: width, columns: cols, items: items),
-                       items: items, animation: GridContent.modeSpring, fadeFar: true, fade: GridMotion.layoutFade,
-                       holdScroll: true)
+                       items: items, animation: GridContent.modeSpring, fadeFar: true, fade: GridMotion.layoutFade)
     }
 
     /// A column change or new layout, gliding like at the top of the page, where it looks right: there
@@ -818,8 +817,7 @@ private struct GridScroller: View {
     ///   one end only, if it travels no further than that; at large sizes, cards that landed from
     ///   screens away flew all the way down (v0.5.129).
     private func glideRearrange(old: [CGRect], new: [CGRect], items: [AssetItem], animation: Animation,
-                                fadeFar: Bool, glideReach: CGFloat = 0, fade: Animation? = nil,
-                                holdScroll: Bool = false) {
+                                fadeFar: Bool, glideReach: CGFloat = 0, fade: Animation? = nil) {
         guard old.count == items.count, new.count == items.count else { return }
         let pad: CGFloat = 20 // the grid's top padding
         let from = dragController.scrollOffsetY
@@ -828,7 +826,7 @@ private struct GridScroller: View {
         let candidates = items.indices.filter { old[$0].maxY > top && old[$0].minY < top + viewHeight * 0.4 }
         func cost(_ k: Int) -> CGFloat { abs(new[k].minX - old[k].minX) + 0.25 * max(0, old[k].minY - top) }
         var target = from
-        if !holdScroll, let i = candidates.min(by: { cost($0) < cost($1) }) {
+        if let i = candidates.min(by: { cost($0) < cost($1) }) {
             target = new[i].minY - (old[i].minY - from)
         }
         let contentHeight = (new.map(\.maxY).max() ?? 0) + 2 * pad

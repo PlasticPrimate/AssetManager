@@ -24,7 +24,7 @@ struct SidebarView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 4) {
                             collapsibleSectionHeader(
-                                title: "LIBRARY",
+                                title: "Library",
                                 icon: "square.stack",
                                 isExpanded: $isLibraryExpanded
                             )
@@ -35,9 +35,9 @@ struct SidebarView: View {
                                 )
                             } label: {
                                 Image(systemName: "plus")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.system(size: 11.5, weight: .semibold))
                                     .foregroundStyle(StudioTheme.textSecondary)
-                                    .frame(width: 20, height: 20)
+                                    .frame(width: 22, height: 22)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -86,7 +86,7 @@ struct SidebarView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 4) {
                             collapsibleSectionHeader(
-                                title: "SOURCES",
+                                title: "Sources",
                                 icon: "externaldrive",
                                 isExpanded: $isSourcesExpanded
                             )
@@ -95,9 +95,9 @@ struct SidebarView: View {
                                 library.addStorageRootViaPanel()
                             } label: {
                                 Image(systemName: "plus")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.system(size: 11.5, weight: .semibold))
                                     .foregroundStyle(StudioTheme.textSecondary)
-                                    .frame(width: 20, height: 20)
+                                    .frame(width: 22, height: 22)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -270,19 +270,18 @@ struct SidebarView: View {
                 isExpanded.wrappedValue.toggle()
             }
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 7) {
                 Image(systemName: icon)
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(StudioTheme.textMuted)
-                    .frame(width: 14, alignment: .center)
+                    .frame(width: 16, alignment: .center)
 
                 Text(title)
-                    .font(StudioTheme.eyebrow(10))
-                    .tracking(0.9)
+                    .font(StudioTheme.ui(13, weight: .medium))
                     .foregroundStyle(StudioTheme.textMuted)
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 8, weight: .semibold))
+                    .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(StudioTheme.textMuted.opacity(0.75))
                     .rotationEffect(.degrees(isExpanded.wrappedValue ? 90 : 0))
             }

@@ -947,8 +947,10 @@ private struct LayoutMenuView: View {
                     EmptyView()
                 } action: {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
-                    // The menu stays open after a pick, like Sort; the grid crossfades into the new layout.
-                    library.viewMode = mode
+                    // The menu stays open after a pick, like Sort; the grid glides into the new layout.
+                    withAnimation(GridMotion.layoutChange) {
+                        library.viewMode = mode
+                    }
                 }
             }
         }

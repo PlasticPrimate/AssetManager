@@ -52,6 +52,7 @@ final class LibraryStore {
             if oldValue != selection {
                 gridRevealToken += 1
                 applyViewSettings()
+                syncBoard()
             }
         }
     }
@@ -89,6 +90,11 @@ final class LibraryStore {
     private func saveViewSettings() {
         guard !isApplyingViewSettings else { return }
         viewSettings[currentViewKey] = ViewSettings(mode: viewMode.rawValue, sort: sortOrder.rawValue)
+        markBoardChanged([.settings])
+        persistViewSettings()
+    }
+
+    private func persistViewSettings() {
         let snapshot = viewSettings
         let target = viewSettingsFileURL
         Task.detached(priority: .utility) {
@@ -298,6 +304,7 @@ final class LibraryStore {
     private let mosaicRolesFileURL: URL
     private let customNamesFileURL: URL
     private let viewSettingsFileURL: URL
+    private let boardStampsFileURL: URL
 
     private struct PersistedIndex: Codable, Sendable {
         let assets: [AssetItem]
@@ -314,6 +321,7 @@ final class LibraryStore {
         self.mosaicRolesFileURL = dir.appendingPathComponent("mosaic_roles.json")
         self.customNamesFileURL = dir.appendingPathComponent("custom_names.json")
         self.viewSettingsFileURL = dir.appendingPathComponent("view_settings.json")
+        self.boardStampsFileURL = dir.appendingPathComponent("board_stamps.json")
 
         isApplyingViewSettings = true
         loadPersistedState()
@@ -322,6 +330,7 @@ final class LibraryStore {
         loadCachedIndex()
         setupVolumeMonitoring()
         Task { await refreshAll() }
+        startBoardSync()
     }
 
     var currentViewKey: String {
@@ -369,6 +378,7 @@ final class LibraryStore {
             if (customOrderByView[currentViewKey] ?? []).isEmpty {
                 customOrderByView[currentViewKey] = filteredAssets.map(\.id)
                 persistCustomOrder()
+                markBoardChanged([.order])
             }
             sortOrder = .custom
         }
@@ -400,6 +410,208 @@ final class LibraryStore {
             columnMemory["\(key)|\(columnCount)"] = columns
             persistColumnMemory()
         }
+        markBoardChanged(columns == nil ? [.order] : [.order, .columns])
+    }
+
+    // MARK: Saving each folder's arrangement in the folder (BoardSync.swift)
+
+    /// When each kind of arrangement was last changed, per view, by this Mac or adopted from another.
+    @ObservationIgnored private var boardStamps: [String: [String: BoardStamp]] = [:]
+    @ObservationIgnored private var boardWriteTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var boardReadInFlight = false
+    @ObservationIgnored private var boardTimer: Timer?
+    /// Newest time seen, so a Mac whose clock runs behind still stamps its changes as newer.
+    @ObservationIgnored private var boardClock: Double = 0
+
+    /// This Mac's file name in every `.board` folder, made once and kept.
+    @ObservationIgnored private let boardFileName: String = {
+        let defaultsKey = "AssetManager.BoardMacID.v1"
+        if let saved = UserDefaults.standard.string(forKey: defaultsKey) { return "mac-\(saved).json" }
+        let made = String(UUID().uuidString.prefix(8)).lowercased()
+        UserDefaults.standard.set(made, forKey: defaultsKey)
+        return "mac-\(made).json"
+    }()
+
+    /// The folder a view's arrangement is saved in: only real folders have one.
+    private func boardFolder(for key: String) -> URL? {
+        if key.hasPrefix("folder:") { return URL(fileURLWithPath: String(key.dropFirst(7)), isDirectory: true) }
+        if key.hasPrefix("root:"), let id = UUID(uuidString: String(key.dropFirst(5))),
+           let root = roots.first(where: { $0.id == id }) {
+            return URL(fileURLWithPath: root.path, isDirectory: true)
+        }
+        return nil
+    }
+
+    private func nextBoardStamp() -> BoardStamp {
+        boardClock = max(Date().timeIntervalSince1970, boardClock + 0.001)
+        return BoardStamp(at: boardClock, by: boardFileName)
+    }
+
+    private func persistBoardStamps() {
+        let snapshot = boardStamps
+        let target = boardStampsFileURL
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: target, options: .atomic) }
+        }
+    }
+
+    func markBoardChanged(_ kinds: [BoardKind], key: String? = nil) {
+        let key = key ?? currentViewKey
+        guard boardFolder(for: key) != nil else { return }
+        let stamp = nextBoardStamp()
+        for kind in kinds { boardStamps[key, default: [:]][kind.rawValue] = stamp }
+        persistBoardStamps()
+        scheduleBoardWrite(key)
+    }
+
+    private func markBoardChangedAfterRename(_ newPath: String) {
+        for key in Set(customOrderByView.keys).union(mosaicRoles.keys) where boardFolder(for: key) != nil {
+            let inOrder = customOrderByView[key]?.contains(newPath) ?? false
+            let inMosaic = mosaicRoles[key]?[newPath] != nil
+            let inColumns = columnMemory.contains { $0.key.hasPrefix(key + "|") && $0.value[newPath] != nil }
+            var kinds: [BoardKind] = []
+            if inOrder { kinds.append(.order) }
+            if inColumns { kinds.append(.columns) }
+            if inMosaic { kinds.append(.mosaic) }
+            if !kinds.isEmpty { markBoardChanged(kinds, key: key) }
+        }
+    }
+
+    /// Writes a second after the last change, so a burst of changes is one write to the NAS.
+    private func scheduleBoardWrite(_ key: String) {
+        boardWriteTasks[key]?.cancel()
+        boardWriteTasks[key] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, let self, let folder = self.boardFolder(for: key) else { return }
+            let file = self.boardFile(for: key, folder: folder)
+            let name = self.boardFileName
+            await Task.detached(priority: .utility) { BoardIO.write(file, named: name, folder: folder) }.value
+        }
+    }
+
+    /// This Mac's arrangement of a view, with paths made relative to the folder.
+    private func boardFile(for key: String, folder: URL) -> BoardFile {
+        let prefix = folder.path.hasSuffix("/") ? folder.path : folder.path + "/"
+        func rel(_ path: String) -> String? { path.hasPrefix(prefix) ? String(path.dropFirst(prefix.count)) : nil }
+        let stamps = boardStamps[key] ?? [:]
+        var file = BoardFile()
+        if let st = stamps[BoardKind.settings.rawValue], let v = viewSettings[key] {
+            file.settings = Stamped(stamp: st, value: BoardSettings(mode: v.mode, sort: v.sort))
+        }
+        if let st = stamps[BoardKind.order.rawValue] {
+            file.order = Stamped(stamp: st, value: (customOrderByView[key] ?? []).compactMap(rel))
+        }
+        if let st = stamps[BoardKind.columns.rawValue] {
+            var cols: [String: [String: Int]] = [:]
+            for (memKey, memory) in columnMemory where memKey.hasPrefix(key + "|") {
+                let count = String(memKey.dropFirst(key.count + 1))
+                cols[count] = Dictionary(memory.compactMap { k, v in rel(k).map { ($0, v) } }, uniquingKeysWith: { a, _ in a })
+            }
+            file.columns = Stamped(stamp: st, value: cols)
+        }
+        if let st = stamps[BoardKind.mosaic.rawValue] {
+            let chosen = mosaicRoles[key] ?? [:]
+            file.mosaic = Stamped(stamp: st, value: Dictionary(chosen.compactMap { k, v in rel(k).map { ($0, v) } }, uniquingKeysWith: { a, _ in a }))
+        }
+        return file
+    }
+
+    /// Checks the open folder for changes from the other Mac every few seconds, and when the app comes
+    /// back to the front. (A Mac isn't told when a file on the NAS changes, so it has to look.)
+    private func startBoardSync() {
+        boardTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard NSApp?.isActive ?? false else { return }
+                self?.syncBoard()
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.syncBoard() }
+        }
+    }
+
+    /// Reads the open folder's `.board` files and takes any newer arrangement from another Mac.
+    func syncBoard() {
+        let key = currentViewKey
+        // Not mid-drag or mid-zoom: a new order arriving then would pull cards out from under the pointer.
+        guard !boardReadInFlight, drag.draggingID == nil, heroZoom == nil,
+              let folder = boardFolder(for: key) else { return }
+        boardReadInFlight = true
+        Task { @MainActor [weak self] in
+            let files = await Task.detached(priority: .utility) { BoardIO.read(folder: folder) }.value
+            guard let self else { return }
+            self.boardReadInFlight = false
+            self.mergeBoard(files, key: key, folder: folder)
+        }
+    }
+
+    private func mergeBoard(_ files: [String: BoardFile], key: String, folder: URL) {
+        let prefix = folder.path.hasSuffix("/") ? folder.path : folder.path + "/"
+        func full(_ rel: String) -> String { prefix + rel }
+        var stamps = boardStamps[key] ?? [:]
+        func newest<V>(_ pick: (BoardFile) -> Stamped<V>?) -> Stamped<V>? {
+            var best: Stamped<V>?
+            for file in files.values {
+                if let s = pick(file), s.stamp.isNewer(than: best?.stamp) { best = s }
+            }
+            return best
+        }
+        func adopt(_ kind: BoardKind, _ stamp: BoardStamp) -> Bool {
+            guard stamp.isNewer(than: stamps[kind.rawValue]) else { return false }
+            stamps[kind.rawValue] = stamp
+            boardClock = max(boardClock, stamp.at)
+            return true
+        }
+        var changedOnScreen = false
+        if let s = newest({ $0.settings }), adopt(.settings, s.stamp) {
+            viewSettings[key] = ViewSettings(mode: s.value.mode, sort: s.value.sort)
+            persistViewSettings()
+            if key == currentViewKey { applyViewSettings(); changedOnScreen = true }
+        }
+        if let s = newest({ $0.order }), adopt(.order, s.stamp) {
+            customOrderByView[key] = s.value.map(full)
+            persistCustomOrder()
+            changedOnScreen = changedOnScreen || key == currentViewKey
+        }
+        if let s = newest({ $0.columns }), adopt(.columns, s.stamp) {
+            for memKey in columnMemory.keys where memKey.hasPrefix(key + "|") { columnMemory[memKey] = nil }
+            for (count, memory) in s.value {
+                columnMemory["\(key)|\(count)"] = Dictionary(memory.map { (full($0.key), $0.value) }, uniquingKeysWith: { a, _ in a })
+            }
+            persistColumnMemory()
+            changedOnScreen = changedOnScreen || key == currentViewKey
+        }
+        if let s = newest({ $0.mosaic }), adopt(.mosaic, s.stamp) {
+            mosaicRoles[key] = Dictionary(s.value.map { (full($0.key), $0.value) }, uniquingKeysWith: { a, _ in a })
+            persistMosaicRoles()
+            changedOnScreen = changedOnScreen || key == currentViewKey
+        }
+        // Moving over from before: this Mac's arrangement of the folder, saved only on this Mac, is
+        // written into the folder once (stamped as old, so anything the other Mac changed since wins).
+        if files[boardFileName] == nil {
+            var migrated = false
+            func old(_ kind: BoardKind, has: Bool) {
+                guard has, stamps[kind.rawValue] == nil else { return }
+                stamps[kind.rawValue] = BoardStamp(at: 1, by: boardFileName)
+                migrated = true
+            }
+            old(.settings, has: viewSettings[key] != nil)
+            old(.order, has: !(customOrderByView[key] ?? []).isEmpty)
+            old(.columns, has: columnMemory.keys.contains { $0.hasPrefix(key + "|") })
+            old(.mosaic, has: !(mosaicRoles[key] ?? [:]).isEmpty)
+            let hasOwn = BoardKind.allCases.contains { stamps[$0.rawValue]?.by == boardFileName }
+            if migrated || hasOwn {
+                boardStamps[key] = stamps
+                persistBoardStamps()
+                scheduleBoardWrite(key)
+            }
+        }
+        if boardStamps[key] != stamps {
+            boardStamps[key] = stamps
+            persistBoardStamps()
+        }
+        // A change from the other Mac fades in like a new sort.
+        if changedOnScreen { gridRevealToken += 1 }
     }
 
     // MARK: Remembered Masonry columns
@@ -425,6 +637,7 @@ final class LibraryStore {
     func setMosaicRole(_ item: AssetItem, to role: Int) {
         mosaicRoles[currentViewKey, default: [:]][item.id] = min(max(role, 0), 2)
         persistMosaicRoles()
+        markBoardChanged([.mosaic])
     }
 
     func hasChosenMosaicRole(_ item: AssetItem) -> Bool {
@@ -434,6 +647,7 @@ final class LibraryStore {
     func resetMosaicRole(_ item: AssetItem) {
         guard mosaicRoles[currentViewKey]?.removeValue(forKey: item.id) != nil else { return }
         persistMosaicRoles()
+        markBoardChanged([.mosaic])
     }
 
     private func persistMosaicRoles() {
@@ -455,6 +669,7 @@ final class LibraryStore {
     func tidyColumns() {
         guard columnMemory.removeValue(forKey: "\(currentViewKey)|\(renderedGridColumns)") != nil else { return }
         persistColumnMemory()
+        markBoardChanged([.columns])
     }
 
     private func persistColumnMemory() {
@@ -577,6 +792,7 @@ final class LibraryStore {
             }
         }
         if movedRoles { persistMosaicRoles() }
+        markBoardChangedAfterRename(newPath)
         if selectedAssetID == oldPath { selectedAssetID = newPath }
         if lightboxAssetID == oldPath { lightboxAssetID = newPath }
     }
@@ -1229,6 +1445,10 @@ final class LibraryStore {
         if let settingsData = try? Data(contentsOf: viewSettingsFileURL),
            let decodedSettings = try? JSONDecoder().decode([String: ViewSettings].self, from: settingsData) {
             self.viewSettings = decodedSettings
+        }
+        if let stampData = try? Data(contentsOf: boardStampsFileURL),
+           let decodedStamps = try? JSONDecoder().decode([String: [String: BoardStamp]].self, from: stampData) {
+            self.boardStamps = decodedStamps
         }
         if let namesData = try? Data(contentsOf: customNamesFileURL),
            let decodedNames = try? JSONDecoder().decode([String: String].self, from: namesData) {

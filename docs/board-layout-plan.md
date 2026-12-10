@@ -35,7 +35,7 @@ The folder on the NAS is the source of truth. Each folder keeps its own arrangem
 
 ## How the Macs see each other's changes
 - Within a few seconds: while a folder is open, the app re-reads that folder's small `.board` files every few seconds, plus on opening a folder and on switching back to the app. (Macs aren't told when a file on the NAS changes, so they must look.)
-- Newest change wins, per card and per kind (spot, size, favourite), like Figma. A move on the Air and a resize on the Studio both survive.
+- Newest change wins (v0.5.155: per kind per folder; per card still to come), per card and per kind (spot, size, favourite), like Figma. A move on the Air and a resize on the Studio both survive.
 - Times use a clock with a counter, so a Mac whose clock runs off can't beat a newer change.
 - Saved columns drift from Uniform after drags in Custom (see ARCHITECTURE.md, Masonry); Tidy Columns then applies on both Macs (owner accepted).
 - If the NAS is offline, nothing is written and nothing is treated as deleted. A file gone for 90 days loses its saved spot.

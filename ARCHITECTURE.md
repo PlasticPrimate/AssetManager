@@ -91,6 +91,14 @@ Every picture whole, sized by real pixel size (compared within the folder on a l
 - **Each folder remembers its Layout and Sort** (owner, v0.5.154), like Finder's view options, in `view_settings.json`. Saved only when chosen there; an unset folder shows what was last on screen. Opening a folder puts them back without the layout glide (it would move the old folder's cards); the folder's fade-in covers it.
 - **A new order fades in row by row** instead of cards flying, which looked chaotic with hundreds of cards (Emil Kowalski's guidance). The fade is a gentle 0.55s ease in and out with a 5pt rise and rows only 25ms apart, so it reads as one smooth crossfade; the earlier 12pt rise and 50ms waves felt busy.
 
+### Arrangement saved in the folder (BoardSync.swift, v0.5.155)
+Each folder keeps its Layout, Sort, custom order, remembered columns and Mosaic sizes in a hidden `.board/` folder, one `mac-<id>.json` per Mac, with paths relative to the folder (the NAS can mount elsewhere on another Mac). Plan: docs/board-layout-plan.md.
+- **Newest wins per kind per folder** (Layout and Sort, order, columns, Mosaic sizes). Not yet per card: two Macs reordering the same folder within seconds keep the later order.
+- **Checked every 4 seconds** while the app is in front, on opening a folder and on coming back to the app (a Mac isn't told when NAS files change). Skipped mid-drag. Another Mac's change fades in like a sort.
+- **Never creates the folder itself**, only `.board` inside an existing one: with the NAS offline the mount point is missing, and creating it would write to the Mac's disk. Written a second after the last change.
+- **Moving over:** this Mac's older arrangement is written into the folder on first visit, stamped as old so anything newer from the other Mac wins. Only arranged folders get a `.board`.
+- Local copies (`custom_order.json` etc.) stay as the working copy and cache; `board_stamps.json` holds when each kind last changed.
+
 ### Only cards near the screen are built (v0.5.65)
 - **Why:** building every card made scrolling crawl and jitter in big folders.
 - **Building:** every position is worked out with cheap maths, but only cards within about 1.5 screens are built.

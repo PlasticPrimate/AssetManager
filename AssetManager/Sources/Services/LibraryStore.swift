@@ -357,7 +357,7 @@ final class LibraryStore {
 
     /// Masonry with Custom sort remembers each picture's column (per view and column count), so moving
     /// a picture only changes the column it left and the one it joined; shortest-column-first alone
-    /// reshuffled whole columns after every move. New pictures go in the shortest column. Another
+    /// reshuffled whole columns after every move. New pictures go in the shorter nearest column. Another
     /// column count deals pictures out afresh; Tidy Columns forgets the memory for this view.
     var columnMemory: [String: [String: Int]] = [:]
 

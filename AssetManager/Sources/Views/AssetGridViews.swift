@@ -1544,9 +1544,8 @@ struct AssetGalleryLayout: Layout {
             let totalH = CGFloat(rows) * colWidth + CGFloat(max(0, rows - 1)) * spacing
             return LayoutResult(frames: frames, totalHeight: totalH)
         } else {
-            // Shortest column first (Pinterest, Eagle): each picture goes into the column that currently
-            // ends highest (leftmost on a tie). Pictures side by side are then always close in the order,
-            // so moving one only reflows the pictures after it, like text. Dealing strictly row by row
+            // Shorter of the nearest columns (see below), so pictures side by side stay close in the order
+            // and moving one only reflows the pictures after it, like text. Dealing strictly row by row
             // let columns drift apart, until side-by-side pictures were 15+ places apart in the order and
             // a one-spot move sent pictures all over the screen jumping columns.
             // A picture with a remembered column (Custom sort, see LibraryStore.columnHints) stays in it.
@@ -1557,8 +1556,12 @@ struct AssetGalleryLayout: Layout {
             var refHeights = Array(repeating: CGFloat(0), count: colCount)
             let refWidth: CGFloat = 240
             for idx in 0..<count {
-                var col = 0
-                for c in 1..<colCount where refHeights[c] < refHeights[col] - 0.5 { col = c }
+                // Nearest columns only: a picture goes into its Uniform column (idx % colCount) or the one
+                // beside it, whichever is shorter (its own on a tie). Any column let 46% of pictures jump two
+                // or more columns on a Uniform <-> Masonry switch; this caps it at one, and one step is
+                // enough to keep the columns nearly even (bottoms 545 vs 360pt apart in a 400-picture test).
+                var col = idx % colCount
+                for c in [col - 1, col + 1] where c >= 0 && c < colCount && refHeights[c] < refHeights[col] - 0.5 { col = c }
                 if idx < columnHints.count, columnHints[idx] >= 0, columnHints[idx] < colCount { col = columnHints[idx] }
                 let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
                 let tileH = colWidth / max(0.35, ratio)

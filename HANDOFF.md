@@ -21,6 +21,6 @@
 5. **Clean up old copies** left on disk.
 6. **Custom sort fallback:** pictures without a custom position should follow `dateAdded`.
 7. **Maybe:** ask the owner whether the grid's columns reflowing after entering full screen still looks glitchy.
-8. **Folder layouts saved on the NAS**, plan in [docs/board-layout-plan.md](docs/board-layout-plan.md) (owner approved). First step: Uniform and Masonry share each card's saved spot.
+8. **Folder layouts saved on the NAS**, plan in [docs/board-layout-plan.md](docs/board-layout-plan.md) (owner approved).
 9. **Show the app as "Asset Manager"** (two words) in the Dock, menus and installer; keep the internal name so updates and saved data keep working.
 10. **Remove display-only names:** renames should be real renames (owner).

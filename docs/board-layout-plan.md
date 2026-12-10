@@ -16,12 +16,13 @@ The folder on the NAS is the source of truth. Each folder keeps its own arrangem
 - Favourites.
 
 ## Saved per card, shared between Macs
-- **Spot:** column and place in that column, saved for each column count. Uniform and Masonry both use it, so switching between them keeps every card in its column (cards slide up or down, never sideways), and a drag in one layout shows in the other. Masonry's columns may end unevenly at the bottom; the owner accepts this. The old "shortest column first" rule is used only for cards with no saved spot (new files), never mixed with saved spots. See ARCHITECTURE.md, Masonry, for why the earlier middle way failed.
+- **Masonry columns** a picture was dragged into, saved per column count (a column means something else at another count). Sharing one spot between Uniform and Masonry was measured and rejected: see ARCHITECTURE.md, Masonry.
+- Custom order.
 - Mosaic size: S, M or L.
 - Recognising a file renamed in Finder: file size plus date modified (the standard quick check rsync and backup apps use). If two files match, fall back to the name.
 
 ```json
-{ "file": "beach-04.jpg", "spots": { "4": [2, 5], "6": [1, 3] },
+{ "file": "beach-04.jpg", "order": "a0V", "columns": { "4": 2, "6": 1 },
   "mosaicSize": "M", "favorite": true,
   "fp": "2481920:1765327500", "clock": "1765327500:0" }
 ```

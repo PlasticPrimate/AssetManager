@@ -51,9 +51,19 @@ final class LibraryStore {
     var favoritePaths: Set<String> = [] {
         didSet { invalidateFilteredData() }
     }
+    /// Remembers the last non-utility folder/view so closing Settings or Downloads (`×`) returns right back to it.
+    @ObservationIgnored var lastLibrarySelection: SidebarSelection = .allAssets
+
+    func returnFromUtilityView() {
+        selection = lastLibrarySelection
+    }
+
     var selection: SidebarSelection = .allAssets {
         didSet {
             if oldValue != selection {
+                if oldValue != .downloads && oldValue != .settings {
+                    lastLibrarySelection = oldValue
+                }
                 pendingOpenWaitTask?.cancel()
                 pendingOpenWaitTask = nil
                 isSortMenuOpen = false

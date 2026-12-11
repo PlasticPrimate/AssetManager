@@ -502,7 +502,7 @@ enum GridViewMode: String, CaseIterable, Identifiable, Sendable {
 
 /// The five choices in the Sort menu. Alphabetical, Date, Color, and File Size flip direction when chosen again.
 enum SortKind: CaseIterable, Sendable {
-    case alphabetical, date, color, fileSize, custom
+    case alphabetical, date, fileSize, color, custom
 
     var title: String {
         switch self {

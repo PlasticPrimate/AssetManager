@@ -38,12 +38,8 @@ struct ZoomableImageScrollView: NSViewRepresentable {
         scrollView.magnification = CGFloat(zoomScale)
         scrollView.wantsLayer = true
 
-        let imageView = ClickableImageView()
-        imageView.wantsLayer = true
-        imageView.imageScaling = .scaleProportionallyUpOrDown
-        imageView.imageAlignment = .alignCenter
+        let imageView = ClickableImageView(frame: NSRect(origin: .zero, size: contentSize))
         imageView.image = image
-        imageView.frame = NSRect(origin: .zero, size: contentSize)
         imageView.onSingleClick = {
             context.coordinator.onToggleChromeless()
         }
@@ -117,10 +113,27 @@ struct ZoomableImageScrollView: NSViewRepresentable {
         }
     }
 
+    /// Shared GPU layer filter configuration used by both `ZoomableImageScrollView` and `HeroZoomLayer`
+    /// so the flying zoom image and settled viewer image render through the exact same Core Animation
+    /// trilinear minification / linear magnification pipeline (zero crispness pop at handoff).
+    static func configureLayerFiltering(_ layer: CALayer, gravity: CALayerContentsGravity) {
+        layer.contentsGravity = gravity
+        layer.minificationFilter = .trilinear
+        layer.magnificationFilter = .linear
+        if layer.actions == nil {
+            layer.actions = [
+                "contents": NSNull(),
+                "cornerRadius": NSNull(),
+                "bounds": NSNull(),
+                "position": NSNull()
+            ]
+        }
+    }
+
     /// Resets `frameCenterRotation` and `frame.origin` before resizing so rotating a photo 90°/270°
     /// and stepping to the next photo never permanently corrupts `imageView.frame.origin`.
     @MainActor
-    static func applyLayout(to imageView: NSImageView, targetSize: NSSize, rotationDegrees: Double) {
+    static func applyLayout(to imageView: NSView, targetSize: NSSize, rotationDegrees: Double) {
         let targetRot = CGFloat(-rotationDegrees)
         let rotChanged = abs(imageView.frameCenterRotation - targetRot) > 0.01
         let sizeChanged = abs(imageView.bounds.width - targetSize.width) > 0.25
@@ -215,11 +228,49 @@ private final class ResponsiveZoomScrollView: NSScrollView {
     override var acceptsFirstResponder: Bool { true }
 }
 
-final class ClickableImageView: NSImageView {
+final class ClickableImageView: NSView {
     var onSingleClick: () -> Void = {}
     private var downPoint: NSPoint?
+    var image: NSImage? {
+        didSet {
+            guard image !== oldValue else { return }
+            applyImageToLayer()
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        applyImageToLayer()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        applyImageToLayer()
+    }
 
     override var mouseDownCanMoveWindow: Bool { false }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyImageToLayer()
+    }
+
+    private func applyImageToLayer() {
+        guard let layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        ZoomableImageScrollView.configureLayerFiltering(layer, gravity: .resizeAspect)
+        if let image {
+            layer.contents = image.cgImage(forProposedRect: nil, context: nil, hints: nil) ?? image
+        } else {
+            layer.contents = nil
+        }
+        CATransaction.commit()
+    }
 
     override func mouseDown(with event: NSEvent) {
         downPoint = event.locationInWindow

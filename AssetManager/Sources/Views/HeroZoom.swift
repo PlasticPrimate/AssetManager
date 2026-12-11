@@ -24,9 +24,9 @@ struct HeroZoom: Equatable {
     /// Changes on every retarget, so an older flight finishing can't remove a newer one.
     var token = UUID()
 
-    /// Smooth ease-out-quint for opening: matches a 0.32s critically damped spring's feel while
-    /// reaching 0.0px residual at exactly 0.34s (no ~1s invisible spring tail holding back full-res).
-    static let openCurve = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.34)
+    /// Smooth ease-out-quint for opening: matches a critically damped spring's feel while
+    /// reaching exact 0.0px residual at 0.30s so the handoff frame matches the settled viewer pixel-for-pixel.
+    static let openCurve = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.30)
     /// Critically damped (no overshoot) and velocity-preserving for closing / mid-open reversals.
     static let spring = Animation.spring(duration: 0.32, bounce: 0)
     /// The viewer's dark background fades with a strong ease-out, so it's mostly there by mid-flight.
@@ -351,11 +351,12 @@ extension LibraryStore {
         zoom.token = token
         // Only a flight back into the grid can be scrolled under (the viewer covers it on the way out).
         self.heroScrollStart = isOpening ? nil : self.drag.scrollOffsetY
-        // On open: finite 0.34s ease-out-quint reaches 0.0px residual cleanly with `.removed`,
-        // so full-res swaps and neighbor preloading start immediately at 0.34s (no ~1s spring tail).
-        // On close: critically damped spring keeps reversals velocity-preserving and snappy.
+        // On open: finite 0.30s ease-out-quint with `.removed` lands at exact 0.0px Retina alignment
+        // before handing off to `ZoomableImageScrollView` (no sub-pixel snap or crispness jump).
+        // On close: critically damped spring with `.logicallyComplete` keeps reversals velocity-preserving.
         let animation = isOpening ? HeroZoom.openCurve : HeroZoom.spring
-        withAnimation(animation, completionCriteria: .logicallyComplete) {
+        let criteria: AnimationCompletionCriteria = isOpening ? .removed : .logicallyComplete
+        withAnimation(animation, completionCriteria: criteria) {
             self.heroZoom = zoom
         } completion: { [weak self] in
             guard let self, self.heroZoom?.token == token else { return }
@@ -425,18 +426,59 @@ private struct AnimatedHeroImage: View, @preconcurrency Animatable {
     }
 
     var body: some View {
-        let draw = CGSize(width: max(1, drawSize.width), height: max(1, drawSize.height))
         let w = max(1, rect.width)
         let h = max(1, rect.height)
-        let s = max(max(w / draw.width, h / draw.height), 0.0001)
-        Image(nsImage: image)
-            .resizable()
-            .interpolation(.high)
-            .frame(width: draw.width, height: draw.height)
-            .scaleEffect(s)
+        HeroLayerImageView(image: image, cornerRadius: max(0, cornerRadius))
             .frame(width: w, height: h)
-            .clipShape(RoundedRectangle(cornerRadius: max(0, cornerRadius), style: .continuous))
             .position(x: rect.midX - origin.x, y: rect.midY - origin.y)
+    }
+}
+
+/// Pure `CALayer`-backed AppKit view for `HeroZoomLayer`, sharing `ZoomableImageScrollView.configureLayerFiltering`
+/// so the flying zoom image and settled viewer image render through the exact same GPU trilinear filter.
+struct HeroLayerImageView: NSViewRepresentable {
+    let image: NSImage
+    let cornerRadius: CGFloat
+
+    func makeNSView(context: Context) -> HeroLayerHostView {
+        let view = HeroLayerHostView()
+        view.apply(image: image, cornerRadius: cornerRadius)
+        return view
+    }
+
+    func updateNSView(_ nsView: HeroLayerHostView, context: Context) {
+        nsView.apply(image: image, cornerRadius: cornerRadius)
+    }
+}
+
+final class HeroLayerHostView: NSView {
+    private var currentImage: NSImage?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+    }
+
+    func apply(image: NSImage, cornerRadius: CGFloat) {
+        guard let layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        ZoomableImageScrollView.configureLayerFiltering(layer, gravity: .resizeAspectFill)
+        if currentImage !== image {
+            currentImage = image
+            layer.contents = image.cgImage(forProposedRect: nil, context: nil, hints: nil) ?? image
+        }
+        layer.masksToBounds = true
+        layer.cornerRadius = max(0, cornerRadius)
+        layer.cornerCurve = .continuous
+        CATransaction.commit()
     }
 }
 

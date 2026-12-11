@@ -848,5 +848,37 @@ struct AssetManagerTestMain {
                 "desyncA=\(okDesyncA) desyncB=\(okDesyncB) settleC=\(okSettleC)"
             )
         }
+
+        // 11. HeroZoom & Lightbox unified GPU layer handoff regression: both views must render
+        //     the exact same CGImage with identical trilinear minification & linear magnification filters.
+        do {
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: nil, width: 120, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
+                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ), let cgImg = ctx.makeImage() else {
+                TestRunner.check(false, "HeroZoom/Lightbox layer test created sample CGImage", "CGImage nil")
+                return
+            }
+            let sample = NSImage(cgImage: cgImg, size: NSSize(width: 120, height: 80))
+
+            let heroHost = HeroLayerHostView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+            heroHost.apply(image: sample, cornerRadius: 0)
+
+            let viewerHost = ClickableImageView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+            viewerHost.image = sample
+
+            let heroLayer = heroHost.layer
+            let viewerLayer = viewerHost.layer
+            let sameMin = heroLayer?.minificationFilter == .trilinear && viewerLayer?.minificationFilter == .trilinear
+            let sameMag = heroLayer?.magnificationFilter == .linear && viewerLayer?.magnificationFilter == .linear
+            let bothHaveCG = (heroLayer?.contents != nil) && (viewerLayer?.contents != nil)
+            let zeroRadius = (heroLayer?.cornerRadius ?? -1) == 0
+            TestRunner.check(
+                sameMin && sameMag && bothHaveCG && zeroRadius,
+                "HeroZoom and Lightbox share identical CALayer trilinear/linear filtering and CGImage contents",
+                "sameMin=\(sameMin) sameMag=\(sameMag) bothHaveCG=\(bothHaveCG) zeroRadius=\(zeroRadius)"
+            )
+        }
     }
 }

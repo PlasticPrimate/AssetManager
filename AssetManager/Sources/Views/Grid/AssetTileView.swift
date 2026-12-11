@@ -150,6 +150,12 @@ struct AssetTileView: View, Equatable {
         .opacity(library.drag.hiddenID == item.id || isGlideHidden ? 0 : 1)
         .animation(nil, value: isGlideHidden)
         .allowsHitTesting(false)
+        .onAppear {
+            if let thumbnail { library.drag.noteDisplayedImage(thumbnail, for: item.id) }
+        }
+        .onDisappear {
+            library.drag.clearDisplayedImage(for: item.id)
+        }
         // Stable base-preview load (upgrades micro/empty -> 560px): keyed by file identity + mod stamp so
         // crossing onto screen never cancels it, while in-place file edits still reload fresh pixels.
         .task(id: "\(item.id)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSinceReferenceDate))") {
@@ -159,6 +165,7 @@ struct AssetTileView: View, Equatable {
                best.tier > loadedTier {
                 thumbnail = best.image
                 loadedTier = best.tier
+                library.drag.noteDisplayedImage(best.image, for: item.id)
                 if loadedTier >= base { return }
             }
             if let img = await ThumbnailCache.shared.thumbnail(
@@ -167,6 +174,7 @@ struct AssetTileView: View, Equatable {
             )?.nsImage, !Task.isCancelled, loadedTier < base {
                 thumbnail = img
                 loadedTier = base
+                library.drag.noteDisplayedImage(img, for: item.id)
             }
         }
         .task(id: "\(item.id)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSinceReferenceDate))|\(isInViewport ? previewTier : 0)") {
@@ -177,6 +185,7 @@ struct AssetTileView: View, Equatable {
                    quick !== thumbnail {
                     thumbnail = quick
                     loadedTier = base
+                    library.drag.noteDisplayedImage(quick, for: item.id)
                 }
                 return
             }
@@ -185,6 +194,7 @@ struct AssetTileView: View, Equatable {
                best.tier > loadedTier {
                 thumbnail = best.image
                 loadedTier = best.tier
+                library.drag.noteDisplayedImage(best.image, for: item.id)
             }
             if loadedTier < base,
                let img = await ThumbnailCache.shared.thumbnail(
@@ -193,6 +203,7 @@ struct AssetTileView: View, Equatable {
                !Task.isCancelled, loadedTier < base {
                 thumbnail = img
                 loadedTier = base
+                library.drag.noteDisplayedImage(img, for: item.id)
             }
             guard !Task.isCancelled, tier > base, loadedTier < tier else { return }
             // Step 1: decode already-cached local SSD 1,600px copy with 0ms delay (zero NAS I/O).
@@ -201,6 +212,7 @@ struct AssetTileView: View, Equatable {
             )?.nsImage, !Task.isCancelled {
                 thumbnail = ssdImg
                 loadedTier = tier
+                library.drag.noteDisplayedImage(ssdImg, for: item.id)
                 return
             }
             guard !Task.isCancelled, loadedTier < tier else { return }
@@ -218,6 +230,7 @@ struct AssetTileView: View, Equatable {
             )?.nsImage, !Task.isCancelled {
                 thumbnail = img
                 loadedTier = tier
+                library.drag.noteDisplayedImage(img, for: item.id)
             }
         }
     }

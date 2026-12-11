@@ -218,6 +218,7 @@ struct GridScroller: View {
                 dragController.lastScrollYForPreheat = -.infinity
                 dragController.hoveredID = nil
                 dragController.hoveredStep = nil
+                dragController.displayedImages.removeAll(keepingCapacity: true)
                 var t = Transaction()
                 t.disablesAnimations = true
                 withTransaction(t) {

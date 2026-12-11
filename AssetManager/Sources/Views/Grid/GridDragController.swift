@@ -109,6 +109,37 @@ final class GridDragController {
     var hoveredID: String? = nil
     var hoveredStep: Int? = nil
 
+    /// Weak-lifecycle registry of the exact `NSImage` currently displayed by each mounted `AssetTileView`,
+    /// so dragging or zooming a card always carries its sharpest on-screen pixels even if `ThumbnailCache`'s
+    /// 64-slot 1,600px RAM cache already evicted it (restoring the v0.5.120 / commit 208568b guarantee).
+    @ObservationIgnored var displayedImages: [String: NSImage] = [:]
+
+    func noteDisplayedImage(_ image: NSImage?, for id: String) {
+        guard let image else { return }
+        if displayedImages.count > 400 {
+            displayedImages.removeAll(keepingCapacity: true)
+        }
+        displayedImages[id] = image
+    }
+
+    func clearDisplayedImage(for id: String) {
+        displayedImages.removeValue(forKey: id)
+    }
+
+    /// Returns the sharpest available image for dragging or hero-zooming `item`: prefers whichever is
+    /// higher resolution between what the card is visibly showing and `ThumbnailCache`'s RAM cache,
+    /// falling back to the micro-thumbnail only if neither exists.
+    func bestDragImage(for item: AssetItem) -> NSImage? {
+        let onScreen = displayedImages[item.id]
+        let cached = ThumbnailCache.shared.syncPreviewImage(for: item)
+        if let onScreen, let cached {
+            let onScreenMax = max(onScreen.size.width, onScreen.size.height)
+            let cachedMax = max(cached.size.width, cached.size.height)
+            return onScreenMax >= cachedMax ? onScreen : cached
+        }
+        return onScreen ?? cached ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item)
+    }
+
     /// Cards hidden in the grid during a rearrange because they fade instead of gliding: a copy pinned
     /// to the screen fades in their place (see GridScroller.glideRearrange). Changes twice per rearrange.
     var glideHidden: Set<String> = []

@@ -248,8 +248,7 @@ struct GridInteractionOverlay: NSViewRepresentable {
                 library.selectedAssetID = hit.item.id
             }
             if event.clickCount >= 2, library.lightboxAssetID == nil, library.pendingOpenWaitTask == nil {
-                let cardImage = ThumbnailCache.shared.syncPreviewImage(for: hit.item)
-                    ?? ThumbnailCache.shared.cachedMicroThumbnail(for: hit.item)
+                let cardImage = library.drag.bestDragImage(for: hit.item)
                 library.openLightboxZooming(hit.item, cardImage: cardImage)
             }
         }
@@ -267,8 +266,7 @@ struct GridInteractionOverlay: NSViewRepresentable {
 
             let item = pressed.item
             let frame = pressed.frame
-            let rawThumb = ThumbnailCache.shared.syncPreviewImage(for: item)
-                ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item)
+            let rawThumb = library.drag.bestDragImage(for: item)
             compactSize = GridDragController.compactPreviewSize(tileWidth: frame.width, aspectRatio: item.aspectRatio)
             compactSnapshot = Self.renderTileSnapshot(
                 image: rawThumb,
@@ -312,8 +310,7 @@ struct GridInteractionOverlay: NSViewRepresentable {
 
             let menu = NSMenu()
             menu.addItem(GridActionMenuItem(title: "Open Lightbox") {
-                let cardImage = ThumbnailCache.shared.syncPreviewImage(for: item)
-                    ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item)
+                let cardImage = library.drag.bestDragImage(for: item)
                 library.openLightboxZooming(item, cardImage: cardImage)
             })
             if library.viewMode == .mosaic, library.hasChosenMosaicRole(item) {

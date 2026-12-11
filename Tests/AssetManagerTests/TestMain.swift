@@ -1077,6 +1077,18 @@ struct AssetManagerTestMain {
                 "Folder switching reuses cached listVersion & layout in O(1) and invalidates on data mutation",
                 "v1=\(allVer1) vA=\(rootAVer) v2=\(allVer2) vMut=\(afterMutationVer)"
             )
+
+            // Dragging a card always carries its sharpest on-screen displayed image even if ThumbnailCache evicted it
+            let sharpImg = NSImage(size: NSSize(width: 1600, height: 1200))
+            sbLib2.drag.noteDisplayedImage(sharpImg, for: folderItems[0].id)
+            let pickedSharp = sbLib2.drag.bestDragImage(for: folderItems[0]) === sharpImg
+            sbLib2.drag.clearDisplayedImage(for: folderItems[0].id)
+            let clearedAfterDisappear = sbLib2.drag.displayedImages[folderItems[0].id] == nil
+            TestRunner.check(
+                pickedSharp && clearedAfterDisappear,
+                "Dragging carries the card's sharpest displayed image even when evicted from ThumbnailCache",
+                "pickedSharp=\(pickedSharp) cleared=\(clearedAfterDisappear)"
+            )
         }
     }
 }

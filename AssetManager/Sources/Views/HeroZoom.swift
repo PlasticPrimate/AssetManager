@@ -69,9 +69,10 @@ struct HeroZoom: Equatable {
         static let backdropOpenDuration: Double = 0.18
         static let backdropCloseDuration: Double = 0.24
         static let backdropEaseControlPoints: (Double, Double, Double, Double) = (0.22, 1.0, 0.36, 1.0)
-        /// Close selection border + bottom title scrim fade softly into place during the second half of the shrink.
-        static let closeScrimDelay: CFTimeInterval = 0.14
-        static let closeScrimDuration: CFTimeInterval = 0.16
+        /// Close selection border + bottom title scrim wait until the spring is ~98% settled (card has
+        /// cleared neighboring cards and is home in its own slot) before fading softly into place.
+        static let closeScrimDelay: CFTimeInterval = 0.26
+        static let closeScrimDuration: CFTimeInterval = 0.13
         /// Heavy `ZoomableImageScrollView` mounts only once the 0.42s spring is ~99.5% settled (`350ms`),
         /// keeping `70ms` (~4 frames) ahead of handoff while never dropping a frame during visible glide.
         static let stageMountDelayMs: Int = 350
@@ -798,37 +799,34 @@ final class HeroLayerHostView: NSView {
         imageLayer.borderWidth = 0
         imageLayer.add(group, forKey: "heroFlight")
 
-        // Track card geometry on the exact same GPU spring while dissolving the centered `2pt` selection ring
-        // out on open lift-off and back in on close landing (exact pixel match with AssetTileView.stroke).
-        let borderPosAnim = HeroZoom.makeSpringAnimation(keyPath: "position", from: NSValue(point: borderStartPos), to: NSValue(point: endPos))
-        let borderBoundsAnim = HeroZoom.makeSpringAnimation(keyPath: "bounds", from: NSValue(rect: borderStartBounds), to: NSValue(rect: endBorderBounds))
-        let borderRadiusAnim = HeroZoom.makeSpringAnimation(keyPath: "cornerRadius", from: borderStartRadius, to: endBorderRadius)
-        let borderFade = CABasicAnimation(keyPath: "opacity")
+        // On open lift-off, never fly the bright 2pt white selection ring across neighboring cards:
+        // drop it cleanly as the pure borderless photo lifts off (matching Apple Photos).
+        // On close, keep the flying photo borderless until it is ~98% home in its own slot (`closeScrimDelay`),
+        // then fade the centered 2pt ring softly into place on the exact same GPU spring.
+        borderLayer.bounds = endBorderBounds
+        borderLayer.position = endPos
+        borderLayer.cornerRadius = endBorderRadius
+        borderLayer.contentsScale = scale
         if zoom.isOpening {
-            borderFade.fromValue = borderStartOpacity
-            borderFade.toValue = Float(0.0)
-            borderFade.beginTime = 0
-            borderFade.duration = 0.12
-            borderFade.fillMode = .forwards
             borderLayer.opacity = 0
         } else {
+            let borderPosAnim = HeroZoom.makeSpringAnimation(keyPath: "position", from: NSValue(point: borderStartPos), to: NSValue(point: endPos))
+            let borderBoundsAnim = HeroZoom.makeSpringAnimation(keyPath: "bounds", from: NSValue(rect: borderStartBounds), to: NSValue(rect: endBorderBounds))
+            let borderRadiusAnim = HeroZoom.makeSpringAnimation(keyPath: "cornerRadius", from: borderStartRadius, to: endBorderRadius)
+            let borderFade = CABasicAnimation(keyPath: "opacity")
             borderFade.fromValue = borderStartOpacity
             borderFade.toValue = Float(1.0)
             borderFade.beginTime = (isReversal && borderStartOpacity > 0.01) ? 0 : HeroZoom.ChromeTiming.closeScrimDelay
             borderFade.duration = HeroZoom.ChromeTiming.closeScrimDuration
             borderFade.fillMode = .both
+            borderFade.timingFunction = CAMediaTimingFunction(name: .easeOut)
             borderLayer.opacity = 1
+            let borderGroup = CAAnimationGroup()
+            borderGroup.animations = [borderPosAnim, borderBoundsAnim, borderRadiusAnim, borderFade]
+            borderGroup.duration = HeroZoom.flightDuration
+            borderGroup.isRemovedOnCompletion = true
+            borderLayer.add(borderGroup, forKey: "borderFlight")
         }
-        borderFade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        borderLayer.bounds = endBorderBounds
-        borderLayer.position = endPos
-        borderLayer.cornerRadius = endBorderRadius
-        borderLayer.contentsScale = scale
-        let borderGroup = CAAnimationGroup()
-        borderGroup.animations = [borderPosAnim, borderBoundsAnim, borderRadiusAnim, borderFade]
-        borderGroup.duration = HeroZoom.flightDuration
-        borderGroup.isRemovedOnCompletion = true
-        borderLayer.add(borderGroup, forKey: "borderFlight")
 
         // Smoothly dissolve the card's bottom title bar while tracking card width on the exact same spring
         // (fades out on open lift-off, and fades smoothly back in during the second half of close landing).
@@ -865,7 +863,7 @@ final class HeroLayerHostView: NSView {
                 fade.fromValue = scrimStartOpacity
                 fade.toValue = Float(0.0)
                 fade.beginTime = 0
-                fade.duration = 0.14
+                fade.duration = 0.06
                 fade.fillMode = .forwards
                 titleScrimLayer.opacity = 0
             } else {

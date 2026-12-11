@@ -467,6 +467,7 @@ struct AssetManagerTestMain {
                 && HeroZoom.ChromeTiming.navChevronCloseDuration <= HeroZoom.ChromeTiming.filmstripCloseDuration
                 && HeroZoom.ChromeTiming.filmstripCloseDuration < HeroZoom.ChromeTiming.backdropCloseDuration
                 && HeroZoom.ChromeTiming.backdropCloseDuration < HeroZoom.flightDuration
+                && HeroZoom.ChromeTiming.closeScrimDelay >= 0.24
                 && HeroZoom.ChromeTiming.closeScrimDelay + HeroZoom.ChromeTiming.closeScrimDuration <= HeroZoom.flightDuration
                 && HeroZoom.ChromeTiming.filmstripCloseOffset >= 40
                 && abs(revAnimDuration - HeroZoom.ChromeTiming.backdropCloseDuration) < 0.001
@@ -1039,10 +1040,10 @@ struct AssetManagerTestMain {
             endZoom.isAnimated = true
             heroHost.apply(zoom: endZoom, image: sample, containerSize: CGSize(width: 1200, height: 800), origin: .zero) { _ in }
             let flightGroup = heroLayer.animation(forKey: "heroFlight") as? CAAnimationGroup
-            let borderGroup = heroHost.borderLayer.animation(forKey: "borderFlight") as? CAAnimationGroup
+            let openHidesBorder = heroHost.borderLayer.opacity == 0 && heroHost.borderLayer.animation(forKey: "borderFlight") == nil
             let hasCAFlight = flightGroup?.animations?.count == 3
                 && (flightGroup?.animations?.allSatisfy { $0 is CASpringAnimation } == true)
-                && borderGroup?.animations?.count == 4
+                && openHidesBorder
             let endPosOK = abs(heroLayer.position.x - 600) < 0.01 && abs(heroLayer.position.y - 400) < 0.01
             let expectedScale = NSScreen.main?.backingScaleFactor ?? 2.0
             let retinaScaleOK = abs(heroLayer.contentsScale - expectedScale) < 0.01

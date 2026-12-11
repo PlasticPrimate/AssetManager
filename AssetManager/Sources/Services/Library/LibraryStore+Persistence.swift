@@ -283,9 +283,11 @@ extension LibraryStore {
 
     /// Flushes debounced saves and waits for pending SQLite transactions before app termination.
     func flushPendingWrites() {
-        orderSaveTask?.cancel()
-        orderSaveTask = nil
-        catalog.saveCustomOrder(customOrderByView)
+        if orderSaveTask != nil {
+            orderSaveTask?.cancel()
+            orderSaveTask = nil
+            catalog.saveCustomOrder(customOrderByView)
+        }
         catalog.flush()
     }
 
@@ -295,11 +297,22 @@ extension LibraryStore {
 
     func setupVolumeMonitoring() {
         let nc = NSWorkspace.shared.notificationCenter
-        let mountObs = nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in await self?.refreshAll() }
+        let scheduleDebouncedRefresh: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.volumeRefreshTask?.cancel()
+                self.volumeRefreshTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(600))
+                    guard !Task.isCancelled, let self else { return }
+                    await self.refreshAll()
+                }
+            }
         }
-        let unmountObs = nc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in await self?.refreshAll() }
+        let mountObs = nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { _ in
+            scheduleDebouncedRefresh()
+        }
+        let unmountObs = nc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { _ in
+            scheduleDebouncedRefresh()
         }
         volumeObservers = [mountObs, unmountObs]
     }

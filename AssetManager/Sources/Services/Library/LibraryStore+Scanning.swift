@@ -144,7 +144,8 @@ extension LibraryStore {
 
         var didAssetsChange = false
         if !result.acceptedRootIDs.isEmpty {
-            let assetsChanged = allAssets != result.merged
+            let previousAssets = allAssets
+            let assetsChanged = previousAssets != result.merged
             didAssetsChange = assetsChanged
             var subfoldersChanged = false
             for id in result.acceptedRootIDs {
@@ -156,15 +157,36 @@ extension LibraryStore {
             }
             if assetsChanged {
                 allAssets = result.merged
-            }
-            // Skip full UI rebuild and SQLite rewrite when a background refresh found zero changes.
-            if assetsChanged || subfoldersChanged {
-                catalog.saveAssets(result.freshAssets, forRootIDs: result.acceptedRootIDs, subfolders: subfoldersByRoot)
+                // Compute targeted delta (removed paths + added/changed items) instead of DELETE/INSERT of all rows.
+                var prevByPath: [String: AssetItem] = [:]
+                for item in previousAssets where result.acceptedRootIDs.contains(item.rootID) {
+                    prevByPath[item.id] = item
+                }
+                var upserted: [AssetItem] = []
+                var freshPaths = Set<String>()
+                freshPaths.reserveCapacity(result.freshAssets.count)
+                for item in result.freshAssets {
+                    freshPaths.insert(item.id)
+                    if prevByPath[item.id] != item {
+                        upserted.append(item)
+                    }
+                }
+                let removedPaths = prevByPath.keys.filter { !freshPaths.contains($0) }
+                catalog.syncRootAssetsDelta(
+                    removedPaths: removedPaths,
+                    upserted: upserted,
+                    subfolders: subfoldersChanged ? subfoldersByRoot : nil
+                )
+            } else if subfoldersChanged {
+                catalog.saveSubfolders(subfoldersByRoot)
             }
         }
         if scanToken == token { scanProgress = nil }
         if wasEmpty, !filteredAssets.isEmpty { gridRevealToken += 1 }
-        prepareSmallCopies()
+        if didAssetsChange || !didInitialSmallCopyPrep {
+            didInitialSmallCopyPrep = true
+            prepareSmallCopies()
+        }
         if didAssetsChange || microWarmTask == nil {
             warmMicroThumbnails()
         }

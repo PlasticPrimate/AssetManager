@@ -346,6 +346,7 @@ actor ThumbnailCache {
     private nonisolated let largeDiskQueue = DiskDecodeQueue(maxConcurrent: 4)
     private nonisolated let diskCacheDir: URL
     private nonisolated let microStore: MicroThumbnailStore
+    private nonisolated let microInitialLoadTask: Task<Void, Never>
     private let paletteCache = NSCache<NSString, NSArray>()
     /// Monotonic counter so out-of-order scroll preheat Tasks never let an older tick prune the active screen.
     private nonisolated let preheatSeqLock = NSLock()
@@ -388,11 +389,12 @@ actor ThumbnailCache {
         try? FileManager.default.createDirectory(at: diskCacheDir, withIntermediateDirectories: true)
         microStore = MicroThumbnailStore(cacheDirectory: appCacheDir)
 
-        // Immediately load all compressed ~2 KB micro-thumbnail blobs into RAM (~15ms sequential SQLite read)
-        // so every card in the library has an instant Frame-1 fallback even before bitmap warming finishes.
+        // Immediately load all compressed ~2 KB micro-thumbnail blobs into RAM ONCE (~15ms sequential SQLite read)
+        // so every card has an instant Frame-1 fallback and `warmMicroThumbnails` / `extractColorKeys`
+        // await this single load instead of re-reading the entire database from disk.
         let store = microStore
         let blobIndex = microBlobs
-        Task.detached(priority: .userInitiated) {
+        microInitialLoadTask = Task.detached(priority: .userInitiated) {
             blobIndex.merge(store.readAllBlobs())
         }
 
@@ -561,8 +563,17 @@ actor ThumbnailCache {
                 if !Task.isCancelled { markFailed(key) }
                 return nil
             }
-            saveToDisk(image: generated, key: key, tier: tier, saveMicro: tier == Self.smallTier)
-            return SendableImage(nsImage: generated)
+            let sendable = SendableImage(nsImage: generated)
+            let shouldSaveMicro = (tier == Self.smallTier)
+            if lane == .background {
+                saveToDisk(image: generated, key: key, tier: tier, saveMicro: shouldSaveMicro)
+            } else {
+                // Release the bounded NAS slot and return pixels to the UI immediately; encode/write off-lane.
+                Task.detached(priority: .utility) { [self] in
+                    self.saveToDisk(image: sendable.nsImage, key: key, tier: tier, saveMicro: shouldSaveMicro)
+                }
+            }
+            return sendable
         }
         if let loaded {
             cache.setObject(loaded.nsImage, forKey: key, cost: Self.cost(of: loaded.nsImage))
@@ -666,13 +677,13 @@ actor ThumbnailCache {
         }
         guard !targetKeys.isEmpty else { return }
 
-        let storedBlobs = microStore.readAllBlobs()
-        microBlobs.merge(storedBlobs)
+        // Await the single launch-time SQLite blob read instead of re-reading the full DB on every scan.
+        await microInitialLoadTask.value
         var toDecode: [(key: String, data: Data)] = []
         var missingFromDB: [String] = []
         toDecode.reserveCapacity(targetKeys.count)
         for key in targetKeys {
-            if let blob = storedBlobs[key] {
+            if let blob = microBlobs.data(forKey: key) {
                 toDecode.append((key, blob))
             } else {
                 missingFromDB.append(key)
@@ -772,10 +783,27 @@ actor ThumbnailCache {
     /// (micro-thumbnails -> compressed micro blobs -> cached 560px RAM/SSD previews, zero NAS reads).
     nonisolated func extractColorKeys(for items: [AssetItem]) async -> [String: UInt32] {
         guard !items.isEmpty else { return [:] }
+        // Guarantee launch-time micro-thumbnail blobs are loaded before Color Sort runs (zero NAS reads).
+        await microInitialLoadTask.value
         let smallTier = Self.smallTier
-        let existingFiles = savedDiskFilenames()
         let diskDir = diskCacheDir
         let prefix = Self.cacheFilePrefix
+
+        // Lazily scan `Thumbnails/` only if an item misses both `microMemoryCache` and `microBlobs`.
+        final class LazyDiskNames: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cached: Set<String>?
+            private let load: @Sendable () -> Set<String>
+            init(load: @escaping @Sendable () -> Set<String>) { self.load = load }
+            func names() -> Set<String> {
+                lock.lock(); defer { lock.unlock() }
+                if let cached { return cached }
+                let loaded = load()
+                cached = loaded
+                return loaded
+            }
+        }
+        let lazyDiskNames = LazyDiskNames { [self] in self.savedDiskFilenames() }
 
         let work: [(id: String, key: String)] = items.map { ($0.id, cacheKey(for: $0, size: smallTier)) }
 
@@ -785,14 +813,17 @@ actor ThumbnailCache {
                 return cg
             }
             if let blob = microBlobs.data(forKey: key),
-               let micro = MicroThumbnailStore.decodeBlob(blob),
-               let cg = micro.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                return cg
+               let micro = MicroThumbnailStore.decodeBlob(blob) {
+                microMemoryCache.setObject(micro, forKey: key)
+                if let cg = micro.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    return cg
+                }
             }
             if let small = smallMemoryCache.object(forKey: key),
                let cg = small.cgImage(forProposedRect: nil, context: nil, hints: nil) {
                 return cg
             }
+            let existingFiles = lazyDiskNames.names()
             let jpgName = "\(prefix)\(key).jpg"
             let pngName = "\(prefix)\(key).png"
             let url: URL?
@@ -1105,6 +1136,9 @@ actor ThumbnailCache {
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
+        // Snap to nearest keyframe instead of frame-accurate decoding from keyframe -> 1.0s over NAS/SMB.
+        generator.requestedTimeToleranceBefore = .positiveInfinity
+        generator.requestedTimeToleranceAfter = .positiveInfinity
         let time = CMTime(seconds: 1.0, preferredTimescale: 600)
         do {
             let (cgImage, _) = try await generator.image(at: time)
@@ -1171,6 +1205,13 @@ actor ThumbnailCache {
             if let src = cg.colorSpace, src.model == .rgb { return src }
             return CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
         }()
+        let isOpaqueSource: Bool = {
+            switch cg.alphaInfo {
+            case .none, .noneSkipFirst, .noneSkipLast: return true
+            default: return false
+            }
+        }()
+        let alphaInfo: CGImageAlphaInfo = isOpaqueSource ? .noneSkipLast : .premultipliedLast
         guard let ctx = CGContext(
             data: nil,
             width: newW,
@@ -1178,7 +1219,7 @@ actor ThumbnailCache {
             bitsPerComponent: 8,
             bytesPerRow: 0,
             space: cs,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            bitmapInfo: alphaInfo.rawValue
         ) else { return nil }
         ctx.interpolationQuality = .high
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: newW, height: newH))

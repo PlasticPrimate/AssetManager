@@ -394,6 +394,9 @@ final class LibraryStore {
     @ObservationIgnored var libraryFoldersCountVersion = 0
     @ObservationIgnored var cachedLibraryFolderCountsKey: (Int, Int) = (-1, -1)
     @ObservationIgnored var cachedLibraryFolderCounts: [UUID: Int] = [:]
+    @ObservationIgnored var boardFileMetaByKey: [String: [String: BoardFileMeta]] = [:]
+    @ObservationIgnored var didInitialSmallCopyPrep = false
+    @ObservationIgnored var volumeRefreshTask: Task<Void, Never>?
     @ObservationIgnored var devicesVersion = 0
     @ObservationIgnored var cachedDevicesVersion = -1
     @ObservationIgnored var cachedDevices: [StorageDevice] = []
@@ -403,27 +406,44 @@ final class LibraryStore {
         guard cachedLookupVersion != assetsVersion else { return }
         var byID: [String: AssetItem] = [:]
         var counts: [UUID: Int] = [:]
-        var folderCounts: [String: Int] = [:]
         var rootPathByID: [UUID: String] = [:]
+        var rootPrefixByID: [UUID: String] = [:]
         for root in roots {
-            rootPathByID[root.id] = StorageDeviceResolver.normalizePath(root.path)
+            let norm = StorageDeviceResolver.normalizePath(root.path)
+            rootPathByID[root.id] = norm
+            rootPrefixByID[root.id] = norm + "/"
         }
         byID.reserveCapacity(allAssets.count)
+        // Aggregate direct parent folder counts first, then propagate up ancestor chains once per
+        // unique folder instead of allocating `depth * N` ancestor Strings on the main thread.
+        var directByParent: [String: (rootID: UUID, count: Int)] = [:]
         for item in allAssets {
             let path = item.id
             byID[path] = item
             counts[item.rootID, default: 0] += 1
-            if let rootPath = rootPathByID[item.rootID] {
-                let rootPrefix = rootPath + "/"
-                var cursor = path[...]
-                var guardDepth = 0
-                while let slash = cursor.lastIndex(of: "/"), slash > cursor.startIndex, guardDepth < 64 {
-                    cursor = cursor[..<slash]
-                    if cursor == rootPath[...] { break }
-                    if !cursor.hasPrefix(rootPrefix) { break }
-                    folderCounts[String(cursor), default: 0] += 1
-                    guardDepth += 1
+            if let slash = path.lastIndex(of: "/"), slash > path.startIndex {
+                let parent = String(path[..<slash])
+                if var existing = directByParent[parent] {
+                    existing.count += 1
+                    directByParent[parent] = existing
+                } else {
+                    directByParent[parent] = (item.rootID, 1)
                 }
+            }
+        }
+        var folderCounts: [String: Int] = [:]
+        for (parent, info) in directByParent {
+            guard let rootPath = rootPathByID[info.rootID],
+                  let rootPrefix = rootPrefixByID[info.rootID] else { continue }
+            var cursor = parent[...]
+            var guardDepth = 0
+            while guardDepth < 64 {
+                if cursor == rootPath[...] { break }
+                if !cursor.hasPrefix(rootPrefix) { break }
+                folderCounts[String(cursor), default: 0] += info.count
+                guard let slash = cursor.lastIndex(of: "/"), slash > cursor.startIndex else { break }
+                cursor = cursor[..<slash]
+                guardDepth += 1
             }
         }
         cachedByID = byID

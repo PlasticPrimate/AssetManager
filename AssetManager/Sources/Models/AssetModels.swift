@@ -46,7 +46,7 @@ enum StorageDeviceResolver {
         return hasInternalBattery() ? "laptopcomputer" : "desktopcomputer"
     }()
 
-    static func localComputerName() -> String {
+    private static let cachedLocalComputerName: String = {
         if let name = SCDynamicStoreCopyComputerName(nil, nil) as String?,
            !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return name
@@ -56,6 +56,10 @@ enum StorageDeviceResolver {
             return host
         }
         return "This Mac"
+    }()
+
+    static func localComputerName() -> String {
+        cachedLocalComputerName
     }
 
     private static func hasInternalBattery() -> Bool {

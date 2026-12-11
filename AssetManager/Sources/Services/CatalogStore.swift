@@ -143,6 +143,52 @@ final class CatalogStore: @unchecked Sendable {
         }
     }
 
+    /// Targeted delta sync for scanned roots: deletes only removed paths and upserts only added/changed rows
+    /// instead of deleting and re-inserting every asset in a 20k-photo root when 1 file changes.
+    func syncRootAssetsDelta(
+        removedPaths: [String],
+        upserted: [AssetItem],
+        subfolders: [UUID: [FolderNode]]?
+    ) {
+        guard !removedPaths.isEmpty || !upserted.isEmpty || subfolders != nil else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                if !removedPaths.isEmpty {
+                    var stmt: OpaquePointer?
+                    let sql = "DELETE FROM assets WHERE path = ?;"
+                    guard sqlite3_prepare_v2(self.db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                        throw SQLiteError(message: self.lastErrorMessage())
+                    }
+                    defer { sqlite3_finalize(stmt) }
+                    for path in removedPaths {
+                        sqlite3_reset(stmt)
+                        sqlite3_clear_bindings(stmt)
+                        sqlite3_bind_text(stmt, 1, path, -1, sqliteTransient)
+                        if sqlite3_step(stmt) != SQLITE_DONE {
+                            throw SQLiteError(message: self.lastErrorMessage())
+                        }
+                    }
+                }
+                if !upserted.isEmpty {
+                    try self.upsertAssetsBatchLocked(upserted)
+                }
+                if let subfolders {
+                    try self.setKVJSONLocked("subfolders", value: subfolders)
+                }
+            }
+        }
+    }
+
+    func saveSubfolders(_ subfolders: [UUID: [FolderNode]]) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                try self.setKVJSONLocked("subfolders", value: subfolders)
+            }
+        }
+    }
+
     func replaceAllAssets(_ assets: [AssetItem], subfolders: [UUID: [FolderNode]]) {
         queue.async { [weak self] in
             guard let self else { return }

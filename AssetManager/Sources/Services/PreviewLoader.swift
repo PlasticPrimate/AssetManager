@@ -87,7 +87,12 @@ actor PreviewLoader {
                 self.finish(key: key, token: token, result: nil)
                 return
             }
-            let result = await work()
+            // Run at priority matching the acquired lane so a `.background` job promoted to
+            // `.grid`/`.viewer` executes on P-cores instead of staying throttled at `.utility`.
+            let workPriority: TaskPriority = acquiredLane == .background ? .utility : .userInitiated
+            let result = await Task.detached(priority: workPriority) {
+                await work()
+            }.value
             self.release(acquiredLane)
             self.finish(key: key, token: token, result: result)
         }

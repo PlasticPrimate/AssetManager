@@ -101,51 +101,77 @@ extension LibraryStore {
         return file
     }
 
+    /// The storage root owning `key`, if any (used to skip `.board` polling while a NAS root is offline).
+    func boardRoot(for key: String) -> StorageRoot? {
+        if key.hasPrefix("root:"), let id = UUID(uuidString: String(key.dropFirst(5))) {
+            return roots.first(where: { $0.id == id })
+        }
+        if key.hasPrefix("folder:") {
+            let path = StorageDeviceResolver.normalizePath(String(key.dropFirst(7)))
+            return roots.first(where: {
+                let rp = StorageDeviceResolver.normalizePath($0.path)
+                return path == rp || path.hasPrefix(rp + "/")
+            })
+        }
+        return nil
+    }
+
     /// Checks the open folder for changes from the other Mac every few seconds, and when the app comes
     /// back to the front. (A Mac isn't told when a file on the NAS changes, so it has to look.)
     func startBoardSync() {
         boardTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard NSApp?.isActive ?? false else { return }
-                self?.syncBoard()
+                self?.syncBoard(forceRead: false)
             }
         }
         appActiveObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.syncBoard() }
+            // Force a fresh read on app focus so macOS SMB attribute caching never misses another Mac's edit.
+            Task { @MainActor in self?.syncBoard(forceRead: true) }
         }
     }
 
     /// Reads the open folder's `.board` files and takes any newer arrangement from another Mac.
-    func syncBoard() {
+    func syncBoard(forceRead: Bool = true) {
         let key = currentViewKey
         guard drag.draggingID == nil, heroZoom == nil,
               let folder = boardFolder(for: key) else { return }
+        if let root = boardRoot(for: key), !isRootAccessible(root) {
+            return
+        }
         if boardReadInFlight {
             boardSyncPending = true
             return
         }
         boardReadInFlight = true
         boardSyncPending = false
+        let ownName = boardFileName
+        let prevMetas = boardFileMetaByKey[key] ?? [:]
         Task { @MainActor [weak self] in
-            let files = await Task.detached(priority: .utility) { BoardIO.read(folder: folder) }.value
+            let poll = await Task.detached(priority: .utility) {
+                BoardIO.poll(folder: folder, ownFileName: ownName, previousMetas: prevMetas, forceRead: forceRead)
+            }.value
             guard let self else { return }
             self.boardReadInFlight = false
+            // Never treat an unreachable/offline folder as missing `.board/` (avoids infinite offline write loop).
+            guard poll.folderReachable else { return }
+            self.boardFileMetaByKey[key] = poll.metas
             // Re-check after the NAS read returns: never pull cards out from under a drag or zoom.
             if self.drag.draggingID == nil, self.heroZoom == nil {
-                self.mergeBoard(files, key: key, folder: folder)
+                self.mergeBoard(poll.files, hasOwnFile: poll.hasOwnFile, key: key, folder: folder)
             } else {
                 self.boardSyncPending = true
             }
             if self.boardSyncPending, self.drag.draggingID == nil, self.heroZoom == nil {
                 self.boardSyncPending = false
                 if self.currentViewKey != key {
-                    self.syncBoard()
+                    self.syncBoard(forceRead: true)
                 }
             }
         }
     }
 
-    func mergeBoard(_ files: [String: BoardFile], key: String, folder: URL) {
+    func mergeBoard(_ files: [String: BoardFile], hasOwnFile: Bool? = nil, key: String, folder: URL) {
         let prefix = folder.path.hasSuffix("/") ? folder.path : folder.path + "/"
         func full(_ rel: String) -> String { prefix + rel }
         var stamps = boardStamps[key] ?? [:]
@@ -194,7 +220,8 @@ extension LibraryStore {
         }
         // Moving over from before: this Mac's arrangement of the folder, saved only on this Mac, is
         // written into the folder once (stamped as old, so anything the other Mac changed since wins).
-        if files[boardFileName] == nil {
+        let ownFilePresent = hasOwnFile ?? (files[boardFileName] != nil)
+        if !ownFilePresent {
             var migrated = false
             func old(_ kind: BoardKind, has: Bool) {
                 guard has, stamps[kind.rawValue] == nil else { return }
@@ -207,8 +234,10 @@ extension LibraryStore {
             old(.mosaic, has: !(mosaicRoles[key] ?? [:]).isEmpty)
             let hasOwn = BoardKind.allCases.contains { stamps[$0.rawValue]?.by == boardFileName }
             if migrated || hasOwn {
-                boardStamps[key] = stamps
-                persistBoardStamps()
+                if boardStamps[key] != stamps {
+                    boardStamps[key] = stamps
+                    persistBoardStamps()
+                }
                 scheduleBoardWrite(key)
             }
         }

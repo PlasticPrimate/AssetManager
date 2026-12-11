@@ -48,7 +48,9 @@ final class MicroThumbnailStore: @unchecked Sendable {
 
     init(cacheDirectory: URL) {
         let dbURL = cacheDirectory.appendingPathComponent("micro_thumbs.sqlite")
-        queue.sync {
+        // Serial FIFO queue guarantees `openAndPrepareLocked` completes before any read/write
+        // without blocking the main thread on launch (micro_thumbs.sqlite is a disposable cache).
+        queue.async { [self] in
             openAndPrepareLocked(at: dbURL)
         }
     }

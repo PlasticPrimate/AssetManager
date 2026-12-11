@@ -41,6 +41,18 @@ enum BoardKind: String, Codable, Sendable, CaseIterable {
     case settings, order, columns, mosaic
 }
 
+struct BoardFileMeta: Equatable, Sendable {
+    let modDate: Date
+    let fileSize: Int
+}
+
+struct BoardPollResult: Sendable {
+    let folderReachable: Bool
+    let hasOwnFile: Bool
+    let files: [String: BoardFile]
+    let metas: [String: BoardFileMeta]
+}
+
 enum BoardIO {
     static let folderName = ".board"
 
@@ -57,6 +69,58 @@ enum BoardIO {
             files[name] = file
         }
         return files
+    }
+
+    /// Polls `.board/` efficiently: distinguishes an offline/unreachable folder from a missing `.board/`,
+    /// skips reading this Mac's own file, and when `forceRead == false` only reads peer files whose
+    /// `(modDate, fileSize)` changed since `previousMetas`. Passing `forceRead == true` (on folder switch
+    /// or app activation) bypasses SMB attribute caching so edits from another Mac are never missed.
+    static func poll(
+        folder: URL,
+        ownFileName: String,
+        previousMetas: [String: BoardFileMeta],
+        forceRead: Bool
+    ) -> BoardPollResult {
+        let fm = FileManager.default
+        var folderIsDir: ObjCBool = false
+        guard fm.fileExists(atPath: folder.path, isDirectory: &folderIsDir), folderIsDir.boolValue else {
+            return BoardPollResult(folderReachable: false, hasOwnFile: false, files: [:], metas: [:])
+        }
+        let dir = folder.appendingPathComponent(folderName, isDirectory: true)
+        var boardIsDir: ObjCBool = false
+        guard fm.fileExists(atPath: dir.path, isDirectory: &boardIsDir), boardIsDir.boolValue,
+              let urls = try? fm.contentsOfDirectory(
+                  at: dir,
+                  includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                  options: []
+              ) else {
+            return BoardPollResult(folderReachable: true, hasOwnFile: false, files: [:], metas: [:])
+        }
+
+        var hasOwnFile = false
+        var metas: [String: BoardFileMeta] = [:]
+        var files: [String: BoardFile] = [:]
+        for url in urls {
+            let name = url.lastPathComponent
+            guard name.hasSuffix(".json"), !name.hasPrefix(".") else { continue }
+            if name == ownFileName {
+                hasOwnFile = true
+                continue
+            }
+            let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let meta = BoardFileMeta(
+                modDate: vals?.contentModificationDate ?? .distantPast,
+                fileSize: vals?.fileSize ?? -1
+            )
+            metas[name] = meta
+            if forceRead || previousMetas[name] != meta {
+                if let data = try? Data(contentsOf: url),
+                   let file = try? JSONDecoder().decode(BoardFile.self, from: data) {
+                    files[name] = file
+                }
+            }
+        }
+        return BoardPollResult(folderReachable: true, hasOwnFile: hasOwnFile, files: files, metas: metas)
     }
 
     /// Writes this Mac's file (to a temporary file, then renamed). Never creates the folder itself:

@@ -1787,5 +1787,110 @@ struct AssetManagerTestMain {
         } catch {
             TestRunner.check(false, "stepGridSelection test setup", "\(error)")
         }
+
+        // 30. BoardIO.poll detects offline folders, skips unchanged peer files & own file on 4s poll, and forceRead bypasses mtime cache
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-boardpoll-\(UUID().uuidString)")
+            let missingDir = tmp.appendingPathComponent("OfflineShare", isDirectory: true)
+            let offlinePoll = BoardIO.poll(folder: missingDir, ownFileName: "mac-self.json", previousMetas: [:], forceRead: false)
+
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            var ownFile = BoardFile()
+            ownFile.settings = Stamped(stamp: BoardStamp(at: 10, by: "mac-self.json"), value: BoardSettings(mode: "masonry", sort: "dateNewest"))
+            var peerFile = BoardFile()
+            peerFile.settings = Stamped(stamp: BoardStamp(at: 20, by: "mac-peer.json"), value: BoardSettings(mode: "mosaic", sort: "nameAsc"))
+            BoardIO.write(ownFile, named: "mac-self.json", folder: tmp)
+            BoardIO.write(peerFile, named: "mac-peer.json", folder: tmp)
+
+            let first = BoardIO.poll(folder: tmp, ownFileName: "mac-self.json", previousMetas: [:], forceRead: false)
+            let second = BoardIO.poll(folder: tmp, ownFileName: "mac-self.json", previousMetas: first.metas, forceRead: false)
+            let forced = BoardIO.poll(folder: tmp, ownFileName: "mac-self.json", previousMetas: first.metas, forceRead: true)
+
+            let offlineOK = !offlinePoll.folderReachable && offlinePoll.files.isEmpty
+            let firstOK = first.folderReachable && first.hasOwnFile && first.files["mac-self.json"] == nil && first.files["mac-peer.json"] != nil
+            let secondSkippedOK = second.folderReachable && second.hasOwnFile && second.files.isEmpty
+            let forcedReadOK = forced.folderReachable && forced.files["mac-peer.json"] != nil
+
+            TestRunner.check(
+                offlineOK && firstOK && secondSkippedOK && forcedReadOK,
+                "BoardIO.poll skips offline folders, skips own/unchanged files on 4s poll, and forceRead refreshes on app focus",
+                "offline=\(offlineOK) first=\(firstOK) skip=\(secondSkippedOK) forced=\(forcedReadOK)"
+            )
+        } catch {
+            TestRunner.check(false, "BoardIO.poll test setup", "\(error)")
+        }
+
+        // 31. CatalogStore.syncRootAssetsDelta applies targeted deletes/upserts without wiping untouched rows
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-delta-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let suiteName = "am.test.delta.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suiteName)!
+            defer { defs.removePersistentDomain(forName: suiteName) }
+            let cat = CatalogStore(directory: tmp, userDefaults: defs)
+            let rootID = UUID()
+            let now = Date()
+            let initial: [AssetItem] = (0..<4).map { i in
+                AssetItem(
+                    url: tmp.appendingPathComponent("d\(i).jpg"), rootID: rootID,
+                    filename: "d\(i).jpg", fileExtension: "jpg", mediaType: .image,
+                    fileSize: Int64(1000 + i), dateModified: now, dateAdded: now,
+                    pixelWidth: 800, pixelHeight: 600, durationSeconds: nil, sourceURL: nil, sourceTool: nil
+                )
+            }
+            cat.saveAssets(initial, forRootIDs: [rootID], subfolders: [:])
+            let updated1 = AssetItem(
+                url: initial[1].url, rootID: rootID, filename: "d1.jpg", fileExtension: "jpg",
+                mediaType: .image, fileSize: 9999, dateModified: now, dateAdded: now,
+                pixelWidth: 1600, pixelHeight: 1200, durationSeconds: nil, sourceURL: nil, sourceTool: nil
+            )
+            let added4 = AssetItem(
+                url: tmp.appendingPathComponent("d4.jpg"), rootID: rootID, filename: "d4.jpg", fileExtension: "jpg",
+                mediaType: .image, fileSize: 4444, dateModified: now, dateAdded: now,
+                pixelWidth: 500, pixelHeight: 500, durationSeconds: nil, sourceURL: nil, sourceTool: nil
+            )
+            cat.syncRootAssetsDelta(removedPaths: [initial[0].id], upserted: [updated1, added4], subfolders: nil)
+            cat.flush()
+
+            let reloaded = CatalogStore(directory: tmp, userDefaults: defs).loadSnapshot().assets
+            let byID = Dictionary(uniqueKeysWithValues: reloaded.map { ($0.id, $0) })
+            let deltaOK = reloaded.count == 4
+                && byID[initial[0].id] == nil
+                && byID[initial[1].id]?.fileSize == 9999
+                && byID[initial[2].id]?.fileSize == 1002
+                && byID[added4.id]?.fileSize == 4444
+
+            TestRunner.check(
+                deltaOK,
+                "CatalogStore.syncRootAssetsDelta applies targeted deletes & upserts while preserving untouched rows",
+                "count=\(reloaded.count)"
+            )
+        } catch {
+            TestRunner.check(false, "CatalogStore delta test setup", "\(error)")
+        }
+
+        // 32. ThumbnailCache.downsample preserves opaque alphaInfo so hasMeaningfulAlpha takes its O(1) fast path
+        do {
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let ctx = CGContext(
+                data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
+                space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            )!
+            ctx.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
+            let srcImg = NSImage(cgImage: ctx.makeImage()!, size: NSSize(width: 400, height: 300))
+            let down = ThumbnailCache.downsample(srcImg, maxPixelSize: 200)
+            let downCG = down?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            let opaquePreserved = downCG != nil
+                && (downCG!.alphaInfo == .noneSkipLast || downCG!.alphaInfo == .none || downCG!.alphaInfo == .noneSkipFirst)
+                && !ThumbnailCache.hasMeaningfulAlpha(downCG!)
+
+            TestRunner.check(
+                opaquePreserved,
+                "ThumbnailCache.downsample preserves opaque alphaInfo for O(1) hasMeaningfulAlpha fast path"
+            )
+        }
     }
 }

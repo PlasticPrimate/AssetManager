@@ -285,6 +285,10 @@ final class LibraryStore {
         didSet { devicesVersion &+= 1 }
     }
     var collapsedDeviceIDs: Set<String> = []
+    var isSidebarLibraryExpanded: Bool = true
+    var isSidebarSourcesExpanded: Bool = true
+    /// Preserves the sidebar scroll offset across sidebar hide/show toggles without triggering view rebuilds.
+    @ObservationIgnored var sidebarScrollOffsetY: CGFloat = 0
     var expandedFolderPaths: Set<String> = []
     var libraryFolders: [LibraryFolder] = [] {
         didSet { listVersion &+= 1 }

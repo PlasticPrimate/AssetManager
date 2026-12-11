@@ -7,8 +7,28 @@ struct SidebarView: View {
     @FocusState private var isSearchFocused: Bool
 
     @ViewState private var isSearchActive: Bool = false
-    @ViewState private var isLibraryExpanded: Bool = true
-    @ViewState private var isSourcesExpanded: Bool = true
+    @ViewState private var sidebarScrollPosition = ScrollPosition()
+    @ViewState private var didRestoreSidebarScroll: Bool = false
+
+    private var libraryExpandedBinding: Binding<Bool> {
+        Binding(
+            get: { library.isSidebarLibraryExpanded },
+            set: { newValue in
+                library.isSidebarLibraryExpanded = newValue
+                library.persistSidebarExpansion()
+            }
+        )
+    }
+
+    private var sourcesExpandedBinding: Binding<Bool> {
+        Binding(
+            get: { library.isSidebarSourcesExpanded },
+            set: { newValue in
+                library.isSidebarSourcesExpanded = newValue
+                library.persistSidebarExpansion()
+            }
+        )
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -26,7 +46,7 @@ struct SidebarView: View {
                             collapsibleSectionHeader(
                                 title: "LIBRARY",
                                 icon: "square.stack",
-                                isExpanded: $isLibraryExpanded
+                                isExpanded: libraryExpandedBinding
                             )
                             Spacer(minLength: 4)
                             Button {
@@ -67,7 +87,7 @@ struct SidebarView: View {
                             }
                         }
 
-                        if isLibraryExpanded {
+                        if library.isSidebarLibraryExpanded {
                             let rows = visibleLibraryRows()
                             let showChevronSlot = library.hasAnyNestedLibraryFolders
                             VStack(alignment: .leading, spacing: 1) {
@@ -88,7 +108,7 @@ struct SidebarView: View {
                             collapsibleSectionHeader(
                                 title: "SOURCES",
                                 icon: "externaldrive",
-                                isExpanded: $isSourcesExpanded
+                                isExpanded: sourcesExpandedBinding
                             )
                             Spacer(minLength: 4)
                             Button {
@@ -105,7 +125,7 @@ struct SidebarView: View {
                         }
                         .padding(.trailing, 4)
 
-                        if isSourcesExpanded {
+                        if library.isSidebarSourcesExpanded {
                             if library.devices.isEmpty {
                                 Button {
                                     library.addStorageRootViaPanel()
@@ -133,6 +153,34 @@ struct SidebarView: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 4)
                 .padding(.bottom, 16)
+            }
+            .scrollPosition($sidebarScrollPosition)
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                geo.contentOffset.y
+            } action: { _, newOffset in
+                if didRestoreSidebarScroll {
+                    library.sidebarScrollOffsetY = max(0, newOffset)
+                }
+            }
+            .onAppear {
+                let targetY = library.sidebarScrollOffsetY
+                if targetY > 1 {
+                    var t = Transaction()
+                    t.disablesAnimations = true
+                    withTransaction(t) {
+                        sidebarScrollPosition.scrollTo(y: targetY)
+                    }
+                    DispatchQueue.main.async {
+                        var t2 = Transaction()
+                        t2.disablesAnimations = true
+                        withTransaction(t2) {
+                            sidebarScrollPosition.scrollTo(y: targetY)
+                        }
+                        didRestoreSidebarScroll = true
+                    }
+                } else {
+                    didRestoreSidebarScroll = true
+                }
             }
 
             Spacer(minLength: 8)

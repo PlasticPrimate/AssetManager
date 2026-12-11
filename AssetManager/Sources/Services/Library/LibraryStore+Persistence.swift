@@ -20,6 +20,8 @@ extension LibraryStore {
         self.collapsedDeviceIDs = Set(snap.uiState.collapsedDeviceIDs)
         self.expandedFolderPaths = Set(snap.uiState.expandedFolderPaths)
         self.expandedLibraryFolderIDs = Set(snap.uiState.expandedLibraryFolderIDs.compactMap(UUID.init(uuidString:)))
+        self.isSidebarLibraryExpanded = snap.uiState.isSidebarLibraryExpanded ?? true
+        self.isSidebarSourcesExpanded = snap.uiState.isSidebarSourcesExpanded ?? true
 
         if let savedSort = AssetSortOrder(rawValue: snap.uiState.sortOrder) {
             self.sortOrder = savedSort

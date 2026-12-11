@@ -22,6 +22,8 @@ struct PersistedUIState: Codable, Sendable {
     var collapsedDeviceIDs: [String] = []
     var expandedFolderPaths: [String] = []
     var expandedLibraryFolderIDs: [String] = []
+    var isSidebarLibraryExpanded: Bool? = nil
+    var isSidebarSourcesExpanded: Bool? = nil
 }
 
 struct CatalogSnapshot: Sendable {

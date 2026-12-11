@@ -962,6 +962,23 @@ struct AssetManagerTestMain {
             } else {
                 TestRunner.check(false, "MicroBlobIndex test encoded micro-thumbnail", "encodeMicro nil")
             }
+
+            // Sidebar section expansion (LIBRARY / SOURCES) persists cleanly across sidebar toggles & app restarts
+            let tmpSB = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-sidebar-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: tmpSB, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpSB) }
+            let sbDefaults = UserDefaults(suiteName: "com.test.am.sb.\(UUID().uuidString)")!
+            let sbCat = CatalogStore(directory: tmpSB, userDefaults: sbDefaults)
+            let sbLib1 = LibraryStore(catalog: sbCat, startMonitoring: false)
+            sbLib1.isSidebarLibraryExpanded = false
+            sbLib1.isSidebarSourcesExpanded = false
+            sbLib1.persistSidebarExpansion()
+            let sbLib2 = LibraryStore(catalog: sbCat, startMonitoring: false)
+            TestRunner.check(
+                sbLib2.isSidebarLibraryExpanded == false && sbLib2.isSidebarSourcesExpanded == false,
+                "Sidebar LIBRARY/SOURCES collapse states persist across sidebar close/open and restart",
+                "lib=\(sbLib2.isSidebarLibraryExpanded) src=\(sbLib2.isSidebarSourcesExpanded)"
+            )
         }
     }
 }

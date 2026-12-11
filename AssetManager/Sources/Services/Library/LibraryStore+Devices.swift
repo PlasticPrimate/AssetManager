@@ -179,7 +179,9 @@ extension LibraryStore {
             customDeviceNames: customDeviceNames,
             collapsedDeviceIDs: Array(collapsedDeviceIDs),
             expandedFolderPaths: Array(expandedFolderPaths),
-            expandedLibraryFolderIDs: expandedLibraryFolderIDs.map(\.uuidString)
+            expandedLibraryFolderIDs: expandedLibraryFolderIDs.map(\.uuidString),
+            isSidebarLibraryExpanded: isSidebarLibraryExpanded,
+            isSidebarSourcesExpanded: isSidebarSourcesExpanded
         ))
     }
 

@@ -286,13 +286,26 @@ struct AssetManagerTestMain {
             let sampleImg = NSImage(size: NSSize(width: 100, height: 100))
             lib.lightboxStageFrame = CGRect(x: 0, y: 48, width: 1200, height: 700)
             lib.openLightboxZooming(item, cardImage: sampleImg)
+            let mountedImmediatelyAtCard = lib.heroZoom?.assetID == item.id && lib.heroZoom?.rect != .zero
+            let mountFlightID = lib.heroZoom?.flightID
             lib.beginHeroOpen(stage: CGRect(x: 0, y: 48, width: 1200, height: 700))
             let openIsOpening = lib.pendingHeroFlight?.isOpening == true
-            // Simulate mid-air open flight (pendingHeroFlight cleared as HeroZoomLayer launched the flight)
+            // Simulate mid-air open flight (Frame 0 committed, pendingHeroFlight cleared as flight launched)
+            lib.heroLayerMountedFlightID = mountFlightID
             lib.pendingHeroFlight = nil
             // Mid-open close must reverse with closing semantics (isOpening == false) and clear lightboxAssetID.
             lib.closeLightbox()
             let closedLightbox = lib.lightboxAssetID == nil
+            // Verify launchPendingHeroFlight clears parked open flight once Frame 0 commits
+            lib.endHeroZoomNow()
+            lib.openLightboxZooming(item, cardImage: sampleImg)
+            let fid2 = lib.heroZoom?.flightID
+            let tok2 = lib.heroZoom?.token
+            lib.beginHeroOpen(stage: CGRect(x: 0, y: 48, width: 1200, height: 700))
+            if let fid2, let tok2 {
+                lib.launchPendingHeroFlight(flightID: fid2, token: tok2)
+            }
+            let launchedAfterCommit = lib.pendingHeroFlight == nil && (lib.heroLayerMountedFlightID == fid2 || lib.heroZoom == nil)
             // Also verify steady-state close creates a closing PendingHeroFlight (`isOpening == false`)
             lib.endHeroZoomNow()
             lib.lightboxAssetID = item.id
@@ -308,9 +321,9 @@ struct AssetManagerTestMain {
             lib.lightboxBlocksZoomBack = true
             lib.closeLightbox()
             let cleanedUp = lib.heroZoom == nil && lib.heroHiddenID == nil
-            TestRunner.check(openIsOpening && closedLightbox && closeFlightIsClosing && cleanedUp,
-                             "HeroZoom open/close state machine tracks isOpening explicitly and clears blocked flights",
-                             "openIsOpening=\(openIsOpening) closed=\(closedLightbox) closeClosing=\(closeFlightIsClosing) cleaned=\(cleanedUp)")
+            TestRunner.check(mountedImmediatelyAtCard && openIsOpening && launchedAfterCommit && closedLightbox && closeFlightIsClosing && cleanedUp,
+                             "HeroZoom open/close state machine mounts at card immediately, commits Frame 0 before launch, and clears blocked flights",
+                             "mounted=\(mountedImmediatelyAtCard) openIsOpening=\(openIsOpening) launched=\(launchedAfterCommit) closed=\(closedLightbox) closeClosing=\(closeFlightIsClosing) cleaned=\(cleanedUp)")
             win.close()
         } catch {
             TestRunner.check(false, "HeroZoom test setup", "\(error)")

@@ -188,6 +188,8 @@ final class LibraryStore {
     @ObservationIgnored var heroScrollStart: CGFloat?
     /// Pending target waiting for `HeroZoomLayer` to mount at `from` before starting the animated flight.
     @ObservationIgnored var pendingHeroFlight: PendingHeroFlight?
+    /// Flight ID whose Frame 0 (`from`) has been committed to Core Animation by `HeroZoomLayer`.
+    @ObservationIgnored var heroLayerMountedFlightID: UUID?
     var pendingHeroOpen: PendingHeroOpen?
     /// Written by the viewer so a close knows where its picture is. Not watched by any view.
     @ObservationIgnored var lightboxStageFrame: CGRect?

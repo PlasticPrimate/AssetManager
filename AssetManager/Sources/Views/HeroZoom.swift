@@ -192,12 +192,25 @@ extension LibraryStore {
             let aspect = HeroZoom.aspectRatio(for: item, fallbackImage: image)
             let pending = PendingHeroOpen(assetID: itemID, aspect: aspect, image: image, from: from)
             pendingHeroOpen = pending
-            // Safety net: if the viewer never reports a stage frame within 80ms, release `pendingHeroOpen`
+            // Mount `heroZoom` immediately at `from` in the same frame as `lightboxAssetID` so
+            // `HeroZoomLayer` covers the card before the darkroom backdrop begins fading in (zero dim/pop gap).
+            let mountToken = UUID()
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
+                heroZoom = HeroZoom(
+                    flightID: UUID(), assetID: itemID, image: image, rect: from,
+                    cornerRadius: StudioTheme.radiusCard, cardRect: from,
+                    cardClipRect: TileFrames.gridClipArea, token: mountToken
+                )
+                heroHiddenID = itemID
+            }
+            // Safety net: if the viewer never reports a stage frame within 80ms, release the hero state
             // so `isHeroFlying` can never keep the viewer image hidden.
             let pendingID = pending.id
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
                 guard let self, self.pendingHeroOpen?.id == pendingID else { return }
-                self.pendingHeroOpen = nil
+                self.endHeroZoomNow()
             }
         }
         // If full-res isn't ready yet (NAS or huge >150ms local file), keep decoding and upgrade mid-flight.
@@ -252,9 +265,10 @@ extension LibraryStore {
         pendingOpenWaitTask?.cancel()
         pendingOpenWaitTask = nil
         guard let id = lightboxAssetID else { return }
-        if heroZoom?.assetID == id, pendingHeroFlight?.assetID == id {
+        if heroZoom?.assetID == id, (pendingHeroFlight?.assetID == id || pendingHeroOpen?.assetID == id) {
             // Open flight hasn't left the card yet: cancel cleanly.
             endHeroZoomNow()
+            activeLightboxImage = nil
             lightboxAssetID = nil
             return
         }
@@ -306,6 +320,7 @@ extension LibraryStore {
         heroScrollStart = nil
         pendingHeroOpen = nil
         pendingHeroFlight = nil
+        heroLayerMountedFlightID = nil
         guard heroZoom != nil || heroHiddenID != nil || heroZoomImage != nil else { return }
         var t = Transaction()
         t.disablesAnimations = true
@@ -319,29 +334,39 @@ extension LibraryStore {
     /// Start a flight, or retarget the one in the air (it continues from its on-screen position).
     private func flyHero(assetID: String, image: NSImage, from: CGRect, to: CGRect, corner: CGFloat,
                          cardRect: CGRect, isOpening: Bool) {
-        if heroZoom?.assetID != assetID {
-            let startCorner: CGFloat = corner == 0 ? StudioTheme.radiusCard : 0
-            let mountToken = UUID()
-            pendingHeroFlight = PendingHeroFlight(
-                assetID: assetID, to: to, corner: corner, cardRect: cardRect, isOpening: isOpening, token: mountToken
-            )
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) {
-                heroZoom = HeroZoom(flightID: UUID(), assetID: assetID, image: image, rect: from,
-                                    cornerRadius: startCorner, cardRect: cardRect,
-                                    cardClipRect: TileFrames.gridClipArea, token: mountToken)
-                heroHiddenID = assetID
+        if let existing = heroZoom, existing.assetID == assetID {
+            // Already mounted at `from`: if Frame 0 hasn't been committed by Core Animation yet,
+            // park the target in `pendingHeroFlight` so `launchPendingHeroFlight` fires right after commit.
+            if heroLayerMountedFlightID != existing.flightID {
+                pendingHeroFlight = PendingHeroFlight(
+                    assetID: assetID, to: to, corner: corner, cardRect: cardRect, isOpening: isOpening, token: existing.token
+                )
+                return
             }
+            pendingHeroFlight = nil
+            animateHeroTo(assetID: assetID, to: to, corner: corner, cardRect: cardRect, isOpening: isOpening)
             return
         }
-        pendingHeroFlight = nil
-        animateHeroTo(assetID: assetID, to: to, corner: corner, cardRect: cardRect, isOpening: isOpening)
+        let startCorner: CGFloat = corner == 0 ? StudioTheme.radiusCard : 0
+        let mountToken = UUID()
+        pendingHeroFlight = PendingHeroFlight(
+            assetID: assetID, to: to, corner: corner, cardRect: cardRect, isOpening: isOpening, token: mountToken
+        )
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            heroZoom = HeroZoom(flightID: UUID(), assetID: assetID, image: image, rect: from,
+                                cornerRadius: startCorner, cardRect: cardRect,
+                                cardClipRect: TileFrames.gridClipArea, token: mountToken)
+            heroHiddenID = assetID
+        }
     }
 
-    /// Called by `HeroZoomLayer` once it has mounted at `from`, so SwiftUI always sees a real
-    /// `from -> to` transition in the committed view tree.
-    func launchPendingHeroFlight(token: UUID) {
+    /// Called by `HeroZoomLayer` once Frame 0 (`from`) has been committed to Core Animation,
+    /// so SwiftUI always animates cleanly from `from -> to` without coalescing or skipping.
+    func launchPendingHeroFlight(flightID: UUID, token: UUID) {
+        guard heroZoom?.flightID == flightID else { return }
+        heroLayerMountedFlightID = flightID
         guard let pending = pendingHeroFlight, pending.token == token else { return }
         pendingHeroFlight = nil
         animateHeroTo(assetID: pending.assetID, to: pending.to, corner: pending.corner, cardRect: pending.cardRect, isOpening: pending.isOpening)
@@ -393,9 +418,13 @@ struct HeroZoomLayer: View {
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .onAppear {
-            // Defer past this commit's frame so Core Animation renders `from` before animating to `to`.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.008) {
-                onMounted()
+            // Flush Frame 0 (`from`) to Core Animation before starting the `from -> to` flight,
+            // so SwiftUI never coalesces `from` and `to` on slow frames or 60Hz displays.
+            DispatchQueue.main.async {
+                CATransaction.flush()
+                DispatchQueue.main.async {
+                    onMounted()
+                }
             }
         }
     }

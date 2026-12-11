@@ -56,8 +56,14 @@ extension AssetGalleryLayout {
                 if role == 1 { mediumFree -= 1 }
             }
             let ranked = (start..<end).filter { chosen($0) == nil }.sorted { a, b in
-                if abs(sharpness[a] - sharpness[b]) > 0.05 { return sharpness[a] > sharpness[b] }
-                return (seed(a) >> 21) > (seed(b) >> 21)
+                // Quantize sharpness into discrete 0.05 bands so `<` is a strict weak ordering
+                // (comparing `abs(a - b) > 0.05` violates transitivity in Swift's sort).
+                let ba = Int((sharpness[a] * 20).rounded())
+                let bb = Int((sharpness[b] * 20).rounded())
+                if ba != bb { return ba > bb }
+                let sa = seed(a) >> 21, sb = seed(b) >> 21
+                if sa != sb { return sa > sb }
+                return a < b
             }
             for i in ranked {
                 if bigFree, sharpness[i] >= 0.25 {
@@ -81,8 +87,11 @@ extension AssetGalleryLayout {
     static func trueRatios(pixelSizes: [CGSize], aspectRatios: [CGFloat], count: Int) -> [CGFloat] {
         (0..<count).map { i in
             let s = i < pixelSizes.count ? pixelSizes[i] : .zero
-            if s.width > 0 && s.height > 0 { return min(max(s.width / s.height, 0.25), 4) }
-            return i < aspectRatios.count ? aspectRatios[i] : 1
+            if s.width.isFinite, s.height.isFinite, s.width > 0, s.height > 0 {
+                return min(max(s.width / s.height, 0.25), 4)
+            }
+            let r = i < aspectRatios.count ? aspectRatios[i] : 1
+            return (r.isFinite && r > 0) ? min(max(r, 0.25), 4) : 1
         }
     }
 
@@ -114,13 +123,15 @@ extension AssetGalleryLayout {
             var height = CGFloat.infinity
             while end < count {
                 let n = CGFloat(end - start + 1)
-                let h = (containerWidth - (n - 1) * spacing) / (sum + ratios[end])
-                if end > start, abs(h - target) > abs(height - target) { break }
+                let availW = containerWidth - (n - 1) * spacing
+                let h = availW / max(0.01, sum + ratios[end])
+                if end > start, (!h.isFinite || h <= 0 || abs(h - target) > abs(height - target)) { break }
                 sum += ratios[end]
                 height = h
                 end += 1
             }
-            if end >= count, height > target { height = target }
+            if !height.isFinite || height <= 0 { height = max(1, target) }
+            if end >= count, height > target { height = max(1, target) }
             var x: CGFloat = 0
             for i in start..<end {
                 let w = height * ratios[i]
@@ -164,16 +175,24 @@ extension AssetGalleryLayout {
             // count; laying the cuts out at any width (e.g. while a pane slides) is quick.
             var hasher = Hasher()
             hasher.combine(count)
-            hasher.combine(columns ?? Int((containerWidth / max(unit, 1)).rounded()))
-            for r in ratios { hasher.combine(Int(r * 1000)) }
-            for s in pixelSizes { hasher.combine(Int(s.width)); hasher.combine(Int(s.height)) }
+            let approxCols = containerWidth.isFinite && unit.isFinite && unit > 0
+                ? Int(min(100, max(1, (containerWidth / unit).rounded())))
+                : 4
+            hasher.combine(columns ?? approxCols)
+            for r in ratios {
+                hasher.combine(r.isFinite ? Int(min(100_000, max(0, r * 1000))) : 1000)
+            }
+            for s in pixelSizes {
+                hasher.combine(s.width.isFinite ? Int(min(100_000, max(0, s.width))) : 0)
+                hasher.combine(s.height.isFinite ? Int(min(100_000, max(0, s.height))) : 0)
+            }
             for s in sizeSeeds { hasher.combine(s) }
             for r in sizeRoles { hasher.combine(r) }
             key = hasher.finalize()
         }
 
         let sections: [SliceTree]
-        if let cached = MosaicCache.shared.trees(for: key) {
+        if let cached = MosaicCache.shared.trees(for: key, itemCount: count) {
             sections = cached
         } else {
             let targets = targetSides(
@@ -182,7 +201,7 @@ extension AssetGalleryLayout {
             sections = chooseSections(
                 ratios: ratios, targets: targets, width: containerWidth, unit: unit, spacing: spacing
             )
-            MosaicCache.shared.store(sections, for: key)
+            MosaicCache.shared.store(sections, for: key, itemCount: count)
         }
 
         var frames = [CGRect](repeating: .zero, count: count)
@@ -213,8 +232,8 @@ extension AssetGalleryLayout {
         fastCacheKey: Int,
         count: Int
     ) {
-        guard count > 0, containerWidth > 0 else { return }
-        if MosaicCache.shared.trees(for: fastCacheKey) != nil { return }
+        guard count > 0, containerWidth.isFinite, containerWidth > 0 else { return }
+        if MosaicCache.shared.trees(for: fastCacheKey, itemCount: count) != nil { return }
         let colCount = max(1, columns)
         let unit = max(40, (containerWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
         let ratios = trueRatios(pixelSizes: pixelSizes, aspectRatios: aspectRatios, count: count)
@@ -224,7 +243,7 @@ extension AssetGalleryLayout {
         let sections = chooseSections(
             ratios: ratios, targets: targets, width: containerWidth, unit: unit, spacing: spacing
         )
-        MosaicCache.shared.store(sections, for: fastCacheKey)
+        MosaicCache.shared.store(sections, for: fastCacheKey, itemCount: count)
     }
 
     private static func chooseSections(
@@ -274,7 +293,9 @@ extension AssetGalleryLayout {
                 chosen = best.tree
             } else {
                 let fallbackRange = start..<(start + (lengths.first ?? remaining))
-                let root = SliceTree.buildRandom(range: fallbackRange, rng: &SeededRandomBox.fallback, into: &trialNodes)
+                // Local deterministic RNG (never shared mutable global state across threads).
+                var fallbackRNG = SeededRandom(seed: UInt64(start) &* 2_654_435_761 &+ UInt64(fallbackRange.count))
+                let root = SliceTree.buildRandom(range: fallbackRange, rng: &fallbackRNG, into: &trialNodes)
                 chosen = SliceTree(nodes: trialNodes, root: root, range: fallbackRange)
             }
             sections.append(chosen)
@@ -333,7 +354,9 @@ struct SliceTree: Sendable {
         for n in nodes {
             switch n.kind {
             case .leaf:
-                t.append((1 / ratios[n.item], 0))
+                let r = n.item >= 0 && n.item < ratios.count ? ratios[n.item] : 1
+                let safeR = (r.isFinite && r > 0) ? min(max(r, 0.25), 4) : 1
+                t.append((1 / safeR, 0))
             case .stack:
                 let l = t[n.left], r = t[n.right]
                 t.append((l.a + r.a, l.b + r.b + spacing))
@@ -355,24 +378,37 @@ struct SliceTree: Sendable {
     ) -> CGFloat {
         fillTerms(nodes: nodes, ratios: ratios, spacing: spacing, into: &termsBuf)
         func go(_ k: Int, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat) {
+            let safeW = max(1, w.isFinite ? w : 1)
             let n = nodes[k]
             switch n.kind {
             case .leaf:
                 let slot = n.item - offset
-                if slot >= 0, slot < frames.count { frames[slot] = CGRect(x: x, y: y, width: w, height: w / ratios[n.item]) }
+                let r = n.item >= 0 && n.item < ratios.count ? ratios[n.item] : 1
+                let safeR = (r.isFinite && r > 0) ? min(max(r, 0.25), 4) : 1
+                if slot >= 0, slot < frames.count {
+                    frames[slot] = CGRect(x: x, y: y, width: safeW, height: max(1, safeW / safeR))
+                }
             case .stack:
-                let hl = termsBuf[n.left].a * w + termsBuf[n.left].b
-                go(n.left, x, y, w)
-                go(n.right, x, y + hl + spacing, w)
+                let rawHL = termsBuf[n.left].a * safeW + termsBuf[n.left].b
+                let hl = max(1, rawHL.isFinite ? rawHL : 1)
+                go(n.left, x, y, safeW)
+                go(n.right, x, y + hl + spacing, safeW)
             case .side:
-                let h = termsBuf[k].a * w + termsBuf[k].b
-                let wl = (h - termsBuf[n.left].b) / termsBuf[n.left].a
+                let rawH = termsBuf[k].a * safeW + termsBuf[k].b
+                let h = max(1, rawH.isFinite ? rawH : 1)
+                let rawWL = (h - termsBuf[n.left].b) / max(0.0001, termsBuf[n.left].a)
+                // Keep both sides strictly positive even when a cached tree is narrowed far below its build width.
+                let maxLeft = max(1, safeW - spacing - 1)
+                let wl = min(max(1, rawWL.isFinite ? rawWL : safeW * 0.5), maxLeft)
+                let wr = max(1, safeW - wl - spacing)
                 go(n.left, x, y, wl)
-                go(n.right, x + wl + spacing, y, w - wl - spacing)
+                go(n.right, x + wl + spacing, y, wr)
             }
         }
-        go(root, x, y, width)
-        return termsBuf[root].a * width + termsBuf[root].b
+        let safeWidth = max(1, width.isFinite ? width : 1)
+        go(root, x, y, safeWidth)
+        let rawTotal = termsBuf[root].a * safeWidth + termsBuf[root].b
+        return max(1, rawTotal.isFinite ? rawTotal : 1)
     }
 
     @discardableResult
@@ -421,25 +457,22 @@ struct SeededRandom: Sendable {
     }
 }
 
-private enum SeededRandomBox {
-    nonisolated(unsafe) static var fallback = SeededRandom(seed: 1)
-}
-
-/// Remembers Mosaic's chosen cuts for the last few picture sets.
+/// Remembers Mosaic's chosen cuts for the last few picture sets, verified by item count so
+/// two separate stores or datasets sharing a version tuple can never collide out of bounds.
 private final class MosaicCache: @unchecked Sendable {
     static let shared = MosaicCache()
     private let lock = NSLock()
-    private var entries: [(key: Int, trees: [SliceTree])] = []
+    private var entries: [(key: Int, itemCount: Int, trees: [SliceTree])] = []
 
-    func trees(for key: Int) -> [SliceTree]? {
+    func trees(for key: Int, itemCount: Int) -> [SliceTree]? {
         lock.lock(); defer { lock.unlock() }
-        return entries.first { $0.key == key }?.trees
+        return entries.first { $0.key == key && $0.itemCount == itemCount }?.trees
     }
 
-    func store(_ trees: [SliceTree], for key: Int) {
+    func store(_ trees: [SliceTree], for key: Int, itemCount: Int) {
         lock.lock(); defer { lock.unlock() }
-        entries.removeAll { $0.key == key }
-        entries.insert((key, trees), at: 0)
+        entries.removeAll { $0.key == key && $0.itemCount == itemCount }
+        entries.insert((key, itemCount, trees), at: 0)
         if entries.count > 16 { entries.removeLast() }
     }
 }

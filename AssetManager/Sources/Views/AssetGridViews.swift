@@ -83,10 +83,10 @@ final class GridDragController {
     @ObservationIgnored var maxScrollOffsetY: CGFloat = 0
     /// Scrolls the grid to a y offset (set by the grid).
     @ObservationIgnored var scrollToY: ((CGFloat) -> Void)?
-    /// Direct AppKit NSScrollView scroll used during smooth window/panel drags (zero SwiftUI state churn).
-    @ObservationIgnored var liveScrollToY: ((CGFloat) -> Bool)?
     /// Last built settled-coordinate window, used by hysteresis so window resizes never thrash `GridContent`.
     @ObservationIgnored var builtWindow: GridWindow?
+    /// Last scroll target applied by `keepTopCard`, so manual user scrolls clear stale `resizeAnchor`.
+    @ObservationIgnored var lastResizeScrollY: CGFloat?
     /// Runs a change that re-cuts the grid (Mosaic − and +) and scrolls along with the picture, so it
     /// keeps its height on screen and you never lose sight of it (set by the grid).
     @ObservationIgnored var followPicture: ((String, () -> Void) -> Void)?
@@ -144,24 +144,46 @@ final class GridDragController {
         private var listVersion: Int = -1
         private var mode: GridViewMode = .masonry
         private var columns: Int = 0
+        private var columnMemoryVersion: Int = 0
+        private var mosaicRolesVersion: Int = 0
         private var width: CGFloat = -1
         private var result = AssetGalleryLayout.LayoutResult(frames: [], totalHeight: 0)
 
-        func lookup(listVersion: Int, mode: GridViewMode, columns: Int, width: CGFloat, count: Int) -> AssetGalleryLayout.LayoutResult? {
+        func lookup(
+            listVersion: Int,
+            mode: GridViewMode,
+            columns: Int,
+            columnMemoryVersion: Int = 0,
+            mosaicRolesVersion: Int = 0,
+            width: CGFloat,
+            count: Int
+        ) -> AssetGalleryLayout.LayoutResult? {
             lock.lock(); defer { lock.unlock() }
             guard self.listVersion == listVersion,
                   self.mode == mode,
                   self.columns == columns,
+                  self.columnMemoryVersion == columnMemoryVersion,
+                  self.mosaicRolesVersion == mosaicRolesVersion,
                   abs(self.width - width) < 0.25,
                   self.result.frames.count == count else { return nil }
             return result
         }
 
-        func store(listVersion: Int, mode: GridViewMode, columns: Int, width: CGFloat, result: AssetGalleryLayout.LayoutResult) {
+        func store(
+            listVersion: Int,
+            mode: GridViewMode,
+            columns: Int,
+            columnMemoryVersion: Int = 0,
+            mosaicRolesVersion: Int = 0,
+            width: CGFloat,
+            result: AssetGalleryLayout.LayoutResult
+        ) {
             lock.lock(); defer { lock.unlock() }
             self.listVersion = listVersion
             self.mode = mode
             self.columns = columns
+            self.columnMemoryVersion = columnMemoryVersion
+            self.mosaicRolesVersion = mosaicRolesVersion
             self.width = width
             self.result = result
         }
@@ -468,10 +490,11 @@ final class GridDragController {
         // (A new layout is handled by keepTopCardAcrossMode instead: scrolling here, a frame after the
         // cards started gliding and on a different curve, made the grid bounce.)
         DispatchQueue.main.async { [weak self] in
-            guard let self, let scroll = self.scrollToY else { return }
+            guard let self, self.lastLayout?.view == view, let scroll = self.scrollToY else { return }
+            let clamped = min(max(0, target), max(0, self.maxScrollOffsetY))
             var t = Transaction()
             t.disablesAnimations = true
-            withTransaction(t) { scroll(target) }
+            withTransaction(t) { scroll(clamped) }
         }
     }
     @ObservationIgnored var resizeAnchorClear: Task<Void, Never>?
@@ -506,7 +529,7 @@ final class GridDragController {
         edgeLink = link
     }
 
-    private func stopEdgeScrolling() {
+    func stopEdgeScrolling() {
         edgeLink?.invalidate()
         edgeLink = nil
         edgeLinkTarget = nil
@@ -793,19 +816,21 @@ final class GridDragController {
                 position = (others.lastIndex { snapshotFrames[$0].minY <= point.y } ?? -1) + 1
             }
         } else {
-            let hit: Int
-            if let direct = others.first(where: { snapshotFrames[$0].contains(point) }) {
-                hit = direct
-            } else if let maxY = snapshotFrames.map(\.maxY).max(), point.y > maxY {
-                hit = others.last!
+            if let maxY = snapshotFrames.map(\.maxY).max(), point.y > maxY {
+                position = others.count
             } else {
-                hit = others.min(by: { a, b in
-                    hypot(snapshotFrames[a].midX - point.x, snapshotFrames[a].midY - point.y)
-                        < hypot(snapshotFrames[b].midX - point.x, snapshotFrames[b].midY - point.y)
-                })!
+                let hit: Int
+                if let direct = others.first(where: { snapshotFrames[$0].contains(point) }) {
+                    hit = direct
+                } else {
+                    hit = others.min(by: { a, b in
+                        hypot(snapshotFrames[a].midX - point.x, snapshotFrames[a].midY - point.y)
+                            < hypot(snapshotFrames[b].midX - point.x, snapshotFrames[b].midY - point.y)
+                    })!
+                }
+                let hitPos = others.firstIndex(of: hit)!
+                position = point.x < snapshotFrames[hit].midX ? hitPos : hitPos + 1
             }
-            let hitPos = others.firstIndex(of: hit)!
-            position = point.x < snapshotFrames[hit].midX ? hitPos : hitPos + 1
         }
 
         var order = others
@@ -1042,6 +1067,12 @@ private struct GridScroller: View {
                     dragController.scrollDirection = delta > 0 ? 1 : -1
                 }
                 dragController.scrollOffsetY = value.x
+                if !library.isWindowLiveResizing,
+                   let expected = dragController.lastResizeScrollY,
+                   abs(value.x - expected) > 24 {
+                    dragController.resizeAnchor = nil
+                    dragController.lastResizeScrollY = nil
+                }
                 // The picture flying back into its card is pinned to the screen, so if the grid scrolls
                 // it would hang there over the wrong spot: hand over to the real card at once.
                 if let start = library.heroScrollStart, abs(value.x - start) > 1 {
@@ -1062,19 +1093,44 @@ private struct GridScroller: View {
                     scheduleThrottledPreheat(offsetY: value.x)
                 }
             }
-            // Hysteresis scroll window in settled-layout coordinates: holds completely steady during
-            // window expansion and rebuilds at most 1–2× across a full shrink, with capped offscreen
-            // margins so high column counts (6–8 cols) never accumulate 400+ offscreen SwiftUI views.
+            // Hysteresis scroll window in settled-layout coordinates: maps the live viewport directly
+            // into exact settled Y bounds (zero deep-scroll spacing drift!), holds steady during window
+            // expansion, and caps offscreen margins so 6–8 columns never accumulate 400+ SwiftUI views.
             .onScrollGeometryChange(for: GridWindow.self) { geo in
                 let liveHeight = max(1, geo.contentSize.height)
                 let settled = dragController.settledContentHeight
-                let scale = settled > 0 ? settled / liveHeight : 1
                 let viewH = max(300, geo.containerSize.height)
-                let visTop = max(0, geo.contentOffset.y) * scale
-                let visH = viewH * scale
-                let visBot = visTop + visH
+                let liveWidth = library.gridLayoutWidth
+                let mode = library.viewMode
+                let cached = dragController.cachedLayout
+                let colMemVer = mode == .masonry ? library.columnMemoryVersion : 0
+                let rolesVer = mode == .mosaic ? library.mosaicRolesVersion : 0
+                let liveFrames: [CGRect]? = (cached != nil && mode.wholePictures)
+                    ? dragController.liveResizeBox.lookup(
+                        listVersion: library.listVersion, mode: mode, columns: columns,
+                        columnMemoryVersion: colMemVer, mosaicRolesVersion: rolesVer,
+                        width: liveWidth, count: cached!.result.frames.count
+                    )?.frames
+                    : nil
+                let band = AssetGalleryLayout.settledVisibleBand(
+                    liveOffsetY: geo.contentOffset.y,
+                    viewportHeight: viewH,
+                    liveWidth: liveWidth,
+                    liveHeight: liveHeight,
+                    settledFrames: cached?.result.frames ?? [],
+                    settledHeight: settled,
+                    mode: mode,
+                    columns: columns,
+                    spacing: 14,
+                    masonryPlan: (cached?.key.mode == .masonry && cached?.key.columns == columns && cached?.key.columnMemoryVersion == colMemVer) ? cached?.masonryPlan : nil,
+                    liveFrames: liveFrames
+                )
+                let visTop = band.visTop
+                let visBot = band.visBot
+                let visH = max(300, visBot - visTop)
+                let scale = settled > 0 ? settled / liveHeight : 1
                 let isResizing = library.isWindowLiveResizing || abs(scale - 1) >= 0.02
-                let trigger: CGFloat = isResizing ? 60 : min(visH * 0.15, 160)
+                let trigger: CGFloat = isResizing ? 80 : min(visH * 0.15, 160)
                 if let cur = dragController.builtWindow,
                    settled > 0,
                    abs(cur.basis - settled) < 1,
@@ -1084,10 +1140,10 @@ private struct GridScroller: View {
                     return cur
                 }
                 let padAbove: CGFloat = isResizing
-                    ? min(visH * 0.35, 450)
+                    ? min(visH * 0.45, 650)
                     : (dragController.scrollDirection < 0 ? min(visH * 0.85, 900) : min(visH * 0.45, 500))
                 let padBelow: CGFloat = isResizing
-                    ? min(visH * 0.65, 800)
+                    ? min(visH * 0.75, 1000)
                     : (dragController.scrollDirection < 0 ? min(visH * 0.45, 500) : min(visH * 0.85, 900))
                 let next = GridWindow(
                     low: max(0, visTop - padAbove),
@@ -1122,11 +1178,15 @@ private struct GridScroller: View {
                 }
             }
             .onDisappear {
+                if dragController.draggingID != nil {
+                    dragController.endDrag()
+                } else {
+                    dragController.stopEdgeScrolling()
+                }
                 dragController.cancelMosaicPrewarm()
                 dragController.preheatTrailingTask?.cancel()
                 dragController.preheatTrailingTask = nil
                 dragController.scrollToY = nil
-                dragController.liveScrollToY = nil
                 dragController.builtWindow = nil
                 dragController.revealPicture = nil
                 dragController.keepTopCard = nil
@@ -1136,12 +1196,21 @@ private struct GridScroller: View {
             }
             .onChange(of: library.currentViewKey) { _, _ in
                 dragController.builtWindow = nil
+                dragController.crossfadeBuiltIndices = []
+                dragController.glideUntil = .distantPast
+                dragController.glideRetriesLeft = 0
+                dragController.resizeAnchor = nil
+                dragController.lastResizeScrollY = nil
                 dragController.lastScrollYForPreheat = -.infinity
                 dragController.hoveredID = nil
                 dragController.hoveredStep = nil
                 var t = Transaction()
                 t.disablesAnimations = true
-                withTransaction(t) { scrollPosition.scrollTo(edge: .top) }
+                withTransaction(t) {
+                    crossfade = nil
+                    window = GridWindow(low: 0, high: 1800, basis: 0)
+                    scrollPosition.scrollTo(edge: .top)
+                }
                 let items = library.filteredAssets
                 let visible = Array(items.prefix(24))
                 let ahead = Array(items.dropFirst(24).prefix(72))
@@ -1274,10 +1343,13 @@ private struct GridScroller: View {
         let anchorFrame: CGRect
         let newTotalHeight: CGFloat
         var fullFramesForKeep: [CGRect]? = nil
+        let colMemVer = mode == .masonry ? library.columnMemoryVersion : 0
+        let rolesVer = mode == .mosaic ? library.mosaicRolesVersion : 0
         let cachedMasonryPlan: AssetGalleryLayout.MasonryResizePlan? = (mode == .masonry
             && dragController.cachedLayout?.key.listVersion == library.listVersion
             && dragController.cachedLayout?.key.mode == .masonry
-            && dragController.cachedLayout?.key.columns == cols)
+            && dragController.cachedLayout?.key.columns == cols
+            && dragController.cachedLayout?.key.columnMemoryVersion == colMemVer)
             ? dragController.cachedLayout?.masonryPlan
             : nil
 
@@ -1290,7 +1362,9 @@ private struct GridScroller: View {
         } else {
             let newResult: AssetGalleryLayout.LayoutResult
             if let hit = dragController.liveResizeBox.lookup(
-                listVersion: library.listVersion, mode: mode, columns: cols, width: toWidth, count: items.count
+                listVersion: library.listVersion, mode: mode, columns: cols,
+                columnMemoryVersion: colMemVer, mosaicRolesVersion: rolesVer,
+                width: toWidth, count: items.count
             ) {
                 newResult = hit
             } else {
@@ -1319,7 +1393,9 @@ private struct GridScroller: View {
                     count: items.count
                 )
                 dragController.liveResizeBox.store(
-                    listVersion: library.listVersion, mode: mode, columns: cols, width: toWidth, result: computed
+                    listVersion: library.listVersion, mode: mode, columns: cols,
+                    columnMemoryVersion: colMemVer, mosaicRolesVersion: rolesVer,
+                    width: toWidth, result: computed
                 )
                 newResult = computed
             }
@@ -1369,19 +1445,27 @@ private struct GridScroller: View {
         }
 
         guard abs(target - dragController.scrollOffsetY) > 0.5 else { return }
-        if !isJump, dragController.liveScrollToY?(target) == true {
-            dragController.scrollOffsetY = target
-            return
-        }
+        dragController.lastResizeScrollY = target
         let needsRetry = isJump || target > dragController.maxScrollOffsetY - 1
         if needsRetry {
             let settled = dragController.settledContentHeight
-            let scale = (settled > 0 && newContentHeight > 1) ? settled / newContentHeight : 1
-            let visTop = max(0, target) * scale
-            let visH = viewH * scale
+            let band = AssetGalleryLayout.settledVisibleBand(
+                liveOffsetY: target,
+                viewportHeight: viewH,
+                liveWidth: toWidth,
+                liveHeight: newContentHeight,
+                settledFrames: dragController.cachedLayout?.result.frames ?? [],
+                settledHeight: settled,
+                mode: mode,
+                columns: cols,
+                spacing: 14,
+                masonryPlan: cachedMasonryPlan,
+                liveFrames: fullFramesForKeep
+            )
+            let visH = max(300, band.visBot - band.visTop)
             let nextWindow = GridWindow(
-                low: max(0, visTop - min(visH * 0.35, 450)),
-                high: visTop + visH + min(visH * 0.65, 800),
+                low: max(0, band.visTop - min(visH * 0.45, 650)),
+                high: band.visBot + min(visH * 0.75, 1000),
                 basis: settled > 0 ? settled : newContentHeight
             )
             dragController.builtWindow = nextWindow
@@ -1397,6 +1481,11 @@ private struct GridScroller: View {
                 scrollPosition.scrollTo(y: target)
             }
         } else {
+            // Cancel any stale retry from an earlier step so `followGlideScroll` never yanks us back.
+            // Because `GridContent` is `.equatable()`, updating `scrollPosition` rebuilds zero cards
+            // while keeping SwiftUI's `ScrollPosition` and AppKit's `NSClipView` 100% in sync.
+            dragController.glideUntil = .distantPast
+            dragController.glideRetriesLeft = 0
             var t = Transaction()
             t.disablesAnimations = true
             withTransaction(t) { scrollPosition.scrollTo(y: target) }
@@ -1574,6 +1663,7 @@ private struct GridScroller: View {
         )
         dragController.builtWindow = nextWindow
         guard abs(1 - k) > 0.01 else {
+            dragController.crossfadeBuiltIndices = []
             dragController.settledContentHeight = contentHeight
             dragController.glideFromY = scroll
             dragController.glideToY = landed
@@ -1582,6 +1672,7 @@ private struct GridScroller: View {
             dragController.glideRetriesLeft = 3
             return withTransaction(t0) {
                 change()
+                crossfade = nil
                 window = nextWindow
                 scrollPosition.scrollTo(y: landed)
             }
@@ -1825,6 +1916,9 @@ private struct GridContent: View, Equatable {
         let items = library.filteredAssets
         let renderedColumns = columns
         let mode = library.viewMode
+        // Keep SwiftUI's @Observable tracking attached to mosaicRoles & columnMemory even when
+        // resolveCachedLayout hits the LRU cache (whose keys use @ObservationIgnored counters).
+        let _ = mode == .mosaic ? library.mosaicRoles.count : (mode == .masonry ? library.columnMemory.count : 0)
         let settledWidth = library.previewLayoutWidth
         let selectedID = library.selectedAssetID
         let hoveredID = dragController.hoveredID
@@ -1861,9 +1955,40 @@ private struct GridContent: View, Equatable {
             )
 
         let viewH = max(400, dragController.gridViewport.height > 50 ? dragController.gridViewport.height : 900)
-        let liveTop = max(0, (window.basis > 0 ? dragController.scrollOffsetY * settledHeight / window.basis : dragController.scrollOffsetY) - 20)
-        let visLow = liveTop - 220
-        let visHigh = liveTop + viewH + 220
+        let colMemVer = mode == .masonry ? library.columnMemoryVersion : 0
+        let rolesVer = mode == .mosaic ? library.mosaicRolesVersion : 0
+        let liveWidth = library.gridLayoutWidth
+        let liveFrames: [CGRect]? = mode.wholePictures
+            ? dragController.liveResizeBox.lookup(
+                listVersion: library.listVersion, mode: mode, columns: renderedColumns,
+                columnMemoryVersion: colMemVer, mosaicRolesVersion: rolesVer,
+                width: liveWidth, count: frames.count
+            )?.frames
+            : nil
+        let approxLiveH: CGFloat = {
+            if mode == .uniform {
+                return AssetGalleryLayout.uniformTotalHeight(count: items.count, containerWidth: liveWidth, columns: renderedColumns, spacing: 14) + 40
+            }
+            if mode == .masonry, let plan = cached.masonryPlan {
+                return plan.totalHeight(for: liveWidth) + 40
+            }
+            return settledHeight
+        }()
+        let visBand = AssetGalleryLayout.settledVisibleBand(
+            liveOffsetY: dragController.scrollOffsetY,
+            viewportHeight: viewH,
+            liveWidth: liveWidth,
+            liveHeight: approxLiveH,
+            settledFrames: frames,
+            settledHeight: settledHeight,
+            mode: mode,
+            columns: renderedColumns,
+            spacing: 14,
+            masonryPlan: cached.masonryPlan,
+            liveFrames: liveFrames
+        )
+        let visLow = visBand.visTop - 220
+        let visHigh = visBand.visBot + 220
         let scrollDir = dragController.scrollDirection
 
         AssetGalleryLayout(
@@ -1880,6 +2005,8 @@ private struct GridContent: View, Equatable {
             masonryPlan: cached.masonryPlan,
             liveResizeBox: dragController.liveResizeBox,
             listVersion: library.listVersion,
+            columnMemoryVersion: colMemVer,
+            mosaicRolesVersion: rolesVer,
             builtIndices: built,
             precomputedWidth: settledWidth,
             precomputedResult: cached.result
@@ -2194,6 +2321,8 @@ struct AssetGalleryLayout: Layout {
     /// Shared 1-slot live-width cache so `keepTopCard` and `AssetGalleryLayout` never compute twice.
     var liveResizeBox: GridDragController.LiveResizeLayoutBox? = nil
     var listVersion: Int = -1
+    var columnMemoryVersion: Int = 0
+    var mosaicRolesVersion: Int = 0
     /// Which pictures the subviews are (in order). nil = every picture is built.
     var builtIndices: [Int]? = nil
     /// Settled-width frames already computed by `GridContent`, so scrolling never runs `computeFrames` twice.
@@ -2226,6 +2355,7 @@ struct AssetGalleryLayout: Layout {
         }
 
         func totalHeight(for containerWidth: CGFloat) -> CGFloat {
+            guard !slots.isEmpty, containerWidth.isFinite, containerWidth > 0 else { return 0 }
             let cw = colWidth(for: containerWidth)
             var maxH: CGFloat = 0
             for c in 0..<colTotalInvSum.count {
@@ -2245,11 +2375,119 @@ struct AssetGalleryLayout: Layout {
     }
 
     static func uniformTotalHeight(count: Int, containerWidth: CGFloat, columns: Int, spacing: CGFloat) -> CGFloat {
-        guard count > 0, containerWidth > 0 else { return 0 }
+        guard count > 0, containerWidth.isFinite, containerWidth > 0 else { return 0 }
         let colCount = max(1, columns)
         let cw = max(40, (containerWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
         let rows = (count + colCount - 1) / colCount
         return CGFloat(rows) * cw + CGFloat(max(0, rows - 1)) * spacing
+    }
+
+    /// Maps a live viewport `[liveOffsetY, liveOffsetY + viewportHeight]` at `liveWidth` into the exact
+    /// settled-layout Y band `[visTop, visBot]` in O(1)/O(log N), eliminating deep-scroll linear drift.
+    static func settledVisibleBand(
+        liveOffsetY: CGFloat,
+        viewportHeight: CGFloat,
+        liveWidth: CGFloat,
+        liveHeight: CGFloat,
+        settledFrames: [CGRect],
+        settledHeight: CGFloat,
+        mode: GridViewMode,
+        columns: Int,
+        spacing: CGFloat,
+        masonryPlan: MasonryResizePlan?,
+        liveFrames: [CGRect]?
+    ) -> (visTop: CGFloat, visBot: CGFloat) {
+        let pad: CGFloat = 20
+        let liveTop = max(0, liveOffsetY - pad)
+        let viewH = max(300, viewportHeight)
+        let liveBot = liveTop + viewH
+        let count = settledFrames.count
+        guard count > 0, settledHeight > 0 else { return (liveTop, liveBot) }
+        if abs(settledHeight - liveHeight) < 2 {
+            return (liveTop, liveBot)
+        }
+        let colCount = max(1, columns)
+        if mode == .uniform, liveWidth.isFinite, liveWidth > 40 {
+            let liveCW = max(40, (liveWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
+            let liveStep = liveCW + spacing
+            let r0 = max(0, Int(floor(liveTop / max(1, liveStep))))
+            let r1 = max(r0, Int(ceil(liveBot / max(1, liveStep))))
+            let i0 = min(count - 1, r0 * colCount)
+            let i1 = min(count - 1, (r1 + 1) * colCount - 1)
+            return (settledFrames[i0].minY, settledFrames[i1].maxY)
+        }
+        if mode == .masonry, let plan = masonryPlan, plan.slots.count == count, liveWidth.isFinite, liveWidth > 40 {
+            var lo = 0, hi = count - 1
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if plan.frame(at: mid, containerWidth: liveWidth).maxY < liveTop {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            let topIdx = lo
+            lo = topIdx; hi = count - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                if plan.frame(at: mid, containerWidth: liveWidth).minY > liveBot {
+                    hi = mid - 1
+                } else {
+                    lo = mid
+                }
+            }
+            let botIdx = lo
+            let slack = colCount * 2
+            let scanStart = max(0, topIdx - slack)
+            let scanEnd = min(count - 1, botIdx + slack)
+            var minSettled = CGFloat.infinity
+            var maxSettled: CGFloat = 0
+            for k in scanStart...scanEnd {
+                let lf = plan.frame(at: k, containerWidth: liveWidth)
+                if lf.maxY >= liveTop && lf.minY <= liveBot {
+                    let sf = settledFrames[k]
+                    if sf.minY < minSettled { minSettled = sf.minY }
+                    if sf.maxY > maxSettled { maxSettled = sf.maxY }
+                }
+            }
+            if minSettled.isFinite && maxSettled >= minSettled {
+                return (minSettled, maxSettled)
+            }
+            return (settledFrames[topIdx].minY, settledFrames[botIdx].maxY)
+        }
+        if let liveFrames, liveFrames.count == count {
+            var lo = 0, hi = count - 1
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if liveFrames[mid].maxY < liveTop { lo = mid + 1 } else { hi = mid }
+            }
+            let topIdx = lo
+            lo = topIdx; hi = count - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                if liveFrames[mid].minY > liveBot { hi = mid - 1 } else { lo = mid }
+            }
+            let botIdx = lo
+            let slack = 16
+            let scanStart = max(0, topIdx - slack)
+            let scanEnd = min(count - 1, botIdx + slack)
+            var minSettled = CGFloat.infinity
+            var maxSettled: CGFloat = 0
+            for k in scanStart...scanEnd {
+                let lf = liveFrames[k]
+                if lf.maxY >= liveTop && lf.minY <= liveBot {
+                    let sf = settledFrames[k]
+                    if sf.minY < minSettled { minSettled = sf.minY }
+                    if sf.maxY > maxSettled { maxSettled = sf.maxY }
+                }
+            }
+            if minSettled.isFinite && maxSettled >= minSettled {
+                return (minSettled, maxSettled)
+            }
+            return (settledFrames[topIdx].minY, settledFrames[botIdx].maxY)
+        }
+        let scale = settledHeight / max(1, liveHeight)
+        return (liveTop * scale, liveBot * scale)
     }
 
     static func uniformFrame(at idx: Int, containerWidth: CGFloat, columns: Int, spacing: CGFloat) -> CGRect {
@@ -2290,8 +2528,9 @@ struct AssetGalleryLayout: Layout {
             if base > 0, refHeights[base - 1] < refHeights[col] - 0.5 { col = base - 1 }
             if base + 1 < colCount, refHeights[base + 1] < refHeights[col] - 0.5 { col = base + 1 }
             if idx < columnHints.count, columnHints[idx] >= 0, columnHints[idx] < colCount { col = columnHints[idx] }
-            let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
-            let invRatio = 1.0 / max(0.35, ratio)
+            let rawRatio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
+            let safeRatio = (rawRatio.isFinite && rawRatio > 0) ? min(max(rawRatio, 0.35), 4.0) : 1.0
+            let invRatio = 1.0 / safeRatio
             let invAbove = colInvSum[col]
             let cntAbove = colCountSoFar[col]
             slots.append(MasonryResizePlan.Slot(col: col, invRatio: invRatio, invSumAbove: invAbove, countAbove: cntAbove))
@@ -2324,20 +2563,15 @@ struct AssetGalleryLayout: Layout {
         precomputedTrueRatios: [CGFloat]? = nil,
         count: Int
     ) -> LayoutResult {
-        guard count > 0, containerWidth > 0 else {
+        guard count > 0 else {
             return LayoutResult(frames: [], totalHeight: 0)
         }
-        let colCount = max(1, columns)
-        let totalSpacing = spacing * CGFloat(colCount - 1)
-        let colWidth = max(40, (containerWidth - totalSpacing) / CGFloat(colCount))
-
-        var frames: [CGRect] = []
-        frames.reserveCapacity(count)
-
-        // SwiftUI sometimes asks how the grid would look in an endless width. Mosaic works the width
-        // into whole numbers and sizes, so an endless width crashed it (v0.5.99); Justified would make
-        // endless rows. Use a normal width for that question instead.
-        if mode.wholePictures, !containerWidth.isFinite || !colWidth.isFinite {
+        // SwiftUI sometimes asks how the grid would look in an endless or zero width (v0.5.99).
+        // Sanitize for ALL modes so Uniform/Masonry never produce NaN/Inf frames or crash Mosaic.
+        if !containerWidth.isFinite || containerWidth <= 0 {
+            if containerWidth <= 0 && containerWidth.isFinite {
+                return LayoutResult(frames: [], totalHeight: 0)
+            }
             let fallback: CGFloat = 1000
             return computeFrames(
                 containerWidth: fallback, columns: columns, spacing: spacing, mode: mode,
@@ -2346,6 +2580,13 @@ struct AssetGalleryLayout: Layout {
                 precomputedTrueRatios: precomputedTrueRatios, count: count
             )
         }
+        let colCount = max(1, columns)
+        let totalSpacing = spacing * CGFloat(colCount - 1)
+        let colWidth = max(40, (containerWidth - totalSpacing) / CGFloat(colCount))
+
+        var frames: [CGRect] = []
+        frames.reserveCapacity(count)
+
         if mode == .justified {
             return justifiedFrames(
                 containerWidth: containerWidth, unit: colWidth, spacing: spacing,
@@ -2393,12 +2634,13 @@ struct AssetGalleryLayout: Layout {
                 if base > 0, refHeights[base - 1] < refHeights[col] - 0.5 { col = base - 1 }
                 if base + 1 < colCount, refHeights[base + 1] < refHeights[col] - 0.5 { col = base + 1 }
                 if idx < columnHints.count, columnHints[idx] >= 0, columnHints[idx] < colCount { col = columnHints[idx] }
-                let ratio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
-                let tileH = colWidth / max(0.35, ratio)
+                let rawRatio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
+                let safeRatio = (rawRatio.isFinite && rawRatio > 0) ? min(max(rawRatio, 0.35), 4.0) : 1.0
+                let tileH = colWidth / safeRatio
                 let x = CGFloat(col) * (colWidth + spacing)
                 frames.append(CGRect(x: x, y: colHeights[col], width: colWidth, height: tileH))
                 colHeights[col] += tileH + spacing
-                refHeights[col] += refWidth / max(0.35, ratio) + spacing
+                refHeights[col] += refWidth / safeRatio + spacing
             }
             let maxH = max(0, (colHeights.max() ?? 0) - spacing)
             return LayoutResult(frames: frames, totalHeight: maxH)
@@ -2442,31 +2684,41 @@ struct AssetGalleryLayout: Layout {
             return cache.result
         }
         if let liveResizeBox, listVersion >= 0,
-           let shared = liveResizeBox.lookup(listVersion: listVersion, mode: mode, columns: columns, width: width, count: count) {
+           let shared = liveResizeBox.lookup(
+               listVersion: listVersion, mode: mode, columns: columns,
+               columnMemoryVersion: columnMemoryVersion, mosaicRolesVersion: mosaicRolesVersion,
+               width: width, count: count
+           ) {
             cache = Cache(width: width, result: shared)
             return shared
         }
         let result = computeFrames(containerWidth: width, count: count)
         if let liveResizeBox, listVersion >= 0 {
-            liveResizeBox.store(listVersion: listVersion, mode: mode, columns: columns, width: width, result: result)
+            liveResizeBox.store(
+                listVersion: listVersion, mode: mode, columns: columns,
+                columnMemoryVersion: columnMemoryVersion, mosaicRolesVersion: mosaicRolesVersion,
+                width: width, result: result
+            )
         }
         cache = Cache(width: width, result: result)
         return result
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
-        let width = proposal.width ?? 1000
+        let rawWidth = proposal.width ?? 1000
+        let width = rawWidth.isFinite ? max(0, rawWidth) : 1000
         let count = builtIndices == nil ? subviews.count : aspectRatios.count
-        if mode == .uniform, width.isFinite {
+        if mode == .uniform {
             return CGSize(width: width, height: Self.uniformTotalHeight(count: count, containerWidth: width, columns: columns, spacing: spacing))
         }
-        if mode == .masonry, width.isFinite, let plan = masonryPlan, plan.columns == max(1, columns), plan.slots.count == count {
+        if mode == .masonry, let plan = masonryPlan, plan.columns == max(1, columns), plan.slots.count == count {
             return CGSize(width: width, height: plan.totalHeight(for: width))
         }
         return CGSize(width: width, height: frames(for: width, subviews: subviews, cache: &cache).totalHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        guard bounds.width.isFinite, bounds.width > 0 else { return }
         let count = builtIndices == nil ? subviews.count : aspectRatios.count
         if mode == .uniform, bounds.width.isFinite {
             for (k, subview) in subviews.enumerated() {
@@ -2658,8 +2910,9 @@ struct AssetTileView: View, Equatable {
         .opacity(library.drag.hiddenID == item.id || isGlideHidden ? 0 : 1)
         .animation(nil, value: isGlideHidden)
         .allowsHitTesting(false)
-        // Stable base-preview load (upgrades micro/empty -> 560px): never cancelled when crossing onto screen.
-        .task(id: item.id) {
+        // Stable base-preview load (upgrades micro/empty -> 560px): keyed by file identity + mod stamp so
+        // crossing onto screen never cancels it, while in-place file edits still reload fresh pixels.
+        .task(id: "\(item.id)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSinceReferenceDate))") {
             let base = ThumbnailCache.smallTier
             if loadedTier >= base { return }
             if initialZone == .behind && !isInViewport { return }
@@ -2677,7 +2930,7 @@ struct AssetTileView: View, Equatable {
                 loadedTier = base
             }
         }
-        .task(id: "\(item.id)|\(isInViewport ? previewTier : 0)") {
+        .task(id: "\(item.id)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSinceReferenceDate))|\(isInViewport ? previewTier : 0)") {
             let base = ThumbnailCache.smallTier
             guard isInViewport else {
                 if loadedTier > base,
@@ -2808,14 +3061,12 @@ private struct GridInteractionOverlay: NSViewRepresentable {
     func makeNSView(context: Context) -> GridInteractionNSView {
         let view = GridInteractionNSView()
         view.library = library
-        view.bindLiveScroll()
         TileFrames.registerGrid(view)
         return view
     }
 
     func updateNSView(_ nsView: GridInteractionNSView, context: Context) {
         nsView.library = library
-        nsView.bindLiveScroll()
         TileFrames.registerGrid(nsView)
     }
 
@@ -2830,39 +3081,13 @@ private struct GridInteractionOverlay: NSViewRepresentable {
         private var showingExternalPreview = false
         private var compactSnapshot: NSImage?
         private var compactSize: NSSize = NSSize(width: 112, height: 112)
-        private var liveWidthCache: (width: CGFloat, listVersion: Int, mode: GridViewMode, cols: Int, frames: [CGRect])?
+        private var liveWidthCache: (width: CGFloat, listVersion: Int, mode: GridViewMode, cols: Int, colMemVer: Int, rolesVer: Int, frames: [CGRect])?
 
         /// Inside the window the system drag image is invisible: the app draws the lifted tile itself.
         private static let clearImage = NSImage(size: NSSize(width: 1, height: 1), flipped: false) { _ in true }
 
         override var isFlipped: Bool { true }
         override var mouseDownCanMoveWindow: Bool { false }
-
-        override func viewDidMoveToSuperview() {
-            super.viewDidMoveToSuperview()
-            bindLiveScroll()
-        }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            bindLiveScroll()
-        }
-
-        func bindLiveScroll() {
-            guard let library else { return }
-            library.drag.liveScrollToY = { [weak self] y in
-                guard let self, let sv = self.enclosingScrollView else { return false }
-                let clip = sv.contentView
-                guard let doc = sv.documentView else { return false }
-                let maxY = max(0, doc.frame.height - clip.bounds.height)
-                guard y <= maxY + 0.5 else { return false }
-                let clamped = min(max(0, y), maxY)
-                let targetY = clip.isFlipped ? clamped : max(0, maxY - clamped)
-                clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: targetY))
-                sv.reflectScrolledClipView(clip)
-                return true
-            }
-        }
 
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
@@ -2885,10 +3110,14 @@ private struct GridInteractionOverlay: NSViewRepresentable {
             let w = bounds.width > 10 ? bounds.width : library.gridLayoutWidth
             let mode = library.viewMode
             let cols = library.renderedGridColumns
+            let colMemVer = mode == .masonry ? library.columnMemoryVersion : 0
+            let rolesVer = mode == .mosaic ? library.mosaicRolesVersion : 0
             if let cached = library.drag.cachedLayout,
                cached.key.listVersion == library.listVersion,
                cached.key.mode == mode,
                cached.key.columns == cols,
+               cached.key.columnMemoryVersion == colMemVer,
+               cached.key.mosaicRolesVersion == rolesVer,
                abs(cached.key.width - w) < 0.5,
                cached.result.frames.count == items.count {
                 return cached.result.frames
@@ -2898,8 +3127,18 @@ private struct GridInteractionOverlay: NSViewRepresentable {
                live.listVersion == library.listVersion,
                live.mode == mode,
                live.cols == cols,
+               live.colMemVer == colMemVer,
+               live.rolesVer == rolesVer,
                live.frames.count == items.count {
                 return live.frames
+            }
+            if let shared = library.drag.liveResizeBox.lookup(
+                listVersion: library.listVersion, mode: mode, columns: cols,
+                columnMemoryVersion: colMemVer, mosaicRolesVersion: rolesVer,
+                width: w, count: items.count
+            ) {
+                liveWidthCache = (w, library.listVersion, mode, cols, colMemVer, rolesVer, shared.frames)
+                return shared.frames
             }
             let inputs = library.drag.layoutInputs(for: items, listVersion: library.listVersion)
             let mosaicKey: Int? = mode == .mosaic
@@ -2918,9 +3157,10 @@ private struct GridInteractionOverlay: NSViewRepresentable {
                 sizeRoles: mode == .mosaic ? library.mosaicRoleOverrides(for: items) : [],
                 columnHints: mode == .masonry ? library.columnHints(for: items, columns: cols) : [],
                 fastMosaicCacheKey: mosaicKey,
+                precomputedTrueRatios: mode.wholePictures ? inputs.ensuredTrueRatios(for: items) : nil,
                 count: items.count
             ).frames
-            liveWidthCache = (w, library.listVersion, mode, cols, frames)
+            liveWidthCache = (w, library.listVersion, mode, cols, colMemVer, rolesVer, frames)
             return frames
         }
 
@@ -2954,6 +3194,9 @@ private struct GridInteractionOverlay: NSViewRepresentable {
                     let role: Int?
                     if library.viewMode == .mosaic,
                        let cached = library.drag.cachedLayout,
+                       cached.key.listVersion == library.listVersion,
+                       cached.key.mode == .mosaic,
+                       cached.key.mosaicRolesVersion == library.mosaicRolesVersion,
                        i < cached.tileRoles.count {
                         role = cached.tileRoles[i]
                     } else {

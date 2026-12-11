@@ -321,9 +321,26 @@ struct AssetManagerTestMain {
             lib.lightboxBlocksZoomBack = true
             lib.closeLightbox()
             let cleanedUp = lib.heroZoom == nil && lib.heroHiddenID == nil
-            TestRunner.check(mountedImmediatelyAtCard && openIsOpening && launchedAfterCommit && closedLightbox && closeFlightIsClosing && cleanedUp,
-                             "HeroZoom open/close state machine mounts at card immediately, commits Frame 0 before launch, and clears blocked flights",
-                             "mounted=\(mountedImmediatelyAtCard) openIsOpening=\(openIsOpening) launched=\(launchedAfterCommit) closed=\(closedLightbox) closeClosing=\(closeFlightIsClosing) cleaned=\(cleanedUp)")
+            // Verify triple-click / duplicate openLightboxZooming for an already-open photo is a no-op
+            // (never tears down the active flight or strands a small Frame 0 thumbnail over the darkroom).
+            lib.endHeroZoomNow()
+            lib.lightboxBlocksZoomBack = false
+            lib.openLightboxZooming(item, cardImage: sampleImg)
+            let fid3 = lib.heroZoom?.flightID
+            let tok3 = lib.heroZoom?.token
+            lib.beginHeroOpen(stage: CGRect(x: 0, y: 48, width: 1200, height: 700))
+            if let fid3, let tok3 {
+                lib.launchPendingHeroFlight(flightID: fid3, token: tok3)
+            }
+            let activeFlightToken = lib.heroZoom?.token
+            lib.openLightboxZooming(item, cardImage: sampleImg)
+            let tripleClickIgnored = lib.heroZoom?.token == activeFlightToken && lib.heroZoom?.isAnimated == true
+            lib.endHeroZoomNow()
+            lib.lightboxAssetID = nil
+
+            TestRunner.check(mountedImmediatelyAtCard && openIsOpening && launchedAfterCommit && closedLightbox && closeFlightIsClosing && cleanedUp && tripleClickIgnored,
+                             "HeroZoom open/close state machine mounts at card immediately, ignores triple-click duplicates, and clears blocked flights",
+                             "mounted=\(mountedImmediatelyAtCard) openIsOpening=\(openIsOpening) launched=\(launchedAfterCommit) closed=\(closedLightbox) closeClosing=\(closeFlightIsClosing) cleaned=\(cleanedUp) tripleClickIgnored=\(tripleClickIgnored)")
             win.close()
         } catch {
             TestRunner.check(false, "HeroZoom test setup", "\(error)")

@@ -153,6 +153,8 @@ extension LibraryStore {
     /// launching the zoom so the animation carries the sharp 3,200 px photo from Frame 0.
     /// NAS images always start zooming immediately at 0 ms with their cached preview.
     func openLightboxZooming(_ item: AssetItem, cardImage: NSImage?) {
+        // Ignore duplicate opens for the already-open photo (e.g. triple-click or rapid Space/Return).
+        guard lightboxAssetID != item.id else { return }
         pendingOpenWaitTask?.cancel()
         pendingOpenWaitTask = nil
         // Cancel any in-flight close animation immediately so it can never clobber this new open.
@@ -211,12 +213,15 @@ extension LibraryStore {
                 )
                 heroHiddenID = itemID
             }
-            // Safety net: if the viewer never reports a stage frame within 80ms, release the hero state
-            // so `isHeroFlying` can never keep the viewer image hidden.
+            // Safety net: if the viewer never launches the flight within 250ms, release the hero state
+            // so a stuck Frame 0 thumbnail can never cover the darkroom viewer.
             let pendingID = pending.id
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-                guard let self, self.pendingHeroOpen?.id == pendingID else { return }
-                self.endHeroZoomNow()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self else { return }
+                if self.pendingHeroOpen?.id == pendingID
+                    || (self.heroZoom?.token == mountToken && self.heroZoom?.isAnimated == false) {
+                    self.endHeroZoomNow()
+                }
             }
         }
         // If full-res isn't ready yet (NAS or huge >150ms local file), keep decoding and upgrade mid-flight.

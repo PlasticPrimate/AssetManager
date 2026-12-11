@@ -30,13 +30,13 @@ struct HeroZoom: Equatable {
 
     /// Critically damped Apple Photos fluid spring run on Core Animation's GPU render server (120Hz off main thread).
     /// Zero initial velocity (v₀ = 0) eliminates Frame-1 teleport whip, zero bounce (ζ = 1.0), and settles to
-    /// 99.81% (< 1px) by `flightDuration = 0.38s`. Shared identically with SwiftUI's `.spring(response:dampingFraction:)`.
+    /// 99.92% (< 0.5pt) by `flightDuration = 0.42s`. Shared identically with SwiftUI's `.spring(response:dampingFraction:)`.
     static let springResponse: Double = 0.28
     static let springDampingFraction: Double = 1.0
     static let springMass: CGFloat = 1.0
     static let springStiffness: CGFloat = CGFloat(pow(2.0 * .pi / springResponse, 2.0))
     static let springDamping: CGFloat = CGFloat(2.0 * springDampingFraction * (2.0 * .pi / springResponse))
-    static let flightDuration: CFTimeInterval = 0.38
+    static let flightDuration: CFTimeInterval = 0.42
 
     static func makeSpringAnimation(keyPath: String, from: Any, to: Any) -> CASpringAnimation {
         let anim = CASpringAnimation(keyPath: keyPath)
@@ -66,7 +66,7 @@ struct HeroZoom: Equatable {
         static let navChevronCloseDuration: Double = 0.12
         static let filmstripCloseDuration: Double = 0.18
         static let filmstripCloseOffset: CGFloat = 40
-        static let backdropOpenDuration: Double = 0.26
+        static let backdropOpenDuration: Double = 0.18
         static let backdropCloseDuration: Double = 0.24
         static let backdropEaseControlPoints: (Double, Double, Double, Double) = (0.22, 1.0, 0.36, 1.0)
         /// Close selection border + bottom title scrim fade softly into place during the second half of the shrink.

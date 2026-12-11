@@ -376,10 +376,10 @@ struct LightboxView: View {
                 }
             }
 
-            // Never compete with the 0.38s spring open flight on either local or NAS folders:
+            // Never compete with the 0.42s spring open flight on either local or NAS folders:
             // wait until the flight has landed before warming neighbors.
             if library.heroZoom != nil || library.pendingHeroOpen != nil {
-                try? await Task.sleep(for: .milliseconds(420))
+                try? await Task.sleep(for: .milliseconds(460))
                 guard !Task.isCancelled else { return }
             }
             preloadNeighbors()

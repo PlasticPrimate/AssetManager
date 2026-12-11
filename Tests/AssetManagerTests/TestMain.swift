@@ -421,7 +421,8 @@ struct AssetManagerTestMain {
             openHero.token = UUID()
             openHero.isAnimated = true
             backdropHost.apply(zoom: openHero)
-            let openAnimatesToOpaque = backdropHost.backdropLayer.opacity == 1.0 && backdropHost.backdropLayer.animation(forKey: "backdropFade") != nil
+            let openAnimDuration = (backdropHost.backdropLayer.animation(forKey: "backdropFade") as? CABasicAnimation)?.duration ?? -1
+            let openAnimatesToOpaque = backdropHost.backdropLayer.opacity == 1.0 && openAnimDuration > 0
 
             var reverseHero = openHero
             reverseHero.token = UUID()
@@ -446,13 +447,20 @@ struct AssetManagerTestMain {
                 "pre=\(preLiftClear) open=\(openAnimatesToOpaque) rev=\(reverseFadesOut) close=\(normalCloseStaysClear)"
             )
 
-            // 6c. Viewer chrome transition contract (v0.5.233–234): critically damped GPU spring physics,
+            // 6c. Viewer chrome transition contract (v0.5.233–235): critically damped GPU spring physics
+            // (< 0.1% remaining at flightDuration so landing never ticks), brisk opening backdrop,
             // staggered top-bar dissolve, close chrome clearing ahead of spring settle, and single bgDarkroom.
             let revAnimDuration = (backdropHost.backdropLayer.animation(forKey: "backdropFade") as? CABasicAnimation)?.duration ?? -1
             let criticalDamping = 2.0 * sqrt(Double(HeroZoom.springStiffness) * Double(HeroZoom.springMass))
             let springCriticallyDamped = HeroZoom.springDampingFraction == 1.0
                 && abs(Double(HeroZoom.springDamping) - criticalDamping) < 0.05
+            let omega = 2.0 * Double.pi / HeroZoom.springResponse
+            let settleRemaining = (1.0 + omega * HeroZoom.flightDuration) * exp(-omega * HeroZoom.flightDuration)
             let timingOK = springCriticallyDamped
+                && settleRemaining < 0.001
+                && abs(openAnimDuration - HeroZoom.ChromeTiming.backdropOpenDuration) < 0.001
+                && HeroZoom.ChromeTiming.backdropOpenDuration >= 0.14
+                && HeroZoom.ChromeTiming.backdropOpenDuration <= 0.20
                 && HeroZoom.ChromeTiming.topBarOutDuration <= HeroZoom.ChromeTiming.topBarInDelay + 0.02
                 && HeroZoom.ChromeTiming.topBarInDelay > 0
                 && HeroZoom.ChromeTiming.topBarInDelay + HeroZoom.ChromeTiming.topBarInDuration <= 0.22

@@ -1102,6 +1102,28 @@ struct AssetManagerTestMain {
                 "Dropping into a visible top-row slot uses .none clip (no top-bar slice); off-screen slots still clip",
                 "top=\(clipTop) off=\(clipOff)"
             )
+
+            // Download destination prompt remembers the last chosen folder and falls back if removed
+            let suiteName = "com.atelier.AssetManager.test.\(UUID().uuidString)"
+            let testDefaults = UserDefaults(suiteName: suiteName)!
+            defer { testDefaults.removePersistentDomain(forName: suiteName) }
+            let tempBase = FileManager.default.temporaryDirectory.appendingPathComponent("dl-dest-\(UUID().uuidString)", isDirectory: true)
+            let lastDir = tempBase.appendingPathComponent("LastPicked", isDirectory: true)
+            let fallbackDir = tempBase.appendingPathComponent("Fallback", isDirectory: true)
+            try? FileManager.default.createDirectory(at: lastDir, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: fallbackDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempBase) }
+
+            let beforeRemember = DownloadManager.defaultDestination(fallback: fallbackDir, userDefaults: testDefaults)
+            DownloadManager.rememberLastDestination(lastDir, userDefaults: testDefaults)
+            let afterRemember = DownloadManager.defaultDestination(fallback: fallbackDir, userDefaults: testDefaults)
+            try? FileManager.default.removeItem(at: lastDir)
+            let afterMissing = DownloadManager.defaultDestination(fallback: fallbackDir, userDefaults: testDefaults)
+            TestRunner.check(
+                beforeRemember.path == fallbackDir.path && afterRemember.path == lastDir.path && afterMissing.path == fallbackDir.path,
+                "Download destination prompt defaults to the last chosen folder and falls back cleanly if removed",
+                "before=\(beforeRemember.lastPathComponent) after=\(afterRemember.lastPathComponent) missing=\(afterMissing.lastPathComponent)"
+            )
         }
     }
 }

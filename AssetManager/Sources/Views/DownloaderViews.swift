@@ -18,10 +18,10 @@ struct DownloadCenterView: View {
     @ViewState private var urlInput: String = ""
     @ViewState private var selectedEngine: DownloadEngine = .auto
     @ViewState private var videoFormat: VideoFormat = .mp4
-    @ViewState private var destinationURL: URL?
     @ViewState private var politeRateLimit: Bool = true
     @ViewState private var showOptions: Bool = false
     @ViewState private var isFormatMenuOpen: Bool = false
+    @ViewState private var isChoosingDestination: Bool = false
     @ViewState private var formatMenuFrame = StudioDropdownFrameBox()
     @ViewState private var filter: DownloadFilter = .active
     @ViewState private var expandedLogJobID: UUID?
@@ -32,12 +32,6 @@ struct DownloadCenterView: View {
     private static let rowBorder = Color(hex: 0x1C1C22)
     private static let controlFill = Color(hex: 0x16161B)
     private static let controlBorder = Color(hex: 0x282832)
-
-    private var resolvedDestination: URL {
-        destinationURL
-            ?? library.defaultDownloadFolder
-            ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
-    }
 
     private var activeJobs: [DownloadJob] {
         downloads.jobs.filter {
@@ -66,7 +60,7 @@ struct DownloadCenterView: View {
     }
 
     private var canSubmit: Bool {
-        !urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isChoosingDestination
     }
 
     var body: some View {
@@ -115,9 +109,6 @@ struct DownloadCenterView: View {
             .zIndex(20)
         }
         .onAppear {
-            if destinationURL == nil {
-                destinationURL = library.defaultDownloadFolder
-            }
             if activeJobs.isEmpty && !doneJobs.isEmpty {
                 filter = .done
             } else {
@@ -189,34 +180,6 @@ struct DownloadCenterView: View {
                         .foregroundStyle(StudioTheme.textPrimary)
                         .focused($isURLFocused)
                         .onSubmit { submitDownload() }
-
-                    // Destination folder selector
-                    Button {
-                        pickDestinationFolder()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(resolvedDestination.path.hasPrefix("/Volumes/") ? StudioTheme.accentOnline : StudioTheme.textSecondary)
-                                .frame(width: 6, height: 6)
-                            Text(resolvedDestination.lastPathComponent)
-                                .font(StudioTheme.ui(12, weight: .medium))
-                                .foregroundStyle(StudioTheme.textPrimary)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(height: 29)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7)
-                                .fill(Self.controlFill)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7)
-                                        .stroke(Self.controlBorder, lineWidth: 1)
-                                )
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Choose destination folder (Local or ZimaOS SMB)")
 
                     // Condensed Download button
                     Button {
@@ -763,20 +726,42 @@ struct DownloadCenterView: View {
         }
     }
 
-    private func pickDestinationFolder() {
+    private func submitDownload() {
+        let trimmed = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isChoosingDestination else { return }
+
+        let engine = selectedEngine
+        let polite = politeRateLimit
+        let format = videoFormat
+        let initialDirectory = DownloadManager.defaultDestination(fallback: library.defaultDownloadFolder)
+        isChoosingDestination = true
+
         DispatchQueue.main.async {
             NSApp.activate(ignoringOtherApps: true)
             let panel = NSOpenPanel()
-            panel.title = "Choose Download Destination"
+            panel.title = "Save Download To"
+            panel.prompt = "Download"
+            panel.directoryURL = initialDirectory
             panel.canChooseDirectories = true
             panel.canChooseFiles = false
             panel.canCreateDirectories = true
 
             let completion: (NSApplication.ModalResponse) -> Void = { response in
-                if response == .OK, let url = panel.url {
-                    DispatchQueue.main.async {
-                        destinationURL = url
-                    }
+                DispatchQueue.main.async {
+                    isChoosingDestination = false
+                    guard response == .OK, let chosenURL = panel.url else { return }
+                    DownloadManager.rememberLastDestination(chosenURL)
+                    downloads.enqueue(
+                        rawURLs: trimmed,
+                        engine: engine,
+                        destination: chosenURL,
+                        stageLocally: true,
+                        saveMetadata: true,
+                        politeRateLimit: polite,
+                        videoFormat: format
+                    )
+                    filter = .active
+                    urlInput = ""
                 }
             }
 
@@ -786,21 +771,5 @@ struct DownloadCenterView: View {
                 panel.begin(completionHandler: completion)
             }
         }
-    }
-
-    private func submitDownload() {
-        let trimmed = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        downloads.enqueue(
-            rawURLs: trimmed,
-            engine: selectedEngine,
-            destination: resolvedDestination,
-            stageLocally: true,
-            saveMetadata: true,
-            politeRateLimit: politeRateLimit,
-            videoFormat: videoFormat
-        )
-        filter = .active
-        urlInput = ""
     }
 }

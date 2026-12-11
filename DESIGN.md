@@ -40,7 +40,7 @@ The Figma source is at https://www.figma.com/design/ma6nSyZ6tA7BBXMHOi1scX. It d
 ## Settings & Downloads
 - Both keep the main Library/Sources sidebar intact and share a T3 Code–inspired Studio Dark layout on `bgDarkroom` (`#0A0A0C`) with a `48pt` top bar (`13.5pt` medium title + `×` to return to the last library folder), crisp `14pt` medium sans section headings, and ultra-quiet `10pt` hairline-bordered row groups (`#101013` fill, `#1F1F26` stroke, `#1C1C22` internal row dividers).
 - **Settings:** quiet dark dropdown for cache limit, `Reveal` / `Change…` path actions, `Restore defaults` when customized, and a `4pt` hairline storage meter.
-- **Downloads:** single-line URL bar with destination picker + condensed `↓` button, all technical controls tucked behind a collapsible `Options` footer, and a `Queue` card with `Active` / `Done` tabs, inline `Clear finished`, `6px` status dots, and embedded `2pt` progress rules.
+- **Downloads:** single-line URL bar with a condensed `↓` button that prompts for the destination folder on each download (defaulting to the last used folder), all technical controls tucked behind a collapsible `Options` footer, and a `Queue` card with `Active` / `Done` tabs, inline `Clear finished`, `6px` status dots, and embedded `2pt` progress rules.
 
 ## Toolbar
 - **Top-right buttons** are bare 30×26 icons, 8pt apart, in both the grid (Layout, Sort, Inspector) and the viewer (Edit, Crop, Inspector).

@@ -224,6 +224,38 @@ final class DownloadManager {
         return trimmed
     }
 
+    nonisolated static let lastDestinationDefaultsKey = "AssetManager.lastDownloadDestinationPath"
+
+    /// Returns the last folder the user downloaded to (if it still exists on disk),
+    /// otherwise falls back to the provided folder or `~/Downloads`.
+    nonisolated static func defaultDestination(
+        fallback: URL?,
+        userDefaults: UserDefaults = .standard,
+        fileManager: FileManager = .default
+    ) -> URL {
+        if let savedPath = userDefaults.string(forKey: lastDestinationDefaultsKey),
+           !savedPath.isEmpty {
+            var isDir: ObjCBool = false
+            if fileManager.fileExists(atPath: savedPath, isDirectory: &isDir), isDir.boolValue {
+                return URL(fileURLWithPath: savedPath, isDirectory: true)
+            }
+        }
+        if let fallback {
+            var isDir: ObjCBool = false
+            if fileManager.fileExists(atPath: fallback.path, isDirectory: &isDir), isDir.boolValue {
+                return fallback
+            }
+        }
+        return fileManager.urls(for: .downloadsDirectory, in: .userDomainMask).first!
+    }
+
+    nonisolated static func rememberLastDestination(
+        _ url: URL,
+        userDefaults: UserDefaults = .standard
+    ) {
+        userDefaults.set(url.path, forKey: lastDestinationDefaultsKey)
+    }
+
     func enqueue(
         rawURLs: String,
         engine: DownloadEngine,

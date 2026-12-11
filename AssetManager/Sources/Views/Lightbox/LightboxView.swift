@@ -28,6 +28,7 @@ struct LightboxView: View {
     @ViewState var cropInsetY: CGFloat = 0.1
     @ViewState var dragStartCropInsets: (x: CGFloat, y: CGFloat)? = nil
     @ViewState var isSavingCrop: Bool = false
+    @ViewState var isStageReady: Bool = false
     @ViewState var isOpeningChromeReady: Bool = false
     @ViewState var preloadTask: Task<Void, Never>?
 
@@ -35,9 +36,13 @@ struct LightboxView: View {
         library.heroHiddenID == asset.id || library.pendingHeroOpen?.assetID == asset.id
     }
 
-    /// True during the first ~180ms of a HeroZoom open flight: keeps the exact stage geometry
+    /// True during the first ~160ms of a HeroZoom open flight: keeps the exact stage geometry
     /// mounted so `beginHeroOpen` targets 0.0px alignment, while deferring heavy `NSScrollView`
     /// bitmap upload and 81-item filmstrip construction so Core Animation never drops frames mid-flight.
+    var deferStageMount: Bool {
+        !isStageReady && (library.heroZoom?.isOpening == true || library.pendingHeroOpen != nil)
+    }
+
     var deferHeavyOpenChrome: Bool {
         !isOpeningChromeReady && (library.heroZoom?.isOpening == true || library.pendingHeroOpen != nil)
     }
@@ -75,10 +80,14 @@ struct LightboxView: View {
                         ZStack {
                             (isHeroOpening ? Color.clear : StudioTheme.bgDarkroom)
 
-                            if !deferHeavyOpenChrome {
+                            if !deferStageMount {
                                 mediaStage(in: stageGeo.size)
                                     // Hidden while the zoom flies in or out; the flying copy stands in for it.
+                                    // Never animate this opacity or insertion so handoff at 0.32s never dips dark.
                                     .opacity(isHeroFlying ? 0 : 1)
+                                    .transition(.identity)
+                                    .animation(nil, value: isHeroFlying)
+                                    .animation(nil, value: deferStageMount)
                             }
 
                             // Subtle Left / Right Navigation Chevrons
@@ -155,14 +164,20 @@ struct LightboxView: View {
         .ignoresSafeArea(.container, edges: .top)
         .task {
             guard isHeroOpening else {
+                isStageReady = true
                 isOpeningChromeReady = true
                 return
             }
-            // Wait past the fast opening phase of the 0.32s GPU flight (~180ms) before mounting
-            // ZoomableImageScrollView + the 81-item filmstrip, so Core Animation never drops frames
-            // mid-flight while still giving the real viewer 140ms to settle before 0.32s handoff.
-            try? await Task.sleep(for: .milliseconds(180))
+            // Wait past the fast opening phase of the 0.32s GPU flight (~160ms) before mounting
+            // ZoomableImageScrollView (with animations disabled so it never fades up behind handoff)
+            // and the 81-item filmstrip + top bar (which fade in smoothly on their own).
+            try? await Task.sleep(for: .milliseconds(160))
             guard !Task.isCancelled else { return }
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
+                isStageReady = true
+            }
             withAnimation(.easeOut(duration: 0.14)) {
                 isOpeningChromeReady = true
             }

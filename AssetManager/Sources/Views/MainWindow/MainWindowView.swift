@@ -128,9 +128,7 @@ struct MainWindowView: View {
             .opacity(library.lightboxAsset == nil ? 1 : 0)
             .allowsHitTesting(library.lightboxAsset == nil)
             .animation(
-                library.lightboxAsset != nil
-                    ? .easeOut(duration: 0.07)
-                    : .easeOut(duration: 0.13).delay(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.06),
+                HeroZoom.ChromeTiming.topBarDissolve(showing: library.lightboxAsset == nil),
                 value: library.lightboxAsset != nil
             )
             .zIndex(10)
@@ -340,9 +338,7 @@ struct MainWindowView: View {
         // Staggered dissolve so library breadcrumbs/controls never overlap viewer filename/controls mid-fade.
         .opacity(library.lightboxAsset == nil ? 1 : 0)
         .animation(
-            library.lightboxAsset != nil
-                ? .easeOut(duration: 0.07)
-                : .easeOut(duration: 0.13).delay(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.06),
+            HeroZoom.ChromeTiming.topBarDissolve(showing: library.lightboxAsset == nil),
             value: library.lightboxAsset != nil
         )
         .padding(.horizontal, 16)

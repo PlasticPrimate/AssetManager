@@ -32,10 +32,50 @@ struct HeroZoom: Equatable {
     /// Gentler initial slope than quint (~16.7% on frame 1 vs 22.8%) avoids sudden sideways whip on outer cards.
     static let flightDuration: CFTimeInterval = 0.32
     static let timingControlPoints: (Float, Float, Float, Float) = (0.25, 0.85, 0.35, 1.0)
+    /// Single source of truth for viewer chrome & backdrop transition timings shared by
+    /// `MainWindowView`, `LightboxView`, and `HeroBackdropHostView` (locked in v0.5.233).
+    enum ChromeTiming {
+        /// Outgoing top-bar content clears fast before incoming top-bar content fades in.
+        static let topBarOutDuration: Double = 0.07
+        static let topBarInDelay: Double = 0.06
+        static let topBarInDuration: Double = 0.13
+        /// Close chrome finishes before the steep ease-out shrink visually lands (~180ms).
+        static let navChevronCloseDuration: Double = 0.11
+        static let filmstripCloseDuration: Double = 0.16
+        static let filmstripCloseOffset: CGFloat = 40
+        static let backdropCloseDuration: Double = 0.19
+        static let backdropCloseControlPoints: (Double, Double, Double, Double) = (0.22, 1.0, 0.36, 1.0)
+
+        static func topBarDissolve(
+            showing: Bool,
+            reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        ) -> Animation {
+            showing
+                ? .easeOut(duration: topBarInDuration).delay(reduceMotion ? 0 : topBarInDelay)
+                : .easeOut(duration: topBarOutDuration)
+        }
+
+        static var filmstripCloseAnimation: Animation {
+            .timingCurve(
+                backdropCloseControlPoints.0,
+                backdropCloseControlPoints.1,
+                backdropCloseControlPoints.2,
+                backdropCloseControlPoints.3,
+                duration: filmstripCloseDuration
+            )
+        }
+    }
+
     /// Opening backdrop fades in with a strong ease-out so the darkroom is mostly there by mid-flight.
     static let backdropFade = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.25)
     /// Closing backdrop eases out smoothly over 0.19s so darkroom finishes unveiling right as the photo lands.
-    static let backdropCloseFade = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.19)
+    static let backdropCloseFade = Animation.timingCurve(
+        ChromeTiming.backdropCloseControlPoints.0,
+        ChromeTiming.backdropCloseControlPoints.1,
+        ChromeTiming.backdropCloseControlPoints.2,
+        ChromeTiming.backdropCloseControlPoints.3,
+        duration: ChromeTiming.backdropCloseDuration
+    )
 
     static var isAllowed: Bool {
         !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -788,8 +828,11 @@ final class HeroBackdropHostView: NSView {
                 let fadeOut = CABasicAnimation(keyPath: "opacity")
                 fadeOut.fromValue = currentOpacity
                 fadeOut.toValue = Float(0.0)
-                fadeOut.duration = 0.19
-                fadeOut.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                fadeOut.duration = HeroZoom.ChromeTiming.backdropCloseDuration
+                let cp = HeroZoom.ChromeTiming.backdropCloseControlPoints
+                fadeOut.timingFunction = CAMediaTimingFunction(
+                    controlPoints: Float(cp.0), Float(cp.1), Float(cp.2), Float(cp.3)
+                )
                 fadeOut.isRemovedOnCompletion = true
                 backdropLayer.opacity = 0
                 backdropLayer.add(fadeOut, forKey: "backdropFade")

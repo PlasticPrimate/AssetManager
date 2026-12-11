@@ -446,6 +446,32 @@ struct AssetManagerTestMain {
                 "pre=\(preLiftClear) open=\(openAnimatesToOpaque) rev=\(reverseFadesOut) close=\(normalCloseStaysClear)"
             )
 
+            // 6c. Viewer chrome transition contract (v0.5.233): staggered top-bar dissolve prevents text/icon overlap,
+            // close chrome finishes before the steep shrink settles (~190ms), and LightboxView paints a single bgDarkroom.
+            let revAnimDuration = (backdropHost.backdropLayer.animation(forKey: "backdropFade") as? CABasicAnimation)?.duration ?? -1
+            let timingOK = HeroZoom.ChromeTiming.topBarOutDuration <= HeroZoom.ChromeTiming.topBarInDelay + 0.02
+                && HeroZoom.ChromeTiming.topBarInDelay > 0
+                && HeroZoom.ChromeTiming.topBarInDelay + HeroZoom.ChromeTiming.topBarInDuration <= 0.22
+                && HeroZoom.ChromeTiming.navChevronCloseDuration <= HeroZoom.ChromeTiming.filmstripCloseDuration
+                && HeroZoom.ChromeTiming.filmstripCloseDuration < HeroZoom.ChromeTiming.backdropCloseDuration
+                && HeroZoom.ChromeTiming.backdropCloseDuration <= 0.19
+                && HeroZoom.ChromeTiming.backdropCloseDuration < HeroZoom.flightDuration
+                && HeroZoom.ChromeTiming.filmstripCloseOffset >= 40
+                && abs(revAnimDuration - HeroZoom.ChromeTiming.backdropCloseDuration) < 0.001
+            let lightboxPath = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent() // AssetManagerTests
+                .deletingLastPathComponent() // Tests
+                .deletingLastPathComponent() // repo root
+                .appendingPathComponent("AssetManager/Sources/Views/Lightbox/LightboxView.swift")
+            let lightboxSrc = (try? String(contentsOf: lightboxPath, encoding: .utf8)) ?? ""
+            let bgDarkroomCount = lightboxSrc.components(separatedBy: "StudioTheme.bgDarkroom").count - 1
+            let singleDarkroomOK = !lightboxSrc.isEmpty && bgDarkroomCount == 1
+            TestRunner.check(
+                timingOK && singleDarkroomOK,
+                "Viewer transition contract prevents top-bar overlap, lingering close chrome, and duplicate darkroom bands",
+                "timingOK=\(timingOK) revDur=\(revAnimDuration) bgDarkroomCount=\(bgDarkroomCount)"
+            )
+
             // 7. HeroZoom.awaitWithBudget returns fast decodes immediately and caps slow decodes cleanly
             let fastVal = await HeroZoom.awaitWithBudget(milliseconds: 150) {
                 try? await Task.sleep(for: .milliseconds(15))

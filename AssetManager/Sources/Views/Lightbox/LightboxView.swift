@@ -57,16 +57,35 @@ struct LightboxView: View {
         return (parent, library.displayName(for: asset))
     }
 
+    private static var topBarChromeTransition: AnyTransition {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return .opacity }
+        return .asymmetric(
+            insertion: .opacity.combined(with: .offset(y: -4)),
+            removal: .opacity
+        )
+    }
+
+    private static var filmstripChromeTransition: AnyTransition {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return .opacity }
+        return .asymmetric(
+            insertion: .opacity.combined(with: .offset(y: 8)),
+            removal: .opacity
+        )
+    }
+
     var body: some View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
                 if !isChromeless {
-                    if deferHeavyOpenChrome {
-                        Color.clear.frame(height: 48)
-                    } else {
-                        topBar
-                            .transition(.opacity)
+                    ZStack {
+                        Color.clear
+                        if !deferHeavyOpenChrome {
+                            topBar
+                                .transition(Self.topBarChromeTransition)
+                        }
                     }
+                    .frame(height: 48)
+                    .clipped()
                 }
 
                 if !isChromeless && isEditBarVisible && asset.mediaType == .image {
@@ -133,12 +152,15 @@ struct LightboxView: View {
 
                 // Centered, Preloaded Bottom Filmstrip
                 if !isChromeless {
-                    if deferHeavyOpenChrome {
-                        Color.clear.frame(height: 68)
-                    } else {
-                        filmstripView
-                            .transition(.opacity)
+                    ZStack {
+                        Color.clear
+                        if !deferHeavyOpenChrome {
+                            filmstripView
+                                .transition(Self.filmstripChromeTransition)
+                        }
                     }
+                    .frame(height: 68)
+                    .clipped()
                 }
             }
 
@@ -178,7 +200,7 @@ struct LightboxView: View {
             withTransaction(t) {
                 isStageReady = true
             }
-            withAnimation(.easeOut(duration: 0.14)) {
+            withAnimation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.18)) {
                 isOpeningChromeReady = true
             }
         }

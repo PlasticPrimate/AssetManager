@@ -328,6 +328,7 @@ struct DownloadCenterView: View {
                         )
                     }
                     .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
                     .fixedSize()
                 }
 

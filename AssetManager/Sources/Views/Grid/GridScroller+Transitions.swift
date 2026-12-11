@@ -7,12 +7,12 @@ extension GridScroller {
     func scheduleThrottledPreheat(offsetY: CGFloat) {
         let now = ProcessInfo.processInfo.systemUptime
         dragController.preheatTrailingTask?.cancel()
-        if now - dragController.lastPreheatTime >= 0.08 {
+        if now - dragController.lastPreheatTime >= 0.033 {
             dragController.lastPreheatTime = now
             updateRollingPreheat(offsetY: offsetY)
         }
         dragController.preheatTrailingTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(60))
+            try? await Task.sleep(for: .milliseconds(30))
             guard !Task.isCancelled else { return }
             dragController.lastPreheatTime = ProcessInfo.processInfo.systemUptime
             updateRollingPreheat(offsetY: dragController.scrollOffsetY)
@@ -20,8 +20,8 @@ extension GridScroller {
     }
 
     /// Rolling SSD-to-RAM prefetch window (like PHCachingImageManager): keeps in-flight decodes
-    /// running, promotes visible cards to high priority, warms ~3.5 screens ahead in the direction of
-    /// travel, and prunes stale queued prefetches behind you—all strictly off the main thread.
+    /// running, promotes visible cards to high priority, warms ~3.5 screens ahead plus ~1.5 screens
+    /// behind (so reversing scroll direction never hits unheated cards), all strictly off the main thread.
     func updateRollingPreheat(offsetY: CGFloat) {
         guard let cached = dragController.cachedLayout else { return }
         let items = library.filteredAssets
@@ -36,18 +36,26 @@ extension GridScroller {
         let visHigh = top + h
         let aheadLow: CGFloat
         let aheadHigh: CGFloat
+        let behindLow: CGFloat
+        let behindHigh: CGFloat
         if dir >= 0 {
             aheadLow = visHigh
             aheadHigh = visHigh + h * 3.5
+            behindLow = max(0, visLow - h * 1.5)
+            behindHigh = visLow
         } else {
             aheadLow = max(0, visLow - h * 3.5)
             aheadHigh = visLow
+            behindLow = visHigh
+            behindHigh = visHigh + h * 1.5
         }
 
         var visibleItems: [AssetItem] = []
         var aheadItems: [AssetItem] = []
+        var behindItems: [AssetItem] = []
         visibleItems.reserveCapacity(48)
         aheadItems.reserveCapacity(160)
+        behindItems.reserveCapacity(72)
         let smallTier = ThumbnailCache.smallTier
         for i in 0..<frames.count {
             let f = frames[i]
@@ -59,9 +67,14 @@ extension GridScroller {
                 if ThumbnailCache.shared.cachedExactGridThumbnail(for: items[i], tier: smallTier) == nil {
                     aheadItems.append(items[i])
                 }
+            } else if f.maxY >= behindLow && f.minY <= behindHigh {
+                if ThumbnailCache.shared.cachedExactGridThumbnail(for: items[i], tier: smallTier) == nil {
+                    behindItems.append(items[i])
+                }
             }
         }
-        if dir < 0 { aheadItems.reverse() }
+        if dir < 0 { aheadItems.reverse() } else { behindItems.reverse() }
+        aheadItems.append(contentsOf: behindItems)
         ThumbnailCache.shared.updateRollingSmallPreheat(visible: visibleItems, ahead: aheadItems)
     }
 

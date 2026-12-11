@@ -960,6 +960,23 @@ struct AssetManagerTestMain {
                 "HeroZoom close reuses exact on-screen Lightbox image even when cache-evicted (and isolates by assetID)",
                 "pickedActive=\(pickedActive) ignoredOther=\(ignoredOther)"
             )
+
+            // MicroBlobIndex provides instant in-memory compressed blob lookup & decode (zero scroll placeholders)
+            if let encoded = MicroThumbnailStore.encodeMicro(from: cgImg, preserveAlpha: false) {
+                let idx = MicroBlobIndex()
+                idx.merge(["k1": encoded.data])
+                idx.set(encoded.data, forKey: "k2")
+                let decoded1 = idx.data(forKey: "k1").flatMap { MicroThumbnailStore.decodeBlob($0) }
+                let decoded2 = idx.data(forKey: "k2").flatMap { MicroThumbnailStore.decodeBlob($0) }
+                let missNil = idx.data(forKey: "missing") == nil
+                TestRunner.check(
+                    decoded1 != nil && decoded2 != nil && missNil,
+                    "MicroBlobIndex decodes in-memory compressed micro-thumbnails synchronously with zero disk I/O",
+                    "d1=\(decoded1 != nil) d2=\(decoded2 != nil) missNil=\(missNil)"
+                )
+            } else {
+                TestRunner.check(false, "MicroBlobIndex test encoded micro-thumbnail", "encodeMicro nil")
+            }
         }
     }
 }

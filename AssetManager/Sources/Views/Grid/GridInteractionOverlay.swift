@@ -237,7 +237,7 @@ struct GridInteractionOverlay: NSViewRepresentable {
             withTransaction(t) {
                 library.selectedAssetID = hit.item.id
             }
-            if event.clickCount == 2, library.lightboxAssetID == nil {
+            if event.clickCount >= 2, library.lightboxAssetID == nil, library.pendingOpenWaitTask == nil {
                 let cardImage = ThumbnailCache.shared.syncPreviewImage(for: hit.item)
                     ?? ThumbnailCache.shared.cachedMicroThumbnail(for: hit.item)
                 library.openLightboxZooming(hit.item, cardImage: cardImage)

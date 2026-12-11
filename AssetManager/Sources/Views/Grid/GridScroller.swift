@@ -81,7 +81,7 @@ struct GridScroller: View {
                 }
                 if !library.isWindowLiveResizing,
                    Date() >= dragController.resizeKeepUntil,
-                   abs(value.x - dragController.lastScrollYForPreheat) >= 180 {
+                   abs(value.x - dragController.lastScrollYForPreheat) >= 80 {
                     dragController.lastScrollYForPreheat = value.x
                     scheduleThrottledPreheat(offsetY: value.x)
                 }

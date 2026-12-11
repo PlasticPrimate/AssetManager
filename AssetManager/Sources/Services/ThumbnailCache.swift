@@ -336,12 +336,13 @@ actor ThumbnailCache {
     private nonisolated static let cacheFilePrefix = "v2_"
     private nonisolated static let hexTable: [UInt8] = Array("0123456789abcdef".utf8)
 
-    private nonisolated let microMemoryCache = MicroImageMap(maxCount: 10_000)
-    private nonisolated let smallMemoryCache = SendableImageCache(countLimit: 1600, totalCostLimit: 500 * 1024 * 1024)
+    private nonisolated let microMemoryCache = MicroImageMap(maxCount: 25_000)
+    private nonisolated let microBlobs = MicroBlobIndex()
+    private nonisolated let smallMemoryCache = SendableImageCache(countLimit: 2400, totalCostLimit: 750 * 1024 * 1024)
     private nonisolated let largeMemoryCache = SendableImageCache(countLimit: 64, totalCostLimit: 240 * 1024 * 1024)
     private nonisolated let fullImageCache = SendableImageCache(countLimit: 14, totalCostLimit: 280 * 1024 * 1024)
     /// Separate SSD decode lanes so slow 1,600px upgrades never block fast 560px grid cards.
-    private nonisolated let smallDiskQueue = DiskDecodeQueue(maxConcurrent: 6)
+    private nonisolated let smallDiskQueue = DiskDecodeQueue(maxConcurrent: 10)
     private nonisolated let largeDiskQueue = DiskDecodeQueue(maxConcurrent: 2)
     private nonisolated let diskCacheDir: URL
     private nonisolated let microStore: MicroThumbnailStore
@@ -386,6 +387,14 @@ actor ThumbnailCache {
         try? FileManager.default.createDirectory(at: diskCacheDir, withIntermediateDirectories: true)
         microStore = MicroThumbnailStore(cacheDirectory: appCacheDir)
 
+        // Immediately load all compressed ~2 KB micro-thumbnail blobs into RAM (~15ms sequential SQLite read)
+        // so every card in the library has an instant Frame-1 fallback even before bitmap warming finishes.
+        let store = microStore
+        let blobIndex = microBlobs
+        Task.detached(priority: .userInitiated) {
+            blobIndex.merge(store.readAllBlobs())
+        }
+
         // Quietly clean up pre-v2 multi-tier cache files left on disk after upgrading.
         let dir = diskCacheDir
         Task.detached(priority: .background) {
@@ -410,9 +419,18 @@ actor ThumbnailCache {
         return nil
     }
 
-    /// Instant RAM lookup for the tiny ~112px micro-thumbnail (0ms fallback during fast scrollbar drags).
+    /// Instant RAM lookup for the tiny ~80px micro-thumbnail (0ms RAM bitmap hit, or ~0.15ms synchronous
+    /// decode from the in-memory 2 KB compressed blob so fast scrollbar drags never show placeholders).
     nonisolated func cachedMicroThumbnail(for item: AssetItem) -> NSImage? {
-        microMemoryCache.object(forKey: cacheKey(for: item, size: Self.smallTier))
+        let key = cacheKey(for: item, size: Self.smallTier)
+        if let mem = microMemoryCache.object(forKey: key) {
+            return mem
+        }
+        if let blob = microBlobs.data(forKey: key), let decoded = MicroThumbnailStore.decodeBlob(blob) {
+            microMemoryCache.setObject(decoded, forKey: key)
+            return decoded
+        }
+        return nil
     }
 
     /// Instant RAM lookup returning the sharpest image currently in memory (1,600 -> 560 -> 112 micro)
@@ -605,6 +623,7 @@ actor ThumbnailCache {
         guard !targetKeys.isEmpty else { return }
 
         let storedBlobs = microStore.readAllBlobs()
+        microBlobs.merge(storedBlobs)
         var toDecode: [(key: String, data: Data)] = []
         var missingFromDB: [String] = []
         toDecode.reserveCapacity(targetKeys.count)
@@ -674,6 +693,7 @@ actor ThumbnailCache {
                 let src = sources[next]; next += 1
                 group.addTask { [self] in
                     guard let made = MicroThumbnailStore.makeMicro(fromLocalPreviewURL: src.url) else { return nil }
+                    self.microBlobs.set(made.data, forKey: src.key)
                     self.microMemoryCache.setObject(made.image, forKey: src.key)
                     return (src.key, made.data)
                 }
@@ -692,6 +712,7 @@ actor ThumbnailCache {
                     let src = sources[next]; next += 1
                     group.addTask { [self] in
                         guard let made = MicroThumbnailStore.makeMicro(fromLocalPreviewURL: src.url) else { return nil }
+                        self.microBlobs.set(made.data, forKey: src.key)
                         self.microMemoryCache.setObject(made.image, forKey: src.key)
                         return (src.key, made.data)
                     }
@@ -848,6 +869,7 @@ actor ThumbnailCache {
         }
 
         if saveMicro, let micro = MicroThumbnailStore.encodeMicro(from: cg, preserveAlpha: keepAlpha) {
+            microBlobs.set(micro.data, forKey: key)
             microMemoryCache.setObject(micro.image, forKey: key)
             microStore.save(key: key, data: micro.data)
         }

@@ -155,7 +155,6 @@ struct AssetTileView: View, Equatable {
         .task(id: "\(item.id)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSinceReferenceDate))") {
             let base = ThumbnailCache.smallTier
             if loadedTier >= base { return }
-            if initialZone == .behind && !isInViewport { return }
             if let best = ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: previewTier),
                best.tier > loadedTier {
                 thumbnail = best.image

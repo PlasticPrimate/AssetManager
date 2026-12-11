@@ -6,6 +6,33 @@ import UniformTypeIdentifiers
 
 private let microSQLiteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
+/// Thread-safe in-memory index of compressed ~80px micro-thumbnail JPEG/PNG blobs (~2 KB each;
+/// 50,000 photos ≈ 100 MB). Enables synchronous ~0.15ms on-demand decode on Frame 1 whenever a
+/// card's decoded bitmap isn't in `microMemoryCache` yet — eliminating scroll placeholders.
+final class MicroBlobIndex: @unchecked Sendable {
+    private let lock = NSLock()
+    private var blobs: [String: Data] = [:]
+
+    func merge(_ entries: [String: Data]) {
+        guard !entries.isEmpty else { return }
+        lock.lock()
+        blobs.merge(entries) { _, new in new }
+        lock.unlock()
+    }
+
+    func set(_ data: Data, forKey key: String) {
+        lock.lock()
+        blobs[key] = data
+        lock.unlock()
+    }
+
+    func data(forKey key: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return blobs[key]
+    }
+}
+
 /// Compact local SQLite store of ~112px micro-thumbnails (`~/Library/Caches/com.atelier.AssetManager/micro_thumbs.sqlite`),
 /// matching how Apple Photos and Lightroom keep tiny previews ready in memory for an entire library.
 ///

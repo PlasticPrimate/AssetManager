@@ -35,7 +35,6 @@ struct SettingsView: View {
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 28) {
                         previewCacheSection
-                        diskUsageSection
                         downloadsSection
 
                         if let errorMessage {
@@ -171,38 +170,82 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Viewer Preview Cache
+    // MARK: - Preview Cache
 
     private var previewCacheSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Viewer preview cache")
+            Text("Preview cache")
                 .font(StudioTheme.ui(14, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
 
             VStack(spacing: 0) {
-                // Row 1: Maximum cache size (T3-style quiet dark dropdown)
-                HStack(alignment: .center, spacing: 20) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Maximum cache size")
-                            .font(StudioTheme.ui(13, weight: .medium))
-                            .foregroundStyle(StudioTheme.textPrimary)
-                        Text("Local 1,600 px copies for instant NAS viewing. Oldest unused copies clear automatically.")
-                            .font(StudioTheme.ui(12))
-                            .foregroundStyle(StudioTheme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                // Row 1: Cache size + live usage meter in one compact block
+                VStack(alignment: .leading, spacing: 11) {
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Cache size")
+                                .font(StudioTheme.ui(13, weight: .medium))
+                                .foregroundStyle(StudioTheme.textPrimary)
+                            Text("Local 1,600 px viewer copies. Oldest unused clear automatically.")
+                                .font(StudioTheme.ui(12))
+                                .foregroundStyle(StudioTheme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        Spacer(minLength: 12)
+
+                        HStack(spacing: 8) {
+                            StudioDropdownTrigger(
+                                label: cacheSettings.limit.label,
+                                isOpen: isCacheMenuOpen,
+                                width: 108,
+                                height: 30,
+                                frameBox: cacheMenuFrame
+                            ) {
+                                isCookieMenuOpen = false
+                                isCacheMenuOpen.toggle()
+                            }
+
+                            Button(isClearing ? "Clearing…" : "Clear") {
+                                isClearing = true
+                                errorMessage = nil
+                                Task {
+                                    await cacheSettings.clearViewerCache()
+                                    isClearing = false
+                                    library.showToast("Viewer cache cleared", icon: "trash")
+                                }
+                            }
+                            .buttonStyle(T3SettingsButtonStyle())
+                            .disabled(isClearing || cacheSettings.stats.viewerCount == 0)
+                        }
                     }
 
-                    Spacer(minLength: 16)
+                    usageMeterBar
 
-                    StudioDropdownTrigger(
-                        label: cacheSettings.limit.label,
-                        isOpen: isCacheMenuOpen,
-                        width: 132,
-                        height: 32,
-                        frameBox: cacheMenuFrame
-                    ) {
-                        isCookieMenuOpen = false
-                        isCacheMenuOpen.toggle()
+                    HStack(spacing: 12) {
+                        HStack(spacing: 4) {
+                            Text(formatBytes(cacheSettings.stats.viewerBytes))
+                                .font(StudioTheme.mono(11, weight: .medium))
+                                .foregroundStyle(StudioTheme.textPrimary)
+                            if cacheSettings.limit.byteLimit > 0 {
+                                Text("/ \(cacheSettings.limit.label)")
+                                    .font(StudioTheme.mono(11))
+                                    .foregroundStyle(StudioTheme.textMuted)
+                            }
+                            Text("· \(cacheSettings.stats.viewerCount) \(cacheSettings.stats.viewerCount == 1 ? "photo" : "photos") · Grid thumbnails \(formatBytes(cacheSettings.stats.gridBytes))")
+                                .font(StudioTheme.mono(11))
+                                .foregroundStyle(StudioTheme.textMuted)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+
+                        Spacer()
+
+                        if let pct = usagePercentageText {
+                            Text(pct)
+                                .font(StudioTheme.mono(11))
+                                .foregroundStyle(StudioTheme.textMuted)
+                        }
                     }
                 }
                 .padding(.horizontal, 18)
@@ -213,7 +256,7 @@ struct SettingsView: View {
                 // Row 2: Cache location
                 HStack(alignment: .center, spacing: 20) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Cache location")
+                        Text("Location")
                             .font(StudioTheme.ui(13, weight: .medium))
                             .foregroundStyle(StudioTheme.textPrimary)
                         Text(displayPath(cacheSettings.viewerCacheDirectory.path))
@@ -241,79 +284,6 @@ struct SettingsView: View {
                 .padding(.horizontal, 18)
                 .padding(.vertical, 15)
             }
-            .background(Self.cardFill, in: RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
-            .overlay(
-                RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
-                    .stroke(Self.cardBorder, lineWidth: 1)
-            )
-        }
-    }
-
-    // MARK: - Disk Usage
-
-    private var diskUsageSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Disk usage")
-                .font(StudioTheme.ui(14, weight: .medium))
-                .foregroundStyle(StudioTheme.textPrimary)
-
-            VStack(alignment: .leading, spacing: 11) {
-                HStack(alignment: .center, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Local storage used")
-                            .font(StudioTheme.ui(13, weight: .medium))
-                            .foregroundStyle(StudioTheme.textPrimary)
-                        Text("Viewer previews never touch or modify your NAS originals.")
-                            .font(StudioTheme.ui(12))
-                            .foregroundStyle(StudioTheme.textSecondary)
-                    }
-
-                    Spacer(minLength: 12)
-
-                    HStack(spacing: 4) {
-                        Text(formatBytes(cacheSettings.stats.viewerBytes))
-                            .font(StudioTheme.mono(11, weight: .medium))
-                            .foregroundStyle(StudioTheme.textPrimary)
-                        if cacheSettings.limit.byteLimit > 0 {
-                            Text("/ \(cacheSettings.limit.label)")
-                                .font(StudioTheme.mono(11))
-                                .foregroundStyle(StudioTheme.textMuted)
-                        }
-                    }
-
-                    Button(isClearing ? "Clearing…" : "Clear") {
-                        isClearing = true
-                        errorMessage = nil
-                        Task {
-                            await cacheSettings.clearViewerCache()
-                            isClearing = false
-                            library.showToast("Viewer cache cleared", icon: "trash")
-                        }
-                    }
-                    .buttonStyle(T3SettingsButtonStyle())
-                    .disabled(isClearing || cacheSettings.stats.viewerCount == 0)
-                }
-
-                usageMeterBar
-
-                HStack(spacing: 14) {
-                    Text("Viewer previews: \(formatBytes(cacheSettings.stats.viewerBytes)) (\(cacheSettings.stats.viewerCount) \(cacheSettings.stats.viewerCount == 1 ? "photo" : "photos")) · Grid thumbnails: \(formatBytes(cacheSettings.stats.gridBytes))")
-                        .font(StudioTheme.mono(11))
-                        .foregroundStyle(StudioTheme.textMuted)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Spacer()
-
-                    if let pct = usagePercentageText {
-                        Text(pct)
-                            .font(StudioTheme.mono(11))
-                            .foregroundStyle(StudioTheme.textMuted)
-                    }
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 15)
             .background(Self.cardFill, in: RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
             .overlay(
                 RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)

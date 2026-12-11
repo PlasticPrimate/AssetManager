@@ -901,16 +901,18 @@ actor ThumbnailCache {
     /// Makes and saves a copy ahead of time in the background lane without filling RAM.
     /// Shares the exact same load key as `thumbnail(...)` so a visible card promotes this job instead of
     /// reading the NAS twice.
-    nonisolated func prepareSavedCopy(for item: AssetItem, size: Int, lane: PreviewLoader.Lane = .background) async {
+    @discardableResult
+    nonisolated func prepareSavedCopy(for item: AssetItem, size: Int, lane: PreviewLoader.Lane = .background) async -> Bool {
         let tier = size <= Self.smallTier ? Self.smallTier : Self.largeTier
         let key = cacheKey(for: item, size: tier)
-        guard existingDiskURL(forKey: key, tier: tier) == nil else { return }
-        _ = await PreviewLoader.shared.load(key: key, lane: lane) { [self] in
+        if existingDiskURL(forKey: key, tier: tier) != nil { return true }
+        let loaded = await PreviewLoader.shared.load(key: key, lane: lane) { [self] in
             if let existing = loadFromDisk(key: key, tier: tier) { return SendableImage(nsImage: existing) }
             guard let generated = await Self.generate(for: item, maxPixelSize: CGFloat(tier)) else { return nil }
             saveToDisk(image: generated, key: key, tier: tier, saveMicro: tier == Self.smallTier)
             return SendableImage(nsImage: generated)
         }
+        return loaded != nil
     }
 
     /// Extracts dominant colors by reusing the saved `smallTier` copy (never generating a separate tiny file).
@@ -1136,9 +1138,6 @@ actor ThumbnailCache {
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
-        // Snap to nearest keyframe instead of frame-accurate decoding from keyframe -> 1.0s over NAS/SMB.
-        generator.requestedTimeToleranceBefore = .positiveInfinity
-        generator.requestedTimeToleranceAfter = .positiveInfinity
         let time = CMTime(seconds: 1.0, preferredTimescale: 600)
         do {
             let (cgImage, _) = try await generator.image(at: time)

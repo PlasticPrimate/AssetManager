@@ -155,9 +155,11 @@ extension LibraryStore {
             self.boardReadInFlight = false
             // Never treat an unreachable/offline folder as missing `.board/` (avoids infinite offline write loop).
             guard poll.folderReachable else { return }
-            self.boardFileMetaByKey[key] = poll.metas
-            // Re-check after the NAS read returns: never pull cards out from under a drag or zoom.
+            // Re-check after the NAS read returns: never pull cards out from under a drag or zoom,
+            // and ONLY record `boardFileMetaByKey[key]` after `mergeBoard` actually applies the poll
+            // so a deferred drag/zoom never marks an unapplied edit from another Mac as seen.
             if self.drag.draggingID == nil, self.heroZoom == nil {
+                self.boardFileMetaByKey[key] = poll.metas
                 self.mergeBoard(poll.files, hasOwnFile: poll.hasOwnFile, key: key, folder: folder)
             } else {
                 self.boardSyncPending = true

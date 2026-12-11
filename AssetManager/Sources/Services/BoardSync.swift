@@ -72,9 +72,9 @@ enum BoardIO {
     }
 
     /// Polls `.board/` efficiently: distinguishes an offline/unreachable folder from a missing `.board/`,
-    /// skips reading this Mac's own file, and when `forceRead == false` only reads peer files whose
-    /// `(modDate, fileSize)` changed since `previousMetas`. Passing `forceRead == true` (on folder switch
-    /// or app activation) bypasses SMB attribute caching so edits from another Mac are never missed.
+    /// tracks this Mac's own file alongside peers (so a wiped local catalog still restores its NAS backup
+    /// on first read while subsequent unchanged 4s polls skip reading it), and only marks a file's
+    /// `(modDate, fileSize)` as seen when it was already unchanged or successfully read and decoded.
     static func poll(
         folder: URL,
         ownFileName: String,
@@ -105,20 +105,22 @@ enum BoardIO {
             guard name.hasSuffix(".json"), !name.hasPrefix(".") else { continue }
             if name == ownFileName {
                 hasOwnFile = true
-                continue
             }
             let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
             let meta = BoardFileMeta(
                 modDate: vals?.contentModificationDate ?? .distantPast,
                 fileSize: vals?.fileSize ?? -1
             )
-            metas[name] = meta
-            if forceRead || previousMetas[name] != meta {
-                if let data = try? Data(contentsOf: url),
-                   let file = try? JSONDecoder().decode(BoardFile.self, from: data) {
-                    files[name] = file
-                }
+            if !forceRead, previousMetas[name] == meta {
+                // Already read and applied previously; skip SMB read & JSON decode.
+                metas[name] = meta
+            } else if let data = try? Data(contentsOf: url),
+                      let file = try? JSONDecoder().decode(BoardFile.self, from: data) {
+                files[name] = file
+                metas[name] = meta
             }
+            // If read/decode failed (e.g. transient SMB error), intentionally omit from `metas`
+            // so the next 4s poll retries instead of marking the unreadable version as seen.
         }
         return BoardPollResult(folderReachable: true, hasOwnFile: hasOwnFile, files: files, metas: metas)
     }

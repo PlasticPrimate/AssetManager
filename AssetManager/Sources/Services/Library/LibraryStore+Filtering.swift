@@ -218,7 +218,7 @@ extension LibraryStore {
 
     /// Scoped invalidation when `libraryFolders` changes: preserves disk/device/All Assets caches.
     func invalidateFilteredLibraryFolders() {
-        filteredCacheLRU.removeAll { $0.key.viewKey.hasPrefix("lfolder:") }
+        filteredCacheLRU.removeAll { $0.key.viewKey.hasPrefix(Self.libraryFolderViewPrefix) }
         if case .libraryFolder = selection {
             listVersion = nextListVersionID
             nextListVersionID &+= 1

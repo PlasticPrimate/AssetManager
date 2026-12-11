@@ -395,7 +395,7 @@ final class LibraryStore {
     @ObservationIgnored var cachedLibraryFolderCountsKey: (Int, Int) = (-1, -1)
     @ObservationIgnored var cachedLibraryFolderCounts: [UUID: Int] = [:]
     @ObservationIgnored var boardFileMetaByKey: [String: [String: BoardFileMeta]] = [:]
-    @ObservationIgnored var didInitialSmallCopyPrep = false
+    @ObservationIgnored var didCompleteSmallCopyPrep = false
     @ObservationIgnored var volumeRefreshTask: Task<Void, Never>?
     @ObservationIgnored var devicesVersion = 0
     @ObservationIgnored var cachedDevicesVersion = -1
@@ -555,6 +555,8 @@ final class LibraryStore {
         }
     }
 
+    static let libraryFolderViewPrefix = "libfolder:"
+
     var currentViewKey: String {
         switch selection {
         case .allAssets: return "all"
@@ -562,7 +564,7 @@ final class LibraryStore {
         case .favorites: return "favorites"
         case .downloads: return "downloads"
         case .settings: return "settings"
-        case .libraryFolder(let id): return "libfolder:\(id.uuidString)"
+        case .libraryFolder(let id): return Self.libraryFolderViewPrefix + id.uuidString
         case .device(let id): return "device:\(id)"
         case .root(let id): return "root:\(id.uuidString)"
         case .folder(let url, _): return "folder:\(url.path)"

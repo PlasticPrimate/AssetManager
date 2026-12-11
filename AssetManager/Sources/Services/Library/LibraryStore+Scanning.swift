@@ -134,7 +134,11 @@ extension LibraryStore {
             scannedAssets: scanned.assets,
             expectedGenerations: expectedGenerations
         )
+        var anyRootBecameReachable = false
         for (id, online) in scanned.reachability where result.acceptedRootIDs.contains(id) {
+            if rootReachability[id] != true && online {
+                anyRootBecameReachable = true
+            }
             if rootReachability[id] != online {
                 rootReachability[id] = online
             }
@@ -183,11 +187,11 @@ extension LibraryStore {
         }
         if scanToken == token { scanProgress = nil }
         if wasEmpty, !filteredAssets.isEmpty { gridRevealToken += 1 }
-        if didAssetsChange || !didInitialSmallCopyPrep {
-            didInitialSmallCopyPrep = true
+        if didAssetsChange || anyRootBecameReachable || !didCompleteSmallCopyPrep {
+            didCompleteSmallCopyPrep = false
             prepareSmallCopies()
         }
-        if didAssetsChange || microWarmTask == nil {
+        if didAssetsChange || anyRootBecameReachable || microWarmTask == nil {
             warmMicroThumbnails()
         }
     }
@@ -269,6 +273,7 @@ extension LibraryStore {
     func prepareSmallCopies() {
         previewPrepTask?.cancel()
         let reachable = Set(roots.filter { isRootAccessible($0) }.map(\.id))
+        let allRootsReachable = !roots.isEmpty && reachable.count == roots.count
         // Prioritize the currently visible folder's order first so browsing it finishes preparing fastest.
         let visibleOrdered = filteredAssets.filter { reachable.contains($0.rootID) }
         var seen = Set<String>()
@@ -291,17 +296,22 @@ extension LibraryStore {
             guard let self, !Task.isCancelled else { return }
             guard !missing.isEmpty else {
                 self.previewPrep = nil
+                if allRootsReachable {
+                    self.didCompleteSmallCopyPrep = true
+                }
                 return
             }
             self.previewPrep = PreviewPrepProgress(done: 0, total: missing.count)
             var done = 0
-            await withTaskGroup(of: Void.self) { group in
+            var hadFailure = false
+            await withTaskGroup(of: Bool.self) { group in
                 var next = 0
                 for _ in 0..<min(4, missing.count) {
                     let item = missing[next]; next += 1
                     group.addTask { await ThumbnailCache.shared.prepareSavedCopy(for: item, size: size) }
                 }
-                while await group.next() != nil {
+                while let ok = await group.next() {
+                    if !ok { hadFailure = true }
                     if Task.isCancelled { group.cancelAll(); break }
                     done += 1
                     if done % 5 == 0 || done == missing.count {
@@ -313,7 +323,12 @@ extension LibraryStore {
                     }
                 }
             }
-            if !Task.isCancelled { self.previewPrep = nil }
+            if !Task.isCancelled {
+                self.previewPrep = nil
+                if allRootsReachable && !hadFailure {
+                    self.didCompleteSmallCopyPrep = true
+                }
+            }
         }
     }
 }

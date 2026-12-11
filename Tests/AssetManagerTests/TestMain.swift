@@ -1808,13 +1808,13 @@ struct AssetManagerTestMain {
             let forced = BoardIO.poll(folder: tmp, ownFileName: "mac-self.json", previousMetas: first.metas, forceRead: true)
 
             let offlineOK = !offlinePoll.folderReachable && offlinePoll.files.isEmpty
-            let firstOK = first.folderReachable && first.hasOwnFile && first.files["mac-self.json"] == nil && first.files["mac-peer.json"] != nil
+            let firstOK = first.folderReachable && first.hasOwnFile && first.files["mac-self.json"] != nil && first.files["mac-peer.json"] != nil
             let secondSkippedOK = second.folderReachable && second.hasOwnFile && second.files.isEmpty
             let forcedReadOK = forced.folderReachable && forced.files["mac-peer.json"] != nil
 
             TestRunner.check(
                 offlineOK && firstOK && secondSkippedOK && forcedReadOK,
-                "BoardIO.poll skips offline folders, skips own/unchanged files on 4s poll, and forceRead refreshes on app focus",
+                "BoardIO.poll skips offline folders, skips unchanged files on 4s poll, reads own backup on first visit, and forceRead refreshes on app focus",
                 "offline=\(offlineOK) first=\(firstOK) skip=\(secondSkippedOK) forced=\(forcedReadOK)"
             )
         } catch {
@@ -1891,6 +1891,265 @@ struct AssetManagerTestMain {
                 opaquePreserved,
                 "ThumbnailCache.downsample preserves opaque alphaInfo for O(1) hasMeaningfulAlpha fast path"
             )
+        }
+
+        // 33. Bug 1 regression: adding a photo to a cached Library folder while viewing All Assets refreshes its grid
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-libfolder-cache-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let suiteName = "am.test.libfolder.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suiteName)!
+            defer { defs.removePersistentDomain(forName: suiteName) }
+            let cat = CatalogStore(directory: tmp, userDefaults: defs)
+            let lib = LibraryStore(catalog: cat, startMonitoring: false)
+            let rootID = UUID()
+            let now = Date()
+            let a = AssetItem(url: tmp.appendingPathComponent("a.jpg"), rootID: rootID, filename: "a.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 100, dateModified: now, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            let b = AssetItem(url: tmp.appendingPathComponent("b.jpg"), rootID: rootID, filename: "b.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 100, dateModified: now, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            lib.roots = [StorageRoot(storedID: rootID, name: "R", path: tmp.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)]
+            lib.allAssets = [a, b]
+            lib.createLibraryFolder(name: "Picks", initialAssetPath: a.id)
+            let folderID = lib.libraryFolders.first!.id
+
+            // 1. Open Library folder -> populates filteredCacheLRU with count == 1
+            lib.selection = .libraryFolder(folderID)
+            let countBefore = lib.filteredAssets.count
+            // 2. Switch to All Assets, add second photo to that Library folder
+            lib.selection = .allAssets
+            _ = lib.filteredAssets
+            lib.addAsset(b.id, toLibraryFolder: folderID)
+            // 3. Return to Library folder -> grid MUST show 2 photos (not stale 1)
+            lib.selection = .libraryFolder(folderID)
+            let countAfter = lib.filteredAssets.count
+            let sidebarCount = lib.assetCount(forLibraryFolder: folderID)
+
+            TestRunner.check(
+                countBefore == 1 && countAfter == 2 && sidebarCount == 2,
+                "Adding a photo to a cached Library folder while on All Assets refreshes its grid on return",
+                "before=\(countBefore) after=\(countAfter) sidebar=\(sidebarCount)"
+            )
+        } catch {
+            TestRunner.check(false, "Library folder cache invalidation test setup", "\(error)")
+        }
+
+        // 34. Bug 2 regression: failed BoardIO read or deferred mid-drag sync never marks a peer edit as seen
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-board-deferred-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let boardDir = tmp.appendingPathComponent(BoardIO.folderName, isDirectory: true)
+            try FileManager.default.createDirectory(at: boardDir, withIntermediateDirectories: true)
+
+            // (a) Transient unreadable/corrupt JSON must not enter poll.metas
+            let peerURL = boardDir.appendingPathComponent("mac-peer.json")
+            try Data("{broken json".utf8).write(to: peerURL)
+            let failedPoll = BoardIO.poll(folder: tmp, ownFileName: "mac-self.json", previousMetas: [:], forceRead: false)
+            let notMarkedSeenOnError = failedPoll.metas["mac-peer.json"] == nil && failedPoll.files["mac-peer.json"] == nil
+
+            // Now write valid peer JSON and verify subsequent non-forced poll reads it
+            var peerFile = BoardFile()
+            peerFile.settings = Stamped(stamp: BoardStamp(at: 50, by: "mac-peer.json"), value: BoardSettings(mode: "mosaic", sort: "nameAsc"))
+            BoardIO.write(peerFile, named: "mac-peer.json", folder: tmp)
+            let recoveredPoll = BoardIO.poll(folder: tmp, ownFileName: "mac-self.json", previousMetas: failedPoll.metas, forceRead: false)
+            let recoveredOK = recoveredPoll.files["mac-peer.json"]?.settings?.value.mode == "mosaic"
+
+            // (b) Mid-drag syncBoard must NOT record boardFileMetaByKey before mergeBoard runs
+            let catDir = tmp.appendingPathComponent("cat", isDirectory: true)
+            try FileManager.default.createDirectory(at: catDir, withIntermediateDirectories: true)
+            let suiteName = "am.test.boarddrag.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suiteName)!
+            defer { defs.removePersistentDomain(forName: suiteName) }
+            let cat = CatalogStore(directory: catDir, userDefaults: defs)
+            let lib = LibraryStore(catalog: cat, startMonitoring: false)
+            let root = StorageRoot(storedID: UUID(), name: "R", path: tmp.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)
+            lib.roots = [root]
+            lib.rootReachability[root.id] = true
+            lib.selection = .root(root.id)
+            // Wait for selection-triggered syncBoard to settle, then push a newer peer edit while dragging
+            try? await Task.sleep(for: .milliseconds(80))
+            var peerFile2 = BoardFile()
+            peerFile2.settings = Stamped(stamp: BoardStamp(at: 99, by: "mac-peer.json"), value: BoardSettings(mode: "uniform", sort: "nameDesc"))
+            BoardIO.write(peerFile2, named: "mac-peer.json", folder: tmp)
+            lib.drag.draggingID = "simulated-drag"
+            lib.syncBoard(forceRead: false)
+            try? await Task.sleep(for: .milliseconds(80))
+            let stayedDeferred = lib.viewMode != .uniform
+            lib.drag.draggingID = nil
+            lib.syncBoard(forceRead: false)
+            try? await Task.sleep(for: .milliseconds(120))
+            let appliedAfterDrag = lib.viewMode == .uniform
+
+            TestRunner.check(
+                notMarkedSeenOnError && recoveredOK && stayedDeferred && appliedAfterDrag,
+                "Failed .board reads and mid-drag deferred syncs never mark peer changes as seen until applied",
+                "errSkip=\(notMarkedSeenOnError) rec=\(recoveredOK) deferred=\(stayedDeferred) applied=\(appliedAfterDrag)"
+            )
+        } catch {
+            TestRunner.check(false, "BoardSync deferred/error test setup", "\(error)")
+        }
+
+        // 35. Bug 3 regression: own `.board/mac-<id>.json` restores saved custom order if local catalog is lost
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-board-backup-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let catDir = tmp.appendingPathComponent("cat-fresh", isDirectory: true)
+            try FileManager.default.createDirectory(at: catDir, withIntermediateDirectories: true)
+            let suiteName = "am.test.boardbackup.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suiteName)!
+            defer { defs.removePersistentDomain(forName: suiteName) }
+
+            let freshLib = LibraryStore(catalog: CatalogStore(directory: catDir, userDefaults: defs), startMonitoring: false)
+            let root = StorageRoot(storedID: UUID(), name: "R", path: tmp.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)
+            freshLib.roots = [root]
+            freshLib.rootReachability[root.id] = true
+            let key = "root:\(root.id.uuidString)"
+
+            // Write this Mac's own backup file to `.board/` with 4 saved pictures
+            var backup = BoardFile()
+            backup.order = Stamped(stamp: BoardStamp(at: 500, by: freshLib.boardFileName), value: ["p4.jpg", "p3.jpg", "p2.jpg", "p1.jpg"])
+            BoardIO.write(backup, named: freshLib.boardFileName, folder: tmp)
+
+            let poll = BoardIO.poll(folder: tmp, ownFileName: freshLib.boardFileName, previousMetas: [:], forceRead: false)
+            freshLib.mergeBoard(poll.files, hasOwnFile: poll.hasOwnFile, key: key, folder: tmp)
+            let restoredCount = freshLib.customOrderByView[key]?.count ?? 0
+            let restoredOrderOK = freshLib.customOrderByView[key]?.map { URL(fileURLWithPath: $0).lastPathComponent } == ["p4.jpg", "p3.jpg", "p2.jpg", "p1.jpg"]
+
+            TestRunner.check(
+                restoredCount == 4 && restoredOrderOK,
+                "Own .board file on NAS restores saved custom order after a fresh/lost local catalog",
+                "count=\(restoredCount)"
+            )
+        } catch {
+            TestRunner.check(false, "BoardSync backup restore test setup", "\(error)")
+        }
+
+        // 36. Bug 4 regression: previews get prepared after an offline NAS root reconnects even when 0 files changed
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-reconnect-prep-\(UUID().uuidString)")
+            let rootDir = tmp.appendingPathComponent("Share", isDirectory: true)
+            let catDir = tmp.appendingPathComponent("cat", isDirectory: true)
+            try FileManager.default.createDirectory(at: catDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+
+            let suiteName = "am.test.reconnect.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suiteName)!
+            defer { defs.removePersistentDomain(forName: suiteName) }
+
+            let root = StorageRoot(storedID: UUID(), name: "Share", path: rootDir.path, kind: .smb, deviceID: nil, deviceName: nil, volumeUUID: nil)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            for i in 0..<3 {
+                let u = rootDir.appendingPathComponent("reconn-\(i).png")
+                let ctx = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+                ctx.setFillColor(CGColor(red: 0.4, green: 0.2 * CGFloat(i + 1), blue: 0.8, alpha: 1))
+                ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+                let dest = CGImageDestinationCreateWithURL(u as CFURL, "public.png" as CFString, 1, nil)!
+                CGImageDestinationAddImage(dest, ctx.makeImage()!, nil)
+                CGImageDestinationFinalize(dest)
+            }
+            // Scan once to get the exact AssetItems and resolved device metadata a persisted catalog holds across restart.
+            let initialScan = await LibraryScanner.scanRoots([root], existingAssets: [], existingSubfolders: [:])
+            let cachedItems = initialScan.assets.sorted { $0.dateModified > $1.dateModified }
+            let resolvedDev = initialScan.resolvedDevices[root.id]
+            let persistedRoot = StorageRoot(
+                storedID: root.id, name: root.name, path: root.path, kind: .smb,
+                deviceID: resolvedDev?.id, deviceName: resolvedDev?.name, volumeUUID: resolvedDev?.volumeUUID
+            )
+            let hiddenDir = tmp.appendingPathComponent("Share_Offline", isDirectory: true)
+            try FileManager.default.moveItem(at: rootDir, to: hiddenDir)
+
+            let lib = LibraryStore(catalog: CatalogStore(directory: catDir, userDefaults: defs), startMonitoring: false)
+            lib.roots = [persistedRoot]
+            lib.allAssets = cachedItems
+
+            // 1. Initial launch refresh while NAS root is offline
+            await lib.refresh(roots: [persistedRoot])
+            await lib.previewPrepTask?.value
+            let offlineNoPrep = !lib.didCompleteSmallCopyPrep && !lib.isRootAccessible(persistedRoot)
+            let assetsVerBeforeReconnect = lib.assetsVersion
+
+            // 2. NAS root reconnects with identical files (0 asset changes)
+            try FileManager.default.moveItem(at: hiddenDir, to: rootDir)
+            await lib.refresh(roots: [persistedRoot])
+            await lib.previewPrepTask?.value
+            let noAssetChange = lib.assetsVersion == assetsVerBeforeReconnect
+            let existingFiles = ThumbnailCache.shared.savedDiskFilenames()
+            let preparedCount = cachedItems.filter {
+                ThumbnailCache.shared.hasSavedCopy(for: $0, size: ThumbnailCache.smallTier, in: existingFiles)
+            }.count
+
+            TestRunner.check(
+                offlineNoPrep && noAssetChange && preparedCount == 3 && lib.didCompleteSmallCopyPrep,
+                "Background preview prep runs after an offline NAS root reconnects even when cached assets did not change",
+                "offlineNoPrep=\(offlineNoPrep) noChange=\(noAssetChange) prepared=\(preparedCount)/3 complete=\(lib.didCompleteSmallCopyPrep)"
+            )
+        } catch {
+            TestRunner.check(false, "Reconnect preview prep test setup", "\(error)")
+        }
+
+        // 37. Bug 5 regression: scanning multiple concurrent drives transitions loading phase monotonically (zero flicker)
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-multidrive-\(UUID().uuidString)")
+            let dirA = tmp.appendingPathComponent("DriveA", isDirectory: true)
+            let dirB = tmp.appendingPathComponent("DriveB", isDirectory: true)
+            try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let ctx = CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            let cg = ctx.makeImage()!
+            let pngBuf = NSMutableData()
+            let dest = CGImageDestinationCreateWithData(pngBuf, "public.png" as CFString, 1, nil)!
+            CGImageDestinationAddImage(dest, cg, nil)
+            CGImageDestinationFinalize(dest)
+            let pngData = pngBuf as Data
+
+            for i in 0..<20 {
+                try pngData.write(to: dirA.appendingPathComponent("a-\(i).png"))
+            }
+            for i in 0..<60 {
+                try pngData.write(to: dirB.appendingPathComponent("b-\(i).png"))
+            }
+
+            let rootA = StorageRoot(storedID: UUID(), name: "A", path: dirA.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)
+            let rootB = StorageRoot(storedID: UUID(), name: "B", path: dirB.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)
+
+            final class PhaseRecorder: @unchecked Sendable {
+                private let lock = NSLock()
+                var phases: [ScanProgress.Phase] = []
+                func append(_ p: ScanProgress.Phase) {
+                    lock.lock(); phases.append(p); lock.unlock()
+                }
+            }
+            let recorder = PhaseRecorder()
+            let reporter = ScanReporter { progress in
+                recorder.append(progress.phase)
+            }
+            let scanned = await LibraryScanner.scanRoots([rootA, rootB], existingAssets: [], existingSubfolders: [:], reporter: reporter)
+
+            var backwardTransitions = 0
+            var totalTransitions = 0
+            for idx in 1..<recorder.phases.count {
+                let prev = recorder.phases[idx - 1]
+                let cur = recorder.phases[idx]
+                if prev != cur {
+                    totalTransitions += 1
+                    if prev == .reading && cur == .finding {
+                        backwardTransitions += 1
+                    }
+                }
+            }
+
+            TestRunner.check(
+                scanned.assets.count == 80 && backwardTransitions == 0 && totalTransitions <= 1,
+                "Multi-drive concurrent scan transitions loading phase monotonically (zero .reading -> .finding flicker)",
+                "assets=\(scanned.assets.count) backward=\(backwardTransitions) transitions=\(totalTransitions)"
+            )
+        } catch {
+            TestRunner.check(false, "Multi-drive scan progress test setup", "\(error)")
         }
     }
 }

@@ -48,6 +48,7 @@ enum LibraryScanner {
         }
 
         let existingByRoot = Dictionary(grouping: existingAssets, by: \.rootID)
+        let aggregator = reporter.map { MultiRootProgressAggregator(rootIDs: roots.map(\.id), downstream: $0) }
         let outcomesByRoot: [UUID: SingleRootOutcome] = await withTaskGroup(
             of: [SingleRootOutcome].self,
             returning: [UUID: SingleRootOutcome].self
@@ -62,7 +63,7 @@ enum LibraryScanner {
                             existingForRoot: existingByRoot[root.id] ?? [],
                             existingByPath: existingByPath,
                             existingSubfolders: existingSubfolders[root.id] ?? [],
-                            reporter: reporter
+                            aggregator: aggregator
                         )
                         bucketResults.append(outcome)
                     }
@@ -104,6 +105,78 @@ enum LibraryScanner {
         )
     }
 
+    /// Aggregates concurrent multi-root scan progress so the loading screen transitions monotonically
+    /// `.finding -> .reading` at most once (instead of flickering when drives finish finding at different times).
+    private final class MultiRootProgressAggregator: @unchecked Sendable {
+        private struct RootState {
+            var found: Int = 0
+            var readDone: Int = 0
+            var readTotal: Int = 0
+            var finishedFinding: Bool = false
+        }
+        private let lock = NSLock()
+        private var states: [UUID: RootState]
+        private let downstream: ScanReporter
+
+        init(rootIDs: [UUID], downstream: ScanReporter) {
+            var map: [UUID: RootState] = [:]
+            map.reserveCapacity(rootIDs.count)
+            for id in rootIDs { map[id] = RootState() }
+            self.states = map
+            self.downstream = downstream
+        }
+
+        func reportFinding(rootID: UUID, found: Int) {
+            lock.lock()
+            states[rootID]?.found = found
+            let progress = snapshotLocked()
+            lock.unlock()
+            downstream.report(progress)
+        }
+
+        func markFindingFinished(rootID: UUID, total: Int) {
+            lock.lock()
+            if var s = states[rootID] {
+                s.finishedFinding = true
+                s.readTotal = total
+                states[rootID] = s
+            }
+            let progress = snapshotLocked()
+            lock.unlock()
+            downstream.report(progress)
+        }
+
+        func reportReading(rootID: UUID, done: Int, total: Int) {
+            lock.lock()
+            if var s = states[rootID] {
+                s.finishedFinding = true
+                s.readDone = done
+                s.readTotal = total
+                states[rootID] = s
+            }
+            let progress = snapshotLocked()
+            lock.unlock()
+            downstream.report(progress)
+        }
+
+        private func snapshotLocked() -> ScanProgress {
+            var anyFinding = false
+            var totalFound = 0
+            var totalReadDone = 0
+            var totalReadCount = 0
+            for s in states.values {
+                if !s.finishedFinding { anyFinding = true }
+                totalFound += s.found
+                totalReadDone += s.readDone
+                totalReadCount += s.readTotal
+            }
+            if anyFinding {
+                return ScanProgress(phase: .finding, done: totalFound, total: 0)
+            }
+            return ScanProgress(phase: .reading, done: totalReadDone, total: totalReadCount)
+        }
+    }
+
     private struct SingleRootOutcome: Sendable {
         let rootID: UUID
         let assets: [AssetItem]
@@ -117,12 +190,13 @@ enum LibraryScanner {
         existingForRoot: [AssetItem],
         existingByPath: [String: AssetItem],
         existingSubfolders: [FolderNode],
-        reporter: ScanReporter?
+        aggregator: MultiRootProgressAggregator?
     ) async -> SingleRootOutcome {
         let fm = FileManager.default
         // Preserve cached assets if an SMB share or external drive is temporarily unmounted/offline.
         let accessible = root.isAccessible
         guard accessible else {
+            aggregator?.markFindingFinished(rootID: root.id, total: 0)
             return SingleRootOutcome(
                 rootID: root.id, assets: existingForRoot, subfolders: existingSubfolders,
                 resolvedDevice: nil, accessible: false
@@ -157,6 +231,7 @@ enum LibraryScanner {
         }
 
         guard fm.isReadableFile(atPath: resolvedRootURL.path) else {
+            aggregator?.markFindingFinished(rootID: root.id, total: 0)
             return SingleRootOutcome(
                 rootID: root.id, assets: existingForRoot, subfolders: existingSubfolders,
                 resolvedDevice: resolvedDevice, accessible: false
@@ -177,6 +252,7 @@ enum LibraryScanner {
                 return true
             }
         ) else {
+            aggregator?.markFindingFinished(rootID: root.id, total: 0)
             return SingleRootOutcome(
                 rootID: root.id, assets: existingForRoot, subfolders: existingSubfolders,
                 resolvedDevice: resolvedDevice, accessible: false
@@ -221,16 +297,18 @@ enum LibraryScanner {
             let modDate = rv?.contentModificationDate ?? .distantPast
             let addDate = rv?.addedToDirectoryDate ?? modDate
             candidateFiles.append((fileURL, ext, size, modDate, addDate))
-            reporter?.report(ScanProgress(phase: .finding, done: candidateFiles.count, total: 0))
+            aggregator?.reportFinding(rootID: root.id, found: candidateFiles.count)
         }
 
         // If the NAS dropped mid-enumeration or the scan was cancelled, never overwrite cached catalog rows.
         if Task.isCancelled || rootEnumerationDisconnected || !root.isAccessible {
+            aggregator?.markFindingFinished(rootID: root.id, total: 0)
             return SingleRootOutcome(
                 rootID: root.id, assets: existingForRoot, subfolders: existingSubfolders,
                 resolvedDevice: resolvedDevice, accessible: false
             )
         }
+        aggregator?.markFindingFinished(rootID: root.id, total: candidateFiles.count)
 
         var rootAssets: [AssetItem] = []
         rootAssets.reserveCapacity(candidateFiles.count)
@@ -260,7 +338,7 @@ enum LibraryScanner {
                (cached.mediaType != .video || cached.pixelWidth != nil || cached.metadataProbed == true) {
                 rootAssets.append(cached)
                 readDone += 1
-                reporter?.report(ScanProgress(phase: .reading, done: readDone, total: candidateFiles.count))
+                aggregator?.reportReading(rootID: root.id, done: readDone, total: candidateFiles.count)
                 continue
             }
 
@@ -329,7 +407,7 @@ enum LibraryScanner {
                 for await item in group {
                     results.append(item)
                     readDone += 1
-                    reporter?.report(ScanProgress(phase: .reading, done: readDone, total: totalCount))
+                    aggregator?.reportReading(rootID: root.id, done: readDone, total: totalCount)
                     if next < toProbe.count {
                         enqueue(toProbe[next]); next += 1
                     }

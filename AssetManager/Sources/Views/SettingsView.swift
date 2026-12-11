@@ -1,7 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Full-page Studio Dark Settings workspace (reached from Settings under Downloads or ⌘,).
+/// Flat hairline Studio Dark Settings workspace (Option A: Linear / Are.na editorial grammar,
+/// section headers matching sidebar `LIBRARY` / `SOURCES`, zero heavy nested cards).
 struct SettingsView: View {
     @Bindable var cacheSettings: CacheSettingsStore
     @Bindable var library: LibraryStore
@@ -15,11 +16,11 @@ struct SettingsView: View {
             headerBar
 
             ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 24) {
-                    viewerCacheSection
+                VStack(alignment: .leading, spacing: 32) {
+                    previewCacheSection
                 }
-                .padding(.horizontal, 32)
-                .padding(.vertical, 24)
+                .padding(.horizontal, 36)
+                .padding(.vertical, 28)
                 .frame(maxWidth: 760, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
@@ -30,16 +31,21 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: - Unified 48pt Top Bar (matches Grid & Downloads pixel-for-pixel)
+
     private var headerBar: some View {
         HStack(spacing: 12) {
+            if !library.isSidebarVisible {
+                Spacer().frame(width: library.topBarLeadingClearance)
+            }
+
             Text("Settings")
-                .font(StudioTheme.ui(13.5, weight: .semibold))
+                .font(StudioTheme.ui(13.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
 
             Spacer()
         }
-        .padding(.horizontal, 24)
-        .padding(.leading, library.isSidebarVisible ? 0 : 94)
+        .padding(.horizontal, 16)
         .frame(height: 48)
         .background(StudioTheme.bgCanvas)
         .overlay(alignment: .bottom) {
@@ -49,114 +55,102 @@ struct SettingsView: View {
         }
     }
 
-    private var viewerCacheSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Viewer Preview Cache")
-                    .font(StudioTheme.ui(14, weight: .semibold))
-                    .foregroundStyle(StudioTheme.textPrimary)
+    // MARK: - Preview Cache Section
 
-                Text("When you open a photo from your NAS, AssetManager saves a compact 1,600 px copy locally so future opens stay instant. Oldest unused copies are automatically removed once this limit is reached.")
-                    .font(StudioTheme.ui(12))
-                    .foregroundStyle(StudioTheme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
+    private var previewCacheSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            StudioSectionHeader("PREVIEW CACHE", icon: "internaldrive") {
+                Text("Local SSD · Never touches NAS originals")
+                    .font(StudioTheme.mono(10.5))
+                    .foregroundStyle(StudioTheme.textMuted)
             }
 
-            VStack(spacing: 0) {
-                // Row 1: Storage Limit
-                HStack(spacing: 16) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Maximum Cache Size")
-                            .font(StudioTheme.ui(12.5, weight: .medium))
-                            .foregroundStyle(StudioTheme.textPrimary)
-                        Text("Applies only to opened 1,600 px viewer previews; never touches originals.")
-                            .font(StudioTheme.ui(11.5))
-                            .foregroundStyle(StudioTheme.textSecondary)
-                    }
-
-                    Spacer()
-
-                    Picker("", selection: $cacheSettings.limit) {
-                        ForEach(ViewerCacheLimit.allCases) { option in
-                            Text(option.label).tag(option)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(width: 124)
+            // Row 1: Maximum Cache Size (Studio Dark segmented control)
+            HStack(alignment: .center, spacing: 20) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Maximum cache size")
+                        .font(StudioTheme.ui(12.5, weight: .medium))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                    Text("Oldest unused 1,600 px viewer copies clear automatically past this limit.")
+                        .font(StudioTheme.ui(11.5))
+                        .foregroundStyle(StudioTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
 
-                rowDivider
+                Spacer(minLength: 16)
 
-                // Row 2: Storage Location
-                HStack(alignment: .center, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Cache Folder Location")
-                            .font(StudioTheme.ui(12.5, weight: .medium))
-                            .foregroundStyle(StudioTheme.textPrimary)
-                        Text(displayPath(cacheSettings.viewerCacheDirectory.path))
-                            .font(StudioTheme.mono(11))
-                            .foregroundStyle(StudioTheme.textSecondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                cacheLimitSegmentedControl
+            }
+            .padding(.vertical, 16)
+
+            rowDivider
+
+            // Row 2: Cache Location
+            HStack(alignment: .center, spacing: 20) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Cache location")
+                        .font(StudioTheme.ui(12.5, weight: .medium))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                    Text(displayPath(cacheSettings.viewerCacheDirectory.path))
+                        .font(StudioTheme.mono(11))
+                        .foregroundStyle(StudioTheme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 16)
+
+                HStack(spacing: 6) {
+                    Button("Reveal") {
+                        NSWorkspace.shared.activateFileViewerSelecting([cacheSettings.viewerCacheDirectory])
                     }
+                    .buttonStyle(SettingsQuietButtonStyle())
 
-                    Spacer()
-
-                    HStack(spacing: 8) {
-                        Button("Reveal") {
-                            NSWorkspace.shared.activateFileViewerSelecting([cacheSettings.viewerCacheDirectory])
-                        }
-                        .buttonStyle(SettingsSecondaryButtonStyle())
-
-                        if cacheSettings.customBasePath != nil {
-                            Button("Default") {
-                                isMovingFolder = true
-                                errorMessage = nil
-                                Task {
-                                    await cacheSettings.resetToDefaultDirectory()
-                                    isMovingFolder = false
-                                }
+                    if cacheSettings.customBasePath != nil {
+                        Button("Default") {
+                            isMovingFolder = true
+                            errorMessage = nil
+                            Task {
+                                await cacheSettings.resetToDefaultDirectory()
+                                isMovingFolder = false
                             }
-                            .buttonStyle(SettingsSecondaryButtonStyle())
-                            .disabled(isMovingFolder)
                         }
-
-                        Button(isMovingFolder ? "Moving…" : "Choose Folder…") {
-                            chooseCacheFolder()
-                        }
-                        .buttonStyle(SettingsSecondaryButtonStyle())
+                        .buttonStyle(SettingsQuietButtonStyle())
                         .disabled(isMovingFolder)
                     }
+
+                    Button(isMovingFolder ? "Moving…" : "Change…") {
+                        chooseCacheFolder()
+                    }
+                    .buttonStyle(SettingsQuietButtonStyle())
+                    .disabled(isMovingFolder)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
+            }
+            .padding(.vertical, 16)
 
-                rowDivider
+            rowDivider
 
-                // Row 3: Current Usage & Clear
-                HStack(spacing: 16) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Current Storage Used")
-                            .font(StudioTheme.ui(12.5, weight: .medium))
+            // Row 3: Storage Used + Hairline Meter
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 12) {
+                    Text("Storage used")
+                        .font(StudioTheme.ui(12.5, weight: .medium))
+                        .foregroundStyle(StudioTheme.textPrimary)
+
+                    Spacer()
+
+                    HStack(spacing: 4) {
+                        Text(formatBytes(cacheSettings.stats.viewerBytes))
+                            .font(StudioTheme.mono(11, weight: .medium))
                             .foregroundStyle(StudioTheme.textPrimary)
-
-                        HStack(spacing: 14) {
-                            Text("Viewer cache: \(formatBytes(cacheSettings.stats.viewerBytes)) (\(cacheSettings.stats.viewerCount) photos)")
-                                .font(StudioTheme.mono(11))
-                                .foregroundStyle(StudioTheme.textSecondary)
-
-                            Text("Grid thumbnails: \(formatBytes(cacheSettings.stats.gridBytes))")
+                        if cacheSettings.limit.byteLimit > 0 {
+                            Text("/ \(cacheSettings.limit.label)")
                                 .font(StudioTheme.mono(11))
                                 .foregroundStyle(StudioTheme.textMuted)
                         }
                     }
 
-                    Spacer()
-
-                    Button(isClearing ? "Clearing…" : "Clear Viewer Cache") {
+                    Button(isClearing ? "Clearing…" : "Clear") {
                         isClearing = true
                         errorMessage = nil
                         Task {
@@ -165,31 +159,126 @@ struct SettingsView: View {
                             library.showToast("Viewer cache cleared", icon: "trash")
                         }
                     }
-                    .buttonStyle(SettingsSecondaryButtonStyle())
+                    .buttonStyle(SettingsQuietButtonStyle())
                     .disabled(isClearing || cacheSettings.stats.viewerCount == 0)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
+
+                // Thin 4pt hairline usage meter
+                usageMeterBar
+
+                // Tabular breakdown legend
+                HStack(spacing: 16) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(StudioTheme.accentFocus)
+                            .frame(width: 6, height: 6)
+                        Text("Viewer previews · \(formatBytes(cacheSettings.stats.viewerBytes)) (\(cacheSettings.stats.viewerCount) \(cacheSettings.stats.viewerCount == 1 ? "photo" : "photos"))")
+                            .font(StudioTheme.mono(10.5))
+                            .foregroundStyle(StudioTheme.textSecondary)
+                    }
+
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(StudioTheme.borderStrong)
+                            .frame(width: 6, height: 6)
+                        Text("Grid thumbnails · \(formatBytes(cacheSettings.stats.gridBytes))")
+                            .font(StudioTheme.mono(10.5))
+                            .foregroundStyle(StudioTheme.textMuted)
+                    }
+
+                    Spacer()
+
+                    if let pct = usagePercentageText {
+                        Text(pct)
+                            .font(StudioTheme.mono(10.5))
+                            .foregroundStyle(StudioTheme.textMuted)
+                    }
+                }
             }
-            .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(StudioTheme.borderHairline, lineWidth: 1)
-            )
+            .padding(.vertical, 16)
 
             if let errorMessage {
                 Text(errorMessage)
                     .font(StudioTheme.ui(11.5))
-                    .foregroundStyle(Color.red.opacity(0.9))
+                    .foregroundStyle(StudioTheme.accentError)
+                    .padding(.top, 4)
             }
         }
     }
 
+    private var cacheLimitSegmentedControl: some View {
+        HStack(spacing: 2) {
+            ForEach(ViewerCacheLimit.allCases) { option in
+                let isSelected = cacheSettings.limit == option
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        cacheSettings.limit = option
+                    }
+                } label: {
+                    Text(option.label)
+                        .font(StudioTheme.mono(10.5, weight: isSelected ? .medium : .regular))
+                        .foregroundStyle(isSelected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(isSelected ? StudioTheme.bgChip : Color.clear)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .stroke(isSelected ? StudioTheme.borderStrong : Color.clear, lineWidth: 1)
+                                )
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                .fill(StudioTheme.bgSidebar)
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                )
+        )
+    }
+
+    private var usageRatio: CGFloat {
+        let limit = cacheSettings.limit.byteLimit
+        guard limit > 0 else { return cacheSettings.stats.viewerBytes > 0 ? 1 : 0 }
+        return min(1, max(0, CGFloat(cacheSettings.stats.viewerBytes) / CGFloat(limit)))
+    }
+
+    private var usagePercentageText: String? {
+        let limit = cacheSettings.limit.byteLimit
+        guard limit > 0 else { return nil }
+        let pct = Int((Double(cacheSettings.stats.viewerBytes) / Double(limit) * 100).rounded())
+        return "\(min(100, max(0, pct)))%"
+    }
+
+    private var usageMeterBar: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(StudioTheme.bgSurface)
+                    .frame(height: 4)
+
+                if cacheSettings.stats.viewerBytes > 0 {
+                    Capsule()
+                        .fill(usageRatio > 0.9 ? StudioTheme.accentOffline : StudioTheme.accentFocus)
+                        .frame(width: max(4, geo.size.width * usageRatio), height: 4)
+                        .animation(.easeOut(duration: 0.2), value: usageRatio)
+                }
+            }
+        }
+        .frame(height: 4)
+    }
+
     private var rowDivider: some View {
         Rectangle()
-            .fill(StudioTheme.borderHairline)
+            .fill(StudioTheme.borderHairline.opacity(0.75))
             .frame(height: 1)
-            .padding(.horizontal, 16)
     }
 
     private func chooseCacheFolder() {
@@ -229,21 +318,24 @@ struct SettingsView: View {
     }
 }
 
-private struct SettingsSecondaryButtonStyle: ButtonStyle {
+private struct SettingsQuietButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(StudioTheme.ui(11.5, weight: .medium))
-            .foregroundStyle(StudioTheme.textPrimary)
+            .foregroundStyle(isEnabled ? StudioTheme.textPrimary : StudioTheme.textMuted)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(configuration.isPressed ? StudioTheme.bgSurfaceHover : StudioTheme.bgChip)
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                    .fill(configuration.isPressed ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 6)
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                     .stroke(StudioTheme.borderHairline, lineWidth: 1)
             )
+            .opacity(isEnabled ? 1 : 0.6)
             .contentShape(Rectangle())
     }
 }

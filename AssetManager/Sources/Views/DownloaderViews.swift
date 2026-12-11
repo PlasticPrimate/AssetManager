@@ -2,16 +2,15 @@ import AppKit
 import SwiftUI
 
 enum DownloadFilter: String, CaseIterable, Identifiable {
-    case all = "All"
     case active = "Active"
-    case completed = "Completed"
-    case failed = "Failed"
+    case done = "Done"
 
     var id: String { rawValue }
 }
 
-/// Full-page, minimalist Studio Dark Download Center (Linear / Transmit / Downie inspired).
-/// Eliminates redundant popovers and modals: one calm workspace for URL intake, live progress, and logs.
+/// Minimalist Studio Dark Downloads workspace matching the Grid & Settings hairline grammar:
+/// section headings match sidebar `LIBRARY`/`SOURCES`, options stay hidden until toggled,
+/// and the queue splits cleanly into `Active` and `Done` with `Clear Finished` inside the queue.
 struct DownloadCenterView: View {
     @Bindable var downloads: DownloadManager
     @Bindable var library: LibraryStore
@@ -23,13 +22,10 @@ struct DownloadCenterView: View {
     @ViewState private var stageLocally: Bool = true
     @ViewState private var saveMetadata: Bool = true
     @ViewState private var politeRateLimit: Bool = true
-    @ViewState private var filter: DownloadFilter = .all
+    @ViewState private var showOptions: Bool = false
+    @ViewState private var filter: DownloadFilter = .active
     @ViewState private var expandedLogJobID: UUID?
     @FocusState private var isURLFocused: Bool
-
-    private var detectedEngine: DownloadEngine {
-        selectedEngine == .auto ? downloads.detectEngine(for: urlInput) : selectedEngine
-    }
 
     private var resolvedDestination: URL {
         destinationURL
@@ -37,28 +33,34 @@ struct DownloadCenterView: View {
             ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
     }
 
-    private var filteredJobs: [DownloadJob] {
-        switch filter {
-        case .all:
-            return downloads.jobs
-        case .active:
-            return downloads.jobs.filter {
-                $0.status == .downloading || $0.status == .movingToDestination || $0.status == .queued
-            }
-        case .completed:
-            return downloads.jobs.filter { $0.status == .completed }
-        case .failed:
-            return downloads.jobs.filter { $0.status == .failed || $0.status == .cancelled }
+    private var activeJobs: [DownloadJob] {
+        downloads.jobs.filter {
+            $0.status == .downloading || $0.status == .movingToDestination || $0.status == .queued
         }
     }
 
-    private func count(for f: DownloadFilter) -> Int {
-        switch f {
-        case .all: return downloads.jobs.count
-        case .active: return downloads.activeJobCount
-        case .completed: return downloads.jobs.filter { $0.status == .completed }.count
-        case .failed: return downloads.jobs.filter { $0.status == .failed || $0.status == .cancelled }.count
+    private var doneJobs: [DownloadJob] {
+        downloads.jobs.filter {
+            $0.status == .completed || $0.status == .failed || $0.status == .cancelled
         }
+    }
+
+    private var filteredJobs: [DownloadJob] {
+        switch filter {
+        case .active: return activeJobs
+        case .done: return doneJobs
+        }
+    }
+
+    private func count(for tab: DownloadFilter) -> Int {
+        switch tab {
+        case .active: return activeJobs.count
+        case .done: return doneJobs.count
+        }
+    }
+
+    private var canSubmit: Bool {
+        !urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -66,7 +68,7 @@ struct DownloadCenterView: View {
             headerBar
 
             ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 28) {
                     composerSection
 
                     if !downloads.allToolsInstalled || downloads.isInstallingTools || downloads.toolInstallError != nil {
@@ -75,9 +77,9 @@ struct DownloadCenterView: View {
 
                     queueSection
                 }
-                .padding(.horizontal, 32)
-                .padding(.vertical, 24)
-                .frame(maxWidth: 980, alignment: .leading)
+                .padding(.horizontal, 36)
+                .padding(.vertical, 28)
+                .frame(maxWidth: 840, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
         }
@@ -86,6 +88,11 @@ struct DownloadCenterView: View {
             if destinationURL == nil {
                 destinationURL = library.defaultDownloadFolder
             }
+            if activeJobs.isEmpty && !doneJobs.isEmpty {
+                filter = .done
+            } else {
+                filter = .active
+            }
             isURLFocused = true
         }
         .onChange(of: downloads.focusURLInputTrigger) { _, _ in
@@ -93,17 +100,13 @@ struct DownloadCenterView: View {
         }
     }
 
-    // MARK: - Top Minimal Header
+    // MARK: - Unified 48pt Top Bar (matches Grid & Settings pixel-for-pixel)
 
     private var headerBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             if !library.isSidebarVisible {
                 Spacer().frame(width: library.topBarLeadingClearance)
             }
-
-            Image(systemName: "arrow.down.circle")
-                .font(.system(size: 14.5, weight: .regular))
-                .foregroundStyle(downloads.activeJobCount > 0 ? StudioTheme.accentDownload : StudioTheme.textSecondary)
 
             Text("Downloads")
                 .font(StudioTheme.ui(13.5, weight: .medium))
@@ -115,34 +118,22 @@ struct DownloadCenterView: View {
                         .fill(StudioTheme.accentDownload)
                         .frame(width: 6, height: 6)
                     Text("\(downloads.activeJobCount) active")
-                        .font(StudioTheme.mono(11))
-                        .foregroundStyle(StudioTheme.textSecondary)
+                        .font(StudioTheme.mono(10.5))
+                        .foregroundStyle(StudioTheme.accentDownload)
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(StudioTheme.bgSurface, in: Capsule())
-            }
-
-            Spacer()
-
-            if count(for: .completed) > 0 || count(for: .failed) > 0 {
-                Button("Clear Finished") {
-                    downloads.clearCompleted()
-                }
-                .buttonStyle(.plain)
-                .font(StudioTheme.ui(12, weight: .medium))
-                .foregroundStyle(StudioTheme.textSecondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
+                .padding(.vertical, 2)
                 .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(StudioTheme.bgSurface)
+                    Capsule()
+                        .fill(StudioTheme.accentDownload.opacity(0.1))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                            Capsule()
+                                .stroke(StudioTheme.accentDownload.opacity(0.28), lineWidth: 1)
                         )
                 )
             }
+
+            Spacer()
         }
         .padding(.horizontal, 16)
         .frame(height: 48)
@@ -152,39 +143,22 @@ struct DownloadCenterView: View {
         }
     }
 
-    // MARK: - Unified URL Composer (Single Place for Intake — Zero Modal Redundancy)
+    // MARK: - Clean URL Intake + Hidden-Until-Clicked Options
 
     private var composerSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Primary Input Strip
-            HStack(spacing: 10) {
-                Image(systemName: "link")
-                    .font(.system(size: 13))
-                    .foregroundStyle(StudioTheme.textMuted)
+        VStack(alignment: .leading, spacing: 10) {
+            StudioSectionHeader("NEW DOWNLOAD", icon: "arrow.down.to.line", showDivider: false)
 
-                TextField("Paste URL — Flickr, YouTube, Vimeo, Are.na, Cosmos, Instagram...", text: $urlInput)
+            // Single-line intake bar
+            HStack(spacing: 8) {
+                TextField("Paste a link — Are.na, Cosmos, YouTube, Flickr…", text: $urlInput)
                     .textFieldStyle(.plain)
-                    .font(StudioTheme.mono(12.5))
+                    .font(StudioTheme.mono(12))
                     .foregroundStyle(StudioTheme.textPrimary)
                     .focused($isURLFocused)
                     .onSubmit { submitDownload() }
 
-                if !urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(detectedEngine.label)
-                        .font(StudioTheme.mono(10.5, weight: .medium))
-                        .foregroundStyle(StudioTheme.accentDownload)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            Capsule()
-                                .fill(StudioTheme.accentDownload.opacity(0.14))
-                                .overlay(
-                                    Capsule().stroke(StudioTheme.accentDownload.opacity(0.32), lineWidth: 1)
-                                )
-                        )
-                }
-
-                // Destination Folder Selector
+                // Destination folder selector
                 Button {
                     pickDestinationFolder()
                 } label: {
@@ -193,61 +167,90 @@ struct DownloadCenterView: View {
                             .fill(resolvedDestination.path.hasPrefix("/Volumes/") ? StudioTheme.accentOnline : StudioTheme.textSecondary)
                             .frame(width: 6, height: 6)
                         Text(resolvedDestination.lastPathComponent)
-                            .font(StudioTheme.ui(12, weight: .medium))
+                            .font(StudioTheme.ui(11.5, weight: .medium))
                             .foregroundStyle(StudioTheme.textPrimary)
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 9)
+                    .frame(height: 28)
                     .background(
-                        RoundedRectangle(cornerRadius: 6)
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                             .fill(StudioTheme.bgSurface)
                             .overlay(
-                                RoundedRectangle(cornerRadius: 6)
+                                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                     .stroke(StudioTheme.borderHairline, lineWidth: 1)
                             )
                     )
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("Choose destination folder (Local or ZimaOS SMB)")
 
-                // Primary Submit CTA
+                // Condensed Download CTA
                 Button {
                     submitDownload()
                 } label: {
-                    HStack(spacing: 5) {
-                        Text("Download")
-                            .font(StudioTheme.ui(12, weight: .medium))
-                        Text("↵")
-                            .font(StudioTheme.mono(10.5))
-                            .foregroundStyle(StudioTheme.textMuted)
-                    }
-                    .foregroundStyle(StudioTheme.bgCanvas)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                  ? StudioTheme.textSecondary.opacity(0.6)
-                                  : StudioTheme.textPrimary)
-                    )
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(canSubmit ? StudioTheme.bgCanvas : StudioTheme.textMuted)
+                        .frame(width: 30, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                .fill(canSubmit ? StudioTheme.textPrimary : StudioTheme.bgSurface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                        .stroke(canSubmit ? Color.clear : StudioTheme.borderHairline, lineWidth: 1)
+                                )
+                        )
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canSubmit)
+                .help("Download (↵)")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.leading, 12)
+            .padding(.trailing, 7)
+            .padding(.vertical, 7)
             .background(
-                RoundedRectangle(cornerRadius: 9)
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                     .fill(StudioTheme.bgSidebar)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 9)
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                             .stroke(isURLFocused ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
                     )
             )
 
-            // Quiet Options Strip
-            HStack(spacing: 16) {
+            // Quiet collapsible Options trigger (all technical controls hidden until clicked)
+            VStack(alignment: .leading, spacing: 10) {
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        showOptions.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .rotationEffect(.degrees(showOptions ? 90 : 0))
+                        Text("Options")
+                            .font(StudioTheme.mono(10.5))
+                    }
+                    .foregroundStyle(showOptions ? StudioTheme.textPrimary : StudioTheme.textMuted)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showOptions {
+                    optionsPanel
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+        }
+    }
+
+    private var optionsPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 14) {
                 // Engine Switcher
                 HStack(spacing: 2) {
                     ForEach(DownloadEngine.allCases) { eng in
@@ -259,10 +262,14 @@ struct DownloadCenterView: View {
                                 .font(StudioTheme.mono(10.5, weight: active ? .medium : .regular))
                                 .foregroundStyle(active ? StudioTheme.textPrimary : StudioTheme.textMuted)
                                 .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
+                                .padding(.vertical, 4)
                                 .background(
                                     RoundedRectangle(cornerRadius: 4)
                                         .fill(active ? StudioTheme.bgChip : Color.clear)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 4)
+                                                .stroke(active ? StudioTheme.borderStrong : Color.clear, lineWidth: 1)
+                                        )
                                 )
                         }
                         .buttonStyle(.plain)
@@ -270,10 +277,10 @@ struct DownloadCenterView: View {
                 }
                 .padding(2)
                 .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(StudioTheme.bgSidebar)
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(StudioTheme.bgCanvas)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 6)
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                 .stroke(StudioTheme.borderHairline, lineWidth: 1)
                         )
                 )
@@ -294,7 +301,7 @@ struct DownloadCenterView: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 5) {
                             Text(videoFormat.shortLabel)
                                 .font(StudioTheme.mono(10.5, weight: .medium))
                                 .foregroundStyle(StudioTheme.textPrimary)
@@ -302,22 +309,26 @@ struct DownloadCenterView: View {
                                 .font(.system(size: 8.5, weight: .semibold))
                                 .foregroundStyle(StudioTheme.textMuted)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
                         .background(
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(StudioTheme.bgSidebar)
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                .fill(StudioTheme.bgCanvas)
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
+                                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                         .stroke(StudioTheme.borderHairline, lineWidth: 1)
                                 )
                         )
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
-                    .help("Output format for video / audio downloads (yt-dlp)")
+                    .help("Output format for video / audio downloads")
                 }
 
+                Spacer()
+            }
+
+            HStack(spacing: 18) {
                 optionToggle(
                     "Safe SMB Transfer",
                     help: "Downloads locally first, then moves to ZimaOS on completion to avoid broken network writes.",
@@ -333,16 +344,24 @@ struct DownloadCenterView: View {
                     help: "Paces requests and automatically backs off on rate limits (recommended for Flickr & large albums).",
                     isOn: $politeRateLimit
                 )
-
                 Spacer()
             }
         }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                .fill(StudioTheme.bgSidebar)
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                )
+        )
     }
 
     // MARK: - Tool Installer Banner (Shown Only When Missing Tools)
 
     private var toolInstallerBanner: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             toolStatusPill("yt-dlp", installed: downloads.ytDlpPath != nil)
             toolStatusPill("gallery-dl", installed: downloads.galleryDlPath != nil)
             toolStatusPill("ffmpeg", installed: downloads.ffmpegPath != nil)
@@ -359,7 +378,7 @@ struct DownloadCenterView: View {
             if downloads.isInstallingTools {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text(downloads.toolInstallStatus ?? "Installing...")
+                    Text(downloads.toolInstallStatus ?? "Installing…")
                         .font(StudioTheme.mono(11))
                         .foregroundStyle(StudioTheme.textSecondary)
                 }
@@ -370,61 +389,78 @@ struct DownloadCenterView: View {
                 .buttonStyle(.plain)
                 .font(StudioTheme.ui(11.5, weight: .medium))
                 .foregroundStyle(StudioTheme.bgCanvas)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
-                .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                 .fill(StudioTheme.bgSurface)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8)
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .stroke(StudioTheme.borderHairline, lineWidth: 1)
                 )
         )
     }
 
-    // MARK: - Filter Bar & Border-Centric Transfer Queue
+    // MARK: - Queue Section (Active / Done + Clear Finished)
 
     private var queueSection: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Minimal Filter Tabs
-            HStack(spacing: 4) {
-                ForEach(DownloadFilter.allCases) { tab in
-                    let active = filter == tab
-                    let c = count(for: tab)
-                    Button {
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            filter = tab
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(tab.rawValue)
-                                .font(StudioTheme.ui(12, weight: active ? .medium : .regular))
-                                .foregroundStyle(active ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                            if c > 0 {
-                                Text("\(c)")
-                                    .font(StudioTheme.mono(10))
-                                    .foregroundStyle(active ? StudioTheme.textSecondary : StudioTheme.textMuted)
+            StudioSectionHeader("QUEUE", icon: "list.bullet") {
+                if !downloads.jobs.isEmpty {
+                    HStack(spacing: 12) {
+                        HStack(spacing: 2) {
+                            ForEach(DownloadFilter.allCases) { tab in
+                                let isSelected = filter == tab
+                                let c = count(for: tab)
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        filter = tab
+                                    }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Text(tab.rawValue)
+                                            .font(StudioTheme.ui(11.5, weight: isSelected ? .medium : .regular))
+                                            .foregroundStyle(isSelected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                                        if c > 0 {
+                                            Text("\(c)")
+                                                .font(StudioTheme.mono(10))
+                                                .foregroundStyle(isSelected ? StudioTheme.textSecondary : StudioTheme.textMuted)
+                                        }
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                            .fill(isSelected ? StudioTheme.bgSurface : Color.clear)
+                                    )
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(active ? StudioTheme.bgSurface : Color.clear)
-                        )
+
+                        if !doneJobs.isEmpty {
+                            Rectangle()
+                                .fill(StudioTheme.borderHairline)
+                                .frame(width: 1, height: 12)
+
+                            Button("Clear Finished") {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    downloads.clearCompleted()
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .font(StudioTheme.ui(11.5, weight: .medium))
+                            .foregroundStyle(StudioTheme.textSecondary)
+                            .contentShape(Rectangle())
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
-                Spacer()
-            }
-            .padding(.bottom, 12)
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
             }
 
             if filteredJobs.isEmpty {
@@ -433,9 +469,6 @@ struct DownloadCenterView: View {
                 LazyVStack(spacing: 0) {
                     ForEach(filteredJobs) { job in
                         transferRow(job)
-                            .overlay(alignment: .bottom) {
-                                Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
-                            }
                     }
                 }
             }
@@ -443,88 +476,63 @@ struct DownloadCenterView: View {
     }
 
     private func transferRow(_ job: DownloadJob) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 14) {
-                // Left minimal glyph tile
+        let isActive = job.status == .downloading || job.status == .movingToDestination || job.status == .queued
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                // Minimal glyph tile
                 ZStack {
-                    RoundedRectangle(cornerRadius: 7)
-                        .fill(StudioTheme.bgSurface)
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(StudioTheme.bgSidebar)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 7)
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                 .stroke(StudioTheme.borderHairline, lineWidth: 1)
                         )
-                        .frame(width: 34, height: 34)
+                        .frame(width: 28, height: 28)
                     statusIcon(for: job.status)
                 }
 
-                // Title + Progress Stack
-                VStack(alignment: .leading, spacing: 6) {
+                // Title + Quiet single-line metadata
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(job.title)
+                        .font(StudioTheme.ui(12.5, weight: .medium))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
                     HStack(spacing: 8) {
-                        Text(job.title)
-                            .font(StudioTheme.ui(13, weight: .medium))
-                            .foregroundStyle(StudioTheme.textPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-
-                        Text(job.resolvedEngine.label)
-                            .font(StudioTheme.mono(10, weight: .medium))
-                            .foregroundStyle(StudioTheme.textSecondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: 4))
-
                         Text("→ \(job.destinationFolder.lastPathComponent)")
                             .font(StudioTheme.mono(10.5))
                             .foregroundStyle(StudioTheme.textMuted)
                             .lineLimit(1)
 
-                        Spacer(minLength: 8)
-
-                        // Right-aligned tabular progress summary
-                        if let total = job.totalFiles, total > 0, job.status == .downloading {
-                            Text("\(job.filesDownloaded) / \(total) · \(Int(job.progress * 100))%")
-                                .font(StudioTheme.mono(11, weight: .medium))
-                                .foregroundStyle(StudioTheme.textPrimary)
-                        } else if job.status == .downloading && job.progress > 0 {
-                            Text("\(Int(job.progress * 100))%")
-                                .font(StudioTheme.mono(11, weight: .medium))
-                                .foregroundStyle(StudioTheme.textPrimary)
+                        if !job.detailText.isEmpty {
+                            Text(job.detailText)
+                                .font(StudioTheme.mono(10.5))
+                                .foregroundStyle(job.status == .failed ? StudioTheme.accentError : StudioTheme.textMuted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                     }
-
-                    // Progress Bar (Determinate when percentage/total known, smooth linear indeterminate otherwise)
-                    if job.status == .downloading || job.status == .movingToDestination {
-                        if job.progress > 0 {
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(StudioTheme.bgChip).frame(height: 3)
-                                    Capsule()
-                                        .fill(StudioTheme.accentDownload)
-                                        .frame(width: max(8, geo.size.width * job.progress), height: 3)
-                                        .animation(.easeOut(duration: 0.2), value: job.progress)
-                                }
-                            }
-                            .frame(height: 3)
-                        } else {
-                            ProgressView()
-                                .progressViewStyle(.linear)
-                                .controlSize(.mini)
-                                .tint(StudioTheme.accentDownload)
-                        }
-                    }
-
-                    // Subtle single-line telemetry
-                    Text(job.detailText)
-                        .font(StudioTheme.mono(11))
-                        .foregroundStyle(job.status == .failed ? StudioTheme.accentError : StudioTheme.textMuted)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
                 }
 
-                // Right Contextual Actions (Zero Clutter)
+                Spacer(minLength: 10)
+
+                // Tabular percentage when active
+                if let total = job.totalFiles, total > 0, job.status == .downloading {
+                    Text("\(job.filesDownloaded)/\(total) · \(Int(job.progress * 100))%")
+                        .font(StudioTheme.mono(11, weight: .medium))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                } else if job.status == .downloading && job.progress > 0 {
+                    Text("\(Int(job.progress * 100))%")
+                        .font(StudioTheme.mono(11, weight: .medium))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                }
+
+                // Contextual actions
                 HStack(spacing: 6) {
                     if job.status == .completed {
-                        rowActionButton("Folder", icon: "folder") {
+                        rowActionButton("Reveal", icon: "folder") {
                             NSWorkspace.shared.open(job.destinationFolder)
                         }
                     }
@@ -532,6 +540,7 @@ struct DownloadCenterView: View {
                     if job.status == .failed || job.status == .cancelled {
                         rowActionButton("Retry", icon: "arrow.clockwise") {
                             downloads.retryJob(job.id)
+                            filter = .active
                         }
                     }
 
@@ -543,15 +552,16 @@ struct DownloadCenterView: View {
                         Image(systemName: "terminal")
                             .font(.system(size: 11))
                             .foregroundStyle(expandedLogJobID == job.id ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                            .frame(width: 28, height: 26)
+                            .frame(width: 26, height: 26)
                             .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(expandedLogJobID == job.id ? StudioTheme.bgChip : StudioTheme.bgSurface)
+                                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                    .fill(expandedLogJobID == job.id ? StudioTheme.bgChip : StudioTheme.bgSidebar)
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 6)
+                                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                             .stroke(StudioTheme.borderHairline, lineWidth: 1)
                                     )
                             )
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("Toggle live logs")
@@ -563,15 +573,16 @@ struct DownloadCenterView: View {
                             Image(systemName: "xmark")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(StudioTheme.textSecondary)
-                                .frame(width: 28, height: 26)
+                                .frame(width: 26, height: 26)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .fill(StudioTheme.bgSurface)
+                                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                        .fill(StudioTheme.bgSidebar)
                                         .overlay(
-                                            RoundedRectangle(cornerRadius: 6)
+                                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                                 .stroke(StudioTheme.borderHairline, lineWidth: 1)
                                         )
                                 )
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help("Cancel download")
@@ -579,12 +590,12 @@ struct DownloadCenterView: View {
                 }
             }
 
-            // Expandable Auto-Scrolling Monospace Log Drawer
+            // Expandable auto-scrolling monospace log drawer
             if expandedLogJobID == job.id {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical) {
                         VStack(alignment: .leading, spacing: 0) {
-                            Text(job.logs.isEmpty ? "Waiting for output..." : job.logs)
+                            Text(job.logs.isEmpty ? "Waiting for output…" : job.logs)
                                 .font(StudioTheme.mono(10.5))
                                 .foregroundStyle(StudioTheme.textSecondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -595,10 +606,10 @@ struct DownloadCenterView: View {
                     .frame(height: 140)
                     .padding(12)
                     .background(
-                        RoundedRectangle(cornerRadius: 7)
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                             .fill(StudioTheme.bgDarkroom)
                             .overlay(
-                                RoundedRectangle(cornerRadius: 7)
+                                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                     .stroke(StudioTheme.borderHairline, lineWidth: 1)
                             )
                     )
@@ -606,10 +617,34 @@ struct DownloadCenterView: View {
                         proxy.scrollTo("log-bottom", anchor: .bottom)
                     }
                 }
-                .padding(.leading, 48)
+                .padding(.leading, 40)
             }
         }
-        .padding(.vertical, 14)
+        .padding(.vertical, 13)
+        .overlay(alignment: .bottom) {
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(StudioTheme.borderHairline.opacity(0.75))
+                    .frame(height: 1)
+
+                if isActive {
+                    if job.progress > 0 {
+                        GeometryReader { geo in
+                            Rectangle()
+                                .fill(StudioTheme.accentDownload)
+                                .frame(width: max(8, geo.size.width * job.progress), height: 2)
+                                .animation(.easeOut(duration: 0.2), value: job.progress)
+                        }
+                        .frame(height: 2)
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .controlSize(.mini)
+                            .tint(StudioTheme.accentDownload)
+                    }
+                }
+            }
+        }
         .contextMenu {
             Button("Copy Source URL") {
                 NSPasteboard.general.clearContents()
@@ -626,27 +661,16 @@ struct DownloadCenterView: View {
     }
 
     private var emptyQueueView: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "arrow.down.to.line.compact")
-                .font(.system(size: 24, weight: .light))
-                .foregroundStyle(StudioTheme.textMuted)
-            Text(filter == .all ? "No downloads yet" : "No \(filter.rawValue.lowercased()) downloads")
-                .font(StudioTheme.ui(13.5, weight: .medium))
+        VStack(spacing: 6) {
+            Text(downloads.jobs.isEmpty ? "No downloads yet" : "No \(filter.rawValue.lowercased()) downloads")
+                .font(StudioTheme.ui(12.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textSecondary)
-            Text("Paste any gallery or video URL above. Completed assets automatically appear in your library.")
-                .font(StudioTheme.ui(12))
+            Text("Completed assets automatically appear in your library.")
+                .font(StudioTheme.ui(11.5))
                 .foregroundStyle(StudioTheme.textMuted)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 380)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 56)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [5, 5]))
-                .foregroundStyle(StudioTheme.borderHairline)
-        )
-        .padding(.top, 16)
+        .padding(.vertical, 48)
     }
 
     // MARK: - Helpers
@@ -663,13 +687,14 @@ struct DownloadCenterView: View {
             .padding(.horizontal, 9)
             .frame(height: 26)
             .background(
-                RoundedRectangle(cornerRadius: 6)
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                     .fill(StudioTheme.bgSurface)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6)
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                             .stroke(StudioTheme.borderHairline, lineWidth: 1)
                     )
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -681,7 +706,7 @@ struct DownloadCenterView: View {
             HStack(spacing: 6) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(isOn.wrappedValue ? StudioTheme.accentOnline.opacity(0.14) : StudioTheme.bgSidebar)
+                        .fill(isOn.wrappedValue ? StudioTheme.accentOnline.opacity(0.14) : StudioTheme.bgCanvas)
                         .overlay(
                             RoundedRectangle(cornerRadius: 4)
                                 .stroke(isOn.wrappedValue ? StudioTheme.accentOnline.opacity(0.45) : StudioTheme.borderHairline, lineWidth: 1)
@@ -697,6 +722,7 @@ struct DownloadCenterView: View {
                     .font(StudioTheme.ui(11.5))
                     .foregroundStyle(StudioTheme.textSecondary)
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(help)
@@ -713,7 +739,7 @@ struct DownloadCenterView: View {
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
-        .background(StudioTheme.bgCanvas, in: RoundedRectangle(cornerRadius: 5))
+        .background(StudioTheme.bgCanvas, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
     }
 
     @ViewBuilder
@@ -721,19 +747,19 @@ struct DownloadCenterView: View {
         switch status {
         case .completed:
             Image(systemName: "checkmark")
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(StudioTheme.accentOnline)
         case .failed:
             Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(StudioTheme.accentError)
         case .cancelled:
             Image(systemName: "xmark")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(StudioTheme.textMuted)
         default:
             Image(systemName: "arrow.down")
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(StudioTheme.accentDownload)
         }
     }
@@ -775,6 +801,7 @@ struct DownloadCenterView: View {
             politeRateLimit: politeRateLimit,
             videoFormat: videoFormat
         )
+        filter = .active
         urlInput = ""
     }
 }

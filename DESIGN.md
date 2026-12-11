@@ -36,6 +36,11 @@ The Figma source is at https://www.figma.com/design/ma6nSyZ6tA7BBXMHOi1scX. It d
 ## Shapes
 - Strict 2-radius system: `6pt` (`radiusCard` / `radiusControl`) for cards, inputs, tooltips, and buttons; `10pt` (`radiusMenu`) for floating menus.
 
+## Settings & Downloads
+- Both share the exact `48pt` top bar rhythm (`16pt` horizontal padding, `13.5pt` medium title, `topBarLeadingClearance` when sidebar collapses) and use `StudioSectionHeader` (`12.5pt` uppercase SF Mono + `12pt` icon in `textMuted`, matching sidebar `LIBRARY`/`SOURCES`).
+- **Settings:** flat hairline-separated rows directly on `bgCanvas` (zero heavy boxed cards), custom Studio Dark segmented cache limit picker, and a `4pt` hairline storage meter.
+- **Downloads:** single-line URL bar with destination picker + condensed `↓` action, all technical options hidden behind a collapsible `Options` disclosure, and a `QUEUE` with `Active` / `Done` tabs, inline `Clear Finished`, and embedded `2pt` progress rules.
+
 ## Toolbar
 - **Top-right buttons** are bare 30×26 icons, 8pt apart, in both the grid (Layout, Sort, Inspector) and the viewer (Edit, Crop, Inspector).
   - A button shows a box (`bgChip` fill, hairline border) only while it's active: Inspector while open, Layout or Sort while its menu is open, Edit or Crop while on.

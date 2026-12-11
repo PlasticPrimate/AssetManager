@@ -59,10 +59,11 @@ struct LightboxView: View {
 
     private static var filmstripChromeTransition: AnyTransition {
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return .opacity }
-        return .asymmetric(
-            insertion: .opacity.combined(with: .offset(y: 28)),
-            removal: .opacity
-        )
+        return .opacity.combined(with: .offset(y: 28))
+    }
+
+    private var isClosingViewer: Bool {
+        library.lightboxAssetID == nil
     }
 
     var body: some View {
@@ -137,15 +138,19 @@ struct LightboxView: View {
 
                 // Centered, Preloaded Bottom Filmstrip
                 if !isChromeless {
+                    let slideDown = isClosingViewer && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
                     ZStack {
                         Color.clear
                         if !deferHeavyOpenChrome {
                             filmstripView
+                                .offset(y: slideDown ? 28 : 0)
+                                .animation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.22), value: slideDown)
                                 .transition(Self.filmstripChromeTransition)
                         }
                     }
                     .frame(height: 68)
                     .clipped()
+                    .transition(Self.filmstripChromeTransition)
                 }
             }
 

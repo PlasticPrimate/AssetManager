@@ -322,7 +322,16 @@ extension LightboxView {
     func preloadNeighbors() {
         preloadTask?.cancel()
         let items = library.filteredAssets
-        guard let idx = items.firstIndex(where: { $0.id == asset.id }) else { return }
+        let idx: Int
+        if library.drag.cachedLayout?.key.listVersion == library.listVersion,
+           let cached = library.drag.cachedLayout?.indexByID[asset.id],
+           items.indices.contains(cached), items[cached].id == asset.id {
+            idx = cached
+        } else if let found = items.firstIndex(where: { $0.id == asset.id }) {
+            idx = found
+        } else {
+            return
+        }
 
         // Priority order for full-res Lightbox preloading: next, prev, next+1, prev-1
         let neighborOffsets = [1, -1, 2, -2]

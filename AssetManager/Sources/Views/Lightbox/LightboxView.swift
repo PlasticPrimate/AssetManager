@@ -28,10 +28,22 @@ struct LightboxView: View {
     @ViewState var cropInsetY: CGFloat = 0.1
     @ViewState var dragStartCropInsets: (x: CGFloat, y: CGFloat)? = nil
     @ViewState var isSavingCrop: Bool = false
+    @ViewState var isOpeningChromeReady: Bool = false
     @ViewState var preloadTask: Task<Void, Never>?
 
     var isHeroFlying: Bool {
         library.heroHiddenID == asset.id || library.pendingHeroOpen?.assetID == asset.id
+    }
+
+    /// True during the first ~180ms of a HeroZoom open flight: keeps the exact stage geometry
+    /// mounted so `beginHeroOpen` targets 0.0px alignment, while deferring heavy `NSScrollView`
+    /// bitmap upload and 81-item filmstrip construction so Core Animation never drops frames mid-flight.
+    var deferHeavyOpenChrome: Bool {
+        !isOpeningChromeReady && (library.heroZoom?.isOpening == true || library.pendingHeroOpen != nil)
+    }
+
+    var isHeroOpening: Bool {
+        library.heroZoom?.isOpening == true || library.pendingHeroOpen != nil
     }
 
     var displayPath: (folder: String, file: String) {
@@ -44,8 +56,12 @@ struct LightboxView: View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
                 if !isChromeless {
-                    topBar
-                        .transition(.opacity)
+                    if deferHeavyOpenChrome {
+                        Color.clear.frame(height: 48)
+                    } else {
+                        topBar
+                            .transition(.opacity)
+                    }
                 }
 
                 if !isChromeless && isEditBarVisible && asset.mediaType == .image {
@@ -57,14 +73,16 @@ struct LightboxView: View {
                 HStack(spacing: 0) {
                     GeometryReader { stageGeo in
                         ZStack {
-                            StudioTheme.bgDarkroom
+                            (isHeroOpening ? Color.clear : StudioTheme.bgDarkroom)
 
-                            mediaStage(in: stageGeo.size)
-                                // Hidden while the zoom flies in or out; the flying copy stands in for it.
-                                .opacity(isHeroFlying ? 0 : 1)
+                            if !deferHeavyOpenChrome {
+                                mediaStage(in: stageGeo.size)
+                                    // Hidden while the zoom flies in or out; the flying copy stands in for it.
+                                    .opacity(isHeroFlying ? 0 : 1)
+                            }
 
                             // Subtle Left / Right Navigation Chevrons
-                            if !isChromeless && !isCropping {
+                            if !isChromeless && !isCropping && !deferHeavyOpenChrome {
                                 HStack {
                                     navButton("chevron.left") {
                                         library.endHeroZoomNow()
@@ -106,8 +124,12 @@ struct LightboxView: View {
 
                 // Centered, Preloaded Bottom Filmstrip
                 if !isChromeless {
-                    filmstripView
-                        .transition(.opacity)
+                    if deferHeavyOpenChrome {
+                        Color.clear.frame(height: 68)
+                    } else {
+                        filmstripView
+                            .transition(.opacity)
+                    }
                 }
             }
 
@@ -129,8 +151,22 @@ struct LightboxView: View {
                 .zIndex(5)
             }
         }
-        .background(StudioTheme.bgDarkroom)
+        .background(isHeroOpening ? Color.clear : StudioTheme.bgDarkroom)
         .ignoresSafeArea(.container, edges: .top)
+        .task {
+            guard isHeroOpening else {
+                isOpeningChromeReady = true
+                return
+            }
+            // Wait past the fast opening phase of the 0.32s GPU flight (~180ms) before mounting
+            // ZoomableImageScrollView + the 81-item filmstrip, so Core Animation never drops frames
+            // mid-flight while still giving the real viewer 140ms to settle before 0.32s handoff.
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.14)) {
+                isOpeningChromeReady = true
+            }
+        }
         .onChange(of: isChromeless, initial: true) { _, value in
             library.lightboxIsChromeless = value
         }
@@ -275,11 +311,10 @@ struct LightboxView: View {
                 }
             }
 
-            // Avoid competing with the open glide on slow NAS reads; local photos warm neighbors right away
-            // so pressing Right/Left immediately after opening stays instant.
-            if library.heroZoom != nil {
-                let waitMs = LibraryStore.isLocalFastPath(item: asset, roots: library.roots) ? 40 : 360
-                try? await Task.sleep(for: .milliseconds(waitMs))
+            // Never compete with the 0.32s open zoom flight on either local or NAS folders:
+            // wait until the flight has landed before warming neighbors.
+            if library.heroZoom != nil || library.pendingHeroOpen != nil {
+                try? await Task.sleep(for: .milliseconds(350))
                 guard !Task.isCancelled else { return }
             }
             preloadNeighbors()

@@ -775,12 +775,30 @@ final class HeroBackdropHostView: NSView {
         CATransaction.setDisableActions(true)
         backdropLayer.frame = bounds
         backdropLayer.removeAnimation(forKey: "backdropFade")
-        guard zoom.isOpening, zoom.isAnimated else {
+        guard zoom.isAnimated else {
             backdropLayer.opacity = 0
             CATransaction.commit()
             return
         }
         let currentOpacity = backdropLayer.presentation()?.opacity ?? backdropLayer.opacity
+        if !zoom.isOpening {
+            // Normal close uses LightboxView's .transition(.opacity); only animate out here if
+            // reversing an open mid-flight while this GPU backdrop was already visible.
+            if currentOpacity > 0.01 {
+                let fadeOut = CABasicAnimation(keyPath: "opacity")
+                fadeOut.fromValue = currentOpacity
+                fadeOut.toValue = Float(0.0)
+                fadeOut.duration = 0.24
+                fadeOut.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                fadeOut.isRemovedOnCompletion = true
+                backdropLayer.opacity = 0
+                backdropLayer.add(fadeOut, forKey: "backdropFade")
+            } else {
+                backdropLayer.opacity = 0
+            }
+            CATransaction.commit()
+            return
+        }
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = currentOpacity
         fade.toValue = Float(1.0)

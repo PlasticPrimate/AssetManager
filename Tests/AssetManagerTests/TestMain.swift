@@ -478,10 +478,28 @@ struct AssetManagerTestMain {
             let lightboxSrc = (try? String(contentsOf: lightboxPath, encoding: .utf8)) ?? ""
             let bgDarkroomCount = lightboxSrc.components(separatedBy: "StudioTheme.bgDarkroom").count - 1
             let singleDarkroomOK = !lightboxSrc.isEmpty && bgDarkroomCount == 1
+            // Centered 2pt selection ring overlay matches AssetTileView's `.stroke(accentFocus, lineWidth: 2)`
+            // (+1pt outer expansion, cornerRadius + 1, unclipped sibling layer above imageLayer).
+            let heroHost = HeroLayerHostView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+            heroHost.apply(
+                zoom: normalCloseHero,
+                image: img560,
+                containerSize: CGSize(width: 800, height: 600),
+                origin: .zero,
+                onComplete: { _ in }
+            )
+            let borderAlignedOK = heroHost.imageLayer.borderWidth == 0
+                && heroHost.borderLayer.superlayer === heroHost.layer
+                && heroHost.borderLayer.borderWidth == 2.0
+                && heroHost.borderLayer.bounds == CGRect(x: 0, y: 0, width: 102, height: 102)
+                && heroHost.borderLayer.position == heroHost.imageLayer.position
+                && heroHost.borderLayer.cornerRadius == 7.0
+                && heroHost.borderLayer.opacity == 1.0
+                && heroHost.borderLayer.animation(forKey: "borderFlight") != nil
             TestRunner.check(
-                timingOK && singleDarkroomOK,
-                "Viewer transition contract prevents top-bar overlap, lingering close chrome, and duplicate darkroom bands",
-                "timingOK=\(timingOK) revDur=\(revAnimDuration) bgDarkroomCount=\(bgDarkroomCount)"
+                timingOK && singleDarkroomOK && borderAlignedOK,
+                "Viewer transition contract prevents top-bar overlap, lingering close chrome, duplicate darkroom bands, and border nudge",
+                "timingOK=\(timingOK) revDur=\(revAnimDuration) bgDarkroomCount=\(bgDarkroomCount) borderAligned=\(borderAlignedOK)"
             )
 
             // 7. HeroZoom.awaitWithBudget returns fast decodes immediately and caps slow decodes cleanly
@@ -992,9 +1010,10 @@ struct AssetManagerTestMain {
             endZoom.isAnimated = true
             heroHost.apply(zoom: endZoom, image: sample, containerSize: CGSize(width: 1200, height: 800), origin: .zero) { _ in }
             let flightGroup = heroLayer.animation(forKey: "heroFlight") as? CAAnimationGroup
+            let borderGroup = heroHost.borderLayer.animation(forKey: "borderFlight") as? CAAnimationGroup
             let hasCAFlight = flightGroup?.animations?.count == 3
                 && (flightGroup?.animations?.allSatisfy { $0 is CASpringAnimation } == true)
-                && heroLayer.animation(forKey: "borderFade") != nil
+                && borderGroup?.animations?.count == 4
             let endPosOK = abs(heroLayer.position.x - 600) < 0.01 && abs(heroLayer.position.y - 400) < 0.01
             let expectedScale = NSScreen.main?.backingScaleFactor ?? 2.0
             let retinaScaleOK = abs(heroLayer.contentsScale - expectedScale) < 0.01

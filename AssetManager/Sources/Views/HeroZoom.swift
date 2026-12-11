@@ -546,14 +546,27 @@ private struct HeroOverlayRepresentable: NSViewRepresentable {
 /// Core Animation GPU render server, sharing `ZoomableImageScrollView.configureLayerFiltering`
 /// so the flying zoom image and settled viewer image render through the exact same trilinear filter.
 final class HeroLayerHostView: NSView {
+    static let selectionStrokeWidth: CGFloat = 2.0
     private static let accentFocusCGColor = NSColor(srgbRed: 232.0 / 255.0, green: 232.0 / 255.0, blue: 238.0 / 255.0, alpha: 1.0).cgColor
-    private static let accentClearCGColor = NSColor(srgbRed: 232.0 / 255.0, green: 232.0 / 255.0, blue: 238.0 / 255.0, alpha: 0.0).cgColor
 
     let imageLayer = CALayer()
+    /// Sibling overlay layer for the card's `2pt` centered selection stroke (matching SwiftUI's
+    /// `RoundedRectangle(cornerRadius: 6).stroke(accentFocus, lineWidth: 2)` — `1pt` outside and `1pt`
+    /// inside `imageLayer.bounds`, never clipped by `masksToBounds`, so close handoff has zero border nudge).
+    let borderLayer = CALayer()
     private let titleScrimLayer = CALayer()
     private let titleTextLayer = CATextLayer()
     private var currentImage: NSImage?
     private var lastAppliedToken: UUID?
+
+    static func borderBounds(for imageBounds: CGRect) -> CGRect {
+        let expand = selectionStrokeWidth / 2
+        return CGRect(x: 0, y: 0, width: imageBounds.width + expand * 2, height: imageBounds.height + expand * 2)
+    }
+
+    static func borderCornerRadius(for imageRadius: CGFloat) -> CGFloat {
+        imageRadius + selectionStrokeWidth / 2
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -591,12 +604,25 @@ final class HeroLayerHostView: NSView {
         titleScrimLayer.addSublayer(titleTextLayer)
         imageLayer.addSublayer(titleScrimLayer)
         layer?.addSublayer(imageLayer)
+
+        borderLayer.backgroundColor = nil
+        borderLayer.borderWidth = Self.selectionStrokeWidth
+        borderLayer.borderColor = Self.accentFocusCGColor
+        borderLayer.cornerCurve = .continuous
+        borderLayer.opacity = 0
+        borderLayer.contentsScale = scale
+        borderLayer.actions = [
+            "opacity": NSNull(), "bounds": NSNull(), "position": NSNull(),
+            "frame": NSNull(), "cornerRadius": NSNull(), "borderColor": NSNull(), "borderWidth": NSNull()
+        ]
+        layer?.addSublayer(borderLayer)
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         imageLayer.contentsScale = scale
+        borderLayer.contentsScale = scale
         titleScrimLayer.contentsScale = scale
         titleTextLayer.contentsScale = scale
     }
@@ -660,22 +686,24 @@ final class HeroLayerHostView: NSView {
         guard lastAppliedToken != zoom.token else { return }
         lastAppliedToken = zoom.token
 
+        let endBorderBounds = Self.borderBounds(for: endBounds)
+        let endBorderRadius = Self.borderCornerRadius(for: endRadius)
+
         if !zoom.isAnimated {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             imageLayer.removeAnimation(forKey: "heroFlight")
-            imageLayer.removeAnimation(forKey: "borderFade")
+            borderLayer.removeAnimation(forKey: "borderFlight")
             titleScrimLayer.removeAnimation(forKey: "titleFade")
             imageLayer.bounds = endBounds
             imageLayer.position = endPos
             imageLayer.cornerRadius = endRadius
-            if zoom.isOpening {
-                imageLayer.borderWidth = 1.5
-                imageLayer.borderColor = Self.accentFocusCGColor
-            } else {
-                imageLayer.borderWidth = 0
-                imageLayer.borderColor = Self.accentClearCGColor
-            }
+            imageLayer.borderWidth = 0
+            borderLayer.bounds = endBorderBounds
+            borderLayer.position = endPos
+            borderLayer.cornerRadius = endBorderRadius
+            borderLayer.contentsScale = scale
+            borderLayer.opacity = zoom.isOpening ? 1.0 : 0.0
             if zoom.isOpening, let title = zoom.titleText {
                 layoutTitleScrim(forWidth: endBounds.width, text: title)
                 titleScrimLayer.opacity = 1
@@ -705,6 +733,22 @@ final class HeroLayerHostView: NSView {
             startRadius = max(0, zoom.fromCornerRadius)
         }
 
+        let borderStartBounds: CGRect
+        let borderStartPos: CGPoint
+        let borderStartRadius: CGFloat
+        let borderStartOpacity: Float
+        if isReversal, let bp = borderLayer.presentation() {
+            borderStartBounds = bp.bounds
+            borderStartPos = bp.position
+            borderStartRadius = bp.cornerRadius
+            borderStartOpacity = bp.opacity
+        } else {
+            borderStartBounds = Self.borderBounds(for: startBounds)
+            borderStartPos = startPos
+            borderStartRadius = Self.borderCornerRadius(for: startRadius)
+            borderStartOpacity = zoom.isOpening ? 1.0 : 0.0
+        }
+
         let posAnim = HeroZoom.makeSpringAnimation(keyPath: "position", from: NSValue(point: startPos), to: NSValue(point: endPos))
         let boundsAnim = HeroZoom.makeSpringAnimation(keyPath: "bounds", from: NSValue(rect: startBounds), to: NSValue(rect: endBounds))
         let radiusAnim = HeroZoom.makeSpringAnimation(keyPath: "cornerRadius", from: startRadius, to: endRadius)
@@ -723,35 +767,44 @@ final class HeroLayerHostView: NSView {
             }
         }
         imageLayer.removeAnimation(forKey: "heroFlight")
-        imageLayer.removeAnimation(forKey: "borderFade")
+        borderLayer.removeAnimation(forKey: "borderFlight")
         imageLayer.bounds = endBounds
         imageLayer.position = endPos
         imageLayer.cornerRadius = endRadius
-        imageLayer.borderWidth = 1.5
-        imageLayer.borderColor = zoom.isOpening ? Self.accentClearCGColor : Self.accentFocusCGColor
+        imageLayer.borderWidth = 0
         imageLayer.add(group, forKey: "heroFlight")
 
-        // Smoothly dissolve the card's selection border on lift-off and back in on close landing (no 1-frame pop).
-        let borderAnim = CABasicAnimation(keyPath: "borderColor")
+        // Track card geometry on the exact same GPU spring while dissolving the centered `2pt` selection ring
+        // out on open lift-off and back in on close landing (exact pixel match with AssetTileView.stroke).
+        let borderPosAnim = HeroZoom.makeSpringAnimation(keyPath: "position", from: NSValue(point: borderStartPos), to: NSValue(point: endPos))
+        let borderBoundsAnim = HeroZoom.makeSpringAnimation(keyPath: "bounds", from: NSValue(rect: borderStartBounds), to: NSValue(rect: endBorderBounds))
+        let borderRadiusAnim = HeroZoom.makeSpringAnimation(keyPath: "cornerRadius", from: borderStartRadius, to: endBorderRadius)
+        let borderFade = CABasicAnimation(keyPath: "opacity")
         if zoom.isOpening {
-            borderAnim.fromValue = Self.accentFocusCGColor
-            borderAnim.toValue = Self.accentClearCGColor
-            borderAnim.beginTime = 0
-            borderAnim.duration = 0.12
-            borderAnim.fillMode = .forwards
+            borderFade.fromValue = borderStartOpacity
+            borderFade.toValue = Float(0.0)
+            borderFade.beginTime = 0
+            borderFade.duration = 0.12
+            borderFade.fillMode = .forwards
+            borderLayer.opacity = 0
         } else {
-            borderAnim.fromValue = Self.accentClearCGColor
-            borderAnim.toValue = Self.accentFocusCGColor
-            borderAnim.beginTime = HeroZoom.ChromeTiming.closeScrimDelay
-            borderAnim.duration = HeroZoom.ChromeTiming.closeScrimDuration
-            borderAnim.fillMode = .both
+            borderFade.fromValue = borderStartOpacity
+            borderFade.toValue = Float(1.0)
+            borderFade.beginTime = (isReversal && borderStartOpacity > 0.01) ? 0 : HeroZoom.ChromeTiming.closeScrimDelay
+            borderFade.duration = HeroZoom.ChromeTiming.closeScrimDuration
+            borderFade.fillMode = .both
+            borderLayer.opacity = 1
         }
-        borderAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        borderFade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        borderLayer.bounds = endBorderBounds
+        borderLayer.position = endPos
+        borderLayer.cornerRadius = endBorderRadius
+        borderLayer.contentsScale = scale
         let borderGroup = CAAnimationGroup()
-        borderGroup.animations = [borderAnim]
+        borderGroup.animations = [borderPosAnim, borderBoundsAnim, borderRadiusAnim, borderFade]
         borderGroup.duration = HeroZoom.flightDuration
         borderGroup.isRemovedOnCompletion = true
-        imageLayer.add(borderGroup, forKey: "borderFade")
+        borderLayer.add(borderGroup, forKey: "borderFlight")
 
         // Smoothly dissolve the card's bottom title bar while tracking card width on the exact same spring
         // (fades out on open lift-off, and fades smoothly back in during the second half of close landing).

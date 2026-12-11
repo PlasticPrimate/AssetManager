@@ -496,10 +496,22 @@ struct AssetManagerTestMain {
                 && heroHost.borderLayer.cornerRadius == 7.0
                 && heroHost.borderLayer.opacity == 1.0
                 && heroHost.borderLayer.animation(forKey: "borderFlight") != nil
+            // Odd Retina-pixel card width/height (e.g. 241.5pt = 483px) must keep exact edge alignment
+            // without snapping midX onto a whole pixel (which shifted the right edge +0.5px on landing).
+            let oddRect = CGRect(x: 267.5, y: 160.0, width: 241.5, height: 241.5)
+            let oddGeom = HeroLayerHostView.layerGeometry(for: oddRect, containerHeight: 800, origin: .zero, scale: 2.0)
+            let oddMinX = oddGeom.position.x - oddGeom.bounds.width / 2
+            let oddMaxX = oddGeom.position.x + oddGeom.bounds.width / 2
+            let oddMinY = oddGeom.position.y - oddGeom.bounds.height / 2
+            let oddMaxY = oddGeom.position.y + oddGeom.bounds.height / 2
+            let oddEdgesOK = abs(oddMinX - 267.5) < 0.001
+                && abs(oddMaxX - 509.0) < 0.001
+                && abs(oddMinY - (800 - 401.5)) < 0.001
+                && abs(oddMaxY - (800 - 160.0)) < 0.001
             TestRunner.check(
-                timingOK && singleDarkroomOK && borderAlignedOK,
-                "Viewer transition contract prevents top-bar overlap, lingering close chrome, duplicate darkroom bands, and border nudge",
-                "timingOK=\(timingOK) revDur=\(revAnimDuration) bgDarkroomCount=\(bgDarkroomCount) borderAligned=\(borderAlignedOK)"
+                timingOK && singleDarkroomOK && borderAlignedOK && oddEdgesOK,
+                "Viewer transition contract prevents top-bar overlap, lingering close chrome, duplicate darkroom bands, and border/edge catch",
+                "timingOK=\(timingOK) revDur=\(revAnimDuration) bgDarkroomCount=\(bgDarkroomCount) borderAligned=\(borderAlignedOK) oddEdges=\(oddEdgesOK)"
             )
 
             // 7. HeroZoom.awaitWithBudget returns fast decodes immediately and caps slow decodes cleanly

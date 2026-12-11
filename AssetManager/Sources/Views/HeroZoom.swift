@@ -568,6 +568,28 @@ final class HeroLayerHostView: NSView {
         imageRadius + selectionStrokeWidth / 2
     }
 
+    /// Snaps the 4 outer edges (`minX`, `maxX`, `minY`, `maxY`) to Retina pixels instead of snapping
+    /// `width` and `midX` separately. For odd-pixel widths/heights (e.g. `241.5pt` = `483px`), snapping
+    /// `midX` shifts the layer by `+0.5px` right / `−0.5px` up, causing a 1px right-edge catch on landing.
+    static func layerGeometry(
+        for rect: CGRect,
+        containerHeight: CGFloat,
+        origin: CGPoint,
+        scale: CGFloat
+    ) -> (bounds: CGRect, position: CGPoint) {
+        let snap: (CGFloat) -> CGFloat = { ($0 * scale).rounded() / scale }
+        let minX = snap(rect.minX - origin.x)
+        let maxX = snap(rect.maxX - origin.x)
+        let minY = snap(containerHeight - (rect.maxY - origin.y))
+        let maxY = snap(containerHeight - (rect.minY - origin.y))
+        let width = max(1, maxX - minX)
+        let height = max(1, maxY - minY)
+        return (
+            bounds: CGRect(x: 0, y: 0, width: width, height: height),
+            position: CGPoint(x: (minX + maxX) / 2, y: (minY + maxY) / 2)
+        )
+    }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setupLayer()
@@ -660,14 +682,9 @@ final class HeroLayerHostView: NSView {
 
     func apply(zoom: HeroZoom, image: NSImage, containerSize: CGSize, origin: CGPoint, onComplete: @escaping (UUID) -> Void) {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let snap: (CGFloat) -> CGFloat = { ($0 * scale).rounded() / scale }
-        let endW = snap(max(1, zoom.rect.width))
-        let endH = snap(max(1, zoom.rect.height))
-        let endBounds = CGRect(x: 0, y: 0, width: endW, height: endH)
-        let endPos = CGPoint(
-            x: snap(zoom.rect.midX - origin.x),
-            y: snap(containerSize.height - (zoom.rect.midY - origin.y))
-        )
+        let endGeom = Self.layerGeometry(for: zoom.rect, containerHeight: containerSize.height, origin: origin, scale: scale)
+        let endBounds = endGeom.bounds
+        let endPos = endGeom.position
         let endRadius = max(0, zoom.cornerRadius)
 
         // Texture upgrade mid-flight: swap CGImage silently without disturbing the running GPU animation.
@@ -725,11 +742,9 @@ final class HeroLayerHostView: NSView {
             startPos = presentation.position
             startRadius = presentation.cornerRadius
         } else {
-            startBounds = CGRect(x: 0, y: 0, width: snap(max(1, zoom.fromRect.width)), height: snap(max(1, zoom.fromRect.height)))
-            startPos = CGPoint(
-                x: snap(zoom.fromRect.midX - origin.x),
-                y: snap(containerSize.height - (zoom.fromRect.midY - origin.y))
-            )
+            let startGeom = Self.layerGeometry(for: zoom.fromRect, containerHeight: containerSize.height, origin: origin, scale: scale)
+            startBounds = startGeom.bounds
+            startPos = startGeom.position
             startRadius = max(0, zoom.fromCornerRadius)
         }
 

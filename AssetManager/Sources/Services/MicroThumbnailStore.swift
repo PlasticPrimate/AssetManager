@@ -141,14 +141,13 @@ final class MicroThumbnailStore: @unchecked Sendable {
 
     // MARK: - SQLite
 
-    private func openAndPrepareLocked(at url: URL) {
+    private func openAndPrepareLocked(at url: URL, allowRebuild: Bool = true) {
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
         guard sqlite3_open_v2(url.path, &handle, flags, nil) == SQLITE_OK, let handle else {
             if let handle { sqlite3_close_v2(handle) }
             return
         }
-        self.db = handle
         let setup = """
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=NORMAL;
@@ -158,7 +157,29 @@ final class MicroThumbnailStore: @unchecked Sendable {
             data BLOB NOT NULL
         );
         """
-        sqlite3_exec(handle, setup, nil, nil, nil)
+        let setupOK = sqlite3_exec(handle, setup, nil, nil, nil) == SQLITE_OK
+        var integrityOK = setupOK
+        if setupOK {
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(handle, "PRAGMA quick_check(1);", -1, &stmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(stmt) }
+                if sqlite3_step(stmt) == SQLITE_ROW, let ptr = sqlite3_column_text(stmt, 0) {
+                    integrityOK = String(cString: ptr).lowercased() == "ok"
+                }
+            }
+        }
+        if !integrityOK {
+            sqlite3_close_v2(handle)
+            if allowRebuild {
+                let fm = FileManager.default
+                try? fm.removeItem(at: url)
+                try? fm.removeItem(atPath: url.path + "-wal")
+                try? fm.removeItem(atPath: url.path + "-shm")
+                openAndPrepareLocked(at: url, allowRebuild: false)
+            }
+            return
+        }
+        self.db = handle
     }
 
     private func saveBatchLocked(_ entries: [(String, Data)]) {
@@ -182,6 +203,8 @@ final class MicroThumbnailStore: @unchecked Sendable {
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
         }
-        sqlite3_exec(db, "COMMIT;", nil, nil, nil)
+        if sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+        }
     }
 }

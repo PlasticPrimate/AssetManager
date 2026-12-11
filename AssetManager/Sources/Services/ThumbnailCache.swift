@@ -33,18 +33,19 @@ private final class SendableImageCache: @unchecked Sendable {
     }
 }
 
-/// Deterministic, thread-safe in-memory store for tiny ~80px micro-thumbnails.
+/// Deterministic, thread-safe in-memory LRU store for tiny ~80px micro-thumbnails.
 /// Unlike `NSCache` (which macOS `libcache` can evict unpredictably alongside larger image caches),
-/// this keeps the library's micro-thumbnails reliably pinned in RAM (~20 KB each; 5,000 ≈ 100 MB)
-/// and only clears on genuine `.critical` OS memory pressure.
-private final class MicroImageMap: @unchecked Sendable {
+/// this keeps micro-thumbnails reliably pinned in RAM (~20 KB each; 10,000 ≈ 200 MB), evicts oldest
+/// entries when full instead of stopping caching permanently, and clears on `.critical` memory pressure.
+final class MicroImageMap: @unchecked Sendable {
     private let lock = NSLock()
-    private var map: [String: NSImage] = [:]
+    private var map: [String: (image: NSImage, tick: UInt64)] = [:]
+    private var clock: UInt64 = 0
     private let maxCount: Int
     private var pressureSource: DispatchSourceMemoryPressure?
 
     init(maxCount: Int = 10_000) {
-        self.maxCount = maxCount
+        self.maxCount = max(1, maxCount)
         let source = DispatchSource.makeMemoryPressureSource(eventMask: .critical, queue: .global(qos: .utility))
         source.setEventHandler { [weak self] in
             self?.removeAll()
@@ -59,19 +60,27 @@ private final class MicroImageMap: @unchecked Sendable {
 
     func object(forKey key: String) -> NSImage? {
         lock.lock()
-        let img = map[key]
-        lock.unlock()
-        return img
+        defer { lock.unlock() }
+        guard var entry = map[key] else { return nil }
+        clock &+= 1
+        entry.tick = clock
+        map[key] = entry
+        return entry.image
     }
 
     func setObject(_ image: NSImage, forKey key: String) {
         lock.lock()
-        if map.count >= maxCount && map[key] == nil {
-            lock.unlock()
-            return
+        defer { lock.unlock() }
+        if map[key] == nil, map.count >= maxCount {
+            // Evict the oldest ~10% (at least 1) so libraries >10,000 items keep caching recent photos.
+            let dropCount = max(1, maxCount / 10)
+            let oldest = map.sorted { $0.value.tick < $1.value.tick }.prefix(dropCount)
+            for (oldKey, _) in oldest {
+                map.removeValue(forKey: oldKey)
+            }
         }
-        map[key] = image
-        lock.unlock()
+        clock &+= 1
+        map[key] = (image, clock)
     }
 
     func removeAll() {
@@ -99,6 +108,7 @@ private actor DiskDecodeQueue {
 
     private let maxConcurrent: Int
     private var activeCount = 0
+    private var lastPrefetchSeq: UInt64 = 0
     private var highQueue: [String] = []
     private var lowQueue: [String] = []
     private var jobs: [String: Job] = [:]
@@ -107,13 +117,18 @@ private actor DiskDecodeQueue {
         self.maxConcurrent = maxConcurrent
     }
 
-    /// Rolling window update (like PHCachingImageManager): keeps in-flight decodes running, prunes
-    /// stale queued prefetches from BOTH high and low queues when you scroll past them, puts current
-    /// visible cards at the very front of `highQueue`, and queues upcoming lookahead cards in `lowQueue`.
+    /// Rolling window update (like PHCachingImageManager): keeps in-flight decodes running, ignores
+    /// out-of-order older scroll ticks via `seq`, prunes stale queued prefetches from BOTH high and low queues,
+    /// puts current visible cards at the very front of `highQueue`, and queues upcoming lookahead cards in `lowQueue`.
     func updatePrefetch(
+        seq: UInt64 = 0,
         high: [(key: String, work: @Sendable () -> SendableImage?)],
         low: [(key: String, work: @Sendable () -> SendableImage?)]
     ) {
+        if seq > 0 {
+            guard seq >= lastPrefetchSeq else { return }
+            lastPrefetchSeq = seq
+        }
         let desiredHighKeys = Set(high.map(\.key))
         let desiredLowKeys = Set(low.map(\.key))
 
@@ -327,6 +342,30 @@ actor ThumbnailCache {
     private nonisolated let diskCacheDir: URL
     private nonisolated let microStore: MicroThumbnailStore
     private let paletteCache = NSCache<NSString, NSArray>()
+    /// Monotonic counter so out-of-order scroll preheat Tasks never let an older tick prune the active screen.
+    private nonisolated let preheatSeqLock = NSLock()
+    private nonisolated(unsafe) var preheatSeq: UInt64 = 0
+    /// Negative cache for 0-byte, corrupt, or unsupported files (keyed by path + size + mtime) so scrolling
+    /// never re-hammers the NAS repeatedly for permanently unreadable files.
+    private nonisolated let failedKeysLock = NSLock()
+    private nonisolated(unsafe) var failedKeys: Set<String> = []
+
+    private nonisolated func nextPreheatSeq() -> UInt64 {
+        preheatSeqLock.lock(); defer { preheatSeqLock.unlock() }
+        preheatSeq &+= 1
+        return preheatSeq
+    }
+
+    private nonisolated func isKnownFailed(_ key: String) -> Bool {
+        failedKeysLock.lock(); defer { failedKeysLock.unlock() }
+        return failedKeys.contains(key)
+    }
+
+    private nonisolated func markFailed(_ key: String) {
+        failedKeysLock.lock(); defer { failedKeysLock.unlock() }
+        if failedKeys.count >= 2000 { failedKeys.removeAll(keepingCapacity: true) }
+        failedKeys.insert(key)
+    }
 
     private nonisolated func memoryCache(for tier: Int) -> SendableImageCache {
         tier <= Self.smallTier ? smallMemoryCache : largeMemoryCache
@@ -440,9 +479,9 @@ actor ThumbnailCache {
                 fullImageCache.setObject(decoded, forKey: key, cost: Self.cost(of: decoded))
                 return SendableImage(nsImage: decoded)
             }
-            if let fallback = NSImage(contentsOf: item.url) {
-                fullImageCache.setObject(fallback, forKey: key, cost: Self.cost(of: fallback))
-                return SendableImage(nsImage: fallback)
+            if let decoded = Self.decodedImage(at: item.url) {
+                fullImageCache.setObject(decoded, forKey: key, cost: Self.cost(of: decoded))
+                return SendableImage(nsImage: decoded)
             }
             return nil
         }
@@ -467,12 +506,15 @@ actor ThumbnailCache {
         if let diskLoaded = await loadFromDiskQueued(key: key, tier: tier, priority: highPriority ? .high : .low) {
             return diskLoaded
         }
-        if Task.isCancelled || !generate { return nil }
+        if Task.isCancelled || !generate || isKnownFailed(key) { return nil }
 
         let loaded = await PreviewLoader.shared.load(key: key, lane: lane) { [self] in
             if let mem = cache.object(forKey: key) { return SendableImage(nsImage: mem) }
             if let diskImage = loadFromDisk(key: key) { return SendableImage(nsImage: diskImage) }
-            guard let generated = await Self.generate(for: item, maxPixelSize: CGFloat(tier)) else { return nil }
+            guard let generated = await Self.generate(for: item, maxPixelSize: CGFloat(tier)) else {
+                if !Task.isCancelled { markFailed(key) }
+                return nil
+            }
             saveToDisk(image: generated, key: key, saveMicro: tier == Self.smallTier)
             return SendableImage(nsImage: generated)
         }
@@ -508,8 +550,9 @@ actor ThumbnailCache {
         let highEntries = makeEntries(visible)
         let lowEntries = makeEntries(ahead)
         guard !highEntries.isEmpty || !lowEntries.isEmpty else { return }
+        let seq = nextPreheatSeq()
         Task(priority: .userInitiated) {
-            await smallDiskQueue.updatePrefetch(high: highEntries, low: lowEntries)
+            await smallDiskQueue.updatePrefetch(seq: seq, high: highEntries, low: lowEntries)
         }
     }
 
@@ -834,7 +877,16 @@ actor ThumbnailCache {
         return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 
+    private nonisolated static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        let nsErr = error as NSError
+        if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSUserCancelledError { return true }
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return true }
+        return false
+    }
+
     private nonisolated static func generateVideoThumbnail(url: URL, maxPixelSize: CGFloat) async -> NSImage? {
+        if Task.isCancelled { return nil }
         let asset = AVURLAsset(url: url)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
@@ -844,30 +896,42 @@ actor ThumbnailCache {
             let (cgImage, _) = try await generator.image(at: time)
             return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
         } catch {
+            if Task.isCancelled || isCancellationError(error) { return nil }
             do {
                 let (cgImage, _) = try await generator.image(at: .zero)
                 return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
             } catch {
+                if Task.isCancelled || isCancellationError(error) { return nil }
                 return await Self.generateQuickLookThumbnail(url: url, maxPixelSize: maxPixelSize)
             }
         }
     }
 
+    private struct SendableQLRequest: @unchecked Sendable {
+        let value: QLThumbnailGenerator.Request
+    }
+
     private nonisolated static func generateQuickLookThumbnail(url: URL, maxPixelSize: CGFloat) async -> NSImage? {
-        let request = QLThumbnailGenerator.Request(
+        if Task.isCancelled { return nil }
+        // `maxPixelSize` is already in pixels, so use `scale: 1.0` (2.0 rendered 4x pixel area & 4x RAM/SSD).
+        let reqBox = SendableQLRequest(value: QLThumbnailGenerator.Request(
             fileAt: url,
             size: CGSize(width: maxPixelSize, height: maxPixelSize),
-            scale: 2.0,
+            scale: 1.0,
             representationTypes: .thumbnail
-        )
-        let result: SendableImage? = await withCheckedContinuation { continuation in
-            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
-                if let img = rep?.nsImage {
-                    continuation.resume(returning: SendableImage(nsImage: img))
-                } else {
-                    continuation.resume(returning: nil)
+        ))
+        let result: SendableImage? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                QLThumbnailGenerator.shared.generateBestRepresentation(for: reqBox.value) { rep, _ in
+                    if let img = rep?.nsImage {
+                        continuation.resume(returning: SendableImage(nsImage: img))
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
                 }
             }
+        } onCancel: {
+            QLThumbnailGenerator.shared.cancel(reqBox.value)
         }
         return result?.nsImage
     }
@@ -879,11 +943,19 @@ actor ThumbnailCache {
         return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
 
-    private nonisolated static func cost(of image: NSImage) -> Int {
-        max(1, Int(image.size.width * image.size.height * 4))
+    /// True decoded RGBA RAM footprint based on backing pixel dimensions (never DPI-scaled points).
+    nonisolated static func cost(of image: NSImage) -> Int {
+        if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return max(1, cg.width * cg.height * 4)
+        }
+        return max(1, Int(image.size.width * image.size.height * 4))
     }
 
     private func extractPalette(from cgImage: CGImage, count: Int) -> [NSColor] {
+        Self.extractPaletteColors(from: cgImage, count: count)
+    }
+
+    nonisolated static func extractPaletteColors(from cgImage: CGImage, count: Int) -> [NSColor] {
         let sampleW = 24
         let sampleH = 24
         var pixels = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
@@ -903,11 +975,12 @@ actor ThumbnailCache {
 
         var buckets: [UInt32: (r: Int, g: Int, b: Int, n: Int)] = [:]
         for i in stride(from: 0, to: pixels.count, by: 4) {
-            let alpha = pixels[i + 3]
+            let alpha = Int(pixels[i + 3])
             if alpha < 32 { continue } // ignore transparent pixels on stickers/PNGs
-            let r = Int(pixels[i])
-            let g = Int(pixels[i + 1])
-            let b = Int(pixels[i + 2])
+            // Un-premultiply RGB so semi-transparent pixels don't darken swatches toward black/gray.
+            let r = min(255, Int(pixels[i]) * 255 / alpha)
+            let g = min(255, Int(pixels[i + 1]) * 255 / alpha)
+            let b = min(255, Int(pixels[i + 2]) * 255 / alpha)
             let qr = UInt32(r / 32)
             let qg = UInt32(g / 32)
             let qb = UInt32(b / 32)

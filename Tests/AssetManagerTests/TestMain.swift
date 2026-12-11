@@ -30,9 +30,117 @@ struct AssetManagerTestMain {
         await runLayoutAndResizeTests()
         await runDataSafetyAndScannerTests()
         await runViewerAndHeroZoomTests()
+        await runLoaderCacheAndBoardSyncTests()
 
         print("\nSummary: \(TestRunner.passed) passed, \(TestRunner.failed) failed")
         exit(TestRunner.failed == 0 ? 0 : 1)
+    }
+
+    // MARK: - PreviewLoader, Caching & BoardSync Tests (v0.5.179)
+
+    static func runLoaderCacheAndBoardSyncTests() async {
+        print("\n[PreviewLoader, Caching & BoardSync]")
+
+        // 1. PreviewLoader deduplicates cancel + re-request while in-flight (no duplicate NAS download)
+        do {
+            let loader = PreviewLoader()
+            final class Counter: @unchecked Sendable {
+                private let lock = NSLock()
+                private var value = 0
+                func inc() { lock.lock(); value += 1; lock.unlock() }
+                func get() -> Int { lock.lock(); defer { lock.unlock() }; return value }
+            }
+            let runs = Counter()
+            let t1 = Task {
+                await loader.load(key: "dup-key", lane: .grid) {
+                    runs.inc()
+                    try? await Task.sleep(for: .milliseconds(80))
+                    return SendableImage(nsImage: NSImage(size: NSSize(width: 10, height: 10)))
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+            t1.cancel()
+            try? await Task.sleep(for: .milliseconds(15))
+            let img2 = await loader.load(key: "dup-key", lane: .viewer) {
+                runs.inc()
+                return SendableImage(nsImage: NSImage(size: NSSize(width: 10, height: 10)))
+            }
+            _ = await t1.value
+            TestRunner.check(runs.get() == 1 && img2 != nil,
+                             "PreviewLoader joins in-flight load on cancel+re-request (no duplicate NAS read)",
+                             "runs=\(runs.get()) gotImg=\(img2 != nil)")
+        }
+
+        // 2. MicroImageMap LRU evicts oldest instead of refusing all new items above maxCount
+        do {
+            let map = MicroImageMap(maxCount: 10)
+            let img = NSImage(size: NSSize(width: 8, height: 8))
+            for i in 0..<10 { map.setObject(img, forKey: "k\(i)") }
+            _ = map.object(forKey: "k0") // touch k0 so it's recently used
+            map.setObject(img, forKey: "k10")
+            map.setObject(img, forKey: "k11")
+            let keptNew = map.object(forKey: "k11") != nil
+            let keptTouched = map.object(forKey: "k0") != nil
+            let evictedOld = map.object(forKey: "k1") == nil
+            TestRunner.check(keptNew && keptTouched && evictedOld,
+                             "MicroImageMap evicts oldest entries at capacity and keeps recent/new entries")
+        }
+
+        // 3. ThumbnailCache.cost(of:) measures real backing CGImage pixels (not DPI-scaled points)
+        //    and extractPaletteColors un-premultiplies semi-transparent pixels
+        do {
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let ctx = CGContext(data: nil, width: 200, height: 200, bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 0.5)
+            ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 200))
+            let cg = ctx.makeImage()!
+            let highDPI = NSImage(cgImage: cg, size: NSSize(width: 50, height: 50))
+            let computedCost = ThumbnailCache.cost(of: highDPI)
+            let palette = ThumbnailCache.extractPaletteColors(from: cg, count: 1)
+            let whiteOK = (palette.first?.redComponent ?? 0) > 0.95 && (palette.first?.greenComponent ?? 0) > 0.95
+            TestRunner.check(computedCost == 200 * 200 * 4 && whiteOK,
+                             "ThumbnailCache.cost uses true pixel bytes and extractPalette un-premultiplies alpha",
+                             "cost=\(computedCost) red=\(palette.first?.redComponent ?? -1)")
+        }
+
+        // 4. MicroThumbnailStore automatically recovers from a corrupted SQLite file
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-micro-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            try Data("CORRUPT MICRO DB GARBAGE".utf8).write(to: tmp.appendingPathComponent("micro_thumbs.sqlite"))
+            let micro = MicroThumbnailStore(cacheDirectory: tmp)
+            let payload = Data([1, 2, 3, 4, 5])
+            micro.saveBatch([("test-key", payload)])
+            let all = micro.readAllBlobs()
+            TestRunner.check(all["test-key"] == payload, "MicroThumbnailStore rebuilds cleanly after corrupt SQLite file")
+        } catch {
+            TestRunner.check(false, "MicroThumbnailStore test setup", "\(error)")
+        }
+
+        // 5. BoardSync restores logical boardClock after restart & prevents `|` delimiter collision
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-board-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let defaults = UserDefaults(suiteName: "com.test.am.board.\(UUID().uuidString)")!
+            let futureTime = Date().timeIntervalSince1970 + 3600
+            let cat1 = CatalogStore(directory: tmp, userDefaults: defaults)
+            cat1.saveBoardStamps(["folder:/Volumes/NAS/A": ["order": BoardStamp(at: futureTime, by: "mac-other.json")]])
+            cat1.flush()
+
+            let cat2 = CatalogStore(directory: tmp, userDefaults: defaults)
+            let lib2 = LibraryStore(catalog: cat2, startMonitoring: false)
+            let clockRestored = lib2.boardClock >= futureTime
+            let noPipeCollision = LibraryStore.columnMemoryColumnCount(memKey: "folder:/Volumes/NAS/Ref|v2|4", viewKey: "folder:/Volumes/NAS/Ref") == nil
+            let exactPipeMatch = LibraryStore.columnMemoryColumnCount(memKey: "folder:/Volumes/NAS/Ref|4", viewKey: "folder:/Volumes/NAS/Ref") == "4"
+            TestRunner.check(clockRestored && noPipeCollision && exactPipeMatch,
+                             "BoardSync restores boardClock across restart and avoids folder-name `|` collisions",
+                             "clockRestored=\(clockRestored) noPipeCollision=\(noPipeCollision) exactPipeMatch=\(exactPipeMatch)")
+        } catch {
+            TestRunner.check(false, "BoardSync test setup", "\(error)")
+        }
     }
 
     // MARK: - Viewer (Lightbox), Crop, Rotation & HeroZoom Tests (v0.5.178)
@@ -115,6 +223,7 @@ struct AssetManagerTestMain {
             let defaults = UserDefaults(suiteName: "com.test.am.hero.\(UUID().uuidString)")!
             let lib = LibraryStore(catalog: CatalogStore(directory: tmp, userDefaults: defaults), startMonitoring: false)
             let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 848), styleMask: [.titled], backing: .buffered, defer: false)
+            win.isReleasedWhenClosed = false
             let stub = StubGridView(frame: NSRect(x: 0, y: 0, width: 1200, height: 848))
             win.contentView = stub
             TileFrames.registerGrid(stub)

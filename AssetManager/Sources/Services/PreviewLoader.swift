@@ -34,11 +34,14 @@ actor PreviewLoader {
     private struct Job {
         let token: UUID
         var lane: Lane
+        var isStarted: Bool
         var queuedSlotID: UUID?
         var task: Task<Void, Never>?
         var waiters: [UUID: CheckedContinuation<SendableImage?, Never>]
     }
     private var jobs: [String: Job] = [:]
+
+    init() {}
 
     /// Loads `key` with `work`, sharing the load with anyone else asking for the same key and promoting
     /// queued lower-priority work when a higher-priority screen asks for it. Returns nil at once if cancelled.
@@ -74,13 +77,27 @@ actor PreviewLoader {
             return
         }
         let token = UUID()
-        jobs[key] = Job(token: token, lane: lane, queuedSlotID: nil, task: nil, waiters: [id: cont])
+        jobs[key] = Job(token: token, lane: lane, isStarted: false, queuedSlotID: nil, task: nil, waiters: [id: cont])
         jobs[key]!.task = Task {
             guard let acquiredLane = await self.acquire(key: key, token: token, initialLane: lane) else { return }
+            // Re-check after awaiting a slot: if the job was cancelled while queued (race between release and dropQueued),
+            // immediately release the lane without running `work()` over the NAS.
+            guard !Task.isCancelled, self.markStartedIfActive(key: key, token: token) else {
+                self.release(acquiredLane)
+                self.finish(key: key, token: token, result: nil)
+                return
+            }
             let result = await work()
             self.release(acquiredLane)
             self.finish(key: key, token: token, result: result)
         }
+    }
+
+    private func markStartedIfActive(key: String, token: UUID) -> Bool {
+        guard var job = jobs[key], job.token == token, !job.waiters.isEmpty else { return false }
+        job.isStarted = true
+        jobs[key] = job
+        return true
     }
 
     private func promoteIfNeeded(key: String, to newLane: Lane) {
@@ -104,10 +121,13 @@ actor PreviewLoader {
     private func removeWaiter(key: String, id: UUID) {
         guard let cont = jobs[key]?.waiters.removeValue(forKey: id) else { return }
         cont.resume(returning: nil)
-        if jobs[key]?.waiters.isEmpty == true {
-            // Nobody wants it any more: drop it if it hasn't started (a started load still finishes into the cache).
-            jobs[key]?.task?.cancel()
-            jobs.removeValue(forKey: key)
+        if let job = jobs[key], job.waiters.isEmpty {
+            // Only drop/cancel jobs that haven't started reading yet. Once started, keep the job entry
+            // registered until `finish` so a re-request joins the in-flight read instead of duplicating NAS traffic.
+            if !job.isStarted {
+                job.task?.cancel()
+                jobs.removeValue(forKey: key)
+            }
         }
     }
 

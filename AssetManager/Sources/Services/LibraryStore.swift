@@ -1344,7 +1344,18 @@ final class LibraryStore {
     @ObservationIgnored private var boardSyncPending = false
     @ObservationIgnored nonisolated(unsafe) private var boardTimer: Timer?
     /// Newest time seen, so a Mac whose clock runs behind still stamps its changes as newer.
-    @ObservationIgnored private var boardClock: Double = 0
+    @ObservationIgnored var boardClock: Double = 0
+    /// Views whose `.board` write failed (e.g. NAS offline) so they retry automatically once the NAS reconnects.
+    @ObservationIgnored var dirtyBoardKeys: Set<String> = []
+
+    /// Exact match for `columnMemory` keys (`"\(viewKey)|\(columns)"`) so folders containing `|` in their
+    /// name (e.g., `Ref|v2`) never collide with sibling folder `Ref`.
+    static func columnMemoryColumnCount(memKey: String, viewKey: String) -> String? {
+        guard memKey.hasPrefix(viewKey + "|") else { return nil }
+        let suffix = String(memKey.dropFirst(viewKey.count + 1))
+        guard !suffix.isEmpty, Int(suffix) != nil else { return nil }
+        return suffix
+    }
 
     /// This Mac's file name in every `.board` folder, made once and kept.
     @ObservationIgnored private let boardFileName: String = {
@@ -1387,7 +1398,7 @@ final class LibraryStore {
         for key in Set(customOrderByView.keys).union(mosaicRoles.keys) where boardFolder(for: key) != nil {
             let inOrder = customOrderByView[key]?.contains(newPath) ?? false
             let inMosaic = mosaicRoles[key]?[newPath] != nil
-            let inColumns = columnMemory.contains { $0.key.hasPrefix(key + "|") && $0.value[newPath] != nil }
+            let inColumns = columnMemory.contains { Self.columnMemoryColumnCount(memKey: $0.key, viewKey: key) != nil && $0.value[newPath] != nil }
             var kinds: [BoardKind] = []
             if inOrder { kinds.append(.order) }
             if inColumns { kinds.append(.columns) }
@@ -1404,7 +1415,12 @@ final class LibraryStore {
             guard !Task.isCancelled, let self, let folder = self.boardFolder(for: key) else { return }
             let file = self.boardFile(for: key, folder: folder)
             let name = self.boardFileName
-            _ = await Task.detached(priority: .utility) { BoardIO.write(file, named: name, folder: folder) }.value
+            let ok = await Task.detached(priority: .utility) { BoardIO.write(file, named: name, folder: folder) }.value
+            if ok {
+                self.dirtyBoardKeys.remove(key)
+            } else {
+                self.dirtyBoardKeys.insert(key)
+            }
         }
     }
 
@@ -1422,8 +1438,8 @@ final class LibraryStore {
         }
         if let st = stamps[BoardKind.columns.rawValue] {
             var cols: [String: [String: Int]] = [:]
-            for (memKey, memory) in columnMemory where memKey.hasPrefix(key + "|") {
-                let count = String(memKey.dropFirst(key.count + 1))
+            for (memKey, memory) in columnMemory {
+                guard let count = Self.columnMemoryColumnCount(memKey: memKey, viewKey: key) else { continue }
                 cols[count] = Dictionary(memory.compactMap { k, v in rel(k).map { ($0, v) } }, uniquingKeysWith: { a, _ in a })
             }
             file.columns = Stamped(stamp: st, value: cols)
@@ -1508,7 +1524,9 @@ final class LibraryStore {
             changedOnScreen = changedOnScreen || key == currentViewKey
         }
         if let s = newest({ $0.columns }), adopt(.columns, s.stamp) {
-            for memKey in columnMemory.keys where memKey.hasPrefix(key + "|") { columnMemory[memKey] = nil }
+            for memKey in columnMemory.keys where Self.columnMemoryColumnCount(memKey: memKey, viewKey: key) != nil {
+                columnMemory[memKey] = nil
+            }
             for (count, memory) in s.value {
                 columnMemory["\(key)|\(count)"] = Dictionary(memory.map { (full($0.key), $0.value) }, uniquingKeysWith: { a, _ in a })
             }
@@ -1519,6 +1537,10 @@ final class LibraryStore {
             mosaicRoles[key] = Dictionary(s.value.map { (full($0.key), $0.value) }, uniquingKeysWith: { a, _ in a })
             persistMosaicRoles()
             changedOnScreen = changedOnScreen || key == currentViewKey
+        }
+        // Retry any earlier offline write once the folder is reachable again.
+        if dirtyBoardKeys.contains(key) {
+            scheduleBoardWrite(key)
         }
         // Moving over from before: this Mac's arrangement of the folder, saved only on this Mac, is
         // written into the folder once (stamped as old, so anything the other Mac changed since wins).
@@ -1531,7 +1553,7 @@ final class LibraryStore {
             }
             old(.settings, has: viewSettings[key] != nil)
             old(.order, has: !(customOrderByView[key] ?? []).isEmpty)
-            old(.columns, has: columnMemory.keys.contains { $0.hasPrefix(key + "|") })
+            old(.columns, has: columnMemory.keys.contains { Self.columnMemoryColumnCount(memKey: $0, viewKey: key) != nil })
             old(.mosaic, has: !(mosaicRoles[key] ?? [:]).isEmpty)
             let hasOwn = BoardKind.allCases.contains { stamps[$0.rawValue]?.by == boardFileName }
             if migrated || hasOwn {
@@ -2702,6 +2724,13 @@ final class LibraryStore {
         self.mosaicRoles = snap.mosaicRoles
         self.viewSettings = snap.viewSettings
         self.boardStamps = snap.boardStamps
+        // Restore logical clock from persisted stamps so a Mac whose wall clock runs behind another Mac
+        // never produces older timestamps after a restart and gets its own edits reverted 4s later.
+        for byKind in snap.boardStamps.values {
+            for st in byKind.values {
+                if st.at > self.boardClock { self.boardClock = st.at }
+            }
+        }
         self.customNamesByPath = snap.customNamesByPath
 
         if let lib = snap.librarySidebar {

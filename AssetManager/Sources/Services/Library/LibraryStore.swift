@@ -95,22 +95,29 @@ final class LibraryStore {
     // MARK: Layout and Sort per folder
 
     /// Each folder and view remembers its own Layout and Sort, like Finder's per-folder view options
-    /// (owner, v0.5.154). Saved only when chosen there; a folder never set shows what was last on screen.
+    /// (owner, v0.5.154). Sort is strictly per-folder: folders never explicitly sorted default to
+    /// `.dateNewest` instead of inheriting the previous folder's sort.
     @ObservationIgnored var viewSettings: [String: StoredViewSettings] = [:]
     /// True while a folder's saved Layout and Sort are put back: no glide, and nothing saved.
     @ObservationIgnored var isApplyingViewSettings = false
 
     func applyViewSettings() {
-        guard let saved = viewSettings[currentViewKey] else { return }
+        guard selection != .downloads && selection != .settings else { return }
+        let saved = viewSettings[currentViewKey]
+        let targetSort = saved.flatMap { AssetSortOrder(rawValue: $0.sort) } ?? .dateNewest
+        let targetMode = saved.flatMap { GridViewMode(rawValue: $0.mode) }
         isApplyingViewSettings = true
         // The folder's own fade-in shows the change; the layout glide would move the old folder's cards.
         var quiet = Transaction()
         quiet.disablesAnimations = true
         withTransaction(quiet) {
-            if let mode = GridViewMode(rawValue: saved.mode) { viewMode = mode }
-            if let sort = AssetSortOrder(rawValue: saved.sort) { sortOrder = sort }
+            if let targetMode { viewMode = targetMode }
+            sortOrder = targetSort
         }
         isApplyingViewSettings = false
+        if sortOrder.kind == .color {
+            warmColorSortKeys()
+        }
     }
 
     func saveViewSettings() {

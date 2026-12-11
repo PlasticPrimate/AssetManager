@@ -1480,10 +1480,26 @@ struct AssetManagerTestMain {
                 && sizeLargestOrder == ["black.jpg", "blue.jpg", "red.jpg", "unanalyzed.jpg"]
                 && sizeSmallestOrder == ["unanalyzed.jpg", "red.jpg", "blue.jpg", "black.jpg"]
 
+            // Per-folder sort isolation: setting Color in Folder A must not leak into untouched Folder B,
+            // and returning to Folder A must restore Color.
+            let folderA = colorDir.appendingPathComponent("FolderA", isDirectory: true)
+            let folderB = colorDir.appendingPathComponent("FolderB", isDirectory: true)
+            colorLib.selection = .folder(folderA, rootID: cRootID)
+            colorLib.chooseSort(.color)
+            let folderAHasColor = colorLib.sortOrder == .colorAsc
+            colorLib.selection = .folder(folderB, rootID: cRootID)
+            let folderBDefaultsCleanly = colorLib.sortOrder == .dateNewest
+            colorLib.chooseSort(.fileSize)
+            colorLib.selection = .folder(folderA, rootID: cRootID)
+            let folderARestored = colorLib.sortOrder == .colorAsc
+            colorLib.selection = .folder(folderB, rootID: cRootID)
+            let folderBRestored = colorLib.sortOrder == .sizeLargest
+            let perFolderSortOK = folderAHasColor && folderBDefaultsCleanly && folderARestored && folderBRestored
+
             TestRunner.check(
-                spectrumOK && posterAndStickerOK && persistedOK && libSortOK,
-                "OKLCH Color sort orders spectrum light->dark + neutrals last, preserves poster/sticker hues, persists in SQLite, and keeps unanalyzed items last",
-                "spectrum=\(spectrumOK) posterSticker=\(posterAndStickerOK) persisted=\(persistedOK) libSort=\(libSortOK) asc=\(ascOrder) desc=\(descOrder)"
+                spectrumOK && posterAndStickerOK && persistedOK && libSortOK && perFolderSortOK,
+                "OKLCH Color sort orders spectrum light->dark + neutrals last, preserves poster/sticker hues, persists in SQLite, and keeps sort strictly per-folder",
+                "spectrum=\(spectrumOK) posterSticker=\(posterAndStickerOK) persisted=\(persistedOK) libSort=\(libSortOK) perFolder=\(perFolderSortOK)"
             )
         }
     }

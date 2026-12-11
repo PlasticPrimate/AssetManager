@@ -2,7 +2,7 @@
 
 Open work only; maintenance rules are in AGENTS.md. The owner picks the order.
 
-**Reviewed:** 2026-12-10 at v0.5.179 (open items below not re-audited since; viewer zoom polish shipped through v0.5.245 with 44 offline tests in `./scripts/test.sh`).
+**Reviewed:** 2026-12-10 at v0.5.179 (open items below not re-audited since; viewer zoom, OKLCH color/file-size/per-folder sort, and perf passes 1–2 shipped through v0.5.255 with 50 offline tests in `./scripts/test.sh`).
 
 1. **Cards near the top or bottom edge flash while the window resizes** (owner, v0.5.123). Suspects: the window picks cards from the settled-width layout, or SwiftUI applies the per-frame scroll a pass after the content. Not yet tested.
 2. **Folder-only scans** *(found by Antigravity)*. After a crop or download, scan just that folder, not the whole drive. Then recount the top-level folders from the merged list.

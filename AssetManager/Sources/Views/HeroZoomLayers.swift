@@ -245,6 +245,8 @@ final class HeroLayerHostView: NSView {
         CATransaction.commit()
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         syncBackingScale(currentBackingScale)
@@ -563,6 +565,8 @@ final class HeroBackdropHostView: NSView {
         backdropLayer.isHidden = true
         CATransaction.commit()
     }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func layout() {
         super.layout()

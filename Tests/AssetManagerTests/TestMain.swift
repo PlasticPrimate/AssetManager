@@ -548,6 +548,8 @@ struct AssetManagerTestMain {
                 && heroHost.borderLayer.isHidden
                 && backdropHost.backdropLayer.isHidden
                 && backdropHost.backdropLayer.opacity == 0
+                && heroHost.hitTest(NSPoint(x: 10, y: 10)) == nil
+                && backdropHost.hitTest(NSPoint(x: 10, y: 10)) == nil
             TestRunner.check(
                 timingOK && singleDarkroomOK && spinnerCancelBeforeSleepOK && borderAlignedOK && oddEdgesOK && glideStableOK && persistentIdleOK,
                 "Viewer transition contract prevents top-bar overlap, lingering close chrome, duplicate darkroom bands, border/edge catch, and mid-glide instability",

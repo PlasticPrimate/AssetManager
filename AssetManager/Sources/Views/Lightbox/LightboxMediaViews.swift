@@ -125,9 +125,7 @@ struct ZoomableImageScrollView: NSViewRepresentable {
                 "contents": NSNull(),
                 "cornerRadius": NSNull(),
                 "bounds": NSNull(),
-                "position": NSNull(),
-                "borderWidth": NSNull(),
-                "borderColor": NSNull()
+                "position": NSNull()
             ]
         }
     }

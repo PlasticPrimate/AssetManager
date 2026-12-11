@@ -7,7 +7,7 @@ import SwiftUI
 
 /// The flying picture. `rect` is in window (SwiftUI global) coordinates.
 struct HeroZoom: Equatable {
-    /// Unique per new flight (preserved on mid-air retarget) so SwiftUI always mounts a fresh layer
+    /// Unique per new flight (preserved on mid-air retarget) so persistent GPU host layers reset
     /// cleanly even when re-opening the exact same photo mid-close.
     let flightID: UUID
     let assetID: String
@@ -304,7 +304,8 @@ extension LibraryStore {
                 }
             }
         }
-        // If full-res isn't ready yet (NAS or huge >150ms local file), keep decoding and upgrade mid-flight.
+        // If full-res isn't ready yet (NAS or >150ms local file), keep decoding off-main-thread
+        // to upgrade pre-flight before lift-off or warm `ThumbnailCache` for landing (never mid-air).
         if item.mediaType == .image, alreadyFull == nil {
             let hasLargeRAM = ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: ThumbnailCache.largeTier) != nil
             heroPreloadTask = Task { @MainActor [weak self] in

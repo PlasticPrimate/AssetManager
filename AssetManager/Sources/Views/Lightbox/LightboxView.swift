@@ -74,84 +74,89 @@ struct LightboxView: View {
                         .transition(.opacity)
                 }
 
-                if !isChromeless && isEditBarVisible && asset.mediaType == .image {
-                    quickEditBar
-                        .transition(.opacity)
-                }
+                // Single continuous darkroom background shared by the stage and transparent filmstrip
+                // (never duplicated behind topBar or inside stageGeo, so exiting never splits into uneven opacity bands).
+                VStack(spacing: 0) {
+                    if !isChromeless && isEditBarVisible && asset.mediaType == .image {
+                        quickEditBar
+                            .transition(.opacity)
+                    }
 
-                // Main Stage + Optional Inspector
-                HStack(spacing: 0) {
-                    GeometryReader { stageGeo in
-                        ZStack {
-                            (isHeroOpening ? Color.clear : StudioTheme.bgDarkroom)
+                    // Main Stage + Optional Inspector
+                    HStack(spacing: 0) {
+                        GeometryReader { stageGeo in
+                            ZStack {
+                                Color.clear
 
-                            if !deferStageMount {
-                                mediaStage(in: stageGeo.size)
-                                    // Hidden while the zoom flies in or out; the flying copy stands in for it.
-                                    // Never animate this opacity or insertion so handoff at 0.32s never dips dark.
-                                    .opacity(isHeroFlying ? 0 : 1)
-                                    .transition(.identity)
-                                    .animation(nil, value: isHeroFlying)
-                                    .animation(nil, value: deferStageMount)
-                            }
-
-                            // Subtle Left / Right Navigation Chevrons
-                            if !isChromeless && !isCropping && !deferHeavyOpenChrome {
-                                HStack {
-                                    navButton("chevron.left") {
-                                        library.endHeroZoomNow()
-                                        library.stepLightbox(by: -1)
-                                    }
-                                    Spacer()
-                                    navButton("chevron.right") {
-                                        library.endHeroZoomNow()
-                                        library.stepLightbox(by: 1)
-                                    }
+                                if !deferStageMount {
+                                    mediaStage(in: stageGeo.size)
+                                        // Hidden while the zoom flies in or out; the flying copy stands in for it.
+                                        // Never animate this opacity or insertion so handoff at 0.32s never dips dark.
+                                        .opacity(isHeroFlying ? 0 : 1)
+                                        .transition(.identity)
+                                        .animation(nil, value: isHeroFlying)
+                                        .animation(nil, value: deferStageMount)
                                 }
-                                .padding(.horizontal, 18)
-                                .transition(.opacity)
+
+                                // Subtle Left / Right Navigation Chevrons
+                                if !isChromeless && !isCropping && !deferHeavyOpenChrome {
+                                    HStack {
+                                        navButton("chevron.left") {
+                                            library.endHeroZoomNow()
+                                            library.stepLightbox(by: -1)
+                                        }
+                                        Spacer()
+                                        navButton("chevron.right") {
+                                            library.endHeroZoomNow()
+                                            library.stepLightbox(by: 1)
+                                        }
+                                    }
+                                    .padding(.horizontal, 18)
+                                    .transition(.opacity)
+                                }
                             }
-                        }
-                        .frame(width: stageGeo.size.width, height: stageGeo.size.height)
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { stage in
-                            if let prev = library.lightboxStageFrame,
-                               library.heroZoom?.isAnimated == true,
-                               abs(prev.width - stage.width) > 1 || abs(prev.height - stage.height) > 1 || abs(prev.minX - stage.minX) > 1 {
-                                library.endHeroZoomNow()
-                            }
-                            library.lightboxStageFrame = stage
-                            library.beginHeroOpen(stage: stage)
-                        }
-                        .onChange(of: library.pendingHeroOpen?.id) { _, _ in
-                            if let stage = library.lightboxStageFrame {
+                            .frame(width: stageGeo.size.width, height: stageGeo.size.height)
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { stage in
+                                if let prev = library.lightboxStageFrame,
+                                   library.heroZoom?.isAnimated == true,
+                                   abs(prev.width - stage.width) > 1 || abs(prev.height - stage.height) > 1 || abs(prev.minX - stage.minX) > 1 {
+                                    library.endHeroZoomNow()
+                                }
+                                library.lightboxStageFrame = stage
                                 library.beginHeroOpen(stage: stage)
                             }
+                            .onChange(of: library.pendingHeroOpen?.id) { _, _ in
+                                if let stage = library.lightboxStageFrame {
+                                    library.beginHeroOpen(stage: stage)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        if !isChromeless && library.isInspectorVisible {
+                            InspectorView(library: library)
+                                .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    if !isChromeless && library.isInspectorVisible {
-                        InspectorView(library: library)
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
-                    }
-                }
-
-                // Centered, Preloaded Bottom Filmstrip
-                if !isChromeless {
-                    let slideDown = isClosingViewer && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-                    ZStack {
-                        Color.clear
-                        if !deferHeavyOpenChrome {
-                            filmstripView
-                                .offset(y: slideDown ? 28 : 0)
-                                .animation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.22), value: slideDown)
-                                .transition(Self.filmstripChromeTransition)
+                    // Centered, Preloaded Bottom Filmstrip
+                    if !isChromeless {
+                        let slideDown = isClosingViewer && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                        ZStack {
+                            Color.clear
+                            if !deferHeavyOpenChrome {
+                                filmstripView
+                                    .offset(y: slideDown ? 28 : 0)
+                                    .animation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.22), value: slideDown)
+                                    .transition(Self.filmstripChromeTransition)
+                            }
                         }
+                        .frame(height: 68)
+                        .clipped()
+                        .transition(Self.filmstripChromeTransition)
                     }
-                    .frame(height: 68)
-                    .clipped()
-                    .transition(Self.filmstripChromeTransition)
                 }
+                .background(isHeroOpening ? Color.clear : StudioTheme.bgDarkroom)
             }
 
             // Quiet X button in the exact top-right slot where Info sat during Total Full Screen
@@ -172,7 +177,6 @@ struct LightboxView: View {
                 .zIndex(5)
             }
         }
-        .background(isHeroOpening ? Color.clear : StudioTheme.bgDarkroom)
         .ignoresSafeArea(.container, edges: .top)
         .task {
             guard isHeroOpening else {

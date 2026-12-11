@@ -456,7 +456,8 @@ struct AssetManagerTestMain {
             let timingOK = HeroZoom.flightDuration >= 0.22
                 && HeroZoom.flightDuration <= 0.30
                 && abs(openAnimDuration - HeroZoom.ChromeTiming.backdropOpenDuration) < 0.001
-                && abs(HeroZoom.ChromeTiming.backdropOpenDuration - HeroZoom.flightDuration) < 0.001
+                && HeroZoom.ChromeTiming.backdropOpenDuration <= HeroZoom.flightDuration
+                && HeroZoom.ChromeTiming.backdropOpenDuration >= HeroZoom.flightDuration - 0.04
                 && HeroZoom.ChromeTiming.topBarOutDuration <= HeroZoom.ChromeTiming.topBarInDelay + 0.02
                 && HeroZoom.ChromeTiming.topBarInDelay > 0
                 && HeroZoom.ChromeTiming.topBarInDelay + HeroZoom.ChromeTiming.topBarInDuration <= 0.22
@@ -537,11 +538,19 @@ struct AssetManagerTestMain {
             // and accept a brand-new flightID without leaking stale animations.
             heroHost.resetToIdle()
             backdropHost.resetToIdle()
+            // Deferred idle reset must keep an opaque opening backdrop visible during Lightbox handoff
+            // so background cards can never flash through for 1 frame, then clear cleanly on resetToIdle().
+            let handoffHost = HeroBackdropHostView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+            handoffHost.apply(zoom: openHero)
+            handoffHost.scheduleDeferredIdleReset()
+            let handoffKeptOpaque = !handoffHost.backdropLayer.isHidden && handoffHost.backdropLayer.opacity == 1.0
+            handoffHost.resetToIdle()
             let persistentIdleOK = heroHost.imageLayer.isHidden
                 && heroHost.imageLayer.contents == nil
                 && heroHost.borderLayer.isHidden
                 && backdropHost.backdropLayer.isHidden
                 && backdropHost.backdropLayer.opacity == 0
+                && handoffKeptOpaque && handoffHost.backdropLayer.isHidden
                 && heroHost.hitTest(NSPoint(x: 10, y: 10)) == nil
                 && backdropHost.hitTest(NSPoint(x: 10, y: 10)) == nil
             TestRunner.check(

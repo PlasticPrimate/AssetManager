@@ -61,7 +61,7 @@ struct HeroBackdropOverlay: View {
                 HeroCardGap(rect: hero.cardRect, clipRect: hero.cardClipRect)
                     .transition(.identity)
             }
-            HeroBackdropLayer(zoom: library.heroZoom)
+            HeroBackdropLayer(zoom: library.heroZoom, keepAliveForLightbox: library.lightboxAssetID != nil)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
         }
@@ -509,6 +509,7 @@ struct HeroCardGap: View {
 /// neighboring cards.
 struct HeroBackdropLayer: NSViewRepresentable {
     let zoom: HeroZoom?
+    var keepAliveForLightbox: Bool = false
 
     func makeNSView(context: Context) -> HeroBackdropHostView {
         let view = HeroBackdropHostView()
@@ -523,6 +524,8 @@ struct HeroBackdropLayer: NSViewRepresentable {
     func updateNSView(_ nsView: HeroBackdropHostView, context: Context) {
         if let zoom {
             nsView.apply(zoom: zoom)
+        } else if keepAliveForLightbox {
+            nsView.scheduleDeferredIdleReset()
         } else {
             nsView.resetToIdle()
         }
@@ -533,6 +536,7 @@ final class HeroBackdropHostView: NSView {
     let backdropLayer = CALayer()
     private var lastFlightID: UUID?
     private var lastAppliedToken: UUID?
+    private var pendingIdleReset: DispatchWorkItem?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -555,6 +559,8 @@ final class HeroBackdropHostView: NSView {
     }
 
     func resetToIdle() {
+        pendingIdleReset?.cancel()
+        pendingIdleReset = nil
         guard lastFlightID != nil || lastAppliedToken != nil || !backdropLayer.isHidden || backdropLayer.opacity != 0 else { return }
         lastFlightID = nil
         lastAppliedToken = nil
@@ -564,6 +570,22 @@ final class HeroBackdropHostView: NSView {
         backdropLayer.opacity = 0
         backdropLayer.isHidden = true
         CATransaction.commit()
+    }
+
+    /// Keeps the opaque GPU backdrop alive behind `LightboxView` (`zIndex 20`) for ~3 frames on open
+    /// landing so `LightboxView`'s own `bgDarkroom` is guaranteed committed before this layer hides
+    /// (prevents a 1-frame flash of background grid cards through the darkroom).
+    func scheduleDeferredIdleReset() {
+        guard !backdropLayer.isHidden && backdropLayer.opacity > 0.01 else {
+            resetToIdle()
+            return
+        }
+        pendingIdleReset?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.resetToIdle()
+        }
+        pendingIdleReset = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -594,6 +616,8 @@ final class HeroBackdropHostView: NSView {
     }
 
     func apply(zoom: HeroZoom) {
+        pendingIdleReset?.cancel()
+        pendingIdleReset = nil
         let isNewFlight = lastFlightID != zoom.flightID
         if isNewFlight {
             lastFlightID = zoom.flightID

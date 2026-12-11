@@ -196,6 +196,7 @@ struct LightboxView: View {
                     }
                 }
                 .background(isHeroOpening ? Color.clear : StudioTheme.bgDarkroom)
+                .animation(nil, value: isHeroOpening)
             }
 
             // Quiet X button in the exact top-right slot where Info sat during Total Full Screen

@@ -65,9 +65,9 @@ struct HeroZoom: Equatable {
         static let navChevronCloseDuration: Double = 0.10
         static let filmstripCloseDuration: Double = 0.15
         static let filmstripCloseOffset: CGFloat = 40
-        /// Opening backdrop shares Apple Photos's exact 0.26s ease-in-out so background cards recede
-        /// gradually alongside the expanding photo and finish fading right as it settles.
-        static let backdropOpenDuration: Double = 0.26
+        /// Opening backdrop shares Apple Photos's ease-in-out curve and finishes ~1 frame (20ms) ahead
+        /// of the 0.26s photo landing so it is guaranteed 100% opaque before the Lightbox handoff.
+        static let backdropOpenDuration: Double = 0.24
         static let backdropCloseDuration: Double = 0.22
         static let backdropEaseControlPoints: (Double, Double, Double, Double) = (0.42, 0.0, 0.58, 1.0)
         /// Close selection border + bottom title scrim wait until the photo is ~90%+ home in its slot

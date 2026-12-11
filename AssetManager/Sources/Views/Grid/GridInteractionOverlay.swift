@@ -608,49 +608,32 @@ private struct LiftedTile: View {
 }
 
 
-/// How a tile arrives when a folder opens or the sort changes: it fades in while rising 12pt,
-/// row by row from the top (50ms apart, capped so lower rows don't wait). Soft ease-out, 500ms.
-/// With Reduce Motion it only fades.
-/// The tile itself is kept (its image stays loaded); only its look is reset and replayed.
-struct TileEntrance: ViewModifier {
-    let row: Int
+/// Single whole-grid entrance animation when opening a folder or changing sort (replaces 80–150
+/// per-card `@State` + `.onAppear` staggered animations). Fast-start ease-out (0.18s) with a subtle
+/// 4pt rise and non-zero initial opacity so the folder feels immediate with zero blank frame.
+struct GridRevealModifier: ViewModifier {
     let token: Int
-    /// When this fade-in started. A card built well after that (scrolled into view) just appears.
-    let revealDate: Date
-    @ViewState private var revealedToken: Int?
+    @ViewState private var revealedToken: Int
 
-    init(row: Int, token: Int, revealDate: Date) {
-        self.row = row
+    init(token: Int) {
         self.token = token
-        self.revealDate = revealDate
-        // Cards scrolled into view well after a folder/sort transition start already revealed on frame 1,
-        // avoiding an invisible first frame and a redundant state update in `.onAppear`.
-        _revealedToken = SwiftUI.State(initialValue: Date().timeIntervalSince(revealDate) > 0.6 ? token : nil)
+        _revealedToken = SwiftUI.State(initialValue: token)
     }
 
     func body(content: Content) -> some View {
         let shown = revealedToken == token
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         content
-            .opacity(shown ? 1 : 0)
-            .offset(y: shown || reduce ? 0 : 5)
-            .onAppear { reveal() }
-            .onChange(of: token) { _, _ in reveal() }
-    }
-
-    private func reveal() {
-        guard revealedToken != token else { return }
-        if Date().timeIntervalSince(revealDate) > 0.6 {
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) { revealedToken = token }
-            return
-        }
-        // A gentle ease in and out (no sudden start), a little over half a second, rows only 25ms apart so
-        // the grid fades in as one piece rather than in waves; the rise is small (see body).
-        withAnimation(.timingCurve(0.4, 0, 0.2, 1, duration: 0.55).delay(Double(min(row, 6)) * 0.025)) {
-            revealedToken = token
-        }
+            .opacity(shown ? 1 : (reduce ? 0.65 : 0.28))
+            .offset(y: shown || reduce ? 0 : 4)
+            .onChange(of: token) { _, newToken in
+                let anim: Animation = reduce
+                    ? .easeOut(duration: 0.12)
+                    : .timingCurve(0.22, 1, 0.36, 1, duration: 0.18)
+                withAnimation(anim) {
+                    revealedToken = newToken
+                }
+            }
     }
 }
 

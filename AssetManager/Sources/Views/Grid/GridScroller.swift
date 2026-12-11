@@ -141,7 +141,9 @@ struct GridScroller: View {
                 let scale = settled > 0 ? settled / liveHeight : 1
                 let isResizing = library.isWindowLiveResizing || abs(scale - 1) >= 0.02
                 let trigger: CGFloat = isResizing ? 80 : min(visH * 0.15, 160)
+                let curKey = library.currentViewKey
                 if let cur = dragController.builtWindow,
+                   cur.viewKey == curKey,
                    settled > 0,
                    abs(cur.basis - settled) < 1,
                    (cur.low <= 0 || visTop >= cur.low + trigger),
@@ -158,7 +160,8 @@ struct GridScroller: View {
                 let next = GridWindow(
                     low: max(0, visTop - padAbove),
                     high: visBot + padBelow,
-                    basis: settled
+                    basis: settled,
+                    viewKey: curKey
                 )
                 dragController.builtWindow = next
                 return next
@@ -205,7 +208,7 @@ struct GridScroller: View {
                 dragController.crossfadeColumns = nil
                 dragController.followPicture = nil
             }
-            .onChange(of: library.currentViewKey) { _, _ in
+            .onChange(of: library.currentViewKey) { _, newKey in
                 dragController.builtWindow = nil
                 dragController.crossfadeBuiltIndices = []
                 dragController.glideUntil = .distantPast
@@ -219,13 +222,9 @@ struct GridScroller: View {
                 t.disablesAnimations = true
                 withTransaction(t) {
                     crossfade = nil
-                    window = GridWindow(low: 0, high: 1800, basis: 0)
+                    window = GridWindow(low: 0, high: 1800, basis: 0, viewKey: newKey)
                     scrollPosition.scrollTo(edge: .top)
                 }
-                let items = library.filteredAssets
-                let visible = Array(items.prefix(24))
-                let ahead = Array(items.dropFirst(24).prefix(72))
-                ThumbnailCache.shared.updateRollingSmallPreheat(visible: visible, ahead: ahead)
             }
             .onChange(of: library.keyboardNavTrigger) { _, _ in
                 scrollSelectionIntoView()

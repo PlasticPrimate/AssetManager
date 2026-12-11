@@ -196,6 +196,42 @@ extension LibraryStore {
         catalog.saveCustomNames(customNamesByPath)
     }
 
+    /// Invalidates every per-view filtered list cache when underlying asset/folder/order data mutates.
+    func invalidateFilteredData() {
+        dataVersion &+= 1
+        filteredCacheLRU.removeAll(keepingCapacity: true)
+        listVersion = nextListVersionID
+        nextListVersionID &+= 1
+        cachedListVersion = -1
+    }
+
+    /// Restores a cached `listVersion` + sorted list in O(1) when returning to a recently visited
+    /// folder/sort/search (so `GridDragController`'s layout LRU also hits in O(1)), or allocates a fresh one.
+    func resolveFilteredListVersion() {
+        if selection != .recent {
+            let key = FilteredCacheKey(
+                dataVersion: dataVersion,
+                viewKey: currentViewKey,
+                sortOrder: sortOrder,
+                searchQuery: searchQuery
+            )
+            if let hitIdx = filteredCacheLRU.firstIndex(where: { $0.key == key }) {
+                let hit = filteredCacheLRU[hitIdx]
+                if hitIdx > 0 {
+                    filteredCacheLRU.remove(at: hitIdx)
+                    filteredCacheLRU.insert(hit, at: 0)
+                }
+                listVersion = hit.listVersion
+                cachedList = hit.items
+                cachedListVersion = hit.listVersion
+                return
+            }
+        }
+        listVersion = nextListVersionID
+        nextListVersionID &+= 1
+        cachedListVersion = -1
+    }
+
     var filteredAssets: [AssetItem] {
         // Read every input so screens watching this list still update when one changes.
         _ = (allAssets, roots, favoritePaths, selection, searchQuery, sortOrder, customOrderByView, customNamesByPath, libraryFolders)
@@ -203,6 +239,19 @@ extension LibraryStore {
         let list = buildFilteredAssets()
         cachedList = list
         cachedListVersion = listVersion
+        if selection != .recent {
+            let key = FilteredCacheKey(
+                dataVersion: dataVersion,
+                viewKey: currentViewKey,
+                sortOrder: sortOrder,
+                searchQuery: searchQuery
+            )
+            filteredCacheLRU.removeAll { $0.key == key }
+            filteredCacheLRU.insert(FilteredCacheEntry(key: key, listVersion: listVersion, items: list), at: 0)
+            if filteredCacheLRU.count > 16 {
+                filteredCacheLRU.removeLast()
+            }
+        }
         return list
     }
 

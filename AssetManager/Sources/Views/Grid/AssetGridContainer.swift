@@ -117,6 +117,9 @@ struct GridWindow: Equatable {
     /// The settled layout height `low`/`high` were measured against (0 = unknown). If the settled layout
     /// has changed since, `GridContent` rescales `low`/`high` to match.
     var basis: CGFloat
+    /// The folder/view key this window belongs to (empty = unscoped). Prevents Frame 1 of a folder
+    /// switch from mounting cards at the previous folder's deep scroll offset.
+    var viewKey: String = ""
 }
 
 /// A built card: its picture, and its place in the view (cards keep their identity by picture, so a
@@ -168,9 +171,13 @@ struct GridContent: View, Equatable {
         // itself, and nothing here rebuilds or reloads until the width stops changing.
         let colWidth = max(40, (settledWidth - 14 * CGFloat(cols - 1)) / CGFloat(cols))
         let screenScale = displayScale > 0 ? displayScale : 2
-        let revealDate = library.gridRevealDate
 
         // Which cards to build: the hysteresis band around the viewport plus any dragged/gliding cards.
+        // If `window` still belongs to the previous folder, snap straight to the top on Frame 1 so we
+        // never build cards at the old folder's scroll position and rebuild a frame later.
+        let viewKey = library.currentViewKey
+        let isFreshFolder = !window.viewKey.isEmpty && window.viewKey != viewKey
+        let activeWindow = isFreshFolder ? GridWindow(low: 0, high: 1800, basis: 0, viewKey: viewKey) : window
         let settledHeight = cached.result.totalHeight + 40 // plus the grid's top and bottom padding
         let _ = recordSettledHeight(settledHeight)
         let viewH = max(400, dragController.gridViewport.height > 50 ? dragController.gridViewport.height : 900)
@@ -194,7 +201,8 @@ struct GridContent: View, Equatable {
             return settledHeight
         }()
         let anchorInfo: (idx: Int?, ratio: CGFloat) = {
-            guard let anchor = dragController.resizeAnchor,
+            guard !isFreshFolder,
+                  let anchor = dragController.resizeAnchor,
                   let inputs = dragController.cachedInputs,
                   inputs.listVersion == library.listVersion,
                   let idx = inputs.indexByID[anchor.id],
@@ -202,7 +210,7 @@ struct GridContent: View, Equatable {
             return (idx, anchor.ratio)
         }()
         let visBand = AssetGalleryLayout.resizeSafeSettledBand(
-            liveOffsetY: dragController.scrollOffsetY,
+            liveOffsetY: isFreshFolder ? 0 : dragController.scrollOffsetY,
             viewportHeight: viewH,
             liveWidth: liveWidth,
             liveHeight: approxLiveH,
@@ -218,7 +226,7 @@ struct GridContent: View, Equatable {
         )
         let anchorSettledFrame = anchorInfo.idx.map { frames[$0] }
         let buildRange = AssetGalleryLayout.effectiveBuildRange(
-            window: window,
+            window: activeWindow,
             settledHeight: settledHeight,
             visBand: visBand,
             anchorSettledFrame: anchorSettledFrame,
@@ -290,10 +298,10 @@ struct GridContent: View, Equatable {
                     initialZone: zone
                 )
                 .equatable()
-                .modifier(TileEntrance(row: index / cols, token: library.gridRevealToken, revealDate: revealDate))
                 .id(item.id)
             }
         }
+        .modifier(GridRevealModifier(token: library.gridRevealToken))
         .overlay {
             GridInteractionOverlay(library: library)
         }

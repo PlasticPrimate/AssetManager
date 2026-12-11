@@ -37,7 +37,7 @@ struct ToastNotice: Identifiable, Equatable {
 @Observable
 final class LibraryStore {
     var roots: [StorageRoot] = [] {
-        didSet { devicesVersion &+= 1 }
+        didSet { devicesVersion &+= 1; invalidateFilteredData() }
     }
     /// Cached online/offline status per storage root, updated off the main thread so SwiftUI views never
     /// issue synchronous SMB `stat()` calls while rendering the sidebar, toolbar, or inspector.
@@ -46,22 +46,31 @@ final class LibraryStore {
     }
     var subfoldersByRoot: [UUID: [FolderNode]] = [:]
     var allAssets: [AssetItem] = [] {
-        didSet { listVersion &+= 1; assetsVersion &+= 1 }
+        didSet { invalidateFilteredData(); assetsVersion &+= 1 }
     }
     var favoritePaths: Set<String> = [] {
-        didSet { listVersion &+= 1 }
+        didSet { invalidateFilteredData() }
     }
     var selection: SidebarSelection = .allAssets {
         didSet {
-            listVersion &+= 1
             if oldValue != selection {
                 pendingOpenWaitTask?.cancel()
                 pendingOpenWaitTask = nil
                 isSortMenuOpen = false
                 isLayoutMenuOpen = false
-                gridRevealToken += 1
+                drag.scrollOffsetY = 0
+                drag.builtWindow = nil
                 applyViewSettings()
+                resolveFilteredListVersion()
+                gridRevealToken += 1
                 syncBoard()
+                // Kick off top-of-folder thumbnail preheat immediately on the click tick.
+                let items = filteredAssets
+                if !items.isEmpty {
+                    let visible = Array(items.prefix(28))
+                    let ahead = Array(items.dropFirst(28).prefix(84))
+                    ThumbnailCache.shared.updateRollingSmallPreheat(visible: visible, ahead: ahead)
+                }
             }
         }
     }
@@ -134,8 +143,8 @@ final class LibraryStore {
     @ObservationIgnored var gridRevealDate = Date()
     var sortOrder: AssetSortOrder = .dateNewest {
         didSet {
-            listVersion &+= 1
             if !isApplyingViewSettings {
+                resolveFilteredListVersion()
                 persistUIState()
             }
             if oldValue != sortOrder { saveViewSettings() }
@@ -144,7 +153,7 @@ final class LibraryStore {
     var sidebarWidth: CGFloat = 240
     var inspectorWidth: CGFloat = 296
     var searchQuery: String = "" {
-        didSet { listVersion &+= 1 }
+        didSet { resolveFilteredListVersion() }
     }
     @ObservationIgnored var selectionPreloadTask: Task<Void, Never>?
     var selectedAssetID: String? {
@@ -310,7 +319,7 @@ final class LibraryStore {
     @ObservationIgnored var sidebarScrollOffsetY: CGFloat = 0
     var expandedFolderPaths: Set<String> = []
     var libraryFolders: [LibraryFolder] = [] {
-        didSet { listVersion &+= 1 }
+        didSet { invalidateFilteredData() }
     }
     var libraryTopLevelOrder: [String] = BuiltInLibraryKind.allCases.map {
         LibrarySidebarItemID.builtIn($0).persistenceKey
@@ -320,16 +329,33 @@ final class LibraryStore {
     var expandedLibraryFolderIDs: Set<UUID> = []
     @ObservationIgnored var draggingLibraryItemKey: String?
     var customOrderByView: [String: [String]] = [:] {
-        didSet { listVersion &+= 1 }
+        didSet { invalidateFilteredData() }
     }
     var customNamesByPath: [String: String] = [:] {
-        didSet { listVersion &+= 1 }
+        didSet { invalidateFilteredData() }
     }
 
-    // Saved results, so the sorted list and lookups aren't rebuilt on every read.
-    // Each input above bumps a counter when it changes; a read rebuilds only if the
-    // counter moved since the last build. See "Smoothness rules" in ARCHITECTURE.md.
+    struct FilteredCacheKey: Hashable {
+        let dataVersion: Int
+        let viewKey: String
+        let sortOrder: AssetSortOrder
+        let searchQuery: String
+    }
+
+    struct FilteredCacheEntry {
+        let key: FilteredCacheKey
+        let listVersion: Int
+        let items: [AssetItem]
+    }
+
+    // Saved results, so the sorted list and lookups aren't rebuilt on every read or folder switch.
+    // `dataVersion` bumps only when underlying asset/folder/order data mutates; switching sidebar
+    // folders restores a cached `listVersion` so both `filteredAssets` and `GridDragController`'s
+    // layout LRU hit in O(1) with zero main-thread re-sort or re-layout.
+    @ObservationIgnored var dataVersion = 0
+    @ObservationIgnored var nextListVersionID = 1
     @ObservationIgnored var listVersion = 0
+    @ObservationIgnored var filteredCacheLRU: [FilteredCacheEntry] = []
     @ObservationIgnored var columnMemoryVersion = 0
     @ObservationIgnored var mosaicRolesVersion = 0
     @ObservationIgnored var cachedListVersion = -1

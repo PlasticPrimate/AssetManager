@@ -231,7 +231,7 @@ extension LibraryStore {
         }
 
         if changed {
-            listVersion &+= 1
+            invalidateFilteredData()
             persistRoots()
         }
     }

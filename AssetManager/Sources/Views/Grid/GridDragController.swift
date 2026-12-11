@@ -280,6 +280,7 @@ final class GridDragController {
     }
     @ObservationIgnored var cachedLayout: CachedGridLayout?
     @ObservationIgnored var cachedInputs: ItemLayoutInputs?
+    @ObservationIgnored private var cachedInputsLRU: [ItemLayoutInputs] = []
     @ObservationIgnored private var cachedLayoutLRU: [CachedGridLayout] = []
     @ObservationIgnored var crossfadeBuiltIndices: [Int] = []
     @ObservationIgnored private var mosaicPrewarmTask: Task<Void, Never>?
@@ -302,8 +303,21 @@ final class GridDragController {
         if let existing = cachedInputs, existing.listVersion == listVersion, existing.ids.count == items.count {
             return existing
         }
+        if let hitIdx = cachedInputsLRU.firstIndex(where: { $0.listVersion == listVersion && $0.ids.count == items.count }) {
+            let hit = cachedInputsLRU[hitIdx]
+            if hitIdx > 0 {
+                cachedInputsLRU.remove(at: hitIdx)
+                cachedInputsLRU.insert(hit, at: 0)
+            }
+            cachedInputs = hit
+            return hit
+        }
         let built = ItemLayoutInputs(items: items, listVersion: listVersion)
         cachedInputs = built
+        cachedInputsLRU.insert(built, at: 0)
+        if cachedInputsLRU.count > 16 {
+            cachedInputsLRU.removeLast()
+        }
         return built
     }
 
@@ -413,7 +427,7 @@ final class GridDragController {
             result: layout
         )
         cachedLayoutLRU.insert(built, at: 0)
-        if cachedLayoutLRU.count > 8 {
+        if cachedLayoutLRU.count > 16 {
             cachedLayoutLRU.removeLast()
         }
         if makeActive {

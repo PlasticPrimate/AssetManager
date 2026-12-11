@@ -1051,6 +1051,32 @@ struct AssetManagerTestMain {
                 "Large preview sharpness upgrade starts immediately (0ms) after size changes or when stationary, debouncing only active scrolls",
                 "sizeChange=\(delaySizeChange) stationary=\(delayStationary) scrolling=\(delayScrolling)"
             )
+
+            // Switching folders restores cached listVersion + filteredAssets + layout in O(1), and data mutations invalidate cleanly
+            let rootA = UUID()
+            let rootB = UUID()
+            let folderItems = [
+                AssetItem(url: URL(fileURLWithPath: "/tmp/a/1.jpg"), rootID: rootA, filename: "1.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 100, dateModified: Date(), dateAdded: Date(), pixelWidth: 1000, pixelHeight: 800, durationSeconds: nil, sourceURL: nil, sourceTool: nil),
+                AssetItem(url: URL(fileURLWithPath: "/tmp/b/2.jpg"), rootID: rootB, filename: "2.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 100, dateModified: Date(), dateAdded: Date(), pixelWidth: 800, pixelHeight: 1000, durationSeconds: nil, sourceURL: nil, sourceTool: nil),
+            ]
+            sbLib2.allAssets = folderItems
+            sbLib2.selection = .allAssets
+            let allCount1 = sbLib2.filteredAssets.count
+            let allVer1 = sbLib2.listVersion
+            _ = sbLib2.drag.resolveLayout(items: sbLib2.filteredAssets, mode: .masonry, columns: 4, width: 900, library: sbLib2)
+            sbLib2.selection = .root(rootA)
+            let rootACount = sbLib2.filteredAssets.count
+            let rootAVer = sbLib2.listVersion
+            sbLib2.selection = .allAssets
+            let allVer2 = sbLib2.listVersion
+            let allCount2 = sbLib2.filteredAssets.count
+            sbLib2.favoritePaths.insert(folderItems[0].id)
+            let afterMutationVer = sbLib2.listVersion
+            TestRunner.check(
+                allCount1 == 2 && rootACount == 1 && allVer1 != rootAVer && allVer2 == allVer1 && allCount2 == 2 && afterMutationVer != allVer1,
+                "Folder switching reuses cached listVersion & layout in O(1) and invalidates on data mutation",
+                "v1=\(allVer1) vA=\(rootAVer) v2=\(allVer2) vMut=\(afterMutationVer)"
+            )
         }
     }
 }

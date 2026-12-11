@@ -140,17 +140,30 @@ struct SidebarView: View {
             // Bottom-left icon controls matching the top-right toolbar icon style
             HStack(spacing: 8) {
                 Button {
+                    library.selection = .settings
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 15.5))
+                        .foregroundStyle(library.selection == .settings ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                        .frame(width: 34, height: 30)
+                        .background(ToolbarActiveBox(isActive: library.selection == .settings))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Settings (⌘,)")
+
+                Button {
                     library.selection = .downloads
                 } label: {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "arrow.down.circle")
-                            .font(.system(size: 13.5))
+                            .font(.system(size: 15.5))
                             .foregroundStyle(
                                 downloads.activeJobCount > 0
                                     ? StudioTheme.accentDownload
                                     : (library.selection == .downloads ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                             )
-                            .frame(width: 30, height: 26)
+                            .frame(width: 34, height: 30)
                             .background(ToolbarActiveBox(isActive: library.selection == .downloads))
                             .contentShape(Rectangle())
 
@@ -158,25 +171,12 @@ struct SidebarView: View {
                             Circle()
                                 .fill(StudioTheme.accentDownload)
                                 .frame(width: 5, height: 5)
-                                .offset(x: -4, y: 4)
+                                .offset(x: -5, y: 5)
                         }
                     }
                 }
                 .buttonStyle(.plain)
                 .help(downloads.activeJobCount > 0 ? "Downloads (\(downloads.activeJobCount) active) · ⌘D" : "Downloads (⌘D)")
-
-                Button {
-                    library.selection = .settings
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(library.selection == .settings ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                        .frame(width: 30, height: 26)
-                        .background(ToolbarActiveBox(isActive: library.selection == .settings))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Settings (⌘,)")
 
                 Spacer(minLength: 0)
             }

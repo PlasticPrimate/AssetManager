@@ -289,6 +289,59 @@ struct AssetManagerTestMain {
         } catch {
             TestRunner.check(false, "Favorites stepLightbox test setup", "\(error)")
         }
+
+        // 6. Mid-flight HeroZoom texture upgrade & in-memory 1,600px downsample (never upscales, never downgrades)
+        do {
+            func makeBitmap(_ w: Int, _ h: Int) -> NSImage {
+                let cs = CGColorSpaceCreateDeviceRGB()
+                let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+                ctx.setFillColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1)
+                ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+                let cg = ctx.makeImage()!
+                return NSImage(cgImage: cg, size: NSSize(width: w, height: h))
+            }
+            let img3200 = makeBitmap(3200, 1600)
+            let down1600 = ThumbnailCache.downsample(img3200, maxPixelSize: 1600)
+            let downCG = down1600?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            let downOK = downCG?.width == 1600 && downCG?.height == 800
+
+            let img560 = makeBitmap(560, 280)
+            let noUpscale = ThumbnailCache.downsample(img560, maxPixelSize: 1600)
+            let noUpCG = noUpscale?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            let noUpOK = noUpCG?.width == 560 && noUpCG?.height == 280
+
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-heroup-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let defaults = UserDefaults(suiteName: "com.test.am.heroup.\(UUID().uuidString)")!
+            let cat = CatalogStore(directory: tmp, userDefaults: defaults)
+            let lib = LibraryStore(catalog: cat, startMonitoring: false)
+            let hero = HeroZoom(
+                flightID: UUID(), assetID: "/tmp/p.jpg", image: img560,
+                rect: CGRect(x: 0, y: 0, width: 100, height: 50), cornerRadius: 6,
+                drawSize: CGSize(width: 800, height: 400), cardRect: CGRect(x: 0, y: 0, width: 100, height: 50)
+            )
+            lib.heroZoom = hero
+            let origToken = hero.token
+            lib.upgradeHeroZoomImage(for: "/tmp/other.jpg", image: img3200)
+            let ignoredWrongID = lib.heroZoomImage == nil
+            lib.upgradeHeroZoomImage(for: "/tmp/p.jpg", image: down1600!)
+            let upgradedMid = lib.heroZoomImage === down1600
+            lib.upgradeHeroZoomImage(for: "/tmp/p.jpg", image: img3200)
+            let upgradedFull = lib.heroZoomImage === img3200
+            lib.upgradeHeroZoomImage(for: "/tmp/p.jpg", image: down1600!)
+            let resistedDowngrade = lib.heroZoomImage === img3200
+            let tokenPreserved = lib.heroZoom?.token == origToken
+
+            TestRunner.check(
+                downOK && noUpOK && ignoredWrongID && upgradedMid && upgradedFull && resistedDowngrade && tokenPreserved,
+                "HeroZoom mid-flight texture upgrades monotonically without disturbing flight token and downsample preserves aspect without upscaling",
+                "down=\(downOK) noUp=\(noUpOK) wrong=\(ignoredWrongID) mid=\(upgradedMid) full=\(upgradedFull) noDown=\(resistedDowngrade) tok=\(tokenPreserved)"
+            )
+        } catch {
+            TestRunner.check(false, "HeroZoom upgrade test setup", "\(error)")
+        }
     }
 
     // MARK: - Data Safety, Catalog, Scanner & Downloader Tests (v0.5.177)

@@ -219,6 +219,7 @@ struct LightboxView: View {
                         withTransaction(t) {
                             previewImage = crisp
                         }
+                        library.upgradeHeroZoomImage(for: targetID, image: crisp)
                     } : nil
                     defer { largeSSDTask?.cancel() }
 
@@ -233,6 +234,7 @@ struct LightboxView: View {
                         withTransaction(t) {
                             fullImage = decoded
                         }
+                        library.upgradeHeroZoomImage(for: targetID, image: decoded)
                     } else if previewImage == nil {
                         fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier), lane: .viewer)?.nsImage
                     }

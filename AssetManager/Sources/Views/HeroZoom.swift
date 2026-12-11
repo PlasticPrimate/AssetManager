@@ -131,18 +131,22 @@ protocol GridCardFrameProviding: AnyObject {
 
 extension LibraryStore {
     /// Open the viewer zooming out of the picture's card (fades instead if the card isn't on screen).
+    /// Immediately starts decoding full-res (and checking local SSD 1,600px cache) at click time so
+    /// fast local images sharpen *during* the open zoom instead of popping after it finishes.
     func openLightboxZooming(_ item: AssetItem, cardImage: NSImage?) {
         // Cancel any in-flight close animation immediately so it can never clobber this new open.
         endHeroZoomNow()
         selectedAssetID = item.id
+        let itemID = item.id
+        let alreadyFull = ThumbnailCache.shared.syncFullImage(for: item)
         if HeroZoom.isAllowed, item.mediaType != .video,
-           let image = ThumbnailCache.shared.syncFullImage(for: item)
+           let image = alreadyFull
                ?? ThumbnailCache.shared.syncPreviewImage(for: item)
                ?? cardImage
                ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item),
-           let from = TileFrames.visibleFrame(for: item.id) {
+           let from = TileFrames.visibleFrame(for: itemID) {
             let aspect = HeroZoom.aspectRatio(for: item, fallbackImage: image)
-            let pending = PendingHeroOpen(assetID: item.id, aspect: aspect, image: image, from: from)
+            let pending = PendingHeroOpen(assetID: itemID, aspect: aspect, image: image, from: from)
             pendingHeroOpen = pending
             // Safety net: if the viewer never reports a stage frame within 80ms, release `pendingHeroOpen`
             // so `isHeroFlying` can never keep the viewer image hidden.
@@ -152,7 +156,36 @@ extension LibraryStore {
                 self.pendingHeroOpen = nil
             }
         }
-        lightboxAssetID = item.id
+        // Start decoding full-res right on click (deduplicated with LightboxView via PreviewLoader).
+        if item.mediaType == .image, alreadyFull == nil {
+            let hasLargeRAM = ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: ThumbnailCache.largeTier) != nil
+            heroPreloadTask = Task { @MainActor [weak self] in
+                let ssdTask: Task<Void, Never>? = !hasLargeRAM ? Task { @MainActor [weak self] in
+                    guard let crisp = await ThumbnailCache.shared.thumbnail(
+                        for: item, maxPixelSize: CGFloat(ThumbnailCache.largeTier),
+                        lane: .viewer, generate: false, highPriority: true
+                    )?.nsImage, !Task.isCancelled, let self else { return }
+                    self.upgradeHeroZoomImage(for: itemID, image: crisp)
+                } : nil
+                defer { ssdTask?.cancel() }
+                guard let decoded = await ThumbnailCache.shared.fullImage(for: item, lane: .viewer)?.nsImage,
+                      !Task.isCancelled, let self else { return }
+                ssdTask?.cancel()
+                self.upgradeHeroZoomImage(for: itemID, image: decoded)
+            }
+        }
+        lightboxAssetID = itemID
+    }
+
+    /// Monotonically upgrades the flying hero texture (e.g. 560px -> 1,600px -> 3,200px) without
+    /// touching `heroZoom`'s animated geometry or token.
+    func upgradeHeroZoomImage(for assetID: String, image: NSImage) {
+        guard heroZoom?.assetID == assetID || pendingHeroOpen?.assetID == assetID else { return }
+        let current = heroZoomImage ?? heroZoom?.image ?? pendingHeroOpen?.image
+        if let current, ThumbnailCache.cost(of: image) <= ThumbnailCache.cost(of: current) {
+            return
+        }
+        heroZoomImage = image
     }
 
     /// Called by the viewer once it knows its stage, to start the flight into it.
@@ -210,14 +243,17 @@ extension LibraryStore {
 
     /// Ends a flight on the spot: the flying copy and the patch over the card go, and the card shows.
     func endHeroZoomNow() {
+        heroPreloadTask?.cancel()
+        heroPreloadTask = nil
         heroScrollStart = nil
         pendingHeroOpen = nil
         pendingHeroFlight = nil
-        guard heroZoom != nil || heroHiddenID != nil else { return }
+        guard heroZoom != nil || heroHiddenID != nil || heroZoomImage != nil else { return }
         var t = Transaction()
         t.disablesAnimations = true
         withTransaction(t) {
             heroZoom = nil
+            heroZoomImage = nil
             heroHiddenID = nil
         }
     }
@@ -286,13 +322,14 @@ extension LibraryStore {
 /// and a GPU rounded-rect clip (no offscreen `.mask` pass, no coupled-property aspect warp mid-flight).
 struct HeroZoomLayer: View {
     let zoom: HeroZoom
+    var upgradedImage: NSImage? = nil
     let onMounted: () -> Void
 
     var body: some View {
         GeometryReader { geo in
             let origin = geo.frame(in: .global).origin
             AnimatedHeroImage(
-                image: zoom.image,
+                image: upgradedImage ?? zoom.image,
                 drawSize: zoom.drawSize,
                 origin: origin,
                 rect: zoom.rect,

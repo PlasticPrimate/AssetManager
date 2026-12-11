@@ -464,6 +464,8 @@ actor ThumbnailCache {
     }
 
     /// Decodes a crisp full-screen viewer image (RAM-only, capped at 3,200px) off the main thread.
+    /// When opened in the `.viewer` lane, quietly saves a compact 1,600px copy to local SSD from the
+    /// already-decoded pixels (zero extra NAS read) so repeat opens sharpen in ~5–8ms across restarts.
     nonisolated func fullImage(
         for item: AssetItem,
         maxPixelSize: Int = 3200,
@@ -475,15 +477,24 @@ actor ThumbnailCache {
         }
         return await PreviewLoader.shared.load(key: "full|" + key, lane: lane) { [self] in
             if let mem = fullImageCache.object(forKey: key) { return SendableImage(nsImage: mem) }
-            if let decoded = Self.generateImageThumbnail(url: item.url, maxPixelSize: CGFloat(maxPixelSize)) {
-                fullImageCache.setObject(decoded, forKey: key, cost: Self.cost(of: decoded))
-                return SendableImage(nsImage: decoded)
+            let decoded: NSImage? = Self.generateImageThumbnail(url: item.url, maxPixelSize: CGFloat(maxPixelSize))
+                ?? Self.decodedImage(at: item.url)
+            guard let decoded else { return nil }
+            fullImageCache.setObject(decoded, forKey: key, cost: Self.cost(of: decoded))
+            let sendable = SendableImage(nsImage: decoded)
+            if lane == .viewer {
+                let largeKey = cacheKey(for: item, size: Self.largeTier)
+                if existingDiskURL(forKey: largeKey) == nil {
+                    Task.detached(priority: .utility) { [self] in
+                        guard self.existingDiskURL(forKey: largeKey) == nil,
+                              let large = Self.downsample(sendable.nsImage, maxPixelSize: Self.largeTier)
+                        else { return }
+                        self.largeMemoryCache.setObject(large, forKey: largeKey, cost: Self.cost(of: large))
+                        self.saveToDisk(image: large, key: largeKey, saveMicro: false)
+                    }
+                }
             }
-            if let decoded = Self.decodedImage(at: item.url) {
-                fullImageCache.setObject(decoded, forKey: key, cost: Self.cost(of: decoded))
-                return SendableImage(nsImage: decoded)
-            }
-            return nil
+            return sendable
         }
     }
 
@@ -941,6 +952,35 @@ actor ThumbnailCache {
               let cg = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
         else { return nil }
         return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    }
+
+    /// Downsamples an already-decoded image in memory without upscaling (preserves Display P3 / alpha).
+    nonisolated static func downsample(_ image: NSImage, maxPixelSize: Int) -> NSImage? {
+        guard maxPixelSize > 0,
+              let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let maxDim = max(cg.width, cg.height)
+        guard maxDim > 0 else { return nil }
+        if maxDim <= maxPixelSize { return image }
+        let scale = Double(maxPixelSize) / Double(maxDim)
+        let newW = max(1, Int((Double(cg.width) * scale).rounded()))
+        let newH = max(1, Int((Double(cg.height) * scale).rounded()))
+        let cs: CGColorSpace = {
+            if let src = cg.colorSpace, src.model == .rgb { return src }
+            return CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        }()
+        guard let ctx = CGContext(
+            data: nil,
+            width: newW,
+            height: newH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: newW, height: newH))
+        guard let out = ctx.makeImage() else { return nil }
+        return NSImage(cgImage: out, size: NSSize(width: newW, height: newH))
     }
 
     /// True decoded RGBA RAM footprint based on backing pixel dimensions (never DPI-scaled points).

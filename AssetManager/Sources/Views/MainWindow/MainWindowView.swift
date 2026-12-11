@@ -185,7 +185,7 @@ struct MainWindowView: View {
 
             // The picture zooming between its card and the viewer (HeroZoom.swift)
             if let hero = library.heroZoom {
-                HeroZoomLayer(zoom: hero) {
+                HeroZoomLayer(zoom: hero, upgradedImage: library.heroZoomImage) {
                     library.launchPendingHeroFlight(token: hero.token)
                 }
                 .id(hero.flightID)

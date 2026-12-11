@@ -20,10 +20,14 @@ struct HeroZoom: Equatable {
     var cardClipRect: CGRect?
     /// Changes on every retarget, so an older flight finishing can't remove a newer one.
     var token = UUID()
+    /// False while sitting at Frame 0 (`from`) before lift-off; true once the GPU flight to `to` begins.
+    var isAnimated = false
+    var isOpening = true
 
-    /// Smooth finite ease-out-quint shared by both opening and closing: reaches exact 0.0px residual
-    /// at 0.30s with `.removed` so neither opening nor closing skips or pops at handoff.
-    static let zoomCurve = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.30)
+    /// Smooth Apple-standard ease-out curve run on Core Animation's GPU render server (120Hz off main thread).
+    /// Gentler initial slope than quint (~16.7% on frame 1 vs 22.8%) avoids sudden sideways whip on outer cards.
+    static let flightDuration: CFTimeInterval = 0.32
+    static let timingControlPoints: (Float, Float, Float, Float) = (0.25, 0.85, 0.35, 1.0)
     /// The viewer's dark background fades with a strong ease-out, so it's mostly there by mid-flight.
     static let backdropFade = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.25)
 
@@ -62,7 +66,8 @@ struct HeroZoom: Equatable {
     }
 
     static func == (a: HeroZoom, b: HeroZoom) -> Bool {
-        a.flightID == b.flightID && a.token == b.token && a.rect == b.rect && a.cornerRadius == b.cornerRadius
+        a.flightID == b.flightID && a.token == b.token && a.rect == b.rect
+            && a.cornerRadius == b.cornerRadius && a.isAnimated == b.isAnimated
     }
 
     /// Races `work` against a millisecond cap so fast local decodes return before the zoom starts,
@@ -201,7 +206,8 @@ extension LibraryStore {
                 heroZoom = HeroZoom(
                     flightID: UUID(), assetID: itemID, image: image, rect: from,
                     cornerRadius: StudioTheme.radiusCard, cardRect: from,
-                    cardClipRect: TileFrames.gridClipArea, token: mountToken
+                    cardClipRect: TileFrames.gridClipArea, token: mountToken,
+                    isAnimated: false, isOpening: true
                 )
                 heroHiddenID = itemID
             }
@@ -357,7 +363,8 @@ extension LibraryStore {
         withTransaction(t) {
             heroZoom = HeroZoom(flightID: UUID(), assetID: assetID, image: image, rect: from,
                                 cornerRadius: startCorner, cardRect: cardRect,
-                                cardClipRect: TileFrames.gridClipArea, token: mountToken)
+                                cardClipRect: TileFrames.gridClipArea, token: mountToken,
+                                isAnimated: false, isOpening: isOpening)
             heroHiddenID = assetID
         }
     }
@@ -379,47 +386,59 @@ extension LibraryStore {
         zoom.cornerRadius = corner
         zoom.cardRect = cardRect
         zoom.token = token
+        zoom.isAnimated = true
+        zoom.isOpening = isOpening
         // Only a flight back into the grid can be scrolled under (the viewer covers it on the way out).
         self.heroScrollStart = isOpening ? nil : self.drag.scrollOffsetY
-        // Both opening and closing use the same finite 0.30s ease-out-quint with `.removed`
-        // so both land at exact 0.0px Retina alignment before handoff (no early `.logicallyComplete` skip).
-        withAnimation(HeroZoom.zoomCurve, completionCriteria: .removed) {
+        // Hand the flight straight to Core Animation's GPU render server (zero main-thread SwiftUI animation ticks).
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
             self.heroZoom = zoom
-        } completion: { [weak self] in
-            guard let self, self.heroZoom?.token == token else { return }
-            let settledOpenID = isOpening && self.lightboxAssetID == assetID ? assetID : nil
-            self.endHeroZoomNow()
-            // Once the dark viewer is fully settled on top, quietly scroll any partially-visible
-            // opening card into full view behind it so closing flies straight to a settled spot.
-            if let settledOpenID {
-                _ = self.drag.revealPicture?(settledOpenID)
-            }
+        }
+        // Safety net in case the layer detaches mid-flight before Core Animation's completion block fires.
+        DispatchQueue.main.asyncAfter(deadline: .now() + HeroZoom.flightDuration + 0.12) { [weak self] in
+            self?.completeHeroFlight(token: token)
+        }
+    }
+
+    /// Called by `HeroZoomLayer` when Core Animation finishes the GPU flight at exact `0.0px` alignment.
+    func completeHeroFlight(token: UUID) {
+        guard let zoom = heroZoom, zoom.token == token else { return }
+        let settledOpenID = zoom.isOpening && lightboxAssetID == zoom.assetID ? zoom.assetID : nil
+        endHeroZoomNow()
+        // Once the dark viewer is fully settled on top, quietly scroll any partially-visible
+        // opening card into full view behind it so closing flies straight to a settled spot.
+        if let settledOpenID {
+            _ = drag.revealPicture?(settledOpenID)
         }
     }
 }
 
-/// Draws the flying picture above the whole window using a single `Animatable` rect + corner radius
-/// and a GPU rounded-rect clip (no offscreen `.mask` pass, no coupled-property aspect warp mid-flight).
+/// Draws the flying picture above the whole window using a single GPU `CALayer` animated by
+/// Core Animation (`CAAnimationGroup` on `position`, `bounds`, and `cornerRadius`) completely off
+/// the main thread at locked 120Hz ProMotion — zero SwiftUI per-frame ticks or NSView re-layout.
 struct HeroZoomLayer: View {
     let zoom: HeroZoom
     var upgradedImage: NSImage? = nil
     let onMounted: () -> Void
+    let onComplete: (UUID) -> Void
 
     var body: some View {
         GeometryReader { geo in
-            let origin = geo.frame(in: .global).origin
-            AnimatedHeroImage(
+            HeroOverlayRepresentable(
+                zoom: zoom,
                 image: upgradedImage ?? zoom.image,
-                origin: origin,
-                rect: zoom.rect,
-                cornerRadius: zoom.cornerRadius
+                containerSize: geo.size,
+                origin: geo.frame(in: .global).origin,
+                onComplete: onComplete
             )
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .onAppear {
-            // Flush Frame 0 (`from`) to Core Animation before starting the `from -> to` flight,
-            // so SwiftUI never coalesces `from` and `to` on slow frames or 60Hz displays.
+            // Flush Frame 0 (`from`) to Core Animation before starting the GPU `from -> to` flight,
+            // so Core Animation never coalesces `from` and `to` on slow frames or 60Hz displays.
             DispatchQueue.main.async {
                 CATransaction.flush()
                 DispatchQueue.main.async {
@@ -430,83 +449,136 @@ struct HeroZoomLayer: View {
     }
 }
 
-private struct AnimatedHeroImage: View, @preconcurrency Animatable {
+private struct HeroOverlayRepresentable: NSViewRepresentable {
+    let zoom: HeroZoom
     let image: NSImage
+    let containerSize: CGSize
     let origin: CGPoint
-    var rect: CGRect
-    var cornerRadius: CGFloat
-
-    var animatableData: AnimatablePair<AnimatablePair<CGFloat, CGFloat>, AnimatablePair<AnimatablePair<CGFloat, CGFloat>, CGFloat>> {
-        get {
-            AnimatablePair(
-                AnimatablePair(rect.origin.x, rect.origin.y),
-                AnimatablePair(AnimatablePair(rect.size.width, rect.size.height), cornerRadius)
-            )
-        }
-        set {
-            rect = CGRect(
-                x: newValue.first.first,
-                y: newValue.first.second,
-                width: newValue.second.first.first,
-                height: newValue.second.first.second
-            )
-            cornerRadius = newValue.second.second
-        }
-    }
-
-    var body: some View {
-        let w = max(1, rect.width)
-        let h = max(1, rect.height)
-        HeroLayerImageView(image: image, cornerRadius: max(0, cornerRadius))
-            .frame(width: w, height: h)
-            .position(x: rect.midX - origin.x, y: rect.midY - origin.y)
-    }
-}
-
-/// Pure `CALayer`-backed AppKit view for `HeroZoomLayer`, sharing `ZoomableImageScrollView.configureLayerFiltering`
-/// so the flying zoom image and settled viewer image render through the exact same GPU trilinear filter.
-struct HeroLayerImageView: NSViewRepresentable {
-    let image: NSImage
-    let cornerRadius: CGFloat
+    let onComplete: (UUID) -> Void
 
     func makeNSView(context: Context) -> HeroLayerHostView {
         let view = HeroLayerHostView()
-        view.apply(image: image, cornerRadius: cornerRadius)
+        view.apply(zoom: zoom, image: image, containerSize: containerSize, origin: origin, onComplete: onComplete)
         return view
     }
 
     func updateNSView(_ nsView: HeroLayerHostView, context: Context) {
-        nsView.apply(image: image, cornerRadius: cornerRadius)
+        nsView.apply(zoom: zoom, image: image, containerSize: containerSize, origin: origin, onComplete: onComplete)
     }
 }
 
+/// Full-window AppKit host holding one `CALayer` (`imageLayer`) animated directly on macOS's
+/// Core Animation GPU render server, sharing `ZoomableImageScrollView.configureLayerFiltering`
+/// so the flying zoom image and settled viewer image render through the exact same trilinear filter.
 final class HeroLayerHostView: NSView {
+    let imageLayer = CALayer()
     private var currentImage: NSImage?
+    private var lastAppliedToken: UUID?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        layerContentsRedrawPolicy = .never
+        setupLayer()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
-        wantsLayer = true
-        layerContentsRedrawPolicy = .never
+        setupLayer()
     }
 
+    private func setupLayer() {
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        ZoomableImageScrollView.configureLayerFiltering(imageLayer, gravity: .resizeAspectFill)
+        imageLayer.masksToBounds = true
+        imageLayer.cornerCurve = .continuous
+        layer?.addSublayer(imageLayer)
+    }
+
+    /// Directly sets image + corner radius for unit tests and Frame 0 initialization.
     func apply(image: NSImage, cornerRadius: CGFloat) {
-        guard let layer else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        ZoomableImageScrollView.configureLayerFiltering(layer, gravity: .resizeAspectFill)
+        ZoomableImageScrollView.configureLayerFiltering(imageLayer, gravity: .resizeAspectFill)
         if currentImage !== image {
             currentImage = image
-            layer.contents = image.cgImage(forProposedRect: nil, context: nil, hints: nil) ?? image
+            imageLayer.contents = image.cgImage(forProposedRect: nil, context: nil, hints: nil) ?? image
         }
-        layer.masksToBounds = true
-        layer.cornerRadius = max(0, cornerRadius)
-        layer.cornerCurve = .continuous
+        imageLayer.masksToBounds = true
+        imageLayer.cornerRadius = max(0, cornerRadius)
+        imageLayer.cornerCurve = .continuous
+        CATransaction.commit()
+    }
+
+    func apply(zoom: HeroZoom, image: NSImage, containerSize: CGSize, origin: CGPoint, onComplete: @escaping (UUID) -> Void) {
+        let endBounds = CGRect(x: 0, y: 0, width: max(1, zoom.rect.width), height: max(1, zoom.rect.height))
+        let endPos = CGPoint(
+            x: zoom.rect.midX - origin.x,
+            y: containerSize.height - (zoom.rect.midY - origin.y)
+        )
+        let endRadius = max(0, zoom.cornerRadius)
+
+        // Texture upgrade mid-flight: swap CGImage silently without disturbing the running GPU animation.
+        if currentImage !== image {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            ZoomableImageScrollView.configureLayerFiltering(imageLayer, gravity: .resizeAspectFill)
+            currentImage = image
+            imageLayer.contents = image.cgImage(forProposedRect: nil, context: nil, hints: nil) ?? image
+            CATransaction.commit()
+        }
+
+        guard lastAppliedToken != zoom.token else { return }
+        lastAppliedToken = zoom.token
+
+        if !zoom.isAnimated {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            imageLayer.removeAnimation(forKey: "heroFlight")
+            imageLayer.bounds = endBounds
+            imageLayer.position = endPos
+            imageLayer.cornerRadius = endRadius
+            CATransaction.commit()
+            return
+        }
+
+        // Start from the live GPU presentation layer so mid-flight reversals redirect seamlessly.
+        let presentation = imageLayer.presentation() ?? imageLayer
+        let startBounds = presentation.bounds
+        let startPos = presentation.position
+        let startRadius = presentation.cornerRadius
+
+        let posAnim = CABasicAnimation(keyPath: "position")
+        posAnim.fromValue = NSValue(point: startPos)
+        posAnim.toValue = NSValue(point: endPos)
+
+        let boundsAnim = CABasicAnimation(keyPath: "bounds")
+        boundsAnim.fromValue = NSValue(rect: startBounds)
+        boundsAnim.toValue = NSValue(rect: endBounds)
+
+        let radiusAnim = CABasicAnimation(keyPath: "cornerRadius")
+        radiusAnim.fromValue = startRadius
+        radiusAnim.toValue = endRadius
+
+        let cp = HeroZoom.timingControlPoints
+        let group = CAAnimationGroup()
+        group.animations = [posAnim, boundsAnim, radiusAnim]
+        group.duration = HeroZoom.flightDuration
+        group.timingFunction = CAMediaTimingFunction(controlPoints: cp.0, cp.1, cp.2, cp.3)
+        group.isRemovedOnCompletion = true
+
+        let flightToken = zoom.token
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        CATransaction.setCompletionBlock {
+            DispatchQueue.main.async {
+                onComplete(flightToken)
+            }
+        }
+        imageLayer.removeAnimation(forKey: "heroFlight")
+        imageLayer.bounds = endBounds
+        imageLayer.position = endPos
+        imageLayer.cornerRadius = endRadius
+        imageLayer.add(group, forKey: "heroFlight")
         CATransaction.commit()
     }
 }

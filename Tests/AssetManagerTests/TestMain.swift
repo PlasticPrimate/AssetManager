@@ -875,24 +875,43 @@ struct AssetManagerTestMain {
             }
             let sample = NSImage(cgImage: cgImg, size: NSSize(width: 120, height: 80))
 
-            let heroHost = HeroLayerHostView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+            let heroHost = HeroLayerHostView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
             heroHost.apply(image: sample, cornerRadius: 0)
 
             let viewerHost = ClickableImageView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
             viewerHost.image = sample
 
-            let heroLayer = heroHost.layer
+            let heroLayer = heroHost.imageLayer
             let viewerLayer = viewerHost.layer
-            let sameMin = heroLayer?.minificationFilter == .trilinear && viewerLayer?.minificationFilter == .trilinear
-            let sameMag = heroLayer?.magnificationFilter == .linear && viewerLayer?.magnificationFilter == .linear
-            let bothHaveCG = (heroLayer?.contents != nil) && (viewerLayer?.contents != nil)
-            let zeroRadius = (heroLayer?.cornerRadius ?? -1) == 0
+            let sameMin = heroLayer.minificationFilter == .trilinear && viewerLayer?.minificationFilter == .trilinear
+            let sameMag = heroLayer.magnificationFilter == .linear && viewerLayer?.magnificationFilter == .linear
+            let bothHaveCG = (heroLayer.contents != nil) && (viewerLayer?.contents != nil)
+            let zeroRadius = heroLayer.cornerRadius == 0
             let fitted = HeroZoom.fittedRect(in: CGRect(x: 0, y: 0, width: 1441, height: 873), aspect: 1.5, chromeless: false)
             let halfPointAligned = [fitted.minX, fitted.minY, fitted.width, fitted.height].allSatisfy { abs(($0 * 2).rounded() - ($0 * 2)) < 0.001 }
+
+            // Verify GPU Core Animation flight attaches a CAAnimationGroup to imageLayer and maps top-left -> bottom-left coords accurately
+            let startZoom = HeroZoom(
+                flightID: UUID(), assetID: "/tmp/gpu.jpg", image: sample,
+                rect: CGRect(x: 40, y: 80, width: 200, height: 150), cornerRadius: 6,
+                cardRect: CGRect(x: 40, y: 80, width: 200, height: 150),
+                isAnimated: false, isOpening: true
+            )
+            heroHost.apply(zoom: startZoom, image: sample, containerSize: CGSize(width: 1200, height: 800), origin: .zero) { _ in }
+            let startPosOK = abs(heroLayer.position.x - 140) < 0.01 && abs(heroLayer.position.y - 645) < 0.01
+            var endZoom = startZoom
+            endZoom.rect = CGRect(x: 300, y: 100, width: 600, height: 600)
+            endZoom.cornerRadius = 0
+            endZoom.token = UUID()
+            endZoom.isAnimated = true
+            heroHost.apply(zoom: endZoom, image: sample, containerSize: CGSize(width: 1200, height: 800), origin: .zero) { _ in }
+            let hasCAFlight = (heroLayer.animation(forKey: "heroFlight") as? CAAnimationGroup)?.animations?.count == 3
+            let endPosOK = abs(heroLayer.position.x - 600) < 0.01 && abs(heroLayer.position.y - 400) < 0.01
+
             TestRunner.check(
-                sameMin && sameMag && bothHaveCG && zeroRadius && halfPointAligned,
-                "HeroZoom and Lightbox share identical CALayer trilinear/linear filtering, CGImage contents, and half-point Retina alignment",
-                "sameMin=\(sameMin) sameMag=\(sameMag) bothHaveCG=\(bothHaveCG) zeroRadius=\(zeroRadius) halfPoint=\(halfPointAligned)"
+                sameMin && sameMag && bothHaveCG && zeroRadius && halfPointAligned && startPosOK && endPosOK && hasCAFlight,
+                "HeroZoom GPU CAAnimationGroup and Lightbox share trilinear/linear filtering, CGImage contents, and exact coordinate alignment",
+                "sameMin=\(sameMin) sameMag=\(sameMag) bothHaveCG=\(bothHaveCG) zeroRadius=\(zeroRadius) halfPoint=\(halfPointAligned) startPos=\(startPosOK) endPos=\(endPosOK) caFlight=\(hasCAFlight)"
             )
 
             // Close zoom must always reuse the exact sharp on-screen Lightbox image even if fullImageCache evicted it

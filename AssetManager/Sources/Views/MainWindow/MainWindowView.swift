@@ -191,7 +191,6 @@ struct MainWindowView: View {
                 HeroZoomLayer(
                     zoom: hero,
                     upgradedImage: library.heroZoomImage,
-                    onMounted: { library.launchPendingHeroFlight(flightID: hero.flightID, token: hero.token) },
                     onComplete: { library.completeHeroFlight(token: $0) }
                 )
                 .id(hero.flightID)
@@ -218,7 +217,9 @@ struct MainWindowView: View {
         .animation(.easeOut(duration: 0.18), value: library.isSidebarVisible)
         .animation(.easeOut(duration: 0.16), value: library.isInspectorVisible)
         .animation(
-            library.pendingHeroOpen != nil || library.heroZoom != nil ? HeroZoom.backdropFade : .easeOut(duration: 0.15),
+            library.lightboxAssetID != nil
+                ? (library.pendingHeroOpen != nil || library.heroZoom != nil ? HeroZoom.backdropFade : .easeOut(duration: 0.15))
+                : (library.heroZoom != nil ? HeroZoom.backdropCloseFade : .easeOut(duration: 0.15)),
             value: library.lightboxAssetID != nil
         )
         .animation(.spring(response: 0.28, dampingFraction: 0.84), value: library.activeToast)

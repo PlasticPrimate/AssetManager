@@ -286,52 +286,32 @@ struct AssetManagerTestMain {
             let sampleImg = NSImage(size: NSSize(width: 100, height: 100))
             lib.lightboxStageFrame = CGRect(x: 0, y: 48, width: 1200, height: 700)
             lib.openLightboxZooming(item, cardImage: sampleImg)
-            let mountedImmediatelyAtCard = lib.heroZoom?.assetID == item.id && lib.heroZoom?.rect != .zero
-            let mountFlightID = lib.heroZoom?.flightID
+            let mountedImmediatelyAtCard = lib.heroZoom?.assetID == item.id && lib.heroZoom?.rect != .zero && lib.heroZoom?.titleText == "hero.jpg"
             lib.beginHeroOpen(stage: CGRect(x: 0, y: 48, width: 1200, height: 700))
-            let openIsOpening = lib.pendingHeroFlight?.isOpening == true
-            // Simulate mid-air open flight (Frame 0 committed, pendingHeroFlight cleared as flight launched)
-            lib.heroLayerMountedFlightID = mountFlightID
-            lib.pendingHeroFlight = nil
+            let openLaunchedImmediately = lib.heroZoom?.isOpening == true && lib.heroZoom?.isAnimated == true
             // Mid-open close must reverse with closing semantics (isOpening == false) and clear lightboxAssetID.
             lib.closeLightbox()
-            let closedLightbox = lib.lightboxAssetID == nil
-            // Verify launchPendingHeroFlight clears parked open flight once Frame 0 commits
-            lib.endHeroZoomNow()
-            lib.openLightboxZooming(item, cardImage: sampleImg)
-            let fid2 = lib.heroZoom?.flightID
-            let tok2 = lib.heroZoom?.token
-            lib.beginHeroOpen(stage: CGRect(x: 0, y: 48, width: 1200, height: 700))
-            if let fid2, let tok2 {
-                lib.launchPendingHeroFlight(flightID: fid2, token: tok2)
-            }
-            let launchedAfterCommit = lib.pendingHeroFlight == nil && (lib.heroLayerMountedFlightID == fid2 || lib.heroZoom == nil)
-            // Also verify steady-state close creates a closing PendingHeroFlight (`isOpening == false`)
+            let closedLightbox = lib.lightboxAssetID == nil && lib.heroZoom?.isOpening == false && lib.heroZoom?.isAnimated == true
+            // Also verify steady-state close launches an animated closing flight immediately (0ms delay)
             lib.endHeroZoomNow()
             lib.lightboxAssetID = item.id
+            lib.activeLightboxImage = (assetID: item.id, image: sampleImg)
             lib.lightboxStageFrame = CGRect(x: 0, y: 48, width: 1200, height: 700)
             lib.closeLightbox()
-            let closeFlightIsClosing = lib.pendingHeroFlight == nil || lib.pendingHeroFlight?.isOpening == false
+            let closeFlightIsClosing = lib.heroZoom?.isOpening == false && lib.heroZoom?.isAnimated == true
             lib.endHeroZoomNow()
 
             // Verify lightboxBlocksZoomBack cleans up an active hero open flight instead of orphaning it
             lib.openLightboxZooming(item, cardImage: sampleImg)
             lib.beginHeroOpen(stage: CGRect(x: 0, y: 48, width: 1200, height: 700))
-            lib.pendingHeroFlight = nil
             lib.lightboxBlocksZoomBack = true
             lib.closeLightbox()
             let cleanedUp = lib.heroZoom == nil && lib.heroHiddenID == nil
             // Verify triple-click / duplicate openLightboxZooming for an already-open photo is a no-op
-            // (never tears down the active flight or strands a small Frame 0 thumbnail over the darkroom).
             lib.endHeroZoomNow()
             lib.lightboxBlocksZoomBack = false
             lib.openLightboxZooming(item, cardImage: sampleImg)
-            let fid3 = lib.heroZoom?.flightID
-            let tok3 = lib.heroZoom?.token
             lib.beginHeroOpen(stage: CGRect(x: 0, y: 48, width: 1200, height: 700))
-            if let fid3, let tok3 {
-                lib.launchPendingHeroFlight(flightID: fid3, token: tok3)
-            }
             let activeFlightToken = lib.heroZoom?.token
             lib.openLightboxZooming(item, cardImage: sampleImg)
             let tripleClickIgnored = lib.heroZoom?.token == activeFlightToken && lib.heroZoom?.isAnimated == true
@@ -340,9 +320,9 @@ struct AssetManagerTestMain {
             let inspectorClearedFlight = lib.heroZoom == nil && lib.heroHiddenID == nil
             lib.lightboxAssetID = nil
 
-            TestRunner.check(mountedImmediatelyAtCard && openIsOpening && launchedAfterCommit && closedLightbox && closeFlightIsClosing && cleanedUp && tripleClickIgnored && inspectorClearedFlight,
-                             "HeroZoom state machine mounts immediately, ignores triple-click, clears on Inspector toggle & blocked flights",
-                             "mounted=\(mountedImmediatelyAtCard) openIsOpening=\(openIsOpening) launched=\(launchedAfterCommit) closed=\(closedLightbox) closeClosing=\(closeFlightIsClosing) cleaned=\(cleanedUp) tripleClickIgnored=\(tripleClickIgnored) inspectorCleared=\(inspectorClearedFlight)")
+            TestRunner.check(mountedImmediatelyAtCard && openLaunchedImmediately && closedLightbox && closeFlightIsClosing && cleanedUp && tripleClickIgnored && inspectorClearedFlight,
+                             "HeroZoom state machine launches immediately with title fade, ignores triple-click, clears on Inspector toggle & blocked flights",
+                             "mounted=\(mountedImmediatelyAtCard) openLaunched=\(openLaunchedImmediately) closed=\(closedLightbox) closeClosing=\(closeFlightIsClosing) cleaned=\(cleanedUp) tripleClickIgnored=\(tripleClickIgnored) inspectorCleared=\(inspectorClearedFlight)")
             win.close()
         } catch {
             TestRunner.check(false, "HeroZoom test setup", "\(error)")
@@ -398,6 +378,7 @@ struct AssetManagerTestMain {
             let lib = LibraryStore(catalog: cat, startMonitoring: false)
             let hero = HeroZoom(
                 flightID: UUID(), assetID: "/tmp/p.jpg", image: img560,
+                fromRect: CGRect(x: 0, y: 0, width: 100, height: 50), fromCornerRadius: 6,
                 rect: CGRect(x: 0, y: 0, width: 100, height: 50), cornerRadius: 6,
                 cardRect: CGRect(x: 0, y: 0, width: 100, height: 50)
             )
@@ -912,8 +893,10 @@ struct AssetManagerTestMain {
             // Verify GPU Core Animation flight attaches a CAAnimationGroup to imageLayer and maps top-left -> bottom-left coords accurately
             let startZoom = HeroZoom(
                 flightID: UUID(), assetID: "/tmp/gpu.jpg", image: sample,
+                fromRect: CGRect(x: 40, y: 80, width: 200, height: 150), fromCornerRadius: 6,
                 rect: CGRect(x: 40, y: 80, width: 200, height: 150), cornerRadius: 6,
                 cardRect: CGRect(x: 40, y: 80, width: 200, height: 150),
+                titleText: "gpu.jpg",
                 isAnimated: false, isOpening: true
             )
             heroHost.apply(zoom: startZoom, image: sample, containerSize: CGSize(width: 1200, height: 800), origin: .zero) { _ in }

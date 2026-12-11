@@ -12,12 +12,16 @@ struct HeroZoom: Equatable {
     let flightID: UUID
     let assetID: String
     let image: NSImage
+    var fromRect: CGRect
+    var fromCornerRadius: CGFloat
     var rect: CGRect
     var cornerRadius: CGFloat
     /// The card's place, covered by a blank patch while the picture is out of it.
     var cardRect: CGRect
     /// Visible grid viewport so the blank patch over a partially clipped card never paints over the top bar.
     var cardClipRect: CGRect?
+    /// Card's bottom title scrim text when opening a hovered/selected card so it fades out smoothly instead of vanishing.
+    var titleText: String? = nil
     /// Changes on every retarget, so an older flight finishing can't remove a newer one.
     var token = UUID()
     /// False while sitting at Frame 0 (`from`) before lift-off; true once the GPU flight to `to` begins.
@@ -28,8 +32,10 @@ struct HeroZoom: Equatable {
     /// Gentler initial slope than quint (~16.7% on frame 1 vs 22.8%) avoids sudden sideways whip on outer cards.
     static let flightDuration: CFTimeInterval = 0.32
     static let timingControlPoints: (Float, Float, Float, Float) = (0.25, 0.85, 0.35, 1.0)
-    /// The viewer's dark background fades with a strong ease-out, so it's mostly there by mid-flight.
+    /// Opening backdrop fades in with a strong ease-out so the darkroom is mostly there by mid-flight.
     static let backdropFade = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.25)
+    /// Closing backdrop & top bar title fade out evenly over 0.24s instead of vanishing in the first 80ms.
+    static let backdropCloseFade = Animation.easeInOut(duration: 0.24)
 
     static var isAllowed: Bool {
         !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -206,9 +212,11 @@ extension LibraryStore {
             t.disablesAnimations = true
             withTransaction(t) {
                 heroZoom = HeroZoom(
-                    flightID: UUID(), assetID: itemID, image: image, rect: from,
-                    cornerRadius: StudioTheme.radiusCard, cardRect: from,
-                    cardClipRect: TileFrames.gridClipArea, token: mountToken,
+                    flightID: UUID(), assetID: itemID, image: image,
+                    fromRect: from, fromCornerRadius: StudioTheme.radiusCard,
+                    rect: from, cornerRadius: StudioTheme.radiusCard,
+                    cardRect: from, cardClipRect: TileFrames.gridClipArea,
+                    titleText: displayName(for: item), token: mountToken,
                     isAnimated: false, isOpening: true
                 )
                 heroHiddenID = itemID
@@ -342,58 +350,44 @@ extension LibraryStore {
         }
     }
 
-    /// Start a flight, or retarget the one in the air (it continues from its on-screen position).
+    /// Start a GPU Core Animation flight immediately (no 2-step mount flush needed because
+    /// `CABasicAnimation` takes explicit `fromValue`/`toValue`, or reads `presentation()` on mid-air reversals).
     private func flyHero(assetID: String, image: NSImage, from: CGRect, to: CGRect, corner: CGFloat,
                          cardRect: CGRect, isOpening: Bool) {
         if let existing = heroZoom, existing.assetID == assetID {
-            // Already mounted at `from`: if Frame 0 hasn't been committed by Core Animation yet,
-            // park the target in `pendingHeroFlight` so `launchPendingHeroFlight` fires right after commit.
-            if heroLayerMountedFlightID != existing.flightID {
-                pendingHeroFlight = PendingHeroFlight(
-                    assetID: assetID, to: to, corner: corner, cardRect: cardRect, isOpening: isOpening, token: existing.token
-                )
-                return
-            }
             pendingHeroFlight = nil
-            animateHeroTo(assetID: assetID, to: to, corner: corner, cardRect: cardRect, isOpening: isOpening)
+            animateHeroTo(assetID: assetID, from: existing.rect, fromCorner: existing.cornerRadius,
+                          to: to, corner: corner, cardRect: cardRect, isOpening: isOpening)
             return
         }
         let startCorner: CGFloat = corner == 0 ? StudioTheme.radiusCard : 0
-        let mountToken = UUID()
-        pendingHeroFlight = PendingHeroFlight(
-            assetID: assetID, to: to, corner: corner, cardRect: cardRect, isOpening: isOpening, token: mountToken
-        )
+        let token = UUID()
+        pendingHeroFlight = nil
+        // Only a flight back into the grid can be scrolled under (the viewer covers it on the way out).
+        heroScrollStart = isOpening ? nil : drag.scrollOffsetY
         var t = Transaction()
         t.disablesAnimations = true
         withTransaction(t) {
-            heroZoom = HeroZoom(flightID: UUID(), assetID: assetID, image: image, rect: from,
-                                cornerRadius: startCorner, cardRect: cardRect,
-                                cardClipRect: TileFrames.gridClipArea, token: mountToken,
-                                isAnimated: false, isOpening: isOpening)
+            heroZoom = HeroZoom(
+                flightID: UUID(), assetID: assetID, image: image,
+                fromRect: from, fromCornerRadius: startCorner,
+                rect: to, cornerRadius: corner,
+                cardRect: cardRect, cardClipRect: TileFrames.gridClipArea,
+                token: token, isAnimated: true, isOpening: isOpening
+            )
             heroHiddenID = assetID
         }
-        // Safety net: if a close flight never launches within 250ms, clear hero state so nothing strands on screen.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            guard let self else { return }
-            if self.heroZoom?.token == mountToken && self.heroZoom?.isAnimated == false {
-                self.endHeroZoomNow()
-            }
+        DispatchQueue.main.asyncAfter(deadline: .now() + HeroZoom.flightDuration + 0.12) { [weak self] in
+            self?.completeHeroFlight(token: token)
         }
     }
 
-    /// Called by `HeroZoomLayer` once Frame 0 (`from`) has been committed to Core Animation,
-    /// so SwiftUI always animates cleanly from `from -> to` without coalescing or skipping.
-    func launchPendingHeroFlight(flightID: UUID, token: UUID) {
-        guard heroZoom?.flightID == flightID else { return }
-        heroLayerMountedFlightID = flightID
-        guard let pending = pendingHeroFlight, pending.token == token else { return }
-        pendingHeroFlight = nil
-        animateHeroTo(assetID: pending.assetID, to: pending.to, corner: pending.corner, cardRect: pending.cardRect, isOpening: pending.isOpening)
-    }
-
-    private func animateHeroTo(assetID: String, to: CGRect, corner: CGFloat, cardRect: CGRect, isOpening: Bool) {
+    private func animateHeroTo(assetID: String, from: CGRect, fromCorner: CGFloat,
+                               to: CGRect, corner: CGFloat, cardRect: CGRect, isOpening: Bool) {
         guard var zoom = self.heroZoom, zoom.assetID == assetID else { return }
         let token = UUID()
+        zoom.fromRect = from
+        zoom.fromCornerRadius = fromCorner
         zoom.rect = to
         zoom.cornerRadius = corner
         zoom.cardRect = cardRect
@@ -433,7 +427,6 @@ extension LibraryStore {
 struct HeroZoomLayer: View {
     let zoom: HeroZoom
     var upgradedImage: NSImage? = nil
-    let onMounted: () -> Void
     let onComplete: (UUID) -> Void
 
     var body: some View {
@@ -448,16 +441,6 @@ struct HeroZoomLayer: View {
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
-        .onAppear {
-            // Flush Frame 0 (`from`) to Core Animation before starting the GPU `from -> to` flight,
-            // so Core Animation never coalesces `from` and `to` on slow frames or 60Hz displays.
-            DispatchQueue.main.async {
-                CATransaction.flush()
-                DispatchQueue.main.async {
-                    onMounted()
-                }
-            }
-        }
     }
 }
 
@@ -484,6 +467,8 @@ private struct HeroOverlayRepresentable: NSViewRepresentable {
 /// so the flying zoom image and settled viewer image render through the exact same trilinear filter.
 final class HeroLayerHostView: NSView {
     let imageLayer = CALayer()
+    private let titleScrimLayer = CALayer()
+    private let titleTextLayer = CATextLayer()
     private var currentImage: NSImage?
     private var lastAppliedToken: UUID?
 
@@ -503,7 +488,36 @@ final class HeroLayerHostView: NSView {
         ZoomableImageScrollView.configureLayerFiltering(imageLayer, gravity: .resizeAspectFill)
         imageLayer.masksToBounds = true
         imageLayer.cornerCurve = .continuous
+
+        titleScrimLayer.backgroundColor = NSColor.black.withAlphaComponent(0.74).cgColor
+        titleScrimLayer.opacity = 0
+        titleScrimLayer.actions = ["opacity": NSNull(), "bounds": NSNull(), "position": NSNull(), "frame": NSNull()]
+
+        titleTextLayer.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        titleTextLayer.fontSize = 11
+        titleTextLayer.foregroundColor = NSColor.white.withAlphaComponent(0.95).cgColor
+        titleTextLayer.truncationMode = .middle
+        titleTextLayer.alignmentMode = .left
+        titleTextLayer.isWrapped = false
+        titleTextLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        titleTextLayer.actions = ["bounds": NSNull(), "position": NSNull(), "frame": NSNull()]
+
+        titleScrimLayer.addSublayer(titleTextLayer)
+        imageLayer.addSublayer(titleScrimLayer)
         layer?.addSublayer(imageLayer)
+    }
+
+    private func layoutTitleScrim(forWidth width: CGFloat, text: String?) {
+        guard let text, !text.isEmpty, width > 30 else {
+            titleScrimLayer.isHidden = true
+            return
+        }
+        let barH: CGFloat = 27
+        titleScrimLayer.isHidden = false
+        titleScrimLayer.frame = CGRect(x: 0, y: 0, width: width, height: barH)
+        titleTextLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        titleTextLayer.string = text
+        titleTextLayer.frame = CGRect(x: 10, y: 6, width: max(1, width - 20), height: 15)
     }
 
     /// Directly sets image + corner radius for unit tests and Frame 0 initialization.
@@ -546,18 +560,38 @@ final class HeroLayerHostView: NSView {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             imageLayer.removeAnimation(forKey: "heroFlight")
+            titleScrimLayer.removeAnimation(forKey: "titleFade")
             imageLayer.bounds = endBounds
             imageLayer.position = endPos
             imageLayer.cornerRadius = endRadius
+            if zoom.isOpening, let title = zoom.titleText {
+                layoutTitleScrim(forWidth: endBounds.width, text: title)
+                titleScrimLayer.opacity = 1
+            } else {
+                titleScrimLayer.isHidden = true
+                titleScrimLayer.opacity = 0
+            }
             CATransaction.commit()
             return
         }
 
-        // Start from the live GPU presentation layer so mid-flight reversals redirect seamlessly.
-        let presentation = imageLayer.presentation() ?? imageLayer
-        let startBounds = presentation.bounds
-        let startPos = presentation.position
-        let startRadius = presentation.cornerRadius
+        // Mid-flight reversal reads live GPU presentation; fresh flights use exact `fromRect` with 0ms delay.
+        let isReversal = imageLayer.animation(forKey: "heroFlight") != nil
+        let startBounds: CGRect
+        let startPos: CGPoint
+        let startRadius: CGFloat
+        if isReversal, let presentation = imageLayer.presentation() {
+            startBounds = presentation.bounds
+            startPos = presentation.position
+            startRadius = presentation.cornerRadius
+        } else {
+            startBounds = CGRect(x: 0, y: 0, width: max(1, zoom.fromRect.width), height: max(1, zoom.fromRect.height))
+            startPos = CGPoint(
+                x: zoom.fromRect.midX - origin.x,
+                y: containerSize.height - (zoom.fromRect.midY - origin.y)
+            )
+            startRadius = max(0, zoom.fromCornerRadius)
+        }
 
         let posAnim = CABasicAnimation(keyPath: "position")
         posAnim.fromValue = NSValue(point: startPos)
@@ -591,6 +625,24 @@ final class HeroLayerHostView: NSView {
         imageLayer.position = endPos
         imageLayer.cornerRadius = endRadius
         imageLayer.add(group, forKey: "heroFlight")
+
+        // Smoothly dissolve the card's bottom title bar as the photo lifts off instead of vanishing in 1 frame.
+        if zoom.isOpening, let title = zoom.titleText {
+            layoutTitleScrim(forWidth: startBounds.width, text: title)
+            titleScrimLayer.removeAnimation(forKey: "titleFade")
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = Float(1.0)
+            fade.toValue = Float(0.0)
+            fade.duration = 0.15
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            fade.isRemovedOnCompletion = true
+            titleScrimLayer.opacity = 0
+            titleScrimLayer.add(fade, forKey: "titleFade")
+        } else {
+            titleScrimLayer.removeAnimation(forKey: "titleFade")
+            titleScrimLayer.isHidden = true
+            titleScrimLayer.opacity = 0
+        }
         CATransaction.commit()
     }
 }

@@ -105,6 +105,7 @@ struct LightboxOverlayContainer: View {
 /// so the flying zoom image and settled viewer image render through the exact same trilinear filter.
 final class HeroLayerHostView: NSView {
     static let selectionStrokeWidth: CGFloat = 2.0
+    private static let titleScrimHeight: CGFloat = 27
     private static let accentFocusCGColor = NSColor(srgbRed: 232.0 / 255.0, green: 232.0 / 255.0, blue: 238.0 / 255.0, alpha: 1.0).cgColor
 
     let imageLayer = CALayer()
@@ -159,19 +160,39 @@ final class HeroLayerHostView: NSView {
         setupLayer()
     }
 
+    private var currentBackingScale: CGFloat {
+        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+    }
+
+    private func syncBackingScale(_ scale: CGFloat) {
+        imageLayer.contentsScale = scale
+        borderLayer.contentsScale = scale
+        titleScrimLayer.contentsScale = scale
+        titleTextLayer.contentsScale = scale
+    }
+
+    private static func makeFlightGroup(animations: [CAAnimation], syncBeginTime: CFTimeInterval) -> CAAnimationGroup {
+        let group = CAAnimationGroup()
+        group.animations = animations
+        group.duration = HeroZoom.flightDuration
+        if syncBeginTime > 0 {
+            group.beginTime = syncBeginTime
+            group.fillMode = .backwards
+        }
+        group.isRemovedOnCompletion = true
+        return group
+    }
+
     private func setupLayer() {
         wantsLayer = true
         layerContentsRedrawPolicy = .never
-        let scale = NSScreen.main?.backingScaleFactor ?? 2.0
         ZoomableImageScrollView.configureLayerFiltering(imageLayer, gravity: .resizeAspectFill)
-        imageLayer.contentsScale = scale
         imageLayer.masksToBounds = true
         imageLayer.cornerCurve = .continuous
         imageLayer.allowsEdgeAntialiasing = true
         imageLayer.isHidden = true
 
         titleScrimLayer.backgroundColor = NSColor.black.withAlphaComponent(0.74).cgColor
-        titleScrimLayer.contentsScale = scale
         titleScrimLayer.opacity = 0
         titleScrimLayer.isHidden = true
         titleScrimLayer.actions = ["opacity": NSNull(), "bounds": NSNull(), "position": NSNull(), "frame": NSNull(), "hidden": NSNull()]
@@ -182,7 +203,6 @@ final class HeroLayerHostView: NSView {
         titleTextLayer.truncationMode = .middle
         titleTextLayer.alignmentMode = .left
         titleTextLayer.isWrapped = false
-        titleTextLayer.contentsScale = scale
         titleTextLayer.actions = ["bounds": NSNull(), "position": NSNull(), "frame": NSNull()]
 
         titleScrimLayer.addSublayer(titleTextLayer)
@@ -196,13 +216,13 @@ final class HeroLayerHostView: NSView {
         borderLayer.allowsEdgeAntialiasing = true
         borderLayer.opacity = 0
         borderLayer.isHidden = true
-        borderLayer.contentsScale = scale
         borderLayer.actions = [
             "opacity": NSNull(), "bounds": NSNull(), "position": NSNull(),
             "frame": NSNull(), "cornerRadius": NSNull(), "borderColor": NSNull(),
             "borderWidth": NSNull(), "hidden": NSNull()
         ]
         layer?.addSublayer(borderLayer)
+        syncBackingScale(currentBackingScale)
     }
 
     /// Hides the persistent GPU layers and releases the full-res image reference between flights.
@@ -227,11 +247,7 @@ final class HeroLayerHostView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        imageLayer.contentsScale = scale
-        borderLayer.contentsScale = scale
-        titleScrimLayer.contentsScale = scale
-        titleTextLayer.contentsScale = scale
+        syncBackingScale(currentBackingScale)
     }
 
     private func layoutTitleScrim(forWidth width: CGFloat, text: String?) {
@@ -239,34 +255,16 @@ final class HeroLayerHostView: NSView {
             titleScrimLayer.isHidden = true
             return
         }
-        let barH: CGFloat = 27
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let barH = Self.titleScrimHeight
         titleScrimLayer.isHidden = false
-        titleScrimLayer.contentsScale = scale
         titleScrimLayer.bounds = CGRect(x: 0, y: 0, width: width, height: barH)
         titleScrimLayer.position = CGPoint(x: width / 2, y: barH / 2)
-        titleTextLayer.contentsScale = scale
         titleTextLayer.string = text
         titleTextLayer.frame = CGRect(x: 10, y: 6, width: max(1, width - 20), height: 15)
     }
 
-    /// Directly sets image + corner radius for unit tests and Frame 0 initialization.
-    func apply(image: NSImage, cornerRadius: CGFloat) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        ZoomableImageScrollView.configureLayerFiltering(imageLayer, gravity: .resizeAspectFill)
-        if currentImage !== image {
-            currentImage = image
-            imageLayer.contents = image.cgImage(forProposedRect: nil, context: nil, hints: nil) ?? image
-        }
-        imageLayer.masksToBounds = true
-        imageLayer.cornerRadius = max(0, cornerRadius)
-        imageLayer.cornerCurve = .continuous
-        CATransaction.commit()
-    }
-
     func apply(zoom: HeroZoom, image: NSImage, containerSize: CGSize, origin: CGPoint, onComplete: @escaping (UUID) -> Void) {
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let scale = currentBackingScale
         let endGeom = Self.layerGeometry(for: zoom.rect, containerHeight: containerSize.height, origin: origin, scale: scale)
         let endBounds = endGeom.bounds
         let endPos = endGeom.position
@@ -282,7 +280,6 @@ final class HeroLayerHostView: NSView {
             borderLayer.removeAllAnimations()
             titleScrimLayer.removeAllAnimations()
             imageLayer.isHidden = false
-            borderLayer.isHidden = false
             CATransaction.commit()
         }
 
@@ -292,8 +289,9 @@ final class HeroLayerHostView: NSView {
         if needsTextureSwap || imageLayer.contentsScale != scale {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            ZoomableImageScrollView.configureLayerFiltering(imageLayer, gravity: .resizeAspectFill)
-            imageLayer.contentsScale = scale
+            if imageLayer.contentsScale != scale {
+                syncBackingScale(scale)
+            }
             if needsTextureSwap {
                 currentImage = image
                 imageLayer.contents = image.cgImage(forProposedRect: nil, context: nil, hints: nil) ?? image
@@ -304,9 +302,6 @@ final class HeroLayerHostView: NSView {
         guard lastAppliedToken != zoom.token else { return }
         lastAppliedToken = zoom.token
 
-        let endBorderBounds = Self.borderBounds(for: endBounds)
-        let endBorderRadius = Self.borderCornerRadius(for: endRadius)
-
         if !zoom.isAnimated {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -316,12 +311,16 @@ final class HeroLayerHostView: NSView {
             imageLayer.bounds = endBounds
             imageLayer.position = endPos
             imageLayer.cornerRadius = endRadius
-            imageLayer.borderWidth = 0
-            borderLayer.bounds = endBorderBounds
-            borderLayer.position = endPos
-            borderLayer.cornerRadius = endBorderRadius
-            borderLayer.contentsScale = scale
-            borderLayer.opacity = zoom.isOpening ? 1.0 : 0.0
+            if zoom.isOpening {
+                borderLayer.bounds = Self.borderBounds(for: endBounds)
+                borderLayer.position = endPos
+                borderLayer.cornerRadius = Self.borderCornerRadius(for: endRadius)
+                borderLayer.opacity = 1.0
+                borderLayer.isHidden = false
+            } else {
+                borderLayer.opacity = 0.0
+                borderLayer.isHidden = true
+            }
             if zoom.isOpening, let title = zoom.titleText {
                 layoutTitleScrim(forWidth: endBounds.width, text: title)
                 titleScrimLayer.opacity = 1
@@ -349,22 +348,6 @@ final class HeroLayerHostView: NSView {
             startRadius = max(0, zoom.fromCornerRadius)
         }
 
-        let borderStartBounds: CGRect
-        let borderStartPos: CGPoint
-        let borderStartRadius: CGFloat
-        let borderStartOpacity: Float
-        if isReversal, let bp = borderLayer.presentation() {
-            borderStartBounds = bp.bounds
-            borderStartPos = bp.position
-            borderStartRadius = bp.cornerRadius
-            borderStartOpacity = bp.opacity
-        } else {
-            borderStartBounds = Self.borderBounds(for: startBounds)
-            borderStartPos = startPos
-            borderStartRadius = Self.borderCornerRadius(for: startRadius)
-            borderStartOpacity = zoom.isOpening ? 1.0 : 0.0
-        }
-
         let posAnim = HeroZoom.makeSpringAnimation(keyPath: "position", from: NSValue(point: startPos), to: NSValue(point: endPos))
         let boundsAnim = HeroZoom.makeSpringAnimation(keyPath: "bounds", from: NSValue(rect: startBounds), to: NSValue(rect: endBounds))
         let radiusAnim = HeroZoom.makeSpringAnimation(keyPath: "cornerRadius", from: startRadius, to: endRadius)
@@ -373,14 +356,7 @@ final class HeroLayerHostView: NSView {
             ? 0
             : (imageLayer.convertTime(CACurrentMediaTime(), from: nil) + HeroZoom.ChromeTiming.flightBeginLead)
 
-        let group = CAAnimationGroup()
-        group.animations = [posAnim, boundsAnim, radiusAnim]
-        group.duration = HeroZoom.flightDuration
-        if syncBeginTime > 0 {
-            group.beginTime = syncBeginTime
-            group.fillMode = .backwards
-        }
-        group.isRemovedOnCompletion = true
+        let group = Self.makeFlightGroup(animations: [posAnim, boundsAnim, radiusAnim], syncBeginTime: syncBeginTime)
 
         let flightToken = zoom.token
         CATransaction.begin()
@@ -395,20 +371,37 @@ final class HeroLayerHostView: NSView {
         imageLayer.bounds = endBounds
         imageLayer.position = endPos
         imageLayer.cornerRadius = endRadius
-        imageLayer.borderWidth = 0
         imageLayer.add(group, forKey: "heroFlight")
 
-        // On open lift-off, never fly the bright 2pt white selection ring across neighboring cards:
-        // drop it cleanly as the pure borderless photo lifts off (matching Apple Photos).
-        // On close, keep the flying photo borderless until it is ~98% home in its own slot (`closeScrimDelay`),
-        // then fade the centered 2pt ring softly into place on the exact same GPU spring.
-        borderLayer.bounds = endBorderBounds
-        borderLayer.position = endPos
-        borderLayer.cornerRadius = endBorderRadius
-        borderLayer.contentsScale = scale
+        // On open lift-off, hide the 2pt white selection ring immediately so it never ghosts across
+        // neighboring cards (matching Apple Photos). On close, keep the photo borderless until it is
+        // ~98% home in its own slot (`closeScrimDelay`), then fade the centered 2pt ring into place.
         if zoom.isOpening {
             borderLayer.opacity = 0
+            borderLayer.isHidden = true
         } else {
+            let borderStartBounds: CGRect
+            let borderStartPos: CGPoint
+            let borderStartRadius: CGFloat
+            let borderStartOpacity: Float
+            if isReversal, !borderLayer.isHidden, let bp = borderLayer.presentation() {
+                borderStartBounds = bp.bounds
+                borderStartPos = bp.position
+                borderStartRadius = bp.cornerRadius
+                borderStartOpacity = bp.opacity
+            } else {
+                borderStartBounds = Self.borderBounds(for: startBounds)
+                borderStartPos = startPos
+                borderStartRadius = Self.borderCornerRadius(for: startRadius)
+                borderStartOpacity = 0.0
+            }
+            let endBorderBounds = Self.borderBounds(for: endBounds)
+            let endBorderRadius = Self.borderCornerRadius(for: endRadius)
+            borderLayer.isHidden = false
+            borderLayer.bounds = endBorderBounds
+            borderLayer.position = endPos
+            borderLayer.cornerRadius = endBorderRadius
+            borderLayer.opacity = 1
             let borderPosAnim = HeroZoom.makeSpringAnimation(keyPath: "position", from: NSValue(point: borderStartPos), to: NSValue(point: endPos))
             let borderBoundsAnim = HeroZoom.makeSpringAnimation(keyPath: "bounds", from: NSValue(rect: borderStartBounds), to: NSValue(rect: endBorderBounds))
             let borderRadiusAnim = HeroZoom.makeSpringAnimation(keyPath: "cornerRadius", from: borderStartRadius, to: endBorderRadius)
@@ -419,22 +412,17 @@ final class HeroLayerHostView: NSView {
             borderFade.duration = HeroZoom.ChromeTiming.closeScrimDuration
             borderFade.fillMode = .both
             borderFade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            borderLayer.opacity = 1
-            let borderGroup = CAAnimationGroup()
-            borderGroup.animations = [borderPosAnim, borderBoundsAnim, borderRadiusAnim, borderFade]
-            borderGroup.duration = HeroZoom.flightDuration
-            if syncBeginTime > 0 {
-                borderGroup.beginTime = syncBeginTime
-                borderGroup.fillMode = .backwards
-            }
-            borderGroup.isRemovedOnCompletion = true
+            let borderGroup = Self.makeFlightGroup(
+                animations: [borderPosAnim, borderBoundsAnim, borderRadiusAnim, borderFade],
+                syncBeginTime: syncBeginTime
+            )
             borderLayer.add(borderGroup, forKey: "borderFlight")
         }
 
         // Smoothly dissolve the card's bottom title bar while tracking card width on the exact same spring
         // (fades out on open lift-off, and fades smoothly back in once home in its slot on close).
         if let title = zoom.titleText, !title.isEmpty {
-            let barH: CGFloat = 27
+            let barH = Self.titleScrimHeight
             let scrimStartBounds: CGRect
             let scrimStartPos: CGPoint
             let scrimStartOpacity: Float
@@ -479,15 +467,7 @@ final class HeroLayerHostView: NSView {
             }
             fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
 
-            let scrimGroup = CAAnimationGroup()
-            scrimGroup.animations = [scrimBounds, scrimPos, fade]
-            scrimGroup.duration = HeroZoom.flightDuration
-            if syncBeginTime > 0 {
-                scrimGroup.beginTime = syncBeginTime
-                scrimGroup.fillMode = .backwards
-            }
-            scrimGroup.isRemovedOnCompletion = true
-
+            let scrimGroup = Self.makeFlightGroup(animations: [scrimBounds, scrimPos, fade], syncBeginTime: syncBeginTime)
             titleScrimLayer.add(scrimGroup, forKey: "titleFade")
         } else {
             titleScrimLayer.removeAnimation(forKey: "titleFade")
@@ -592,6 +572,23 @@ final class HeroBackdropHostView: NSView {
         CATransaction.commit()
     }
 
+    private func makeBackdropFade(from: Float, to: Float, duration: CFTimeInterval, beginLead: CFTimeInterval = 0) -> CABasicAnimation {
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = from
+        fade.toValue = to
+        fade.duration = duration
+        if beginLead > 0 {
+            fade.beginTime = backdropLayer.convertTime(CACurrentMediaTime(), from: nil) + beginLead
+            fade.fillMode = .backwards
+        }
+        let cp = HeroZoom.ChromeTiming.backdropEaseControlPoints
+        fade.timingFunction = CAMediaTimingFunction(
+            controlPoints: Float(cp.0), Float(cp.1), Float(cp.2), Float(cp.3)
+        )
+        fade.isRemovedOnCompletion = true
+        return fade
+    }
+
     func apply(zoom: HeroZoom) {
         let isNewFlight = lastFlightID != zoom.flightID
         if isNewFlight {
@@ -604,11 +601,11 @@ final class HeroBackdropHostView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         backdropLayer.frame = bounds
-        backdropLayer.isHidden = false
         let currentOpacity: Float = isNewFlight ? 0 : (backdropLayer.presentation()?.opacity ?? backdropLayer.opacity)
         backdropLayer.removeAnimation(forKey: "backdropFade")
         guard zoom.isAnimated else {
             backdropLayer.opacity = 0
+            backdropLayer.isHidden = true
             CATransaction.commit()
             return
         }
@@ -616,38 +613,30 @@ final class HeroBackdropHostView: NSView {
             // Normal close uses LightboxView's .transition(.opacity); only animate out here if
             // reversing an open mid-flight while this GPU backdrop was already visible.
             if currentOpacity > 0.01 {
-                let fadeOut = CABasicAnimation(keyPath: "opacity")
-                fadeOut.fromValue = currentOpacity
-                fadeOut.toValue = Float(0.0)
-                fadeOut.duration = HeroZoom.ChromeTiming.backdropCloseDuration
-                let cp = HeroZoom.ChromeTiming.backdropEaseControlPoints
-                fadeOut.timingFunction = CAMediaTimingFunction(
-                    controlPoints: Float(cp.0), Float(cp.1), Float(cp.2), Float(cp.3)
-                )
-                fadeOut.isRemovedOnCompletion = true
+                backdropLayer.isHidden = false
                 backdropLayer.opacity = 0
-                backdropLayer.add(fadeOut, forKey: "backdropFade")
+                backdropLayer.add(
+                    makeBackdropFade(from: currentOpacity, to: 0.0, duration: HeroZoom.ChromeTiming.backdropCloseDuration),
+                    forKey: "backdropFade"
+                )
             } else {
                 backdropLayer.opacity = 0
+                backdropLayer.isHidden = true
             }
             CATransaction.commit()
             return
         }
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = currentOpacity
-        fade.toValue = Float(1.0)
-        fade.duration = HeroZoom.ChromeTiming.backdropOpenDuration
-        if currentOpacity < 0.01 {
-            fade.beginTime = backdropLayer.convertTime(CACurrentMediaTime(), from: nil) + HeroZoom.ChromeTiming.flightBeginLead
-            fade.fillMode = .backwards
-        }
-        let cp = HeroZoom.ChromeTiming.backdropEaseControlPoints
-        fade.timingFunction = CAMediaTimingFunction(
-            controlPoints: Float(cp.0), Float(cp.1), Float(cp.2), Float(cp.3)
-        )
-        fade.isRemovedOnCompletion = true
+        backdropLayer.isHidden = false
         backdropLayer.opacity = 1.0
-        backdropLayer.add(fade, forKey: "backdropFade")
+        backdropLayer.add(
+            makeBackdropFade(
+                from: currentOpacity,
+                to: 1.0,
+                duration: HeroZoom.ChromeTiming.backdropOpenDuration,
+                beginLead: currentOpacity < 0.01 ? HeroZoom.ChromeTiming.flightBeginLead : 0
+            ),
+            forKey: "backdropFade"
+        )
         CATransaction.commit()
     }
 }

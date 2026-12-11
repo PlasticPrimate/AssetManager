@@ -439,7 +439,9 @@ struct AssetManagerTestMain {
                 isAnimated: true, isOpening: false
             )
             freshCloseHost.apply(zoom: normalCloseHero)
-            let normalCloseStaysClear = freshCloseHost.backdropLayer.opacity == 0 && freshCloseHost.backdropLayer.animation(forKey: "backdropFade") == nil
+            let normalCloseStaysClear = freshCloseHost.backdropLayer.opacity == 0
+                && freshCloseHost.backdropLayer.isHidden
+                && freshCloseHost.backdropLayer.animation(forKey: "backdropFade") == nil
 
             TestRunner.check(
                 preLiftClear && openAnimatesToOpaque && reverseFadesOut && normalCloseStaysClear,
@@ -1028,17 +1030,11 @@ struct AssetManagerTestMain {
             let sample = NSImage(cgImage: cgImg, size: NSSize(width: 120, height: 80))
 
             let heroHost = HeroLayerHostView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
-            heroHost.apply(image: sample, cornerRadius: 0)
-
             let viewerHost = ClickableImageView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
             viewerHost.image = sample
 
             let heroLayer = heroHost.imageLayer
             let viewerLayer = viewerHost.layer
-            let sameMin = heroLayer.minificationFilter == .trilinear && viewerLayer?.minificationFilter == .trilinear
-            let sameMag = heroLayer.magnificationFilter == .linear && viewerLayer?.magnificationFilter == .linear
-            let bothHaveCG = (heroLayer.contents != nil) && (viewerLayer?.contents != nil)
-            let zeroRadius = heroLayer.cornerRadius == 0
             let fitted = HeroZoom.fittedRect(in: CGRect(x: 0, y: 0, width: 1441, height: 873), aspect: 1.5, chromeless: false)
             let halfPointAligned = [fitted.minX, fitted.minY, fitted.width, fitted.height].allSatisfy { abs(($0 * 2).rounded() - ($0 * 2)) < 0.001 }
 
@@ -1059,19 +1055,36 @@ struct AssetManagerTestMain {
             endZoom.token = UUID()
             endZoom.isAnimated = true
             heroHost.apply(zoom: endZoom, image: sample, containerSize: CGSize(width: 1200, height: 800), origin: .zero) { _ in }
+            let sameMin = heroLayer.minificationFilter == .trilinear && viewerLayer?.minificationFilter == .trilinear
+            let sameMag = heroLayer.magnificationFilter == .linear && viewerLayer?.magnificationFilter == .linear
+            let bothHaveCG = (heroLayer.contents != nil) && (viewerLayer?.contents != nil)
+            let zeroRadius = heroLayer.cornerRadius == 0
             let flightGroup = heroLayer.animation(forKey: "heroFlight") as? CAAnimationGroup
-            let openHidesBorder = heroHost.borderLayer.opacity == 0 && heroHost.borderLayer.animation(forKey: "borderFlight") == nil
+            let openHidesBorder = heroHost.borderLayer.isHidden && heroHost.borderLayer.opacity == 0 && heroHost.borderLayer.animation(forKey: "borderFlight") == nil
             let hasCAFlight = flightGroup?.animations?.count == 3
                 && (flightGroup?.animations?.allSatisfy { $0 is CASpringAnimation } == true)
                 && openHidesBorder
             let endPosOK = abs(heroLayer.position.x - 600) < 0.01 && abs(heroLayer.position.y - 400) < 0.01
             let expectedScale = NSScreen.main?.backingScaleFactor ?? 2.0
             let retinaScaleOK = abs(heroLayer.contentsScale - expectedScale) < 0.01
+            // Mid-open reversal must unhide borderLayer and start its spring from imageLayer's start geometry
+            // (never from stale pre-open card bounds).
+            var reverseOpen = endZoom
+            reverseOpen.fromRect = CGRect(x: 180, y: 90, width: 320, height: 240)
+            reverseOpen.rect = startZoom.cardRect
+            reverseOpen.cornerRadius = 6
+            reverseOpen.token = UUID()
+            reverseOpen.isOpening = false
+            heroHost.apply(zoom: reverseOpen, image: sample, containerSize: CGSize(width: 1200, height: 800), origin: .zero) { _ in }
+            let revBorderGroup = heroHost.borderLayer.animation(forKey: "borderFlight") as? CAAnimationGroup
+            let revBorderBoundsFrom = (revBorderGroup?.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "bounds" } as? CASpringAnimation)?.fromValue as? CGRect
+            let reverseBorderOK = !heroHost.borderLayer.isHidden
+                && revBorderBoundsFrom == CGRect(x: 0, y: 0, width: 322, height: 242)
 
             TestRunner.check(
-                sameMin && sameMag && bothHaveCG && zeroRadius && halfPointAligned && startPosOK && endPosOK && hasCAFlight && retinaScaleOK,
+                sameMin && sameMag && bothHaveCG && zeroRadius && halfPointAligned && startPosOK && endPosOK && hasCAFlight && retinaScaleOK && reverseBorderOK,
                 "HeroZoom GPU CAAnimationGroup and Lightbox share trilinear/linear filtering, Retina contentsScale, CGImage contents, and exact alignment",
-                "sameMin=\(sameMin) sameMag=\(sameMag) bothHaveCG=\(bothHaveCG) zeroRadius=\(zeroRadius) halfPoint=\(halfPointAligned) startPos=\(startPosOK) endPos=\(endPosOK) caFlight=\(hasCAFlight) retinaScale=\(retinaScaleOK)"
+                "sameMin=\(sameMin) sameMag=\(sameMag) bothHaveCG=\(bothHaveCG) zeroRadius=\(zeroRadius) halfPoint=\(halfPointAligned) startPos=\(startPosOK) endPos=\(endPosOK) caFlight=\(hasCAFlight) retinaScale=\(retinaScaleOK) revBorder=\(reverseBorderOK)"
             )
 
             // Close zoom must always reuse the exact sharp on-screen Lightbox image even if fullImageCache evicted it

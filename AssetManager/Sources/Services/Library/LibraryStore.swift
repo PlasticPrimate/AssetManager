@@ -216,7 +216,7 @@ final class LibraryStore {
     /// The picture zooming between a card and the viewer (HeroZoom.swift). Changes only at the
     /// start, a turn-around and the end of a flight, never per frame.
     var heroZoom: HeroZoom?
-    /// Progressive higher-res texture swapped into `HeroZoomLayer` mid-flight without disturbing animation state.
+    /// Higher-res texture upgraded pre-flight before `HeroZoomLayer` lifts off (locked once in flight).
     var heroZoomImage: NSImage?
     /// The picture in flight, so the viewer hides its own copy. Cards don't watch this (see HeroCardGap).
     var heroHiddenID: String?

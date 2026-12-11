@@ -178,6 +178,9 @@ struct LightboxView: View {
                         ZStack {
                             Color.clear
                             filmstripView
+                                // Composite the whole filmstrip strip as one GPU layer while sliding/fading
+                                // so 25+ individual thumbnail strokes don't stall Core Animation mid-flight.
+                                .compositingGroup()
                                 .offset(y: filmstripOffsetY)
                                 .opacity(hideFilmstrip ? 0 : 1)
                                 .animation(

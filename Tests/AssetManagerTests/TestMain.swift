@@ -520,9 +520,12 @@ struct AssetManagerTestMain {
                 onComplete: { _ in }
             )
             let contentsAfter = heroHost.imageLayer.contents as AnyObject?
+            let closeFlightGroup = heroHost.imageLayer.animation(forKey: "heroFlight") as? CAAnimationGroup
             let glideStableOK = (contentsBefore === contentsAfter)
                 && heroHost.imageLayer.allowsEdgeAntialiasing
                 && heroHost.borderLayer.allowsEdgeAntialiasing
+                && HeroZoom.ChromeTiming.flightBeginLead >= 0.012
+                && closeFlightGroup?.fillMode == .backwards
                 && HeroZoom.ChromeTiming.stageMountDelayMs >= 320
                 && HeroZoom.ChromeTiming.stageMountDelayMs <= Int(HeroZoom.flightDuration * 1000) - 50
                 && HeroZoom.ChromeTiming.neighborPreloadDelayMs > Int(HeroZoom.flightDuration * 1000)

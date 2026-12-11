@@ -79,6 +79,9 @@ struct HeroZoom: Equatable {
         static let stageMountDelayMs: Int = 410
         /// Neighbor preloading waits until after the 0.49s flight has fully landed.
         static let neighborPreloadDelayMs: Int = 530
+        /// 1-frame vsync commit cushion for fresh GPU flights (`fillMode = .backwards`) so a 15–25ms
+        /// SwiftUI Lightbox commit never swallows Frames 1–2 and teleports the image 170–180px on launch.
+        static let flightBeginLead: CFTimeInterval = 0.016
 
         static func topBarDissolve(
             showing: Bool,
@@ -294,42 +297,31 @@ extension LibraryStore {
                ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item),
            let from = TileFrames.visibleFrame(for: itemID) {
             let aspect = HeroZoom.aspectRatio(for: item, fallbackImage: image)
-            // Single-tick launch: when the window size is known, compute the exact stage rect immediately
-            // and launch the GPU spring on Tick 0 without waiting for LightboxView's layout round trip.
-            if let stage = TileFrames.predictedStageFrame(
-                inspectorVisible: isInspectorVisible,
-                inspectorWidth: inspectorWidth
-            ) {
-                pendingHeroOpen = nil
-                lightboxStageFrame = stage
-                let to = HeroZoom.fittedRect(in: stage, aspect: aspect, chromeless: false)
-                flyHero(assetID: itemID, image: image, from: from, to: to, corner: 0,
-                        cardRect: from, titleText: displayName(for: item), isOpening: true)
-            } else {
-                let pending = PendingHeroOpen(assetID: itemID, aspect: aspect, image: image, from: from)
-                pendingHeroOpen = pending
-                // Fallback path (e.g. headless tests without a window): mount at `from` and wait for `beginHeroOpen`.
-                let mountToken = UUID()
-                var t = Transaction()
-                t.disablesAnimations = true
-                withTransaction(t) {
-                    heroZoom = HeroZoom(
-                        flightID: UUID(), assetID: itemID, image: image,
-                        fromRect: from, fromCornerRadius: StudioTheme.radiusCard,
-                        rect: from, cornerRadius: StudioTheme.radiusCard,
-                        cardRect: from, cardClipRect: TileFrames.gridClipArea,
-                        titleText: displayName(for: item), token: mountToken,
-                        isAnimated: false, isOpening: true
-                    )
-                    heroHiddenID = itemID
-                }
-                let pendingID = pending.id
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                    guard let self else { return }
-                    if self.pendingHeroOpen?.id == pendingID
-                        || (self.heroZoom?.token == mountToken && self.heroZoom?.isAnimated == false) {
-                        self.endHeroZoomNow()
-                    }
+            let pending = PendingHeroOpen(assetID: itemID, aspect: aspect, image: image, from: from)
+            pendingHeroOpen = pending
+            // Mount `heroZoom` stationary at `from` while `LightboxView` finishes its Frame-0 layout pass
+            // (`topBar`, `MarkFreeZoomSlider`, `filmstripView`), then launch the GPU spring on Tick 1 via
+            // `beginHeroOpen(stage:)` so `LightboxView` mount never swallows Frames 1–2 of the spring.
+            let mountToken = UUID()
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
+                heroZoom = HeroZoom(
+                    flightID: UUID(), assetID: itemID, image: image,
+                    fromRect: from, fromCornerRadius: StudioTheme.radiusCard,
+                    rect: from, cornerRadius: StudioTheme.radiusCard,
+                    cardRect: from, cardClipRect: TileFrames.gridClipArea,
+                    titleText: displayName(for: item), token: mountToken,
+                    isAnimated: false, isOpening: true
+                )
+                heroHiddenID = itemID
+            }
+            let pendingID = pending.id
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self else { return }
+                if self.pendingHeroOpen?.id == pendingID
+                    || (self.heroZoom?.token == mountToken && self.heroZoom?.isAnimated == false) {
+                    self.endHeroZoomNow()
                 }
             }
         }
@@ -897,9 +889,17 @@ final class HeroLayerHostView: NSView {
         let boundsAnim = HeroZoom.makeSpringAnimation(keyPath: "bounds", from: NSValue(rect: startBounds), to: NSValue(rect: endBounds))
         let radiusAnim = HeroZoom.makeSpringAnimation(keyPath: "cornerRadius", from: startRadius, to: endRadius)
 
+        let syncBeginTime: CFTimeInterval = isReversal
+            ? 0
+            : (imageLayer.convertTime(CACurrentMediaTime(), from: nil) + HeroZoom.ChromeTiming.flightBeginLead)
+
         let group = CAAnimationGroup()
         group.animations = [posAnim, boundsAnim, radiusAnim]
         group.duration = HeroZoom.flightDuration
+        if syncBeginTime > 0 {
+            group.beginTime = syncBeginTime
+            group.fillMode = .backwards
+        }
         group.isRemovedOnCompletion = true
 
         let flightToken = zoom.token
@@ -943,6 +943,10 @@ final class HeroLayerHostView: NSView {
             let borderGroup = CAAnimationGroup()
             borderGroup.animations = [borderPosAnim, borderBoundsAnim, borderRadiusAnim, borderFade]
             borderGroup.duration = HeroZoom.flightDuration
+            if syncBeginTime > 0 {
+                borderGroup.beginTime = syncBeginTime
+                borderGroup.fillMode = .backwards
+            }
             borderGroup.isRemovedOnCompletion = true
             borderLayer.add(borderGroup, forKey: "borderFlight")
         }
@@ -998,6 +1002,10 @@ final class HeroLayerHostView: NSView {
             let scrimGroup = CAAnimationGroup()
             scrimGroup.animations = [scrimBounds, scrimPos, fade]
             scrimGroup.duration = HeroZoom.flightDuration
+            if syncBeginTime > 0 {
+                scrimGroup.beginTime = syncBeginTime
+                scrimGroup.fillMode = .backwards
+            }
             scrimGroup.isRemovedOnCompletion = true
 
             titleScrimLayer.add(scrimGroup, forKey: "titleFade")
@@ -1149,6 +1157,10 @@ final class HeroBackdropHostView: NSView {
         fade.fromValue = currentOpacity
         fade.toValue = Float(1.0)
         fade.duration = HeroZoom.ChromeTiming.backdropOpenDuration
+        if currentOpacity < 0.01 {
+            fade.beginTime = backdropLayer.convertTime(CACurrentMediaTime(), from: nil) + HeroZoom.ChromeTiming.flightBeginLead
+            fade.fillMode = .backwards
+        }
         let cp = HeroZoom.ChromeTiming.backdropEaseControlPoints
         fade.timingFunction = CAMediaTimingFunction(
             controlPoints: Float(cp.0), Float(cp.1), Float(cp.2), Float(cp.3)

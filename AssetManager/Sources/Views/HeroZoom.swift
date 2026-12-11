@@ -14,9 +14,6 @@ struct HeroZoom: Equatable {
     let image: NSImage
     var rect: CGRect
     var cornerRadius: CGFloat
-    /// The picture's size in the viewer. It's drawn once at this size and only scaled and moved
-    /// (cheap for the graphics card), instead of being redrawn at a new size every frame.
-    let drawSize: CGSize
     /// The card's place, covered by a blank patch while the picture is out of it.
     var cardRect: CGRect
     /// Visible grid viewport so the blank patch over a partially clipped card never paints over the top bar.
@@ -24,11 +21,9 @@ struct HeroZoom: Equatable {
     /// Changes on every retarget, so an older flight finishing can't remove a newer one.
     var token = UUID()
 
-    /// Smooth ease-out-quint for opening: matches a critically damped spring's feel while
-    /// reaching exact 0.0px residual at 0.30s so the handoff frame matches the settled viewer pixel-for-pixel.
-    static let openCurve = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.30)
-    /// Critically damped (no overshoot) and velocity-preserving for closing / mid-open reversals.
-    static let spring = Animation.spring(duration: 0.32, bounce: 0)
+    /// Smooth finite ease-out-quint shared by both opening and closing: reaches exact 0.0px residual
+    /// at 0.30s with `.removed` so neither opening nor closing skips or pops at handoff.
+    static let zoomCurve = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.30)
     /// The viewer's dark background fades with a strong ease-out, so it's mostly there by mid-flight.
     static let backdropFade = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.25)
 
@@ -244,7 +239,7 @@ extension LibraryStore {
         pendingHeroOpen = nil
         let to = HeroZoom.fittedRect(in: stage, aspect: pending.aspect, chromeless: false)
         flyHero(assetID: pending.assetID, image: pending.image, from: pending.from, to: to, corner: 0,
-                drawSize: to.size, cardRect: pending.from, isOpening: true)
+                cardRect: pending.from, isOpening: true)
     }
 
     /// Unified close (Option A — Apple Photos style, zero polling):
@@ -270,7 +265,7 @@ extension LibraryStore {
                 if heroZoom?.assetID == id {
                     let zoom = heroZoom!
                     flyHero(assetID: id, image: zoom.image, from: .zero, to: to, corner: StudioTheme.radiusCard,
-                            drawSize: zoom.drawSize, cardRect: to, isOpening: false)
+                            cardRect: to, isOpening: false)
                     launchedCloseFlight = true
                 } else if let stage = lightboxStageFrame,
                           let image = ThumbnailCache.shared.syncFullImage(for: asset)
@@ -279,7 +274,7 @@ extension LibraryStore {
                     let aspect = HeroZoom.aspectRatio(for: asset, fallbackImage: image)
                     let from = HeroZoom.fittedRect(in: stage, aspect: aspect, chromeless: lightboxIsChromeless)
                     flyHero(assetID: id, image: image, from: from, to: to, corner: StudioTheme.radiusCard,
-                            drawSize: from.size, cardRect: to, isOpening: false)
+                            cardRect: to, isOpening: false)
                     launchedCloseFlight = true
                 }
             } else {
@@ -313,7 +308,7 @@ extension LibraryStore {
 
     /// Start a flight, or retarget the one in the air (it continues from its on-screen position).
     private func flyHero(assetID: String, image: NSImage, from: CGRect, to: CGRect, corner: CGFloat,
-                         drawSize: CGSize, cardRect: CGRect, isOpening: Bool) {
+                         cardRect: CGRect, isOpening: Bool) {
         if heroZoom?.assetID != assetID {
             let startCorner: CGFloat = corner == 0 ? StudioTheme.radiusCard : 0
             let mountToken = UUID()
@@ -324,7 +319,7 @@ extension LibraryStore {
             t.disablesAnimations = true
             withTransaction(t) {
                 heroZoom = HeroZoom(flightID: UUID(), assetID: assetID, image: image, rect: from,
-                                    cornerRadius: startCorner, drawSize: drawSize, cardRect: cardRect,
+                                    cornerRadius: startCorner, cardRect: cardRect,
                                     cardClipRect: TileFrames.gridClipArea, token: mountToken)
                 heroHiddenID = assetID
             }
@@ -351,12 +346,9 @@ extension LibraryStore {
         zoom.token = token
         // Only a flight back into the grid can be scrolled under (the viewer covers it on the way out).
         self.heroScrollStart = isOpening ? nil : self.drag.scrollOffsetY
-        // On open: finite 0.30s ease-out-quint with `.removed` lands at exact 0.0px Retina alignment
-        // before handing off to `ZoomableImageScrollView` (no sub-pixel snap or crispness jump).
-        // On close: critically damped spring with `.logicallyComplete` keeps reversals velocity-preserving.
-        let animation = isOpening ? HeroZoom.openCurve : HeroZoom.spring
-        let criteria: AnimationCompletionCriteria = isOpening ? .removed : .logicallyComplete
-        withAnimation(animation, completionCriteria: criteria) {
+        // Both opening and closing use the same finite 0.30s ease-out-quint with `.removed`
+        // so both land at exact 0.0px Retina alignment before handoff (no early `.logicallyComplete` skip).
+        withAnimation(HeroZoom.zoomCurve, completionCriteria: .removed) {
             self.heroZoom = zoom
         } completion: { [weak self] in
             guard let self, self.heroZoom?.token == token else { return }
@@ -383,7 +375,6 @@ struct HeroZoomLayer: View {
             let origin = geo.frame(in: .global).origin
             AnimatedHeroImage(
                 image: upgradedImage ?? zoom.image,
-                drawSize: zoom.drawSize,
                 origin: origin,
                 rect: zoom.rect,
                 cornerRadius: zoom.cornerRadius
@@ -402,7 +393,6 @@ struct HeroZoomLayer: View {
 
 private struct AnimatedHeroImage: View, @preconcurrency Animatable {
     let image: NSImage
-    let drawSize: CGSize
     let origin: CGPoint
     var rect: CGRect
     var cornerRadius: CGFloat

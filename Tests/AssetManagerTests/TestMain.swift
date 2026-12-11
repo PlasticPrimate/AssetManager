@@ -367,7 +367,7 @@ struct AssetManagerTestMain {
             let hero = HeroZoom(
                 flightID: UUID(), assetID: "/tmp/p.jpg", image: img560,
                 rect: CGRect(x: 0, y: 0, width: 100, height: 50), cornerRadius: 6,
-                drawSize: CGSize(width: 800, height: 400), cardRect: CGRect(x: 0, y: 0, width: 100, height: 50)
+                cardRect: CGRect(x: 0, y: 0, width: 100, height: 50)
             )
             lib.heroZoom = hero
             let origToken = hero.token
@@ -874,10 +874,12 @@ struct AssetManagerTestMain {
             let sameMag = heroLayer?.magnificationFilter == .linear && viewerLayer?.magnificationFilter == .linear
             let bothHaveCG = (heroLayer?.contents != nil) && (viewerLayer?.contents != nil)
             let zeroRadius = (heroLayer?.cornerRadius ?? -1) == 0
+            let fitted = HeroZoom.fittedRect(in: CGRect(x: 0, y: 0, width: 1441, height: 873), aspect: 1.5, chromeless: false)
+            let halfPointAligned = [fitted.minX, fitted.minY, fitted.width, fitted.height].allSatisfy { abs(($0 * 2).rounded() - ($0 * 2)) < 0.001 }
             TestRunner.check(
-                sameMin && sameMag && bothHaveCG && zeroRadius,
-                "HeroZoom and Lightbox share identical CALayer trilinear/linear filtering and CGImage contents",
-                "sameMin=\(sameMin) sameMag=\(sameMag) bothHaveCG=\(bothHaveCG) zeroRadius=\(zeroRadius)"
+                sameMin && sameMag && bothHaveCG && zeroRadius && halfPointAligned,
+                "HeroZoom and Lightbox share identical CALayer trilinear/linear filtering, CGImage contents, and half-point Retina alignment",
+                "sameMin=\(sameMin) sameMag=\(sameMag) bothHaveCG=\(bothHaveCG) zeroRadius=\(zeroRadius) halfPoint=\(halfPointAligned)"
             )
         }
     }

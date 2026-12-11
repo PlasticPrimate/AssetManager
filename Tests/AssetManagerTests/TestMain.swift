@@ -1002,6 +1002,39 @@ struct AssetManagerTestMain {
                 "Sort and Layout menus clear grid hover and block GridInteractionNSView hit-testing beneath them",
                 "before=\(hitBefore) sortClear=\(sortClearedHover) sortBlock=\(sortBlockedHit) layoutClear=\(layoutClearedHover) layoutBlock=\(layoutBlockedHit) after=\(hitAfter)"
             )
+
+            // CrossfadePlan still animates (1x crossfade) when top anchor row keeps its width (e.g. Mosaic/Justified)
+            // while lower visible rows resize, and only skips animation when zero visible cards changed.
+            let oldFrames = [
+                CGRect(x: 0, y: 0, width: 300, height: 200),
+                CGRect(x: 314, y: 0, width: 300, height: 200),
+                CGRect(x: 0, y: 214, width: 300, height: 200),
+                CGRect(x: 314, y: 214, width: 300, height: 200),
+            ]
+            let lowerRowChanged = [
+                CGRect(x: 0, y: 0, width: 300, height: 200),
+                CGRect(x: 314, y: 0, width: 300, height: 200),
+                CGRect(x: 0, y: 214, width: 200, height: 150),
+                CGRect(x: 214, y: 214, width: 400, height: 150),
+            ]
+            let planSameTop = CrossfadePlan.compute(
+                old: oldFrames, new: lowerRowChanged, anchorIndex: 0,
+                oldScroll: 0, newScroll: 0, padX: 24, padY: 20, viewportHeight: 800
+            )
+            let planNoChange = CrossfadePlan.compute(
+                old: oldFrames, new: oldFrames, anchorIndex: 0,
+                oldScroll: 0, newScroll: 0, padX: 24, padY: 20, viewportHeight: 800
+            )
+            let scaledFrames = oldFrames.map { CGRect(x: $0.minX * 0.75, y: $0.minY * 0.75, width: $0.width * 0.75, height: $0.height * 0.75) }
+            let planScaled = CrossfadePlan.compute(
+                old: oldFrames, new: scaledFrames, anchorIndex: 0,
+                oldScroll: 0, newScroll: 0, padX: 24, padY: 20, viewportHeight: 800
+            )
+            TestRunner.check(
+                planSameTop.shouldAnimate && planSameTop.scale == 1 && !planNoChange.shouldAnimate && planScaled.shouldAnimate && abs(planScaled.scale - 0.75) < 0.001,
+                "CrossfadePlan animates when lower rows resize even if top anchor row keeps its width (Mosaic/Justified)",
+                "sameTop=\(planSameTop) noChange=\(planNoChange) scaled=\(planScaled)"
+            )
         }
     }
 }

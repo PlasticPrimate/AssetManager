@@ -438,9 +438,13 @@ extension GridScroller {
         let target = new[i].minY - (old[i].minY - scroll)
         let landed = min(max(0, target), newMaxScroll)
         // The top card on screen before and after; the scale and the fixed point that map one onto the other.
-        let o = old[i].offsetBy(dx: padX, dy: padY - scroll)
-        let n = new[i].offsetBy(dx: padX, dy: padY - landed)
-        let k = n.width / max(o.width, 1)
+        // In Mosaic/Justified, the top row may keep the exact same width while lower rows resize — still
+        // animate those with a neutral 1× crossfade instead of snapping.
+        let plan = CrossfadePlan.compute(
+            old: old, new: new, anchorIndex: i,
+            oldScroll: scroll, newScroll: landed,
+            padX: padX, padY: padY, viewportHeight: view.height
+        )
         let padAbove = min(view.height * 0.45, 500)
         let padBelow = min(view.height * 0.85, 900)
         let nextWindow = GridWindow(
@@ -449,7 +453,7 @@ extension GridScroller {
             basis: contentHeight
         )
         dragController.builtWindow = nextWindow
-        guard abs(1 - k) > 0.01 else {
+        guard plan.shouldAnimate else {
             dragController.crossfadeBuiltIndices = []
             dragController.settledContentHeight = contentHeight
             dragController.glideFromY = scroll
@@ -464,7 +468,8 @@ extension GridScroller {
                 scrollPosition.scrollTo(y: landed)
             }
         }
-        let pivot = CGPoint(x: (n.minX - k * o.minX) / (1 - k), y: (n.minY - k * o.minY) / (1 - k))
+        let k = plan.scale
+        let pivot = plan.pivot
         // The copies: every card showing now, with whatever picture is already in memory.
         var copies: [GhostCard] = []
         for (idx, f) in old.enumerated() {

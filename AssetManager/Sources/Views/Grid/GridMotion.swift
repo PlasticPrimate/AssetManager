@@ -72,6 +72,55 @@ struct GridCrossfade {
     let contentPivot: CGPoint
 }
 
+/// Pure decision for a column-count crossfade: scales around the anchor card when its width changes,
+/// or runs a neutral-scale (1×) crossfade whenever any other visible card changed (e.g. Mosaic/Justified
+/// where the top row kept the same width while lower rows resized). Skips animation only if zero visible
+/// cards changed frame.
+struct CrossfadePlan: Equatable {
+    let shouldAnimate: Bool
+    let scale: CGFloat
+    let pivot: CGPoint
+
+    static func compute(
+        old: [CGRect],
+        new: [CGRect],
+        anchorIndex i: Int,
+        oldScroll: CGFloat,
+        newScroll: CGFloat,
+        padX: CGFloat,
+        padY: CGFloat,
+        viewportHeight: CGFloat
+    ) -> CrossfadePlan {
+        guard i >= 0, i < old.count, old.count == new.count else {
+            return CrossfadePlan(shouldAnimate: false, scale: 1, pivot: .zero)
+        }
+        let o = old[i].offsetBy(dx: padX, dy: padY - oldScroll)
+        let n = new[i].offsetBy(dx: padX, dy: padY - newScroll)
+        let k = n.width / max(o.width, 1)
+        if abs(1 - k) > 0.01 {
+            let pivot = CGPoint(
+                x: (n.minX - k * o.minX) / (1 - k),
+                y: (n.minY - k * o.minY) / (1 - k)
+            )
+            return CrossfadePlan(shouldAnimate: true, scale: k, pivot: pivot)
+        }
+        for idx in 0..<old.count {
+            let a = old[idx].offsetBy(dx: padX, dy: padY - oldScroll)
+            let b = new[idx].offsetBy(dx: padX, dy: padY - newScroll)
+            let visibleBefore = a.maxY > 0 && a.minY < viewportHeight
+            let visibleAfter = b.maxY > 0 && b.minY < viewportHeight
+            guard visibleBefore || visibleAfter else { continue }
+            if abs(a.minX - b.minX) > 0.5
+                || abs(a.minY - b.minY) > 0.5
+                || abs(a.width - b.width) > 0.5
+                || abs(a.height - b.height) > 0.5 {
+                return CrossfadePlan(shouldAnimate: true, scale: 1, pivot: .zero)
+            }
+        }
+        return CrossfadePlan(shouldAnimate: false, scale: 1, pivot: .zero)
+    }
+}
+
 /// How far a crossfade has got (0 → 1) from an up-counting phase (see GlideShift).
 private func crossfadeProgress(phase: Double, target: Double) -> CGFloat {
     CGFloat(1 - min(1, max(0, target - phase)))

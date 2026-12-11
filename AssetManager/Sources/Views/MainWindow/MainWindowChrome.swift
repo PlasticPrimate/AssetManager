@@ -170,10 +170,10 @@ struct StudioTooltipModifier: ViewModifier {
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .background(
-                        RoundedRectangle(cornerRadius: 7)
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                             .fill(StudioTheme.bgSurface.opacity(0.98))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 7)
+                                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                     .stroke(StudioTheme.borderStrong, lineWidth: 1)
                             )
                             .shadow(color: Color.black.opacity(0.45), radius: 10, y: 4)
@@ -207,7 +207,7 @@ struct StudioToastPill: View {
             }
 
             Text(toast.message)
-                .font(StudioTheme.ui(12, weight: .medium))
+                .font(StudioTheme.ui(12.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
                 .lineLimit(1)
 
@@ -220,7 +220,7 @@ struct StudioToastPill: View {
                     onUndo()
                 }
                 .buttonStyle(.plain)
-                .font(StudioTheme.ui(12, weight: .semibold))
+                .font(StudioTheme.ui(12.5, weight: .semibold))
                 .foregroundStyle(StudioTheme.textPrimary)
                 .padding(.horizontal, 4)
                 .contentShape(Rectangle())
@@ -315,10 +315,10 @@ struct ToolbarMenuPanel: ViewModifier {
             .padding(5)
             .frame(width: 188)
             .background(
-                RoundedRectangle(cornerRadius: 10)
+                RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
                     .fill(StudioTheme.bgSurface)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10)
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
                             .stroke(StudioTheme.borderStrong, lineWidth: 1)
                     )
                     .shadow(color: .black.opacity(0.45), radius: 18, y: 10)

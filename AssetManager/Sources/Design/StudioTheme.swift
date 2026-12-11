@@ -32,11 +32,14 @@ enum StudioTheme {
     static let accentError    = Color(hex: 0xF87171)
     static let accentFocus    = Color(hex: 0xE8E8EE)
 
-    // Radii
+    // Radii (strict 2-step system: 6pt cards & controls, 10pt floating menus)
     static let radiusCard: CGFloat    = 6
     static let radiusControl: CGFloat = 6
+    static let radiusMenu: CGFloat    = 10
 
     // Typography helpers (macOS native SF Pro + SF Mono tabular figures)
+    // Scale: UI 13.5 (titles) · 12.5 (rows/controls) · 11.5 (secondary/small buttons) · 11 (scrim/tooltips)
+    //        Mono 11 (paths/stats/speeds) · 10 (badges/shortcuts/eyebrows) · 12.5 (sidebar section eyebrows)
     static func eyebrow(_ size: CGFloat = 10) -> Font {
         .system(size: size, weight: .medium, design: .monospaced)
     }

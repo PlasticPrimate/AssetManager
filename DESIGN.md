@@ -30,11 +30,11 @@ The Figma source is at https://www.figma.com/design/ma6nSyZ6tA7BBXMHOi1scX. It d
 | `accentFocus` | `#E8E8EE` | Selection ring |
 
 ## Type
-- **Interface text** uses SF Pro (Geist in Figma). Titles are 13.5pt medium, top-bar parent labels 13pt, sidebar items 12.5pt, and controls 12pt.
-- **Metadata** uses SF Mono with even-width digits for sizes, paths, speeds and shortcuts, at 10.5–11.5pt. Sidebar section headers (`LIBRARY`, `SOURCES`) stay uppercase SF Mono (`eyebrow`) in `textMuted` at 12.5pt to match the sidebar items beneath them while staying visually distinct (owner's preference).
+- **Interface text** uses SF Pro (Geist in Figma) on a tight 4-step scale: `13.5pt` medium (view & sheet titles), `12.5pt` (sidebar items, menu rows, inputs, controls; `13pt` for top-bar parent breadcrumbs), `11.5pt` (secondary helper copy & small buttons), and `11pt` (card hover scrims & tooltips).
+- **Metadata** uses SF Mono with even-width digits on a 2-step scale: `11pt` (paths, stats, speeds, counts) and `10pt` (badges, shortcuts, inspector eyebrows). Sidebar section headers (`LIBRARY`, `SOURCES`) stay uppercase SF Mono (`eyebrow`) in `textMuted` at `12.5pt` to match the sidebar items beneath them while staying visually distinct (owner's preference).
 
 ## Shapes
-- Cards and controls have a 6pt corner radius. Menus have 10pt.
+- Strict 2-radius system: `6pt` (`radiusCard` / `radiusControl`) for cards, inputs, tooltips, and buttons; `10pt` (`radiusMenu`) for floating menus.
 
 ## Toolbar
 - **Top-right buttons** are bare 30×26 icons, 8pt apart, in both the grid (Layout, Sort, Inspector) and the viewer (Edit, Crop, Inspector).

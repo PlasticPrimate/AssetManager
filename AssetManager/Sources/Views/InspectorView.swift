@@ -67,7 +67,7 @@ struct InspectorView: View {
                                         .font(.system(size: 11, weight: .medium))
                                         .foregroundStyle(StudioTheme.textSecondary)
                                         .frame(width: 22, height: 22)
-                                        .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: 5))
+                                        .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
                                 }
                                 .buttonStyle(.plain)
                                 .help(asset.url.path.hasPrefix("/Volumes/") ? "Rename in AssetManager (keeps ZimaOS file unchanged)" : "Rename File on Disk")
@@ -147,18 +147,6 @@ struct InspectorView: View {
                                     }
                                 }
                             }
-                        }
-
-                        // Phase 4 Tags Placeholder
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("TAGS · PHASE 4")
-                                .font(StudioTheme.eyebrow(10))
-                                .tracking(0.9)
-                                .foregroundStyle(StudioTheme.textMuted)
-
-                            Text("Tagging, AI auto-captions, and Atelier links coming next.")
-                                .font(StudioTheme.ui(11.5))
-                                .foregroundStyle(StudioTheme.textMuted)
                         }
                     }
                     .padding(.horizontal, 18)

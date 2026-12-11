@@ -14,27 +14,27 @@ struct RenameAssetSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Rename Asset")
-                .font(StudioTheme.ui(14, weight: .semibold))
+                .font(StudioTheme.ui(13.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
 
             Text(isSMB
                  ? "Saved locally in AssetManager — your ZimaOS file stays untouched."
                  : "Renames the file directly on disk (extension preserved).")
-                .font(StudioTheme.ui(12))
+                .font(StudioTheme.ui(11.5))
                 .foregroundStyle(StudioTheme.textSecondary)
 
             TextField("Name", text: $draftName)
                 .textFieldStyle(.plain)
-                .font(StudioTheme.ui(13))
+                .font(StudioTheme.ui(12.5))
                 .foregroundStyle(StudioTheme.textPrimary)
                 .focused($isFocused)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .background(
-                    RoundedRectangle(cornerRadius: 7)
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .fill(StudioTheme.bgSurface)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 7)
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                 .stroke(StudioTheme.borderStrong, lineWidth: 1)
                         )
                 )
@@ -50,7 +50,7 @@ struct RenameAssetSheet: View {
                     dismiss()
                 }
                 .buttonStyle(.plain)
-                .font(StudioTheme.ui(12, weight: .medium))
+                .font(StudioTheme.ui(12.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textSecondary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -59,7 +59,7 @@ struct RenameAssetSheet: View {
                     commitRename()
                 }
                 .buttonStyle(.plain)
-                .font(StudioTheme.ui(12, weight: .medium))
+                .font(StudioTheme.ui(12.5, weight: .medium))
                 .foregroundStyle(StudioTheme.bgCanvas)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
@@ -101,25 +101,25 @@ struct RenameDeviceSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Rename Device")
-                .font(StudioTheme.ui(14, weight: .semibold))
+                .font(StudioTheme.ui(13.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
 
             Text("Changes how this device is shown in Sources without touching any files.")
-                .font(StudioTheme.ui(12))
+                .font(StudioTheme.ui(11.5))
                 .foregroundStyle(StudioTheme.textSecondary)
 
             TextField("Device name", text: $draftName)
                 .textFieldStyle(.plain)
-                .font(StudioTheme.ui(13))
+                .font(StudioTheme.ui(12.5))
                 .foregroundStyle(StudioTheme.textPrimary)
                 .focused($isFocused)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .background(
-                    RoundedRectangle(cornerRadius: 7)
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .fill(StudioTheme.bgSurface)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 7)
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                 .stroke(StudioTheme.borderStrong, lineWidth: 1)
                         )
                 )
@@ -136,7 +136,7 @@ struct RenameDeviceSheet: View {
                         dismiss()
                     }
                     .buttonStyle(.plain)
-                    .font(StudioTheme.ui(12, weight: .medium))
+                    .font(StudioTheme.ui(12.5, weight: .medium))
                     .foregroundStyle(StudioTheme.textSecondary)
                 }
 
@@ -146,7 +146,7 @@ struct RenameDeviceSheet: View {
                     dismiss()
                 }
                 .buttonStyle(.plain)
-                .font(StudioTheme.ui(12, weight: .medium))
+                .font(StudioTheme.ui(12.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textSecondary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -155,7 +155,7 @@ struct RenameDeviceSheet: View {
                     commitRename()
                 }
                 .buttonStyle(.plain)
-                .font(StudioTheme.ui(12, weight: .medium))
+                .font(StudioTheme.ui(12.5, weight: .medium))
                 .foregroundStyle(StudioTheme.bgCanvas)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
@@ -231,25 +231,25 @@ struct LibraryFolderEditorSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(sheetTitle)
-                .font(StudioTheme.ui(14, weight: .semibold))
+                .font(StudioTheme.ui(13.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
 
             Text(sheetSubtitle)
-                .font(StudioTheme.ui(12))
+                .font(StudioTheme.ui(11.5))
                 .foregroundStyle(StudioTheme.textSecondary)
 
             TextField("Folder name", text: $draftName)
                 .textFieldStyle(.plain)
-                .font(StudioTheme.ui(13))
+                .font(StudioTheme.ui(12.5))
                 .foregroundStyle(StudioTheme.textPrimary)
                 .focused($isFocused)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .background(
-                    RoundedRectangle(cornerRadius: 7)
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .fill(StudioTheme.bgSurface)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 7)
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                 .stroke(StudioTheme.borderStrong, lineWidth: 1)
                         )
                 )
@@ -264,7 +264,7 @@ struct LibraryFolderEditorSheet: View {
                         dismiss()
                     }
                     .buttonStyle(.plain)
-                    .font(StudioTheme.ui(12, weight: .medium))
+                    .font(StudioTheme.ui(12.5, weight: .medium))
                     .foregroundStyle(StudioTheme.textSecondary)
                 }
 
@@ -274,7 +274,7 @@ struct LibraryFolderEditorSheet: View {
                     dismiss()
                 }
                 .buttonStyle(.plain)
-                .font(StudioTheme.ui(12, weight: .medium))
+                .font(StudioTheme.ui(12.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textSecondary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -283,7 +283,7 @@ struct LibraryFolderEditorSheet: View {
                     commit()
                 }
                 .buttonStyle(.plain)
-                .font(StudioTheme.ui(12, weight: .medium))
+                .font(StudioTheme.ui(12.5, weight: .medium))
                 .foregroundStyle(StudioTheme.bgCanvas)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)

@@ -335,17 +335,17 @@ struct SidebarView: View {
                 .buttonStyle(.plain)
             } else if !isSearchActive {
                 Text("⌘F")
-                    .font(StudioTheme.mono(9.5, weight: .medium))
+                    .font(StudioTheme.mono(10, weight: .medium))
                     .foregroundStyle(StudioTheme.textMuted)
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 7)
         .background(
-            RoundedRectangle(cornerRadius: 7)
+            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                 .fill(isSearchActive ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7)
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .stroke(isSearchActive ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
                 )
         )

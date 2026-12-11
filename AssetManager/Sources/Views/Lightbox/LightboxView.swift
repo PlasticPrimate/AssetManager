@@ -538,7 +538,7 @@ struct LightboxView: View {
                 .foregroundStyle(StudioTheme.textPrimary)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 4)
-                .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: 5))
+                .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
             }
             .buttonStyle(.plain)
 
@@ -564,7 +564,7 @@ struct LightboxView: View {
             .foregroundStyle(StudioTheme.bgCanvas)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 5))
+            .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
         }
         .padding(.horizontal, 20)
         .frame(height: 40)

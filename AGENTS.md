@@ -16,11 +16,10 @@
 - Record failed attempts under their HANDOFF item while the work is open, then move them to ARCHITECTURE.md once it ships.
 
 ## Testing
-- The owner tests by installing releases through Sparkle on the MacBook Air (the test machine). "Commit it so I can test" means release it; don't offer branches or local builds instead.
-- Agents only run `./scripts/build.sh release`: no test suites, benchmarks or repeated runs—only run extra tests when the owner asks, or ask the owner to approve first if a check feels critical. (Running `build.sh` instead of raw `swift build` records a source fingerprint so `release.sh` skips a redundant ~28s recompile.)
-- **Exception, file safety:** when code moves, renames, overwrites or deletes the owner's files, check it once on throwaway files first.
-- **Exception, looks:** when matching how controls look, render them offscreen to a PNG and compare before releasing.
-- **Exception, timing & performance:** for animation/state-timing bugs or big-folder slowdowns, run one throwaway local check (synthetic data, zero NAS access, never committed) to prove the cause and verify the fix before releasing.
+- **Automated safety net (default-on):** run fast, offline checks on synthetic/isolated data (zero NAS or live-catalog access) before releasing — covering factual behavior (file safety, layout/scroll math, zoom state, sorting/filtering, sync). When fixing a real bug, add one small permanent regression test so no agent backtracks on it.
+- **One-shot local proof:** for timing/state races, big-folder slowdowns, or matching control looks (offscreen PNG comparison), reproduce the cause and verify the fix once locally on synthetic data before releasing. Never run repeated benchmark or tuning loops.
+- **Human QA (owner on the MacBook Air):** visual taste, motion feel, and real NAS behavior via Sparkle releases. "Commit it so I can test" means release it; don't offer branches or local builds instead.
+- Build with `./scripts/build.sh release` (not raw `swift build`), which records a source fingerprint so `release.sh` skips a redundant ~28s recompile.
 
 ## Data and the machine
 - **The NAS holds the only originals:** ask before deleting, overwriting or bulk-moving anything there.

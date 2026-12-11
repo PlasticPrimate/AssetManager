@@ -14,11 +14,14 @@ extension AssetGalleryLayout {
     /// Tried first: sizing by pixel size alone (about 3× range) left runs of similar cards; nudging each
     /// picture a step up or down (v0.5.112) made lots of big cards that still looked alike.
     static func targetSides(
-        pixelSizes: [CGSize], seeds: [UInt64] = [], roles overrides: [Int] = [], count: Int, unit: CGFloat
+        pixelSizes: [CGSize], seeds: [UInt64] = [], roles overrides: [Int] = [],
+        precomputedTileRoles: [Int]? = nil, count: Int, unit: CGFloat
     ) -> [CGFloat] {
         let roleSides: [CGFloat] = [0.62, 1.05, 1.9]
-        return mosaicRoles(pixelSizes: pixelSizes, seeds: seeds, overrides: overrides, count: count)
-            .map { unit * roleSides[$0] }
+        let resolvedRoles = (precomputedTileRoles?.count == count)
+            ? precomputedTileRoles!
+            : mosaicRoles(pixelSizes: pixelSizes, seeds: seeds, overrides: overrides, count: count)
+        return resolvedRoles.map { unit * roleSides[$0] }
     }
 
     /// Each picture's Mosaic role: 0 small, 1 medium, 2 big. `overrides` holds the sizes chosen with the
@@ -162,6 +165,7 @@ extension AssetGalleryLayout {
         sizeRoles: [Int] = [],
         fastCacheKey: Int? = nil,
         precomputedTrueRatios: [CGFloat]? = nil,
+        precomputedTileRoles: [Int]? = nil,
         count: Int
     ) -> LayoutResult {
         let ratios = (precomputedTrueRatios?.count == count)
@@ -196,7 +200,8 @@ extension AssetGalleryLayout {
             sections = cached
         } else {
             let targets = targetSides(
-                pixelSizes: pixelSizes, seeds: sizeSeeds, roles: sizeRoles, count: count, unit: unit
+                pixelSizes: pixelSizes, seeds: sizeSeeds, roles: sizeRoles,
+                precomputedTileRoles: precomputedTileRoles, count: count, unit: unit
             )
             sections = chooseSections(
                 ratios: ratios, targets: targets, width: containerWidth, unit: unit, spacing: spacing
@@ -230,15 +235,20 @@ extension AssetGalleryLayout {
         sizeSeeds: [UInt64],
         sizeRoles: [Int],
         fastCacheKey: Int,
+        precomputedTrueRatios: [CGFloat]? = nil,
+        precomputedTileRoles: [Int]? = nil,
         count: Int
     ) {
         guard count > 0, containerWidth.isFinite, containerWidth > 0 else { return }
         if MosaicCache.shared.trees(for: fastCacheKey, itemCount: count) != nil { return }
         let colCount = max(1, columns)
         let unit = max(40, (containerWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
-        let ratios = trueRatios(pixelSizes: pixelSizes, aspectRatios: aspectRatios, count: count)
+        let ratios = (precomputedTrueRatios?.count == count)
+            ? precomputedTrueRatios!
+            : trueRatios(pixelSizes: pixelSizes, aspectRatios: aspectRatios, count: count)
         let targets = targetSides(
-            pixelSizes: pixelSizes, seeds: sizeSeeds, roles: sizeRoles, count: count, unit: unit
+            pixelSizes: pixelSizes, seeds: sizeSeeds, roles: sizeRoles,
+            precomputedTileRoles: precomputedTileRoles, count: count, unit: unit
         )
         let sections = chooseSections(
             ratios: ratios, targets: targets, width: containerWidth, unit: unit, spacing: spacing

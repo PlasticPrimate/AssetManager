@@ -423,7 +423,10 @@ actor ThumbnailCache {
     /// Instant RAM lookup for the tiny ~80px micro-thumbnail (0ms RAM bitmap hit, or ~0.15ms synchronous
     /// decode from the in-memory 2 KB compressed blob so fast scrollbar drags never show placeholders).
     nonisolated func cachedMicroThumbnail(for item: AssetItem) -> NSImage? {
-        let key = cacheKey(for: item, size: Self.smallTier)
+        cachedMicroThumbnail(forSmallKey: cacheKey(for: item, size: Self.smallTier))
+    }
+
+    private nonisolated func cachedMicroThumbnail(forSmallKey key: String) -> NSImage? {
         if let mem = microMemoryCache.object(forKey: key) {
             return mem
         }
@@ -437,12 +440,16 @@ actor ThumbnailCache {
     /// Instant RAM lookup returning the sharpest image currently in memory (1,600 -> 560 -> 112 micro)
     /// along with its tier so grid cards know whether to keep upgrading to 560/1,600.
     nonisolated func cachedBestGridThumbnail(for item: AssetItem, upTo tier: Int) -> (image: NSImage, tier: Int)? {
+        var smallKey: String?
         for size in Self.gridTiers.reversed() where size <= tier {
-            if let mem = memoryCache(for: size).object(forKey: cacheKey(for: item, size: size)) {
+            let key = cacheKey(for: item, size: size)
+            if size == Self.smallTier { smallKey = key }
+            if let mem = memoryCache(for: size).object(forKey: key) {
                 return (mem, size)
             }
         }
-        if let micro = cachedMicroThumbnail(for: item) {
+        let resolvedSmallKey = smallKey ?? cacheKey(for: item, size: Self.smallTier)
+        if let micro = cachedMicroThumbnail(forSmallKey: resolvedSmallKey) {
             return (micro, Self.microTier)
         }
         return nil
@@ -569,28 +576,28 @@ actor ThumbnailCache {
     nonisolated func updateRollingSmallPreheat(visible: [AssetItem], ahead: [AssetItem]) {
         guard !visible.isEmpty || !ahead.isEmpty else { return }
         let tier = Self.smallTier
-        func makeEntries(_ list: [AssetItem]) -> [(key: String, work: @Sendable () -> SendableImage?)] {
-            var entries: [(key: String, work: @Sendable () -> SendableImage?)] = []
-            entries.reserveCapacity(list.count)
-            for item in list {
-                let key = cacheKey(for: item, size: tier)
-                if smallMemoryCache.object(forKey: key) != nil { continue }
-                entries.append((key: key, work: { [self] in
-                    if let mem = smallMemoryCache.object(forKey: key) {
-                        return SendableImage(nsImage: mem)
-                    }
-                    guard let img = loadFromDisk(key: key) else { return nil }
-                    smallMemoryCache.setObject(img, forKey: key, cost: Self.cost(of: img))
-                    return SendableImage(nsImage: img)
-                }))
-            }
-            return entries
-        }
-        let highEntries = makeEntries(visible)
-        let lowEntries = makeEntries(ahead)
-        guard !highEntries.isEmpty || !lowEntries.isEmpty else { return }
         let seq = nextPreheatSeq()
-        Task(priority: .userInitiated) {
+        Task.detached(priority: .userInitiated) { [self] in
+            func makeEntries(_ list: [AssetItem]) -> [(key: String, work: @Sendable () -> SendableImage?)] {
+                var entries: [(key: String, work: @Sendable () -> SendableImage?)] = []
+                entries.reserveCapacity(list.count)
+                for item in list {
+                    let key = cacheKey(for: item, size: tier)
+                    if smallMemoryCache.object(forKey: key) != nil { continue }
+                    entries.append((key: key, work: { [self] in
+                        if let mem = smallMemoryCache.object(forKey: key) {
+                            return SendableImage(nsImage: mem)
+                        }
+                        guard let img = loadFromDisk(key: key) else { return nil }
+                        smallMemoryCache.setObject(img, forKey: key, cost: Self.cost(of: img))
+                        return SendableImage(nsImage: img)
+                    }))
+                }
+                return entries
+            }
+            let highEntries = makeEntries(visible)
+            let lowEntries = makeEntries(ahead)
+            guard !highEntries.isEmpty || !lowEntries.isEmpty else { return }
             await smallDiskQueue.updatePrefetch(seq: seq, high: highEntries, low: lowEntries)
         }
     }

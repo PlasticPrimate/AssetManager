@@ -198,8 +198,7 @@ extension LightboxView {
             height: max(10, h * (1 - insetY * 2))
         ).integral.intersection(extent)
 
-        let context = CIContext(options: [.useSoftwareRenderer: false])
-        guard !cropRect.isEmpty, let cg = context.createCGImage(ciImage, from: cropRect) else {
+        guard !cropRect.isEmpty, let cg = Self.cropCIContext.createCGImage(ciImage, from: cropRect) else {
             return .failure(NSError(domain: "AssetManager.Crop", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: "Couldn't render cropped image"
             ]))
@@ -275,47 +274,21 @@ extension LightboxView {
         return Array(items[start...end])
     }
 
-    var filmstripView: some View {
-        let items = library.filteredAssets
-        let cachedIdx: Int? = (library.drag.cachedLayout?.key.listVersion == library.listVersion)
-            ? library.drag.cachedLayout?.indexByID[asset.id]
-            : nil
-        let visibleSlice = Self.filmstripSlice(items: items, activeID: asset.id, cachedIndex: cachedIdx)
+    private nonisolated static let cropCIContext = CIContext(options: [.useSoftwareRenderer: false])
 
-        return GeometryReader { stripGeo in
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 8) {
-                        ForEach(visibleSlice) { item in
-                            FilmstripThumb(
-                                item: item,
-                                isActive: item.id == asset.id,
-                                deferDiskLoad: isHeroOpening
-                            ) {
-                                guard !isSavingCrop else { return }
-                                library.endHeroZoomNow()
-                                library.lightboxAssetID = item.id
-                                library.selectedAssetID = item.id
-                            }
-                            .equatable()
-                            .id(item.id)
-                        }
-                    }
-                    .padding(.horizontal, max(24, (stripGeo.size.width - 72) / 2))
-                    .frame(height: 68, alignment: .center)
-                }
-                .onAppear {
-                    proxy.scrollTo(asset.id, anchor: .center)
-                }
-                .onChange(of: asset.id) { _, newID in
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        proxy.scrollTo(newID, anchor: .center)
-                    }
-                }
-            }
+    var filmstripView: some View {
+        LightboxFilmstripBar(
+            library: library,
+            listVersion: library.listVersion,
+            activeID: asset.id,
+            deferDiskLoad: isHeroOpening
+        ) { item in
+            guard !isSavingCrop else { return }
+            library.endHeroZoomNow()
+            library.lightboxAssetID = item.id
+            library.selectedAssetID = item.id
         }
-        .frame(height: 68)
-        .background(Color.clear)
+        .equatable()
     }
 
     func preloadNeighbors() {
@@ -345,17 +318,18 @@ extension LightboxView {
         let thumbSlice = Array(items[thumbStart...thumbEnd])
         let smallSize = CGFloat(ThumbnailCache.smallTier)
 
-        // Tracked & cancellable: flipping rapidly cancels old neighbor preloads immediately.
-        preloadTask = Task(priority: .utility) {
+        // Tracked & cancellable off the main actor: warm immediate next/prev full-res photos FIRST
+        // so stepping left/right is instant, then fill the surrounding filmstrip thumbs.
+        preloadTask = Task.detached(priority: .utility) {
+            for item in fullNeighbors where item.mediaType == .image {
+                if Task.isCancelled { return }
+                _ = await ThumbnailCache.shared.fullImage(for: item, lane: .grid)
+            }
             for item in thumbSlice {
                 if Task.isCancelled { return }
                 if ThumbnailCache.shared.syncPreviewImage(for: item) == nil {
                     _ = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: smallSize, lane: .grid)
                 }
-            }
-            for item in fullNeighbors where item.mediaType == .image {
-                if Task.isCancelled { return }
-                _ = await ThumbnailCache.shared.fullImage(for: item, lane: .grid)
             }
         }
     }
@@ -399,5 +373,61 @@ extension LightboxView {
                 )
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// Equatable filmstrip container so Lightbox zoom, Quick Edit, and crop slider updates skip
+/// rebuilding the 49-item filmstrip slice and avoid 45–75 per-frame `FilmstripThumb.init` cache lookups.
+struct LightboxFilmstripBar: View, Equatable {
+    let library: LibraryStore
+    let listVersion: Int
+    let activeID: String
+    let deferDiskLoad: Bool
+    let onSelect: (AssetItem) -> Void
+
+    nonisolated static func == (lhs: LightboxFilmstripBar, rhs: LightboxFilmstripBar) -> Bool {
+        lhs.listVersion == rhs.listVersion
+            && lhs.activeID == rhs.activeID
+            && lhs.deferDiskLoad == rhs.deferDiskLoad
+    }
+
+    var body: some View {
+        let items = library.filteredAssets
+        let cachedIdx: Int? = (library.drag.cachedLayout?.key.listVersion == listVersion)
+            ? library.drag.cachedLayout?.indexByID[activeID]
+            : nil
+        let visibleSlice = LightboxView.filmstripSlice(items: items, activeID: activeID, cachedIndex: cachedIdx)
+
+        GeometryReader { stripGeo in
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 8) {
+                        ForEach(visibleSlice) { item in
+                            FilmstripThumb(
+                                item: item,
+                                isActive: item.id == activeID,
+                                deferDiskLoad: deferDiskLoad
+                            ) {
+                                onSelect(item)
+                            }
+                            .equatable()
+                            .id(item.id)
+                        }
+                    }
+                    .padding(.horizontal, max(24, (stripGeo.size.width - 72) / 2))
+                    .frame(height: 68, alignment: .center)
+                }
+                .onAppear {
+                    proxy.scrollTo(activeID, anchor: .center)
+                }
+                .onChange(of: activeID) { _, newID in
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo(newID, anchor: .center)
+                    }
+                }
+            }
+        }
+        .frame(height: 68)
+        .background(Color.clear)
     }
 }

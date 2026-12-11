@@ -22,6 +22,9 @@ struct AssetTileView: View, Equatable {
     let isSelected: Bool
     let isHovered: Bool
     let hoveredStep: Int?
+    /// Passed in by `GridContent` so picking up/dropping a card or starting a glide only re-renders
+    /// the affected tile(s) instead of invalidating all 80–200 mounted tiles.
+    let isHidden: Bool
     /// Driven by `GridContent`'s coarse window (never per-frame `.onScrollVisibilityChange`).
     let isInViewport: Bool
     /// Only used when a brand-new card is initialized (excluded from `==` so scrolling never rebuilds existing cards).
@@ -38,12 +41,13 @@ struct AssetTileView: View, Equatable {
             && lhs.isSelected == rhs.isSelected
             && lhs.isHovered == rhs.isHovered
             && lhs.hoveredStep == rhs.hoveredStep
+            && lhs.isHidden == rhs.isHidden
             && lhs.isInViewport == rhs.isInViewport
     }
 
     init(item: AssetItem, library: LibraryStore, mosaicRole: Int? = nil,
          previewTier: Int, isSelected: Bool, isHovered: Bool, hoveredStep: Int?,
-         isInViewport: Bool, initialZone: TileLoadZone = .visible) {
+         isHidden: Bool = false, isInViewport: Bool, initialZone: TileLoadZone = .visible) {
         self.item = item
         self.library = library
         self.mosaicRole = mosaicRole
@@ -51,10 +55,13 @@ struct AssetTileView: View, Equatable {
         self.isSelected = isSelected
         self.isHovered = isHovered
         self.hoveredStep = hoveredStep
+        self.isHidden = isHidden
         self.isInViewport = isInViewport
         self.initialZone = initialZone
-        // Pure 0ms RAM lookup on frame 1 (1,600 -> 560 -> 80 micro), never decoding on the main thread.
-        if let best = ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: previewTier) {
+        // Pure 0ms RAM lookup on frame 1 (1,600 -> 560 -> 80 micro) for newly mounted tiles;
+        // already-mounted tiles preserve their existing @State so skip redundant cache hashing.
+        if !library.drag.mountedTileIDs.contains(item.id),
+           let best = ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: previewTier) {
             _thumbnail = SwiftUI.State(initialValue: best.image)
             _loadedTier = SwiftUI.State(initialValue: best.tier)
         } else {
@@ -62,9 +69,6 @@ struct AssetTileView: View, Equatable {
             _loadedTier = SwiftUI.State(initialValue: 0)
         }
     }
-
-    /// Hidden while a copy of it fades on screen during a rearrange (see GhostCards).
-    private var isGlideHidden: Bool { library.drag.glideHidden.contains(item.id) }
 
     private var showsSizeButtons: Bool {
         mosaicRole != nil && isHovered
@@ -147,13 +151,15 @@ struct AssetTileView: View, Equatable {
                 .padding(.bottom, SizeStepMetrics.bottom)
             }
         }
-        .opacity(library.drag.hiddenID == item.id || isGlideHidden ? 0 : 1)
-        .animation(nil, value: isGlideHidden)
+        .opacity(isHidden ? 0 : 1)
+        .animation(nil, value: isHidden)
         .allowsHitTesting(false)
         .onAppear {
+            library.drag.mountedTileIDs.insert(item.id)
             if let thumbnail { library.drag.noteDisplayedImage(thumbnail, for: item.id) }
         }
         .onDisappear {
+            library.drag.mountedTileIDs.remove(item.id)
             library.drag.clearDisplayedImage(for: item.id)
         }
         // Stable base-preview load (upgrades micro/empty -> 560px): keyed by file identity + mod stamp so

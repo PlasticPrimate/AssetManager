@@ -53,6 +53,9 @@ struct AssetGalleryLayout: Layout {
         let slots: [Slot]
         let colTotalInvSum: [CGFloat]
         let colTotalCount: [Int]
+        /// Ordered item indices per column (strictly increasing in Y within each column),
+        /// enabling exact O(log(N/cols)) hit-testing and band queries even with uneven remembered columns.
+        let columnIndices: [[Int]]
 
         func colWidth(for containerWidth: CGFloat) -> CGFloat {
             let colCount = max(1, columns)
@@ -77,6 +80,174 @@ struct AssetGalleryLayout: Layout {
             let y = cw * s.invSumAbove + spacing * CGFloat(s.countAbove)
             return CGRect(x: x, y: y, width: cw, height: cw * s.invRatio)
         }
+    }
+
+    /// Returns all item indices whose frame overlaps `[low, high]` (sorted ascending) in O(1)/O(log N)
+    /// across all 4 layout modes, matching a brute-force `f.maxY >= low && f.minY <= high` scan exactly.
+    static func indicesInBand(
+        frames: [CGRect],
+        mode: GridViewMode,
+        columns: Int,
+        spacing: CGFloat = 14,
+        masonryPlan: MasonryResizePlan? = nil,
+        low: CGFloat,
+        high: CGFloat
+    ) -> [Int] {
+        let count = frames.count
+        guard count > 0, high >= low else { return [] }
+        let colCount = max(1, columns)
+
+        if mode == .uniform, let first = frames.first, first.height > 0 {
+            let stepY = first.height + spacing
+            let firstRow = max(0, Int(floor((low - first.height) / max(1, stepY))))
+            let lastRow = max(firstRow, Int(floor(high / max(1, stepY))))
+            let start = min(count, firstRow * colCount)
+            let end = min(count, (lastRow + 1) * colCount)
+            var out: [Int] = []
+            out.reserveCapacity(max(0, end - start))
+            for i in start..<end {
+                let f = frames[i]
+                if f.maxY >= low && f.minY <= high { out.append(i) }
+            }
+            return out
+        }
+
+        if mode == .masonry, let plan = masonryPlan, plan.slots.count == count {
+            var out: [Int] = []
+            out.reserveCapacity(128)
+            for colList in plan.columnIndices where !colList.isEmpty {
+                // Binary search first item in this column with maxY >= low.
+                var lo = 0, hi = colList.count
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    if frames[colList[mid]].maxY < low { lo = mid + 1 } else { hi = mid }
+                }
+                var k = lo
+                while k < colList.count {
+                    let idx = colList[k]
+                    let f = frames[idx]
+                    if f.minY > high { break }
+                    if f.maxY >= low { out.append(idx) }
+                    k += 1
+                }
+            }
+            out.sort()
+            return out
+        }
+
+        if mode == .justified || mode == .mosaic {
+            // Justified rows are strictly non-decreasing in Y; Mosaic sections (<=12 items) are strictly
+            // non-decreasing in Y across sections, so a ±16 slack around the binary-search bounds covers
+            // every overlapping item.
+            var lo = 0, hi = count - 1
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if frames[mid].maxY < low { lo = mid + 1 } else { hi = mid }
+            }
+            let topIdx = lo
+            lo = topIdx; hi = count - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) >> 1
+                if frames[mid].minY > high { hi = mid - 1 } else { lo = mid }
+            }
+            let botIdx = lo
+            let slack = mode == .mosaic ? 16 : 0
+            let scanStart = max(0, topIdx - slack)
+            let scanEnd = min(count - 1, botIdx + slack)
+            var out: [Int] = []
+            out.reserveCapacity(max(0, scanEnd - scanStart + 1))
+            for i in scanStart...scanEnd {
+                let f = frames[i]
+                if f.maxY >= low && f.minY <= high { out.append(i) }
+            }
+            return out
+        }
+
+        // Fallback (e.g. Masonry without a MasonryResizePlan).
+        var out: [Int] = []
+        out.reserveCapacity(128)
+        for i in 0..<count {
+            let f = frames[i]
+            if f.maxY >= low && f.minY <= high { out.append(i) }
+        }
+        return out
+    }
+
+    /// Returns the index of the frame containing `point` in O(1)/O(log N) across all 4 layout modes.
+    static func hitTestFrame(
+        at point: CGPoint,
+        frames: [CGRect],
+        mode: GridViewMode,
+        columns: Int,
+        spacing: CGFloat = 14,
+        masonryPlan: MasonryResizePlan? = nil,
+        hintIndex: Int? = nil
+    ) -> Int? {
+        let count = frames.count
+        guard count > 0, point.x >= 0, point.y >= 0 else { return nil }
+        @inline(__always) func contains(_ f: CGRect, _ pt: CGPoint) -> Bool {
+            pt.y >= f.minY && pt.y <= f.maxY && pt.x >= f.minX && pt.x <= f.maxX
+        }
+        if let hint = hintIndex, hint >= 0, hint < count, contains(frames[hint], point) {
+            return hint
+        }
+        let colCount = max(1, columns)
+
+        if mode == .uniform, let first = frames.first, first.width > 0, first.height > 0 {
+            let stepX = first.width + spacing
+            let stepY = first.height + spacing
+            let col = Int(floor(point.x / stepX))
+            let row = Int(floor(point.y / stepY))
+            guard col >= 0, col < colCount, row >= 0 else { return nil }
+            let idx = row * colCount + col
+            return (idx < count && contains(frames[idx], point)) ? idx : nil
+        }
+
+        if mode == .masonry, let plan = masonryPlan, plan.slots.count == count,
+           let first = frames.first, first.width > 0 {
+            let stepX = first.width + spacing
+            let col = Int(floor(point.x / stepX))
+            guard col >= 0, col < plan.columnIndices.count else { return nil }
+            let colList = plan.columnIndices[col]
+            guard !colList.isEmpty else { return nil }
+            var lo = 0, hi = colList.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if frames[colList[mid]].maxY < point.y { lo = mid + 1 } else { hi = mid }
+            }
+            if lo < colList.count {
+                let idx = colList[lo]
+                if contains(frames[idx], point) { return idx }
+            }
+            return nil
+        }
+
+        if mode == .justified || mode == .mosaic {
+            var lo = 0, hi = count - 1
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if frames[mid].maxY < point.y { lo = mid + 1 } else { hi = mid }
+            }
+            let topIdx = lo
+            lo = topIdx; hi = count - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) >> 1
+                if frames[mid].minY > point.y { hi = mid - 1 } else { lo = mid }
+            }
+            let botIdx = lo
+            let slack = mode == .mosaic ? 16 : 0
+            let scanStart = max(0, topIdx - slack)
+            let scanEnd = min(count - 1, botIdx + slack)
+            for i in scanStart...scanEnd {
+                if contains(frames[i], point) { return i }
+            }
+            return nil
+        }
+
+        for i in 0..<count {
+            if contains(frames[i], point) { return i }
+        }
+        return nil
     }
 
     static func uniformTotalHeight(count: Int, containerWidth: CGFloat, columns: Int, spacing: CGFloat) -> CGFloat {
@@ -326,7 +497,10 @@ struct AssetGalleryLayout: Layout {
         guard count > 0, containerWidth > 0 else {
             return (
                 LayoutResult(frames: [], totalHeight: 0),
-                MasonryResizePlan(columns: colCount, spacing: spacing, slots: [], colTotalInvSum: [], colTotalCount: [])
+                MasonryResizePlan(
+                    columns: colCount, spacing: spacing, slots: [],
+                    colTotalInvSum: [], colTotalCount: [], columnIndices: []
+                )
             )
         }
         let colWidth = max(40, (containerWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
@@ -336,6 +510,7 @@ struct AssetGalleryLayout: Layout {
         slots.reserveCapacity(count)
         var colInvSum = Array(repeating: CGFloat(0), count: colCount)
         var colCountSoFar = Array(repeating: 0, count: colCount)
+        var columnIndices = Array(repeating: [Int](), count: colCount)
         var refHeights = Array(repeating: CGFloat(0), count: colCount)
         let refWidth: CGFloat = 240
         for idx in 0..<count {
@@ -350,6 +525,7 @@ struct AssetGalleryLayout: Layout {
             let invAbove = colInvSum[col]
             let cntAbove = colCountSoFar[col]
             slots.append(MasonryResizePlan.Slot(col: col, invRatio: invRatio, invSumAbove: invAbove, countAbove: cntAbove))
+            columnIndices[col].append(idx)
             let x = CGFloat(col) * (colWidth + spacing)
             let y = colWidth * invAbove + spacing * CGFloat(cntAbove)
             let tileH = colWidth * invRatio
@@ -360,7 +536,8 @@ struct AssetGalleryLayout: Layout {
         }
         let plan = MasonryResizePlan(
             columns: colCount, spacing: spacing, slots: slots,
-            colTotalInvSum: colInvSum, colTotalCount: colCountSoFar
+            colTotalInvSum: colInvSum, colTotalCount: colCountSoFar,
+            columnIndices: columnIndices
         )
         return (LayoutResult(frames: frames, totalHeight: plan.totalHeight(for: containerWidth)), plan)
     }
@@ -377,6 +554,7 @@ struct AssetGalleryLayout: Layout {
         columnHints: [Int] = [],
         fastMosaicCacheKey: Int? = nil,
         precomputedTrueRatios: [CGFloat]? = nil,
+        precomputedTileRoles: [Int]? = nil,
         count: Int
     ) -> LayoutResult {
         guard count > 0 else {
@@ -393,7 +571,8 @@ struct AssetGalleryLayout: Layout {
                 containerWidth: fallback, columns: columns, spacing: spacing, mode: mode,
                 aspectRatios: aspectRatios, pixelSizes: pixelSizes, sizeSeeds: sizeSeeds, sizeRoles: sizeRoles,
                 columnHints: columnHints, fastMosaicCacheKey: fastMosaicCacheKey,
-                precomputedTrueRatios: precomputedTrueRatios, count: count
+                precomputedTrueRatios: precomputedTrueRatios, precomputedTileRoles: precomputedTileRoles,
+                count: count
             )
         }
         let colCount = max(1, columns)
@@ -415,7 +594,8 @@ struct AssetGalleryLayout: Layout {
                 containerWidth: containerWidth, columns: colCount, unit: colWidth, spacing: spacing,
                 aspectRatios: aspectRatios, pixelSizes: pixelSizes, sizeSeeds: sizeSeeds,
                 sizeRoles: sizeRoles, fastCacheKey: fastMosaicCacheKey,
-                precomputedTrueRatios: precomputedTrueRatios, count: count
+                precomputedTrueRatios: precomputedTrueRatios, precomputedTileRoles: precomputedTileRoles,
+                count: count
             )
         } else if mode == .uniform {
             for idx in 0..<count {

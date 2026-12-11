@@ -160,6 +160,8 @@ struct GridContent: View, Equatable {
         let hoveredID = dragController.hoveredID
         let hoveredStep = dragController.hoveredStep
         let isDragging = dragController.draggingID != nil
+        let hiddenID = dragController.hiddenID
+        let glideHidden = dragController.glideHidden
         let cached = resolveCachedLayout(
             items: items, mode: mode, columns: renderedColumns, settledWidth: settledWidth
         )
@@ -242,7 +244,7 @@ struct GridContent: View, Equatable {
         let built: [Int] = (isCrossfading && !dragController.crossfadeBuiltIndices.isEmpty && (dragController.crossfadeBuiltIndices.last ?? -1) < items.count)
             ? dragController.crossfadeBuiltIndices
             : visibleBuiltIndices(
-                items: items, frames: frames, low: low, high: high, pinned: pinned, keep: keep, resizeKeep: resizeKeep
+                items: items, cached: cached, low: low, high: high, pinned: pinned, keep: keep, resizeKeep: resizeKeep
             )
 
         let visLow = visBand.visTop - 220
@@ -294,6 +296,7 @@ struct GridContent: View, Equatable {
                     isSelected: item.id == selectedID,
                     isHovered: cardHovered,
                     hoveredStep: cardHovered ? hoveredStep : nil,
+                    isHidden: item.id == hiddenID || (!glideHidden.isEmpty && glideHidden.contains(item.id)),
                     isInViewport: zone == .visible,
                     initialZone: zone
                 )
@@ -360,31 +363,48 @@ struct GridContent: View, Equatable {
 
     private func visibleBuiltIndices(
         items: [AssetItem],
-        frames: [CGRect],
+        cached: GridDragController.CachedGridLayout,
         low: CGFloat,
         high: CGFloat,
         pinned: Set<String>,
         keep: Set<String>,
         resizeKeep: Set<Int> = []
     ) -> [Int] {
-        let hasPinned = !pinned.isEmpty
-        let hasKeep = !keep.isEmpty
-        let hasResizeKeep = !resizeKeep.isEmpty
-        var built: [Int] = []
-        built.reserveCapacity(128)
-        for i in 0..<items.count {
-            if i < frames.count {
-                let f = frames[i]
-                if f.maxY >= low && f.minY <= high {
-                    built.append(i)
-                    continue
-                }
-            }
-            if (hasResizeKeep && resizeKeep.contains(i))
-                || (hasPinned && pinned.contains(items[i].id))
-                || (hasKeep && keep.contains(items[i].id)) {
+        let frames = cached.result.frames
+        var built = AssetGalleryLayout.indicesInBand(
+            frames: frames,
+            mode: cached.key.mode,
+            columns: cached.key.columns,
+            spacing: 14,
+            masonryPlan: cached.masonryPlan,
+            low: low,
+            high: high
+        )
+        if pinned.isEmpty && keep.isEmpty && resizeKeep.isEmpty {
+            return built
+        }
+        var seen = Set(built)
+        var addedExtra = false
+        for i in resizeKeep where i >= 0 && i < items.count {
+            if seen.insert(i).inserted {
                 built.append(i)
+                addedExtra = true
             }
+        }
+        for id in pinned {
+            if let i = cached.indexByID[id], i < items.count, seen.insert(i).inserted {
+                built.append(i)
+                addedExtra = true
+            }
+        }
+        for id in keep {
+            if let i = cached.indexByID[id], i < items.count, seen.insert(i).inserted {
+                built.append(i)
+                addedExtra = true
+            }
+        }
+        if addedExtra {
+            built.sort()
         }
         return built
     }

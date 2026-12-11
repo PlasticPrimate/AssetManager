@@ -42,8 +42,9 @@ final class CacheRuntimeConfig: @unchecked Sendable {
     private let lock = NSLock()
     private var viewerCacheDir: URL
     private var viewerLimitBytes: Int64
-    private var lastPruneAt: TimeInterval = 0
+    private var lastPruneAt: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var writesSincePrune: Int = 0
+    private var isPruning: Bool = false
 
     private init() {
         let savedMB = UserDefaults.standard.object(forKey: CacheSettingsStore.limitDefaultsKey) as? Int
@@ -78,24 +79,33 @@ final class CacheRuntimeConfig: @unchecked Sendable {
     }
 
     /// Called by `ThumbnailCache` after writing a 1,600 px viewer preview. Prunes at most once per
-    /// 20 writes or 30 seconds so normal browsing never pays directory-scan overhead.
+    /// 50 writes or 60 seconds with an `isPruning` guard and 15% headroom so steady-state browsing
+    /// never thrashes directory scans.
     func noteViewerCacheWrite() {
         let shouldPrune: (URL, Int64)? = {
             lock.lock(); defer { lock.unlock() }
-            guard viewerLimitBytes > 0 else { return nil }
+            guard viewerLimitBytes > 0, !isPruning else { return nil }
             writesSincePrune += 1
             let now = ProcessInfo.processInfo.systemUptime
-            if writesSincePrune >= 20 || (now - lastPruneAt) >= 30 {
+            if writesSincePrune >= 50 || (now - lastPruneAt) >= 60 {
                 writesSincePrune = 0
                 lastPruneAt = now
+                isPruning = true
                 return (viewerCacheDir, viewerLimitBytes)
             }
             return nil
         }()
         guard let (dir, cap) = shouldPrune else { return }
-        Task.detached(priority: .utility) {
-            _ = CacheSettingsStore.pruneDirectory(dir, limitBytes: cap)
+        Task.detached(priority: .utility) { [self] in
+            defer { self.finishPruning() }
+            _ = CacheSettingsStore.pruneDirectory(dir, limitBytes: cap, targetRatio: 0.85)
         }
+    }
+
+    private func finishPruning() {
+        lock.lock()
+        isPruning = false
+        lock.unlock()
     }
 }
 
@@ -299,9 +309,15 @@ final class CacheSettingsStore {
         return (total, count)
     }
 
-    /// Removes oldest-modified files in `dir` until total size is at or below `limitBytes` (0 = unlimited).
+    /// Removes oldest-modified files in `dir` once total size exceeds `limitBytes` (0 = unlimited).
+    /// When `targetRatio < 1.0` (e.g. `0.85` for background pruning), prunes down to `limitBytes * targetRatio`
+    /// to leave headroom so subsequent writes don't trigger repeated full-directory scans.
     @discardableResult
-    nonisolated static func pruneDirectory(_ dir: URL, limitBytes: Int64) -> (removedCount: Int, removedBytes: Int64) {
+    nonisolated static func pruneDirectory(
+        _ dir: URL,
+        limitBytes: Int64,
+        targetRatio: Double = 1.0
+    ) -> (removedCount: Int, removedBytes: Int64) {
         guard limitBytes > 0 else { return (0, 0) }
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
@@ -326,11 +342,13 @@ final class CacheSettingsStore {
         }
         guard totalBytes > limitBytes else { return (0, 0) }
 
+        let clampedRatio = min(1.0, max(0.5, targetRatio))
+        let targetBytes = Int64(Double(limitBytes) * clampedRatio)
         entries.sort { $0.mtime < $1.mtime }
         var removedCount = 0
         var removedBytes: Int64 = 0
         for entry in entries {
-            guard totalBytes > limitBytes else { break }
+            guard totalBytes > targetBytes else { break }
             if (try? fm.removeItem(at: entry.url)) != nil {
                 totalBytes -= entry.size
                 removedCount += 1

@@ -1502,5 +1502,156 @@ struct AssetManagerTestMain {
                 "spectrum=\(spectrumOK) posterSticker=\(posterAndStickerOK) persisted=\(persistedOK) libSort=\(libSortOK) perFolder=\(perFolderSortOK)"
             )
         }
+
+        // 25. O(1)/O(log N) indicesInBand & hitTestFrame match brute-force exactly across all 4 layout modes
+        //     (including wildly uneven Masonry remembered columns)
+        do {
+            let count = 240
+            let width: CGFloat = 1120
+            let cols = 5
+            let spacing: CGFloat = 14
+            let ratios: [CGFloat] = (0..<count).map { i in
+                let table: [CGFloat] = [0.5, 0.75, 1.0, 1.33, 1.77, 2.2]
+                return table[i % table.count]
+            }
+            let sizes: [CGSize] = (0..<count).map { i in
+                let w = CGFloat(600 + (i * 137) % 2400)
+                return CGSize(width: w, height: w / ratios[i])
+            }
+            let seeds: [UInt64] = (0..<count).map { UInt64($0 + 1) &* 0x9E37_79B9_7F4A_7C15 }
+            // Intentionally pack 60% of Masonry items into column 0 to stress uneven remembered columns.
+            let unevenHints: [Int] = (0..<count).map { $0 % 5 < 3 ? 0 : ($0 % cols) }
+
+            var allBandsMatch = true
+            var allHitsMatch = true
+
+            for mode in GridViewMode.allCases {
+                let frames: [CGRect]
+                let plan: AssetGalleryLayout.MasonryResizePlan?
+                if mode == .masonry {
+                    let built = AssetGalleryLayout.computeMasonryWithPlan(
+                        containerWidth: width, columns: cols, spacing: spacing,
+                        aspectRatios: ratios, columnHints: unevenHints, count: count
+                    )
+                    frames = built.result.frames
+                    plan = built.plan
+                } else {
+                    frames = AssetGalleryLayout.computeFrames(
+                        containerWidth: width, columns: cols, spacing: spacing, mode: mode,
+                        aspectRatios: ratios, pixelSizes: sizes, sizeSeeds: seeds, count: count
+                    ).frames
+                    plan = nil
+                }
+
+                let maxY = frames.map(\.maxY).max() ?? 0
+                let bands: [(CGFloat, CGFloat)] = [
+                    (0, 600),
+                    (maxY * 0.25, maxY * 0.25 + 900),
+                    (maxY * 0.6, maxY * 0.6 + 750),
+                    (max(0, maxY - 500), maxY + 300),
+                ]
+                for (lo, hi) in bands {
+                    let fast = AssetGalleryLayout.indicesInBand(
+                        frames: frames, mode: mode, columns: cols, spacing: spacing,
+                        masonryPlan: plan, low: lo, high: hi
+                    )
+                    let brute = frames.indices.filter { frames[$0].maxY >= lo && frames[$0].minY <= hi }
+                    if fast != brute {
+                        allBandsMatch = false
+                    }
+                }
+
+                // Check centers, edges, gaps, and out-of-bounds points
+                var testPoints: [CGPoint] = [
+                    CGPoint(x: -5, y: 10),
+                    CGPoint(x: width + 20, y: 10),
+                    CGPoint(x: 100, y: maxY + 50),
+                ]
+                for idx in stride(from: 0, to: count, by: 7) {
+                    let f = frames[idx]
+                    testPoints.append(CGPoint(x: f.midX, y: f.midY))
+                    testPoints.append(CGPoint(x: f.maxX + spacing * 0.5, y: f.midY))
+                    testPoints.append(CGPoint(x: f.midX, y: f.maxY + spacing * 0.5))
+                }
+                var lastHint: Int? = nil
+                for pt in testPoints {
+                    let fast = AssetGalleryLayout.hitTestFrame(
+                        at: pt, frames: frames, mode: mode, columns: cols, spacing: spacing,
+                        masonryPlan: plan, hintIndex: lastHint
+                    )
+                    let brute = frames.firstIndex(where: {
+                        pt.y >= $0.minY && pt.y <= $0.maxY && pt.x >= $0.minX && pt.x <= $0.maxX
+                    })
+                    if fast != brute {
+                        allHitsMatch = false
+                    }
+                    lastHint = fast
+                }
+            }
+
+            TestRunner.check(
+                allBandsMatch && allHitsMatch,
+                "O(1)/O(log N) indicesInBand & hitTestFrame match brute-force across all 4 modes including uneven Masonry columns",
+                "bands=\(allBandsMatch) hits=\(allHitsMatch)"
+            )
+        }
+
+        // 26. GridDragController defers landingFrame until commitDrop and commits exact reorder
+        do {
+            let rootID = UUID()
+            let now = Date()
+            let items: [AssetItem] = (0..<12).map { i in
+                AssetItem(
+                    url: URL(fileURLWithPath: "/tmp/drag-\(i).jpg"), rootID: rootID,
+                    filename: "drag-\(i).jpg", fileExtension: "jpg", mediaType: .image,
+                    fileSize: Int64(1000 + i), dateModified: now, dateAdded: now,
+                    pixelWidth: 1200, pixelHeight: i.isMultiple(of: 2) ? 900 : 1500,
+                    durationSeconds: nil, sourceURL: nil, sourceTool: nil
+                )
+            }
+            let drag = GridDragController()
+            drag.beginDrag(
+                itemID: items[0].id, items: items, columns: 4, mode: .mosaic,
+                columnHints: [], sizeRoles: [], width: 1000, image: nil, grab: CGPoint(x: 40, y: 40)
+            )
+            let targetFrame = drag.snapshotFrames[5]
+            drag.updateDrop(at: CGPoint(x: targetFrame.minX + 4, y: targetFrame.midY))
+            let deferredDuringDrag = drag.targetIndex != nil && drag.landingFrame == nil
+            let committed = drag.commitDrop()
+            let committedOK = committed != nil
+                && committed!.newOrder.count == items.count
+                && committed!.newOrder[committed!.newOrder.firstIndex(of: items[0].id) ?? -1] == items[0].id
+                && committed!.newOrder.first != items[0].id
+            drag.endDrag()
+
+            TestRunner.check(
+                deferredDuringDrag && committedOK,
+                "GridDragController defers landingFrame layout until commitDrop and commits exact reorder",
+                "deferred=\(deferredDuringDrag) committed=\(committedOK)"
+            )
+        }
+
+        // 27. Viewer cache LRU headroom (targetRatio: 0.85) leaves buffer so steady-state writes don't thrash
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-headroom-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let now = Date()
+            for i in 0..<10 {
+                let u = tmp.appendingPathComponent("f\(i).jpg")
+                try Data(repeating: UInt8(i), count: 1000).write(to: u)
+                try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(Double(-1000 + i * 50))], ofItemAtPath: u.path)
+            }
+            // 10,000 bytes > 9,000 limit; with 0.85 headroom target = 7,650 -> removes 3 oldest files (leaving 7,000 <= 7,650)
+            let res = CacheSettingsStore.pruneDirectory(tmp, limitBytes: 9000, targetRatio: 0.85)
+            let remaining = (try? FileManager.default.contentsOfDirectory(atPath: tmp.path).count) ?? -1
+            TestRunner.check(
+                res.removedCount == 3 && remaining == 7,
+                "Viewer cache LRU headroom (targetRatio: 0.85) prunes below cap to stop steady-state scan thrashing",
+                "removed=\(res.removedCount) remaining=\(remaining)"
+            )
+        } catch {
+            TestRunner.check(false, "Viewer cache headroom test setup", "\(error)")
+        }
     }
 }

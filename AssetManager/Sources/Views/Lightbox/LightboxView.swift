@@ -540,8 +540,9 @@ struct LightboxView: View {
             .help("Back to Library (Esc)")
 
             // File Path Breadcrumb
+            let path = displayPath
             HStack(spacing: 6) {
-                Text(displayPath.folder)
+                Text(path.folder)
                     .font(StudioTheme.mono(11.5))
                     .foregroundStyle(StudioTheme.textMuted)
                     .lineLimit(1)
@@ -549,7 +550,7 @@ struct LightboxView: View {
                 Text("/")
                     .font(StudioTheme.mono(11.5))
                     .foregroundStyle(StudioTheme.textMuted)
-                Text(displayPath.file)
+                Text(path.file)
                     .font(StudioTheme.ui(13, weight: .medium))
                     .foregroundStyle(StudioTheme.textPrimary)
                     .lineLimit(1)
@@ -771,13 +772,16 @@ struct LightboxView: View {
             }
 
         case .image, .design, .other:
-            // Synchronous Frame-0 RAM lookup eliminates any blank frame or spinner flash
-            let syncFull = ThumbnailCache.shared.syncFullImage(for: asset)
-            let syncPreview = syncFull == nil
-                ? (ThumbnailCache.shared.syncPreviewImage(for: asset) ?? ThumbnailCache.shared.cachedMicroThumbnail(for: asset))
-                : nil
-            let activeFull = (loadedAssetID == asset.id ? fullImage : nil) ?? syncFull
-            let displayImage = activeFull ?? (loadedAssetID == asset.id ? previewImage : nil) ?? syncPreview
+            // Synchronous Frame-0 RAM lookup eliminates any blank frame or spinner flash;
+            // skip cache hashing on zoom/Quick Edit re-renders once `fullImage` is already held in state.
+            let stateFull = loadedAssetID == asset.id ? fullImage : nil
+            let activeFull = stateFull ?? ThumbnailCache.shared.syncFullImage(for: asset)
+            let displayImage: NSImage? = {
+                if let activeFull { return activeFull }
+                if loadedAssetID == asset.id, let previewImage { return previewImage }
+                return ThumbnailCache.shared.syncPreviewImage(for: asset)
+                    ?? ThumbnailCache.shared.cachedMicroThumbnail(for: asset)
+            }()
 
             if let displayImage {
                 // Exact same aspect + pixel-rounded fitted size as HeroZoom.fittedRect so handoff is 0.0px seamless.

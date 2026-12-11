@@ -69,6 +69,7 @@ final class GridDragController {
     /// Masonry: each picture's column when the drag began. A move changes only the moved picture's.
     var snapshotHints: [Int] = []
     var snapshotFrames: [CGRect] = []
+    @ObservationIgnored var snapshotMaxY: CGFloat = 0
     var snapshotColumns: Int = 4
     var snapshotMode: GridViewMode = .masonry
     var snapshotWidth: CGFloat = 1000
@@ -112,6 +113,10 @@ final class GridDragController {
     /// Weak-lifecycle registry of the exact `NSImage` currently displayed by each mounted `AssetTileView`,
     /// so dragging or zooming a card always carries its sharpest on-screen pixels even if `ThumbnailCache`'s
     /// 64-slot 1,600px RAM cache already evicted it (restoring the v0.5.120 / commit 208568b guarantee).
+    /// Tracks currently mounted `AssetTileView` IDs so `AssetTileView.init` skips redundant
+    /// `ThumbnailCache` RAM lookups when SwiftUI re-evaluates `GridContent.body` for already-mounted tiles.
+    @ObservationIgnored var mountedTileIDs: Set<String> = []
+
     @ObservationIgnored var displayedImages: [String: NSImage] = [:]
 
     func noteDisplayedImage(_ image: NSImage?, for id: String) {
@@ -393,7 +398,8 @@ final class GridDragController {
             if mode == .mosaic {
                 scheduleMosaicPrewarm(
                     items: items, listVersion: listVersion, mosaicRolesVersion: rolesVersion,
-                    currentColumns: columns, width: width, roles: hit.roles
+                    currentColumns: columns, width: width, roles: hit.roles,
+                    trueRatios: hit.trueRatios, tileRoles: hit.tileRoles
                 )
             }
             return hit
@@ -438,6 +444,7 @@ final class GridDragController {
                 columnHints: hints,
                 fastMosaicCacheKey: mosaicKey,
                 precomputedTrueRatios: trueRatios,
+                precomputedTileRoles: tileRoles,
                 count: items.count
             )
             masonryPlan = nil
@@ -474,7 +481,8 @@ final class GridDragController {
         if mode == .mosaic {
             scheduleMosaicPrewarm(
                 items: items, listVersion: listVersion, mosaicRolesVersion: rolesVersion,
-                currentColumns: columns, width: width, roles: roles
+                currentColumns: columns, width: width, roles: roles,
+                trueRatios: trueRatios, tileRoles: tileRoles
             )
         }
         return built
@@ -493,7 +501,9 @@ final class GridDragController {
         mosaicRolesVersion: Int,
         currentColumns: Int,
         width: CGFloat,
-        roles: [Int]
+        roles: [Int],
+        trueRatios: [CGFloat],
+        tileRoles: [Int]
     ) {
         guard items.count >= 80, width > 150 else { return }
         if let tag = mosaicPrewarmTag, tag.listVersion == listVersion, tag.mosaicRolesVersion == mosaicRolesVersion {
@@ -527,6 +537,8 @@ final class GridDragController {
                     sizeSeeds: seeds,
                     sizeRoles: roles,
                     fastCacheKey: key,
+                    precomputedTrueRatios: trueRatios,
+                    precomputedTileRoles: tileRoles,
                     count: count
                 )
             }

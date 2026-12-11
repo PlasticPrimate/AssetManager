@@ -137,29 +137,49 @@ struct GridInteractionOverlay: NSViewRepresentable {
             return idx < frames.count ? frames[idx] : nil
         }
 
+        private var lastHitIndex: Int?
+
         private func hitTestCard(at pt: CGPoint) -> (index: Int, item: AssetItem, frame: CGRect, mosaicRole: Int?)? {
             guard let library else { return nil }
             let items = library.filteredAssets
             let frames = currentFrames()
             let count = min(items.count, frames.count)
-            for i in 0..<count {
-                let f = frames[i]
-                if pt.y >= f.minY && pt.y <= f.maxY && pt.x >= f.minX && pt.x <= f.maxX {
-                    let role: Int?
-                    if library.viewMode == .mosaic,
-                       let cached = library.drag.cachedLayout,
-                       cached.key.listVersion == library.listVersion,
-                       cached.key.mode == .mosaic,
-                       cached.key.mosaicRolesVersion == library.mosaicRolesVersion,
-                       i < cached.tileRoles.count {
-                        role = cached.tileRoles[i]
-                    } else {
-                        role = nil
-                    }
-                    return (i, items[i], f, role)
-                }
+            guard count > 0 else { return nil }
+            let mode = library.viewMode
+            let cols = library.renderedGridColumns
+            let cached = library.drag.cachedLayout
+            let masonryPlan: AssetGalleryLayout.MasonryResizePlan? = (mode == .masonry
+                && cached?.key.listVersion == library.listVersion
+                && cached?.key.mode == .masonry
+                && cached?.key.columns == cols
+                && cached?.key.columnMemoryVersion == library.columnMemoryVersion)
+                ? cached?.masonryPlan
+                : nil
+            guard let i = AssetGalleryLayout.hitTestFrame(
+                at: pt,
+                frames: frames,
+                mode: mode,
+                columns: cols,
+                spacing: 14,
+                masonryPlan: masonryPlan,
+                hintIndex: lastHitIndex
+            ), i < count else {
+                lastHitIndex = nil
+                return nil
             }
-            return nil
+            lastHitIndex = i
+            let role: Int?
+            if mode == .mosaic,
+               let cached,
+               cached.key.listVersion == library.listVersion,
+               cached.key.mode == .mosaic,
+               cached.key.mosaicRolesVersion == library.mosaicRolesVersion,
+               i < cached.tileRoles.count {
+                role = cached.tileRoles[i]
+            } else {
+                role = nil
+            }
+            return (i, items[i], frames[i], role)
         }
 
         override func mouseMoved(with event: NSEvent) {

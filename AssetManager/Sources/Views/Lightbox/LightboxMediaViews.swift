@@ -72,21 +72,23 @@ struct ZoomableImageScrollView: NSViewRepresentable {
                 }
             }
 
-            // Apply Core Image filters only when actively adjusting Quick Edit sliders (no blur-up jolt at handoff).
-            var filters: [CIFilter] = []
-            if abs(brightness) > 0.001 || abs(contrast - 1.0) > 0.001 || abs(saturation - 1.0) > 0.001,
-               let color = CIFilter(name: "CIColorControls") {
-                color.setValue(brightness, forKey: kCIInputBrightnessKey)
-                color.setValue(contrast, forKey: kCIInputContrastKey)
-                color.setValue(saturation, forKey: kCIInputSaturationKey)
-                filters.append(color)
-            }
-            if filters.isEmpty {
-                if !(imageView.contentFilters.isEmpty) {
+            // Apply Core Image filters only when actively adjusting Quick Edit sliders (no blur-up jolt at handoff),
+            // and skip rebuilding CIFilter on zoom/resize frames when BCS parameters haven't changed.
+            let prevBCS = context.coordinator.lastFilterParams
+            let bcsChanged = abs(prevBCS.0 - brightness) > 0.0005
+                || abs(prevBCS.1 - contrast) > 0.0005
+                || abs(prevBCS.2 - saturation) > 0.0005
+            if bcsChanged {
+                context.coordinator.lastFilterParams = (brightness, contrast, saturation)
+                if abs(brightness) > 0.001 || abs(contrast - 1.0) > 0.001 || abs(saturation - 1.0) > 0.001,
+                   let color = CIFilter(name: "CIColorControls") {
+                    color.setValue(brightness, forKey: kCIInputBrightnessKey)
+                    color.setValue(contrast, forKey: kCIInputContrastKey)
+                    color.setValue(saturation, forKey: kCIInputSaturationKey)
+                    imageView.contentFilters = [color]
+                } else if !imageView.contentFilters.isEmpty {
                     imageView.contentFilters = []
                 }
-            } else {
-                imageView.contentFilters = filters
             }
         }
 
@@ -160,6 +162,7 @@ struct ZoomableImageScrollView: NSViewRepresentable {
         weak var scrollView: NSScrollView?
         var imageView: ClickableImageView?
         var lastAssetID: String = ""
+        var lastFilterParams: (Double, Double, Double) = (0, 1, 1)
         var isLiveMagnifying: Bool = false
         private var lastSliderSync: TimeInterval = 0
         private var observers: [NSObjectProtocol] = []

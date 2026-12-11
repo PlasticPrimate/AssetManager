@@ -104,7 +104,10 @@ struct GridScroller: View {
                 let cached = dragController.cachedLayout
                 let colMemVer = mode == .masonry ? library.columnMemoryVersion : 0
                 let rolesVer = mode == .mosaic ? library.mosaicRolesVersion : 0
-                let liveFrames: [CGRect]? = (cached != nil && mode.wholePictures)
+                let needsLiveResizeLookup = library.isWindowLiveResizing
+                    || dragController.resizeAnchor != nil
+                    || (settled > 0 && abs(settled - liveHeight) >= 2)
+                let liveFrames: [CGRect]? = (needsLiveResizeLookup && cached != nil && mode.wholePictures)
                     ? dragController.liveResizeBox.lookup(
                         listVersion: library.listVersion, mode: mode, columns: columns,
                         columnMemoryVersion: colMemVer, mosaicRolesVersion: rolesVer,

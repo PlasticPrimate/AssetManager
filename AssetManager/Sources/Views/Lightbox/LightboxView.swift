@@ -134,7 +134,7 @@ struct LightboxView: View {
                                     .animation(
                                         isClosingViewer
                                             ? .easeOut(duration: HeroZoom.ChromeTiming.navChevronCloseDuration)
-                                            : HeroZoom.ChromeTiming.openSpringAnimation,
+                                            : HeroZoom.ChromeTiming.openFlightAnimation,
                                         value: hideChevrons
                                     )
                                     .transition(.opacity)
@@ -186,7 +186,7 @@ struct LightboxView: View {
                                 .animation(
                                     isClosingViewer
                                         ? HeroZoom.ChromeTiming.filmstripCloseAnimation
-                                        : HeroZoom.ChromeTiming.openSpringAnimation,
+                                        : HeroZoom.ChromeTiming.openFlightAnimation,
                                     value: hideFilmstrip
                                 )
                         }

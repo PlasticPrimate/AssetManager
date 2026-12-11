@@ -44,20 +44,7 @@ struct MainWindowView: View {
             // Core 3-Pane Layout
             HStack(spacing: 0) {
                 if library.isSidebarVisible {
-                    SidebarView(library: library, downloads: downloads)
-                        .overlay(alignment: .trailing) {
-                            NativePaneDivider(
-                                isLeadingPane: true,
-                                currentWidth: { library.sidebarWidth },
-                                minWidth: 190,
-                                maxWidth: 380,
-                                defaultWidth: 240,
-                                onResize: { library.sidebarWidth = $0 },
-                                onEnd: { library.persistPaneWidths() }
-                            )
-                            .frame(width: 8)
-                            .offset(x: 4)
-                        }
+                    SidebarPaneHost(library: library, downloads: downloads)
                         .zIndex(2)
                         .transition(.move(edge: .leading))
                 }
@@ -72,27 +59,14 @@ struct MainWindowView: View {
                     // The top bar spans the grid AND the Inspector, so opening the Inspector never
                     // moves the top bar's controls (the Inspector button stays under the cursor).
                     VStack(spacing: 0) {
-                        topToolbar
+                        MainTopToolbarView(library: library, buttonFrames: buttonFrames)
                             .zIndex(5)
                         HStack(spacing: 0) {
                             AssetGridContainer(library: library)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                             if library.isInspectorVisible {
-                                InspectorView(library: library)
-                                    .overlay(alignment: .leading) {
-                                        NativePaneDivider(
-                                            isLeadingPane: false,
-                                            currentWidth: { library.inspectorWidth },
-                                            minWidth: 240,
-                                            maxWidth: 440,
-                                            defaultWidth: 296,
-                                            onResize: { library.inspectorWidth = $0 },
-                                            onEnd: { library.persistPaneWidths() }
-                                        )
-                                        .frame(width: 8)
-                                        .offset(x: -4)
-                                    }
+                                InspectorPaneHost(library: library)
                                     .zIndex(2)
                                     .transition(.move(edge: .trailing).combined(with: .opacity))
                             }
@@ -104,77 +78,17 @@ struct MainWindowView: View {
             .background(StudioTheme.bgCanvas)
             .ignoresSafeArea(.container, edges: .top)
 
-            // Single pixel-locked sidebar toggle button (never moves or flashes when toggling)
-            Button {
-                withAnimation(.easeOut(duration: 0.18)) {
-                    library.isSidebarVisible.toggle()
-                }
-            } label: {
-                Image(systemName: "sidebar.left")
-                    .font(.system(size: 13))
-                    .foregroundStyle(library.isSidebarVisible ? StudioTheme.textSecondary : StudioTheme.textPrimary)
-                    .frame(width: 28, height: 26)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .studioTooltip(
-                library.isSidebarVisible ? "Hide Sidebar" : "Show Sidebar",
-                shortcut: "⌘\\",
-                alignment: .leading
-            )
-            .padding(.leading, library.sidebarButtonLeading)
-            .frame(height: 48)
-            .ignoresSafeArea(.container, edges: .top)
-            .opacity(library.lightboxAsset == nil ? 1 : 0)
-            .allowsHitTesting(library.lightboxAsset == nil)
-            .animation(
-                HeroZoom.ChromeTiming.topBarDissolve(showing: library.lightboxAsset == nil),
-                value: library.lightboxAsset != nil
-            )
-            .zIndex(10)
+            // Single pixel-locked sidebar toggle button (observation-isolated from MainWindowView.body)
+            MainSidebarToggleButton(library: library)
+                .zIndex(10)
 
             // Carried tile while dragging to reorder (drawn above every pane, never clipped by the grid)
             LiftedTileLayer(controller: library.drag)
                 .zIndex(15)
 
-            // Sort and Layout menus (app-styled), with an invisible layer that closes them on any click outside
-            Color.black.opacity(0.001)
-                .ignoresSafeArea()
-                // A click on the other menu's button switches straight to that menu. This layer sits over
-                // the toolbar, so before, the first click only closed the open menu and a second was
-                // needed (menus stay open after a pick, so it happened often).
-                .onTapGesture(coordinateSpace: .global) { location in
-                    library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
-                    if library.isLayoutMenuOpen, buttonFrames.sort.contains(location) {
-                        withAnimation(Self.sortMenuAnimation) {
-                            library.isLayoutMenuOpen = false
-                            library.isSortMenuOpen = true
-                        }
-                    } else if library.isSortMenuOpen, buttonFrames.layout.contains(location) {
-                        withAnimation(Self.sortMenuAnimation) {
-                            library.isSortMenuOpen = false
-                            library.isLayoutMenuOpen = true
-                        }
-                    } else {
-                        closeToolbarMenus()
-                    }
-                }
-                // Always present, only catching clicks while a menu is open. When it was added and removed
-                // with each menu, the next click after closing one often didn't register (the button needed
-                // two clicks, v0.5.148): removing the view that just took a click loses the next one (fixed v0.5.149).
-                .allowsHitTesting(library.isSortMenuOpen || library.isLayoutMenuOpen)
+            // Sort and Layout menus + persistent click-outside dismissal layer (observation-isolated)
+            MainToolbarMenusOverlay(library: library, buttonFrames: buttonFrames)
                 .zIndex(17)
-
-            // The holders stay put; only the menu itself appears/leaves, so it grows out of its
-            // button (its own top-right corner) rather than out of the window corner.
-            toolbarMenuHolder(isOpen: library.isSortMenuOpen, buttonFrame: { buttonFrames.sort }) {
-                SortMenuView(library: library)
-            }
-            .zIndex(18)
-            toolbarMenuHolder(isOpen: library.isLayoutMenuOpen, buttonFrame: { buttonFrames.layout }) {
-                LayoutMenuView(library: library)
-            }
-            .zIndex(18)
 
             // Pre-warmed, observation-isolated GPU backdrop, Lightbox, and flying HeroZoom overlays.
             // Keeping these in dedicated containers prevents MainWindowView.body from re-evaluating on
@@ -188,25 +102,12 @@ struct MainWindowView: View {
             HeroFlightOverlay(library: library)
                 .zIndex(25)
 
-            // Quiet Bottom-Center Studio Dark Confirmation / Undo Toast
-            if let toast = library.activeToast {
-                VStack {
-                    Spacer()
-                    StudioToastPill(
-                        toast: toast,
-                        onUndo: { library.triggerToastUndo() },
-                        onDismiss: { library.dismissToast() }
-                    )
-                    .padding(.bottom, library.lightboxAsset == nil ? 22 : 84)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+            // Quiet Bottom-Center Studio Dark Confirmation / Undo Toast (observation-isolated)
+            MainToastOverlay(library: library)
                 .zIndex(30)
-            }
         }
         .animation(.easeOut(duration: 0.18), value: library.isSidebarVisible)
         .animation(.easeOut(duration: 0.16), value: library.isInspectorVisible)
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: library.activeToast)
         .preferredColorScheme(.dark)
         .background(WindowChromeConfigurator(topBarHeight: 48))
         .modifier(WindowLifecycleModifier(library: library))
@@ -238,14 +139,76 @@ struct MainWindowView: View {
         }
     }
 
-    private var topToolbar: some View {
+    /// Menu motion: strong ease-out, 200ms, same path in and out.
+    static let sortMenuAnimation = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.2)
+
+    /// Grows from 95% out of the button's corner while fading in. With Reduce Motion: fade only.
+    static var sortMenuTransition: AnyTransition {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return .opacity }
+        return .opacity.combined(with: .scale(scale: 0.95, anchor: .topTrailing))
+    }
+}
+
+/// Thin width-owning host so dragging the sidebar divider at 60–120fps never invalidates `SidebarView.body`.
+private struct SidebarPaneHost: View {
+    let library: LibraryStore
+    let downloads: DownloadManager
+
+    var body: some View {
+        SidebarView(library: library, downloads: downloads)
+            .frame(width: library.sidebarWidth)
+            .overlay(alignment: .trailing) {
+                NativePaneDivider(
+                    isLeadingPane: true,
+                    currentWidth: { library.sidebarWidth },
+                    minWidth: 190,
+                    maxWidth: 380,
+                    defaultWidth: 240,
+                    onResize: { library.sidebarWidth = $0 },
+                    onEnd: { library.persistPaneWidths() }
+                )
+                .frame(width: 8)
+                .offset(x: 4)
+            }
+    }
+}
+
+/// Thin width-owning host so dragging the inspector divider at 60–120fps never invalidates `InspectorView.body`.
+private struct InspectorPaneHost: View {
+    let library: LibraryStore
+
+    var body: some View {
+        InspectorView(library: library)
+            .frame(width: library.inspectorWidth)
+            .overlay(alignment: .leading) {
+                NativePaneDivider(
+                    isLeadingPane: false,
+                    currentWidth: { library.inspectorWidth },
+                    minWidth: 240,
+                    maxWidth: 440,
+                    defaultWidth: 296,
+                    onResize: { library.inspectorWidth = $0 },
+                    onEnd: { library.persistPaneWidths() }
+                )
+                .frame(width: 8)
+                .offset(x: -4)
+            }
+    }
+}
+
+/// Observation-isolated top toolbar so search keystrokes, slider ticks, menu clicks, and count updates
+/// never invalidate `MainWindowView.body`.
+private struct MainTopToolbarView: View {
+    @Bindable var library: LibraryStore
+    let buttonFrames: ToolbarButtonFrames
+
+    var body: some View {
+        let isLightboxClosed = library.lightboxAssetID == nil
         HStack(spacing: 12) {
-            // Clear traffic lights + pinned sidebar toggle when sidebar is collapsed
             if !library.isSidebarVisible {
                 Spacer().frame(width: library.topBarLeadingClearance)
             }
 
-            // Breadcrumb + count chip (aligned dead-center with traffic lights)
             HStack(spacing: 7) {
                 let segments = library.breadcrumbSegments
                 ForEach(Array(segments.enumerated()), id: \.offset) { idx, segment in
@@ -278,17 +241,61 @@ struct MainWindowView: View {
                     .padding(.vertical, 2)
                     .background(StudioTheme.bgSurface, in: Capsule())
             }
-            // In a narrow window a long folder name shortens with "…" instead of pushing the window wider.
             .lineLimit(1)
             .layoutPriority(-1)
 
             Spacer(minLength: 12)
 
-            // Right Controls: Snapping Scale Slider + Layout + Sort + Info Inspector
             HStack(spacing: 8) {
-                scaleSlider
-                layoutMenuButton
-                sortMenuButton
+                Slider(value: $library.gridSizeStep, in: 1...7, step: 1) { editing in
+                    library.isSizeSliderDragging = editing
+                }
+                .controlSize(.mini)
+                .tint(StudioTheme.textSecondary)
+                .frame(width: 88)
+                .padding(.trailing, 8)
+                .help("Thumbnail Size · \(library.gridColumnCount) columns (⌘- / ⌘=)")
+
+                Button {
+                    library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+                    withAnimation(MainWindowView.sortMenuAnimation) {
+                        library.isSortMenuOpen = false
+                        library.isLayoutMenuOpen.toggle()
+                    }
+                } label: {
+                    LayoutGlyph(mode: library.viewMode)
+                        .foregroundStyle(library.isLayoutMenuOpen ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                        .frame(width: 30, height: 26)
+                        .background(ToolbarActiveBox(isActive: library.isLayoutMenuOpen))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onGeometryChange(for: CGRect.self) { geo in
+                    geo.frame(in: .global)
+                } action: { frame in
+                    buttonFrames.layout = frame
+                }
+
+                Button {
+                    library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+                    withAnimation(MainWindowView.sortMenuAnimation) {
+                        library.isLayoutMenuOpen = false
+                        library.isSortMenuOpen.toggle()
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(library.isSortMenuOpen ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                        .frame(width: 30, height: 26)
+                        .background(ToolbarActiveBox(isActive: library.isSortMenuOpen))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onGeometryChange(for: CGRect.self) { geo in
+                    geo.frame(in: .global)
+                } action: { frame in
+                    buttonFrames.sort = frame
+                }
 
                 Button {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
@@ -310,10 +317,10 @@ struct MainWindowView: View {
             }
         }
         // Staggered dissolve so library breadcrumbs/controls never overlap viewer filename/controls mid-fade.
-        .opacity(library.lightboxAsset == nil ? 1 : 0)
+        .opacity(isLightboxClosed ? 1 : 0)
         .animation(
-            HeroZoom.ChromeTiming.topBarDissolve(showing: library.lightboxAsset == nil),
-            value: library.lightboxAsset != nil
+            HeroZoom.ChromeTiming.topBarDissolve(showing: isLightboxClosed),
+            value: !isLightboxClosed
         )
         .padding(.horizontal, 16)
         .frame(height: 48)
@@ -322,49 +329,81 @@ struct MainWindowView: View {
             Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
         }
     }
+}
 
-    private var scaleSlider: some View {
-        Slider(value: $library.gridSizeStep, in: 1...7, step: 1) { editing in
-            library.isSizeSliderDragging = editing
-        }
-            .controlSize(.mini)
-            .tint(StudioTheme.textSecondary)
-            .frame(width: 88)
-            .padding(.trailing, 8)
-            .help("Thumbnail Size · \(library.gridColumnCount) columns (⌘- / ⌘=)")
-    }
+private struct MainSidebarToggleButton: View {
+    let library: LibraryStore
 
-    private var sortMenuButton: some View {
+    var body: some View {
+        let isLightboxClosed = library.lightboxAssetID == nil
         Button {
-            library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
-            withAnimation(Self.sortMenuAnimation) {
-                library.isLayoutMenuOpen = false
-                library.isSortMenuOpen.toggle()
+            withAnimation(.easeOut(duration: 0.18)) {
+                library.isSidebarVisible.toggle()
             }
         } label: {
-            Image(systemName: "arrow.up.arrow.down")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(library.isSortMenuOpen ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                .frame(width: 30, height: 26)
-                .background(ToolbarActiveBox(isActive: library.isSortMenuOpen))
+            Image(systemName: "sidebar.left")
+                .font(.system(size: 13))
+                .foregroundStyle(library.isSidebarVisible ? StudioTheme.textSecondary : StudioTheme.textPrimary)
+                .frame(width: 28, height: 26)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onGeometryChange(for: CGRect.self) { geo in
-            geo.frame(in: .global)
-        } action: { frame in
-            buttonFrames.sort = frame
+        .studioTooltip(
+            library.isSidebarVisible ? "Hide Sidebar" : "Show Sidebar",
+            shortcut: "⌘\\",
+            alignment: .leading
+        )
+        .padding(.leading, library.sidebarButtonLeading)
+        .frame(height: 48)
+        .ignoresSafeArea(.container, edges: .top)
+        .opacity(isLightboxClosed ? 1 : 0)
+        .allowsHitTesting(isLightboxClosed)
+        .animation(
+            HeroZoom.ChromeTiming.topBarDissolve(showing: isLightboxClosed),
+            value: !isLightboxClosed
+        )
+    }
+}
+
+private struct MainToolbarMenusOverlay: View {
+    let library: LibraryStore
+    let buttonFrames: ToolbarButtonFrames
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Color.black.opacity(0.001)
+                .ignoresSafeArea()
+                .onTapGesture(coordinateSpace: .global) { location in
+                    library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+                    if library.isLayoutMenuOpen, buttonFrames.sort.contains(location) {
+                        withAnimation(MainWindowView.sortMenuAnimation) {
+                            library.isLayoutMenuOpen = false
+                            library.isSortMenuOpen = true
+                        }
+                    } else if library.isSortMenuOpen, buttonFrames.layout.contains(location) {
+                        withAnimation(MainWindowView.sortMenuAnimation) {
+                            library.isSortMenuOpen = false
+                            library.isLayoutMenuOpen = true
+                        }
+                    } else {
+                        withAnimation(MainWindowView.sortMenuAnimation) {
+                            library.isSortMenuOpen = false
+                            library.isLayoutMenuOpen = false
+                        }
+                    }
+                }
+                // Always present, only catching clicks while a menu is open (v0.5.149).
+                .allowsHitTesting(library.isSortMenuOpen || library.isLayoutMenuOpen)
+
+            toolbarMenuHolder(isOpen: library.isSortMenuOpen, buttonFrame: { buttonFrames.sort }) {
+                SortMenuView(library: library)
+            }
+            toolbarMenuHolder(isOpen: library.isLayoutMenuOpen, buttonFrame: { buttonFrames.layout }) {
+                LayoutMenuView(library: library)
+            }
         }
     }
 
-    private func closeToolbarMenus() {
-        withAnimation(Self.sortMenuAnimation) {
-            library.isSortMenuOpen = false
-            library.isLayoutMenuOpen = false
-        }
-    }
-
-    /// Places a toolbar menu under its button's right edge without evaluating a GeometryReader while closed.
     private func toolbarMenuHolder<Menu: View>(
         isOpen: Bool,
         buttonFrame: @escaping () -> CGRect,
@@ -377,7 +416,7 @@ struct MainWindowView: View {
                     let frame = buttonFrame()
                     ZStack(alignment: .topTrailing) {
                         menu()
-                            .transition(Self.sortMenuTransition)
+                            .transition(MainWindowView.sortMenuTransition)
                     }
                     .padding(.top, max(0, frame.maxY - origin.y + 6))
                     .padding(.trailing, max(8, geo.size.width - (frame.maxX - origin.x)))
@@ -390,36 +429,27 @@ struct MainWindowView: View {
         .ignoresSafeArea()
         .allowsHitTesting(isOpen)
     }
+}
 
-    /// Menu motion: strong ease-out, 200ms, same path in and out.
-    static let sortMenuAnimation = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.2)
+private struct MainToastOverlay: View {
+    let library: LibraryStore
 
-    /// Grows from 95% out of the button's corner while fading in. With Reduce Motion: fade only.
-    static var sortMenuTransition: AnyTransition {
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return .opacity }
-        return .opacity.combined(with: .scale(scale: 0.95, anchor: .topTrailing))
-    }
-
-    /// Opens the Layout menu. Its icon shows the current layout and morphs when it changes.
-    private var layoutMenuButton: some View {
-        Button {
-            library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
-            withAnimation(Self.sortMenuAnimation) {
-                library.isSortMenuOpen = false
-                library.isLayoutMenuOpen.toggle()
+    var body: some View {
+        Group {
+            if let toast = library.activeToast {
+                VStack {
+                    Spacer()
+                    StudioToastPill(
+                        toast: toast,
+                        onUndo: { library.triggerToastUndo() },
+                        onDismiss: { library.dismissToast() }
+                    )
+                    .padding(.bottom, library.lightboxAssetID == nil ? 22 : 84)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-        } label: {
-            LayoutGlyph(mode: library.viewMode)
-                .foregroundStyle(library.isLayoutMenuOpen ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                .frame(width: 30, height: 26)
-                .background(ToolbarActiveBox(isActive: library.isLayoutMenuOpen))
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onGeometryChange(for: CGRect.self) { geo in
-            geo.frame(in: .global)
-        } action: { frame in
-            buttonFrames.layout = frame
-        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: library.activeToast)
     }
 }

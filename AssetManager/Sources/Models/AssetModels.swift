@@ -334,7 +334,7 @@ struct StorageDevice: Identifiable, Hashable, Sendable {
 }
 
 struct FolderNode: Identifiable, Hashable, Codable, Sendable {
-    var id: String { url.path }
+    let id: String
     let name: String
     let url: URL
     let rootID: UUID
@@ -342,6 +342,7 @@ struct FolderNode: Identifiable, Hashable, Codable, Sendable {
     var children: [FolderNode]
 
     init(name: String, url: URL, rootID: UUID, itemCount: Int, children: [FolderNode] = []) {
+        self.id = url.path
         self.name = name
         self.url = url
         self.rootID = rootID
@@ -355,8 +356,10 @@ struct FolderNode: Identifiable, Hashable, Codable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedURL = try container.decode(URL.self, forKey: .url)
+        self.id = decodedURL.path
         self.name = try container.decode(String.self, forKey: .name)
-        self.url = try container.decode(URL.self, forKey: .url)
+        self.url = decodedURL
         self.rootID = try container.decode(UUID.self, forKey: .rootID)
         self.itemCount = try container.decode(Int.self, forKey: .itemCount)
         self.children = try container.decodeIfPresent([FolderNode].self, forKey: .children) ?? []
@@ -667,9 +670,13 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
     /// file size), not the name or path, so renaming never changes a picture's size.
     var layoutSeed: UInt64 {
         var h: UInt64 = 0xcbf2_9ce4_8422_2325
-        for v in [dateAdded.timeIntervalSinceReferenceDate.bitPattern, UInt64(truncatingIfNeeded: fileSize)] {
-            for shift in stride(from: 0, to: 64, by: 8) { h = (h ^ ((v >> UInt64(shift)) & 0xff)) &* 0x0000_0100_0000_01b3 }
+        @inline(__always) func mix(_ v: UInt64) {
+            for shift in stride(from: 0, to: 64, by: 8) {
+                h = (h ^ ((v >> UInt64(shift)) & 0xff)) &* 0x0000_0100_0000_01b3
+            }
         }
+        mix(dateAdded.timeIntervalSinceReferenceDate.bitPattern)
+        mix(UInt64(truncatingIfNeeded: fileSize))
         return h
     }
 

@@ -49,7 +49,10 @@ final class LibraryStore {
         didSet { invalidateFilteredData(); assetsVersion &+= 1 }
     }
     var favoritePaths: Set<String> = [] {
-        didSet { invalidateFilteredData() }
+        didSet {
+            favoriteCountVersion &+= 1
+            invalidateFilteredFavorites()
+        }
     }
     /// Remembers the last non-utility folder/view so closing Settings or Downloads (`×`) returns right back to it.
     @ObservationIgnored var lastLibrarySelection: SidebarSelection = .allAssets
@@ -336,7 +339,10 @@ final class LibraryStore {
     @ObservationIgnored var sidebarScrollOffsetY: CGFloat = 0
     var expandedFolderPaths: Set<String> = []
     var libraryFolders: [LibraryFolder] = [] {
-        didSet { invalidateFilteredData() }
+        didSet {
+            libraryFoldersCountVersion &+= 1
+            invalidateFilteredLibraryFolders()
+        }
     }
     var libraryTopLevelOrder: [String] = BuiltInLibraryKind.allCases.map {
         LibrarySidebarItemID.builtIn($0).persistenceKey
@@ -346,10 +352,10 @@ final class LibraryStore {
     var expandedLibraryFolderIDs: Set<UUID> = []
     @ObservationIgnored var draggingLibraryItemKey: String?
     var customOrderByView: [String: [String]] = [:] {
-        didSet { invalidateFilteredData() }
+        didSet { invalidateFilteredCustomOrder() }
     }
     var customNamesByPath: [String: String] = [:] {
-        didSet { invalidateFilteredData() }
+        didSet { invalidateFilteredCustomNames() }
     }
 
     struct FilteredCacheKey: Hashable {
@@ -382,6 +388,12 @@ final class LibraryStore {
     @ObservationIgnored var cachedByID: [String: AssetItem] = [:]
     @ObservationIgnored var cachedCountByRoot: [UUID: Int] = [:]
     @ObservationIgnored var cachedCountByFolder: [String: Int] = [:]
+    @ObservationIgnored var favoriteCountVersion = 0
+    @ObservationIgnored var cachedFavoriteCountKey: (Int, Int) = (-1, -1)
+    @ObservationIgnored var cachedFavoriteCount = 0
+    @ObservationIgnored var libraryFoldersCountVersion = 0
+    @ObservationIgnored var cachedLibraryFolderCountsKey: (Int, Int) = (-1, -1)
+    @ObservationIgnored var cachedLibraryFolderCounts: [UUID: Int] = [:]
     @ObservationIgnored var devicesVersion = 0
     @ObservationIgnored var cachedDevicesVersion = -1
     @ObservationIgnored var cachedDevices: [StorageDevice] = []

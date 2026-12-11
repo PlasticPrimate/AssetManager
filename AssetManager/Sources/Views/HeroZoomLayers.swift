@@ -350,9 +350,9 @@ final class HeroLayerHostView: NSView {
             startRadius = max(0, zoom.fromCornerRadius)
         }
 
-        let posAnim = HeroZoom.makeSpringAnimation(keyPath: "position", from: NSValue(point: startPos), to: NSValue(point: endPos))
-        let boundsAnim = HeroZoom.makeSpringAnimation(keyPath: "bounds", from: NSValue(rect: startBounds), to: NSValue(rect: endBounds))
-        let radiusAnim = HeroZoom.makeSpringAnimation(keyPath: "cornerRadius", from: startRadius, to: endRadius)
+        let posAnim = HeroZoom.makeFlightAnimation(keyPath: "position", from: NSValue(point: startPos), to: NSValue(point: endPos))
+        let boundsAnim = HeroZoom.makeFlightAnimation(keyPath: "bounds", from: NSValue(rect: startBounds), to: NSValue(rect: endBounds))
+        let radiusAnim = HeroZoom.makeFlightAnimation(keyPath: "cornerRadius", from: startRadius, to: endRadius)
 
         let syncBeginTime: CFTimeInterval = isReversal
             ? 0
@@ -404,9 +404,9 @@ final class HeroLayerHostView: NSView {
             borderLayer.position = endPos
             borderLayer.cornerRadius = endBorderRadius
             borderLayer.opacity = 1
-            let borderPosAnim = HeroZoom.makeSpringAnimation(keyPath: "position", from: NSValue(point: borderStartPos), to: NSValue(point: endPos))
-            let borderBoundsAnim = HeroZoom.makeSpringAnimation(keyPath: "bounds", from: NSValue(rect: borderStartBounds), to: NSValue(rect: endBorderBounds))
-            let borderRadiusAnim = HeroZoom.makeSpringAnimation(keyPath: "cornerRadius", from: borderStartRadius, to: endBorderRadius)
+            let borderPosAnim = HeroZoom.makeFlightAnimation(keyPath: "position", from: NSValue(point: borderStartPos), to: NSValue(point: endPos))
+            let borderBoundsAnim = HeroZoom.makeFlightAnimation(keyPath: "bounds", from: NSValue(rect: borderStartBounds), to: NSValue(rect: endBorderBounds))
+            let borderRadiusAnim = HeroZoom.makeFlightAnimation(keyPath: "cornerRadius", from: borderStartRadius, to: endBorderRadius)
             let borderFade = CABasicAnimation(keyPath: "opacity")
             borderFade.fromValue = borderStartOpacity
             borderFade.toValue = Float(1.0)
@@ -440,12 +440,12 @@ final class HeroLayerHostView: NSView {
             layoutTitleScrim(forWidth: endBounds.width, text: title)
             titleScrimLayer.removeAnimation(forKey: "titleFade")
 
-            let scrimBounds = HeroZoom.makeSpringAnimation(
+            let scrimBounds = HeroZoom.makeFlightAnimation(
                 keyPath: "bounds",
                 from: NSValue(rect: scrimStartBounds),
                 to: NSValue(rect: CGRect(x: 0, y: 0, width: endBounds.width, height: barH))
             )
-            let scrimPos = HeroZoom.makeSpringAnimation(
+            let scrimPos = HeroZoom.makeFlightAnimation(
                 keyPath: "position",
                 from: NSValue(point: scrimStartPos),
                 to: NSValue(point: CGPoint(x: endBounds.width / 2, y: barH / 2))

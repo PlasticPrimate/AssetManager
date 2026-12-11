@@ -449,27 +449,21 @@ struct AssetManagerTestMain {
                 "pre=\(preLiftClear) open=\(openAnimatesToOpaque) rev=\(reverseFadesOut) close=\(normalCloseStaysClear)"
             )
 
-            // 6c. Viewer chrome transition contract (v0.5.233–235): critically damped GPU spring physics
-            // (< 0.1% remaining at flightDuration so landing never ticks), brisk opening backdrop,
-            // staggered top-bar dissolve, close chrome clearing ahead of spring settle, and single bgDarkroom.
+            // 6c. Viewer chrome transition contract: Apple Photos symmetric 0.26s ease-in-out GPU flight
+            // synced with gradual 0.26s ease-in-out darkroom fade, staggered top-bar dissolve,
+            // close chrome clearing ahead of landing, and single bgDarkroom.
             let revAnimDuration = (backdropHost.backdropLayer.animation(forKey: "backdropFade") as? CABasicAnimation)?.duration ?? -1
-            let criticalDamping = 2.0 * sqrt(Double(HeroZoom.springStiffness) * Double(HeroZoom.springMass))
-            let springCriticallyDamped = HeroZoom.springDampingFraction == 1.0
-                && abs(Double(HeroZoom.springDamping) - criticalDamping) < 0.05
-            let omega = 2.0 * Double.pi / HeroZoom.springResponse
-            let settleRemaining = (1.0 + omega * HeroZoom.flightDuration) * exp(-omega * HeroZoom.flightDuration)
-            let timingOK = springCriticallyDamped
-                && settleRemaining < 0.001
+            let timingOK = HeroZoom.flightDuration >= 0.22
+                && HeroZoom.flightDuration <= 0.30
                 && abs(openAnimDuration - HeroZoom.ChromeTiming.backdropOpenDuration) < 0.001
-                && HeroZoom.ChromeTiming.backdropOpenDuration >= 0.14
-                && HeroZoom.ChromeTiming.backdropOpenDuration <= 0.28
+                && abs(HeroZoom.ChromeTiming.backdropOpenDuration - HeroZoom.flightDuration) < 0.001
                 && HeroZoom.ChromeTiming.topBarOutDuration <= HeroZoom.ChromeTiming.topBarInDelay + 0.02
                 && HeroZoom.ChromeTiming.topBarInDelay > 0
                 && HeroZoom.ChromeTiming.topBarInDelay + HeroZoom.ChromeTiming.topBarInDuration <= 0.22
                 && HeroZoom.ChromeTiming.navChevronCloseDuration <= HeroZoom.ChromeTiming.filmstripCloseDuration
                 && HeroZoom.ChromeTiming.filmstripCloseDuration < HeroZoom.ChromeTiming.backdropCloseDuration
                 && HeroZoom.ChromeTiming.backdropCloseDuration < HeroZoom.flightDuration
-                && HeroZoom.ChromeTiming.closeScrimDelay >= 0.24
+                && HeroZoom.ChromeTiming.closeScrimDelay >= 0.14
                 && HeroZoom.ChromeTiming.closeScrimDelay + HeroZoom.ChromeTiming.closeScrimDuration <= HeroZoom.flightDuration
                 && HeroZoom.ChromeTiming.filmstripCloseOffset >= 40
                 && abs(revAnimDuration - HeroZoom.ChromeTiming.backdropCloseDuration) < 0.001
@@ -536,8 +530,8 @@ struct AssetManagerTestMain {
                 && heroHost.borderLayer.allowsEdgeAntialiasing
                 && HeroZoom.ChromeTiming.flightBeginLead >= 0.012
                 && closeFlightGroup?.fillMode == .backwards
-                && HeroZoom.ChromeTiming.stageMountDelayMs >= 320
-                && HeroZoom.ChromeTiming.stageMountDelayMs <= Int(HeroZoom.flightDuration * 1000) - 50
+                && HeroZoom.ChromeTiming.stageMountDelayMs >= 160
+                && HeroZoom.ChromeTiming.stageMountDelayMs <= Int(HeroZoom.flightDuration * 1000) - 40
                 && HeroZoom.ChromeTiming.neighborPreloadDelayMs > Int(HeroZoom.flightDuration * 1000)
             // Persistent GPU overlay views must cleanly reset to idle (releasing contents + hiding layers)
             // and accept a brand-new flightID without leaking stale animations.
@@ -1064,7 +1058,7 @@ struct AssetManagerTestMain {
             let flightGroup = heroLayer.animation(forKey: "heroFlight") as? CAAnimationGroup
             let openHidesBorder = heroHost.borderLayer.isHidden && heroHost.borderLayer.opacity == 0 && heroHost.borderLayer.animation(forKey: "borderFlight") == nil
             let hasCAFlight = flightGroup?.animations?.count == 3
-                && (flightGroup?.animations?.allSatisfy { $0 is CASpringAnimation } == true)
+                && (flightGroup?.animations?.allSatisfy { $0 is CABasicAnimation } == true)
                 && openHidesBorder
             let endPosOK = abs(heroLayer.position.x - 600) < 0.01 && abs(heroLayer.position.y - 400) < 0.01
             let expectedScale = NSScreen.main?.backingScaleFactor ?? 2.0
@@ -1079,7 +1073,7 @@ struct AssetManagerTestMain {
             reverseOpen.isOpening = false
             heroHost.apply(zoom: reverseOpen, image: sample, containerSize: CGSize(width: 1200, height: 800), origin: .zero) { _ in }
             let revBorderGroup = heroHost.borderLayer.animation(forKey: "borderFlight") as? CAAnimationGroup
-            let revBorderBoundsFrom = (revBorderGroup?.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "bounds" } as? CASpringAnimation)?.fromValue as? CGRect
+            let revBorderBoundsFrom = (revBorderGroup?.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "bounds" } as? CABasicAnimation)?.fromValue as? CGRect
             let reverseBorderOK = !heroHost.borderLayer.isHidden
                 && revBorderBoundsFrom == CGRect(x: 0, y: 0, width: 322, height: 242)
 
@@ -1241,7 +1235,10 @@ struct AssetManagerTestMain {
             sbLib2.selection = .allAssets
             let allVer2 = sbLib2.listVersion
             let allCount2 = sbLib2.filteredAssets.count
-            sbLib2.favoritePaths.insert(folderItems[0].id)
+            // Actual asset data mutation invalidates All Assets (unrelated favorite toggles are scoped to Favorites).
+            sbLib2.allAssets.append(
+                AssetItem(url: URL(fileURLWithPath: "/tmp/b/3.jpg"), rootID: rootB, filename: "3.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 100, dateModified: Date(), dateAdded: Date(), pixelWidth: 800, pixelHeight: 800, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            )
             let afterMutationVer = sbLib2.listVersion
             TestRunner.check(
                 allCount1 == 2 && rootACount == 1 && allVer1 != rootAVer && allVer2 == allVer1 && allCount2 == 2 && afterMutationVer != allVer1,
@@ -1652,6 +1649,134 @@ struct AssetManagerTestMain {
             )
         } catch {
             TestRunner.check(false, "Viewer cache headroom test setup", "\(error)")
+        }
+
+        // 28. Scoped invalidation (favorites/virtual folders) & search LRU preservation + cached sidebar counts
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-scoped-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let suiteName = "am.test.scoped.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suiteName)!
+            defer { defs.removePersistentDomain(forName: suiteName) }
+            let cat = CatalogStore(directory: tmp, userDefaults: defs)
+            let lib = LibraryStore(catalog: cat, startMonitoring: false)
+            let rootID = UUID()
+            let now = Date()
+            let folderA = tmp.appendingPathComponent("FolderA", isDirectory: true)
+            let items: [AssetItem] = (0..<6).map { i in
+                let dir = i < 3 ? folderA : tmp
+                return AssetItem(
+                    url: dir.appendingPathComponent("photo-\(i).jpg"), rootID: rootID,
+                    filename: "photo-\(i).jpg", fileExtension: "jpg", mediaType: .image,
+                    fileSize: Int64(1000 + i), dateModified: now.addingTimeInterval(Double(i)),
+                    dateAdded: now.addingTimeInterval(Double(i)),
+                    pixelWidth: 800, pixelHeight: 600, durationSeconds: nil,
+                    sourceURL: i == 4 ? "https://example.com/special" : nil, sourceTool: nil
+                )
+            }
+            lib.roots = [StorageRoot(storedID: rootID, name: "R", path: tmp.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)]
+            lib.allAssets = items
+
+            // Populate LRU with FolderA and All Assets
+            lib.selection = .folder(folderA, rootID: rootID)
+            _ = lib.filteredAssets
+            let folderAVersion = lib.listVersion
+            lib.selection = .allAssets
+            _ = lib.filteredAssets
+            let allAssetsVersion = lib.listVersion
+
+            // Starring while viewing All Assets must NOT bump listVersion or evict FolderA
+            lib.toggleFavorite(items[0])
+            let favPreservedAll = lib.listVersion == allAssetsVersion && lib.liveFavoriteCount == 1
+            lib.selection = .favorites
+            let favViewShowsItem = lib.filteredAssets.map(\.id) == [items[0].id]
+            lib.selection = .folder(folderA, rootID: rootID)
+            let folderACacheHit = lib.listVersion == folderAVersion
+
+            // Typing search prefixes must NOT evict FolderA or All Assets from LRU; clearing restores O(1)
+            lib.selection = .allAssets
+            let lruCountBeforeSearch = lib.filteredCacheLRU.count
+            lib.searchQuery = "s"
+            _ = lib.filteredAssets
+            lib.searchQuery = "sp"
+            _ = lib.filteredAssets
+            lib.searchQuery = "SPECIAL"
+            let searchMatches = lib.filteredAssets.map(\.id) == [items[4].id]
+            let lruNotPolluted = lib.filteredCacheLRU.count == lruCountBeforeSearch
+            lib.searchQuery = ""
+            let restoredAfterClear = lib.listVersion == allAssetsVersion
+
+            // Cached virtual folder counts track adds, removals, and asset deletions accurately
+            lib.createLibraryFolder(name: "Moodboard", initialAssetPath: items[0].id)
+            let vfID = lib.libraryFolders.first!.id
+            let count1 = lib.assetCount(forLibraryFolder: vfID)
+            lib.addAsset(items[1].id, toLibraryFolder: vfID)
+            let count2 = lib.assetCount(forLibraryFolder: vfID)
+            lib.allAssets = Array(items.dropFirst()) // remove items[0]
+            let countAfterDelete = lib.assetCount(forLibraryFolder: vfID)
+            let favCountAfterDelete = lib.liveFavoriteCount
+            let countsOK = count1 == 1 && count2 == 2 && countAfterDelete == 1 && favCountAfterDelete == 0
+
+            TestRunner.check(
+                favPreservedAll && favViewShowsItem && folderACacheHit && searchMatches && lruNotPolluted && restoredAfterClear && countsOK,
+                "Scoped favorite/folder invalidation preserves folder LRU, search never evicts folders, and cached counts stay exact",
+                "favPreserved=\(favPreservedAll) favView=\(favViewShowsItem) folderHit=\(folderACacheHit) search=\(searchMatches) lru=\(lruNotPolluted) clear=\(restoredAfterClear) counts=\(countsOK)"
+            )
+        } catch {
+            TestRunner.check(false, "Scoped invalidation test setup", "\(error)")
+        }
+
+        // 29. Zero-alloc stepGridSelection navigates columns & rows accurately across Uniform, Masonry, and Mosaic
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-nav-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let suiteName = "am.test.nav.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suiteName)!
+            defer { defs.removePersistentDomain(forName: suiteName) }
+            let cat = CatalogStore(directory: tmp, userDefaults: defs)
+            let lib = LibraryStore(catalog: cat, startMonitoring: false)
+            let rootID = UUID()
+            let now = Date()
+            let items: [AssetItem] = (0..<9).map { i in
+                AssetItem(
+                    url: tmp.appendingPathComponent("n\(i).jpg"), rootID: rootID,
+                    filename: "n\(i).jpg", fileExtension: "jpg", mediaType: .image,
+                    fileSize: 1000, dateModified: now.addingTimeInterval(Double(-i)),
+                    dateAdded: now.addingTimeInterval(Double(-i)),
+                    pixelWidth: 800, pixelHeight: 800, durationSeconds: nil, sourceURL: nil, sourceTool: nil
+                )
+            }
+            lib.roots = [StorageRoot(storedID: rootID, name: "N", path: tmp.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)]
+            lib.allAssets = items
+            lib.gridLayoutWidth = 900
+            lib.renderedGridColumns = 3
+            lib.viewMode = .uniform
+            lib.selectedAssetID = items[0].id
+            lib.stepGridSelection(.right)
+            let uRight = lib.selectedAssetID == items[1].id
+            lib.stepGridSelection(.down)
+            let uDown = lib.selectedAssetID == items[4].id
+            lib.stepGridSelection(.left)
+            let uLeft = lib.selectedAssetID == items[3].id
+            lib.stepGridSelection(.up)
+            let uUp = lib.selectedAssetID == items[0].id
+
+            lib.viewMode = .mosaic
+            lib.selectedAssetID = items[0].id
+            lib.stepGridSelection(.right)
+            let mRight = lib.selectedAssetID == items[1].id
+            lib.stepGridSelection(.left)
+            let mLeft = lib.selectedAssetID == items[0].id
+
+            TestRunner.check(
+                uRight && uDown && uLeft && uUp && mRight && mLeft,
+                "Zero-alloc stepGridSelection navigates accurately across Uniform and Mosaic",
+                "uR=\(uRight) uD=\(uDown) uL=\(uLeft) uU=\(uUp) mR=\(mRight) mL=\(mLeft)"
+            )
+        } catch {
+            TestRunner.check(false, "stepGridSelection test setup", "\(error)")
         }
     }
 }

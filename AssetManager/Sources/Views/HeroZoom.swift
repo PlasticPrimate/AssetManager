@@ -28,59 +28,58 @@ struct HeroZoom: Equatable {
     var isAnimated = false
     var isOpening = true
 
-    /// Critically damped Apple Photos fluid spring run on Core Animation's GPU render server (native display refresh off main thread).
-    /// Zero initial velocity (v₀ = 0) eliminates Frame-1 teleport whip, zero bounce (ζ = 1.0), and `response = 0.33s`
-    /// keeps peak 60Hz per-frame pixel steps inside Apple Photos's smooth visual-fusion range, settling to
-    /// 99.91% (< 0.5pt) by `flightDuration = 0.49s`. Shared identically with SwiftUI's `.spring(response:dampingFraction:)`.
-    static let springResponse: Double = 0.33
-    static let springDampingFraction: Double = 1.0
-    static let springMass: CGFloat = 1.0
-    static let springStiffness: CGFloat = CGFloat(pow(2.0 * .pi / springResponse, 2.0))
-    static let springDamping: CGFloat = CGFloat(2.0 * springDampingFraction * (2.0 * .pi / springResponse))
-    static let flightDuration: CFTimeInterval = 0.49
+    /// Apple Photos macOS symmetric ease-in-out zoom curve (~0.26s, measured from macOS Photos),
+    /// run on Core Animation's GPU render server (native display refresh off main thread).
+    /// Ramps up gently over the first ~4 frames while the background grid is still mostly bright,
+    /// crosses peak travel while the background is ~50% visible (softening 60Hz edge contrast),
+    /// and lands cleanly at 0.26s right as the background finishes fading.
+    static let flightDuration: CFTimeInterval = 0.26
+    static let flightCurveControlPoints: (Double, Double, Double, Double) = (0.42, 0.0, 0.58, 1.0)
 
-    static func makeSpringAnimation(keyPath: String, from: Any, to: Any) -> CASpringAnimation {
-        let anim = CASpringAnimation(keyPath: keyPath)
-        anim.mass = springMass
-        anim.stiffness = springStiffness
-        anim.damping = springDamping
-        anim.initialVelocity = 0
+    static func makeFlightAnimation(keyPath: String, from: Any, to: Any) -> CABasicAnimation {
+        let anim = CABasicAnimation(keyPath: keyPath)
         anim.fromValue = from
         anim.toValue = to
-        anim.duration = anim.settlingDuration
+        anim.duration = flightDuration
+        let cp = flightCurveControlPoints
+        anim.timingFunction = CAMediaTimingFunction(
+            controlPoints: Float(cp.0), Float(cp.1), Float(cp.2), Float(cp.3)
+        )
         return anim
     }
 
     /// Single source of truth for viewer chrome & backdrop transition timings shared by
-    /// `MainWindowView`, `LightboxView`, and `HeroBackdropHostView` (locked in v0.5.233–234).
+    /// `MainWindowView`, `LightboxView`, and `HeroBackdropHostView` (locked in v0.5.233–253).
     enum ChromeTiming {
         /// Outgoing top-bar content clears fast before incoming top-bar content fades in.
-        static let topBarOutDuration: Double = 0.07
-        static let topBarInDelay: Double = 0.06
-        static let topBarInDuration: Double = 0.13
-        /// Opening filmstrip + chevrons ride the exact same critically damped spring as HeroZoom so they land together.
+        static let topBarOutDuration: Double = 0.06
+        static let topBarInDelay: Double = 0.05
+        static let topBarInDuration: Double = 0.12
+        /// Opening filmstrip + chevrons ride the exact same 0.26s ease-in-out curve as HeroZoom so they land together.
         static let filmstripOpenOffset: CGFloat = 28
-        static var openSpringAnimation: Animation {
-            .spring(response: HeroZoom.springResponse, dampingFraction: HeroZoom.springDampingFraction)
+        static var openFlightAnimation: Animation {
+            let cp = HeroZoom.flightCurveControlPoints
+            return .timingCurve(cp.0, cp.1, cp.2, cp.3, duration: HeroZoom.flightDuration)
         }
-        /// Close chrome finishes before the spring shrink settles into the grid (~300ms).
-        static let navChevronCloseDuration: Double = 0.13
-        static let filmstripCloseDuration: Double = 0.20
+        /// Close chrome finishes ahead of the 0.26s shrink landing.
+        static let navChevronCloseDuration: Double = 0.10
+        static let filmstripCloseDuration: Double = 0.15
         static let filmstripCloseOffset: CGFloat = 40
+        /// Opening backdrop shares Apple Photos's exact 0.26s ease-in-out so background cards recede
+        /// gradually alongside the expanding photo and finish fading right as it settles.
         static let backdropOpenDuration: Double = 0.26
-        static let backdropCloseDuration: Double = 0.26
-        static let backdropEaseControlPoints: (Double, Double, Double, Double) = (0.22, 1.0, 0.36, 1.0)
-        /// Close selection border + bottom title scrim wait until the spring is ~98% settled (card has
-        /// cleared neighboring cards and is home in its own slot) before fading softly into place.
-        static let closeScrimDelay: CFTimeInterval = 0.30
-        static let closeScrimDuration: CFTimeInterval = 0.14
-        /// Heavy `ZoomableImageScrollView` mounts only once the 0.49s spring is ~99.5% settled (`410ms`),
-        /// keeping `80ms` (~5 frames) ahead of handoff while never dropping a frame during visible glide.
-        static let stageMountDelayMs: Int = 410
-        /// Neighbor preloading waits until after the 0.49s flight has fully landed.
-        static let neighborPreloadDelayMs: Int = 530
+        static let backdropCloseDuration: Double = 0.22
+        static let backdropEaseControlPoints: (Double, Double, Double, Double) = (0.42, 0.0, 0.58, 1.0)
+        /// Close selection border + bottom title scrim wait until the photo is ~90%+ home in its slot
+        /// before fading softly into place.
+        static let closeScrimDelay: CFTimeInterval = 0.17
+        static let closeScrimDuration: CFTimeInterval = 0.08
+        /// Heavy `ZoomableImageScrollView` mounts at 200ms (~60ms ahead of the 260ms handoff, after peak motion).
+        static let stageMountDelayMs: Int = 200
+        /// Neighbor preloading waits until after the 0.26s flight has fully landed.
+        static let neighborPreloadDelayMs: Int = 310
         /// 1-frame vsync commit cushion for fresh GPU flights (`fillMode = .backwards`) so a 15–25ms
-        /// SwiftUI Lightbox commit never swallows Frames 1–2 and teleports the image 170–180px on launch.
+        /// SwiftUI Lightbox commit never swallows Frames 1–2 and teleports the image on launch.
         static let flightBeginLead: CFTimeInterval = 0.016
 
         static func topBarDissolve(

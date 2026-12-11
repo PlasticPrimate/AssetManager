@@ -159,12 +159,22 @@ extension LibraryStore {
     }
 
     func assetCount(forLibraryFolder folderID: UUID) -> Int {
+        _ = libraryFolders
         rebuildLookupsIfNeeded()
+        let key = (assetsVersion, libraryFoldersCountVersion)
+        if cachedLibraryFolderCountsKey != key {
+            cachedLibraryFolderCounts.removeAll(keepingCapacity: true)
+            cachedLibraryFolderCountsKey = key
+        }
+        if let cached = cachedLibraryFolderCounts[folderID] {
+            return cached
+        }
         let paths = recursiveAssetPaths(forLibraryFolder: folderID)
         var count = 0
         for path in paths where cachedByID[path] != nil {
             count += 1
         }
+        cachedLibraryFolderCounts[folderID] = count
         return count
     }
 
@@ -397,11 +407,18 @@ extension LibraryStore {
 
     /// Live count of favorited assets that currently exist in the library (never drifts after deletions).
     var liveFavoriteCount: Int {
+        _ = favoritePaths
         rebuildLookupsIfNeeded()
+        let key = (assetsVersion, favoriteCountVersion)
+        if cachedFavoriteCountKey == key {
+            return cachedFavoriteCount
+        }
         var count = 0
         for path in favoritePaths where cachedByID[path] != nil {
             count += 1
         }
+        cachedFavoriteCount = count
+        cachedFavoriteCountKey = key
         return count
     }
 

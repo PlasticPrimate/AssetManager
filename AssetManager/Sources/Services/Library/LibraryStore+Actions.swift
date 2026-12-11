@@ -279,8 +279,18 @@ extension LibraryStore {
         let list = filteredAssets
         guard !list.isEmpty else { return }
 
-        guard let currentID = selectedAssetID,
-              let idx = list.firstIndex(where: { $0.id == currentID }) else {
+        guard let currentID = selectedAssetID else {
+            selectedAssetID = list[0].id
+            keyboardNavTrigger += 1
+            return
+        }
+        let idx: Int
+        if let cached = drag.cachedLayout, cached.key.listVersion == listVersion,
+           let fastIdx = cached.indexByID[currentID], list.indices.contains(fastIdx) {
+            idx = fastIdx
+        } else if let found = list.firstIndex(where: { $0.id == currentID }) {
+            idx = found
+        } else {
             selectedAssetID = list[0].id
             keyboardNavTrigger += 1
             return
@@ -298,23 +308,18 @@ extension LibraryStore {
            cached.result.frames.count == list.count {
             frames = cached.result.frames
         } else {
-            frames = AssetGalleryLayout.computeFrames(
-                containerWidth: gridLayoutWidth,
-                columns: renderedGridColumns,
-                spacing: 14,
+            frames = drag.resolveLayout(
+                items: list,
                 mode: viewMode,
-                aspectRatios: list.map(\.aspectRatio),
-                pixelSizes: list.map(\.pixelSize),
-                sizeSeeds: list.map(\.layoutSeed),
-                sizeRoles: mosaicRoleOverrides(for: list),
-                columnHints: columnHints(for: list, columns: renderedGridColumns),
-                count: list.count
-            ).frames
+                columns: renderedGridColumns,
+                width: gridLayoutWidth,
+                library: self,
+                makeActive: false
+            ).result.frames
         }
         guard idx < frames.count else { return }
 
         let current = frames[idx]
-        let indexed = Array(frames.enumerated())
         let target: Int
 
         // Justified and Mosaic tiles have no columns, so there are no clean columns to follow: left/right step
@@ -324,15 +329,27 @@ extension LibraryStore {
             case .right: target = min(idx + 1, list.count - 1)
             case .left: target = max(idx - 1, 0)
             case .down:
-                target = indexed
-                    .filter { $0.element.minY >= current.maxY - 1 && $0.element.minX <= current.midX && $0.element.maxX >= current.midX }
-                    .min(by: { $0.element.minY < $1.element.minY })?
-                    .offset ?? idx
+                var bestIdx = idx
+                var bestY = CGFloat.greatestFiniteMagnitude
+                for i in frames.indices {
+                    let f = frames[i]
+                    if f.minY >= current.maxY - 1 && f.minX <= current.midX && f.maxX >= current.midX && f.minY < bestY {
+                        bestY = f.minY
+                        bestIdx = i
+                    }
+                }
+                target = bestIdx
             case .up:
-                target = indexed
-                    .filter { $0.element.maxY <= current.minY + 1 && $0.element.minX <= current.midX && $0.element.maxX >= current.midX }
-                    .max(by: { $0.element.maxY < $1.element.maxY })?
-                    .offset ?? idx
+                var bestIdx = idx
+                var bestY = -CGFloat.greatestFiniteMagnitude
+                for i in frames.indices {
+                    let f = frames[i]
+                    if f.maxY <= current.minY + 1 && f.minX <= current.midX && f.maxX >= current.midX && f.maxY > bestY {
+                        bestY = f.maxY
+                        bestIdx = i
+                    }
+                }
+                target = bestIdx
             }
             if target != idx {
                 hoverFrozenAt = NSEvent.mouseLocation
@@ -345,48 +362,94 @@ extension LibraryStore {
         switch direction {
         case .down:
             // Literally the next tile directly below in the exact same column
-            target = indexed
-                .filter { abs($0.element.minX - current.minX) < 1 && $0.element.minY > current.minY + 1 }
-                .min(by: { $0.element.minY < $1.element.minY })?
-                .offset ?? idx
+            var bestIdx = idx
+            var bestY = CGFloat.greatestFiniteMagnitude
+            for i in frames.indices {
+                let f = frames[i]
+                if abs(f.minX - current.minX) < 1 && f.minY > current.minY + 1 && f.minY < bestY {
+                    bestY = f.minY
+                    bestIdx = i
+                }
+            }
+            target = bestIdx
 
         case .up:
             // Literally the previous tile directly above in the exact same column
-            target = indexed
-                .filter { abs($0.element.minX - current.minX) < 1 && $0.element.minY < current.minY - 1 }
-                .max(by: { $0.element.minY < $1.element.minY })?
-                .offset ?? idx
+            var bestIdx = idx
+            var bestY = -CGFloat.greatestFiniteMagnitude
+            for i in frames.indices {
+                let f = frames[i]
+                if abs(f.minX - current.minX) < 1 && f.minY < current.minY - 1 && f.minY > bestY {
+                    bestY = f.minY
+                    bestIdx = i
+                }
+            }
+            target = bestIdx
 
         case .right:
-            let toRight = indexed.filter { $0.element.minX > current.minX + 1 }
-            if let nearestColX = toRight.map(\.element.minX).min() {
-                target = toRight
-                    .filter { abs($0.element.minX - nearestColX) < 1 }
-                    .min(by: { abs($0.element.midY - current.midY) < abs($1.element.midY - current.midY) })?
-                    .offset ?? idx
-            } else if let leftmostX = frames.map(\.minX).min() {
+            var nearestColX = CGFloat.greatestFiniteMagnitude
+            var leftmostX = CGFloat.greatestFiniteMagnitude
+            for f in frames {
+                if f.minX < leftmostX { leftmostX = f.minX }
+                if f.minX > current.minX + 1 && f.minX < nearestColX { nearestColX = f.minX }
+            }
+            if nearestColX < CGFloat.greatestFiniteMagnitude {
+                var bestIdx = idx
+                var bestDist = CGFloat.greatestFiniteMagnitude
+                for i in frames.indices {
+                    let f = frames[i]
+                    if abs(f.minX - nearestColX) < 1 {
+                        let d = abs(f.midY - current.midY)
+                        if d < bestDist { bestDist = d; bestIdx = i }
+                    }
+                }
+                target = bestIdx
+            } else if leftmostX < CGFloat.greatestFiniteMagnitude {
                 // Wrap from rightmost column to the next tile down in the leftmost column
-                target = indexed
-                    .filter { abs($0.element.minX - leftmostX) < 1 && $0.element.midY > current.midY }
-                    .min(by: { $0.element.midY < $1.element.midY })?
-                    .offset ?? idx
+                var bestIdx = idx
+                var bestMidY = CGFloat.greatestFiniteMagnitude
+                for i in frames.indices {
+                    let f = frames[i]
+                    if abs(f.minX - leftmostX) < 1 && f.midY > current.midY && f.midY < bestMidY {
+                        bestMidY = f.midY
+                        bestIdx = i
+                    }
+                }
+                target = bestIdx
             } else {
                 target = idx
             }
 
         case .left:
-            let toLeft = indexed.filter { $0.element.minX < current.minX - 1 }
-            if let nearestColX = toLeft.map(\.element.minX).max() {
-                target = toLeft
-                    .filter { abs($0.element.minX - nearestColX) < 1 }
-                    .min(by: { abs($0.element.midY - current.midY) < abs($1.element.midY - current.midY) })?
-                    .offset ?? idx
-            } else if let rightmostX = frames.map(\.minX).max() {
+            var nearestColX = -CGFloat.greatestFiniteMagnitude
+            var rightmostX = -CGFloat.greatestFiniteMagnitude
+            for f in frames {
+                if f.minX > rightmostX { rightmostX = f.minX }
+                if f.minX < current.minX - 1 && f.minX > nearestColX { nearestColX = f.minX }
+            }
+            if nearestColX > -CGFloat.greatestFiniteMagnitude {
+                var bestIdx = idx
+                var bestDist = CGFloat.greatestFiniteMagnitude
+                for i in frames.indices {
+                    let f = frames[i]
+                    if abs(f.minX - nearestColX) < 1 {
+                        let d = abs(f.midY - current.midY)
+                        if d < bestDist { bestDist = d; bestIdx = i }
+                    }
+                }
+                target = bestIdx
+            } else if rightmostX > -CGFloat.greatestFiniteMagnitude {
                 // Wrap from leftmost column to the previous tile up in the rightmost column
-                target = indexed
-                    .filter { abs($0.element.minX - rightmostX) < 1 && $0.element.midY < current.midY }
-                    .max(by: { $0.element.midY < $1.element.midY })?
-                    .offset ?? idx
+                var bestIdx = idx
+                var bestMidY = -CGFloat.greatestFiniteMagnitude
+                for i in frames.indices {
+                    let f = frames[i]
+                    if abs(f.minX - rightmostX) < 1 && f.midY < current.midY && f.midY > bestMidY {
+                        bestMidY = f.midY
+                        bestIdx = i
+                    }
+                }
+                target = bestIdx
             } else {
                 target = idx
             }

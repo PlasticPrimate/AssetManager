@@ -196,7 +196,7 @@ extension LibraryStore {
         catalog.saveCustomNames(customNamesByPath)
     }
 
-    /// Invalidates every per-view filtered list cache when underlying asset/folder/order data mutates.
+    /// Invalidates every per-view filtered list cache when underlying asset/root data mutates.
     func invalidateFilteredData() {
         dataVersion &+= 1
         filteredCacheLRU.removeAll(keepingCapacity: true)
@@ -205,15 +205,59 @@ extension LibraryStore {
         cachedListVersion = -1
     }
 
+    /// Scoped invalidation when `favoritePaths` changes: preserves all non-Favorites folder caches
+    /// and avoids re-sorting or re-laying out the active grid when viewing another folder.
+    func invalidateFilteredFavorites() {
+        filteredCacheLRU.removeAll { $0.key.viewKey == "favorites" }
+        if selection == .favorites {
+            listVersion = nextListVersionID
+            nextListVersionID &+= 1
+            cachedListVersion = -1
+        }
+    }
+
+    /// Scoped invalidation when `libraryFolders` changes: preserves disk/device/All Assets caches.
+    func invalidateFilteredLibraryFolders() {
+        filteredCacheLRU.removeAll { $0.key.viewKey.hasPrefix("lfolder:") }
+        if case .libraryFolder = selection {
+            listVersion = nextListVersionID
+            nextListVersionID &+= 1
+            cachedListVersion = -1
+        }
+    }
+
+    /// Scoped invalidation when `customOrderByView` changes: only affects `.custom` sorted views.
+    func invalidateFilteredCustomOrder() {
+        filteredCacheLRU.removeAll { $0.key.sortOrder == .custom }
+        if sortOrder == .custom {
+            listVersion = nextListVersionID
+            nextListVersionID &+= 1
+            cachedListVersion = -1
+        }
+    }
+
+    /// Scoped invalidation when `customNamesByPath` changes: only affects Name sorts or active searches.
+    func invalidateFilteredCustomNames() {
+        filteredCacheLRU.removeAll {
+            $0.key.sortOrder == .nameAsc || $0.key.sortOrder == .nameDesc || !$0.key.searchQuery.isEmpty
+        }
+        if sortOrder == .nameAsc || sortOrder == .nameDesc || !searchQuery.isEmpty {
+            listVersion = nextListVersionID
+            nextListVersionID &+= 1
+            cachedListVersion = -1
+        }
+    }
+
     /// Restores a cached `listVersion` + sorted list in O(1) when returning to a recently visited
-    /// folder/sort/search (so `GridDragController`'s layout LRU also hits in O(1)), or allocates a fresh one.
+    /// folder/sort (so `GridDragController`'s layout LRU also hits in O(1)), or allocates a fresh one.
+    /// Non-empty search queries bypass the LRU so typing never evicts cached folders.
     func resolveFilteredListVersion() {
-        if selection != .recent {
+        if selection != .recent && searchQuery.isEmpty {
             let key = FilteredCacheKey(
                 dataVersion: dataVersion,
                 viewKey: currentViewKey,
                 sortOrder: sortOrder,
-                searchQuery: searchQuery
+                searchQuery: ""
             )
             if let hitIdx = filteredCacheLRU.firstIndex(where: { $0.key == key }) {
                 let hit = filteredCacheLRU[hitIdx]
@@ -233,18 +277,23 @@ extension LibraryStore {
     }
 
     var filteredAssets: [AssetItem] {
-        // Read every input so screens watching this list still update when one changes.
-        _ = (allAssets, roots, favoritePaths, selection, searchQuery, sortOrder, customOrderByView, customNamesByPath, libraryFolders)
+        // Subscribe only to inputs that can actually affect the active view/sort, so starring a photo
+        // or editing a virtual folder while viewing another folder triggers zero grid rebuilds.
+        _ = (allAssets, roots, selection, searchQuery, sortOrder)
+        if selection == .favorites { _ = favoritePaths }
+        if case .libraryFolder = selection { _ = libraryFolders }
+        if sortOrder == .custom { _ = customOrderByView }
+        if sortOrder == .nameAsc || sortOrder == .nameDesc || !searchQuery.isEmpty { _ = customNamesByPath }
         if cachedListVersion == listVersion { return cachedList }
         let list = buildFilteredAssets()
         cachedList = list
         cachedListVersion = listVersion
-        if selection != .recent {
+        if selection != .recent && searchQuery.isEmpty {
             let key = FilteredCacheKey(
                 dataVersion: dataVersion,
                 viewKey: currentViewKey,
                 sortOrder: sortOrder,
-                searchQuery: searchQuery
+                searchQuery: ""
             )
             filteredCacheLRU.removeAll { $0.key == key }
             filteredCacheLRU.insert(FilteredCacheEntry(key: key, listVersion: listVersion, items: list), at: 0)
@@ -284,17 +333,20 @@ extension LibraryStore {
             base = source.filter { $0.id.hasPrefix(prefix) }
         }
 
-        let q = ignoreSearch ? "" : searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = ignoreSearch ? "" : searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let matched: [AssetItem]
         if q.isEmpty {
             matched = base
         } else {
+            let hasCustomNames = !customNamesByPath.isEmpty
             matched = base.filter { item in
-                displayName(for: item).lowercased().contains(q)
-                || item.filename.lowercased().contains(q)
-                || item.fileExtension.lowercased().contains(q)
-                || (item.sourceURL?.lowercased().contains(q) ?? false)
-                || (item.sourceTool?.lowercased().contains(q) ?? false)
+                if item.filename.localizedCaseInsensitiveContains(q) { return true }
+                if hasCustomNames, let custom = customNamesByPath[item.id],
+                   custom.localizedCaseInsensitiveContains(q) { return true }
+                if item.fileExtension.localizedCaseInsensitiveContains(q) { return true }
+                if let src = item.sourceURL, src.localizedCaseInsensitiveContains(q) { return true }
+                if let tool = item.sourceTool, tool.localizedCaseInsensitiveContains(q) { return true }
+                return false
             }
         }
 
@@ -351,14 +403,16 @@ extension LibraryStore {
             for (i, id) in order.enumerated() {
                 rank[id] = i
             }
-            return matched.sorted { a, b in
-                switch (rank[a.id], rank[b.id]) {
+            // Pre-key ranks once so O(N log N) comparisons avoid 2*N*log(N) String dictionary probes.
+            let keyed = matched.map { (item: $0, rank: rank[$0.id]) }
+            return keyed.sorted { a, b in
+                switch (a.rank, b.rank) {
                 case let (ra?, rb?): return ra < rb
                 case (nil, _?): return true   // Newly added items appear at the top
                 case (_?, nil): return false
-                case (nil, nil): return a.dateModified != b.dateModified ? a.dateModified > b.dateModified : a.id < b.id
+                case (nil, nil): return a.item.dateModified != b.item.dateModified ? a.item.dateModified > b.item.dateModified : a.item.id < b.item.id
                 }
-            }
+            }.map(\.item)
         }
     }
 

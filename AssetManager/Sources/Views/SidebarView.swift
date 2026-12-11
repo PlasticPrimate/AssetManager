@@ -4,9 +4,7 @@ import UniformTypeIdentifiers
 struct SidebarView: View {
     @Bindable var library: LibraryStore
     @Bindable var downloads: DownloadManager
-    @FocusState private var isSearchFocused: Bool
 
-    @ViewState private var isSearchActive: Bool = false
     @ViewState private var sidebarScrollPosition = ScrollPosition()
     @ViewState private var didRestoreSidebarScroll: Bool = false
 
@@ -37,8 +35,8 @@ struct SidebarView: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 18) {
-                    // SEARCH TAB (above Library)
-                    searchRow
+                    // SEARCH TAB (observation-isolated + debounced so typing never rebuilds the sidebar tree)
+                    SidebarSearchBar(library: library)
 
                     // LIBRARY (collapsible with icon + new folder button)
                     VStack(alignment: .leading, spacing: 2) {
@@ -187,39 +185,7 @@ struct SidebarView: View {
 
             // Bottom-left icon bubbles (Downloads left, Settings right)
             HStack(spacing: 10) {
-                Button {
-                    library.selection = .downloads
-                } label: {
-                    let isActive = library.selection == .downloads
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "arrow.down.circle")
-                            .font(.system(size: 17.5, weight: .regular))
-                            .foregroundStyle(
-                                downloads.activeJobCount > 0
-                                    ? StudioTheme.accentDownload
-                                    : (isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                            )
-                            .frame(width: 38, height: 38)
-                            .background(
-                                Circle()
-                                    .fill(isActive ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
-                                    .overlay(
-                                        Circle()
-                                            .stroke(isActive ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
-                                    )
-                            )
-                            .contentShape(Circle())
-
-                        if downloads.activeJobCount > 0 {
-                            Circle()
-                                .fill(StudioTheme.accentDownload)
-                                .frame(width: 6, height: 6)
-                                .offset(x: -5, y: 5)
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-                .help(downloads.activeJobCount > 0 ? "Downloads (\(downloads.activeJobCount) active) · ⌘D" : "Downloads (⌘D)")
+                SidebarDownloadsButton(library: library, downloads: downloads)
 
                 Button {
                     library.selection = .settings
@@ -247,118 +213,12 @@ struct SidebarView: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 12)
         }
-        .frame(width: library.sidebarWidth)
+        .frame(maxWidth: .infinity)
         .background(StudioTheme.bgSidebar)
         .overlay(alignment: .trailing) {
             Rectangle()
                 .fill(StudioTheme.borderHairline)
                 .frame(width: 1)
-        }
-        .onAppear {
-            if library.pendingSearchFocus {
-                library.pendingSearchFocus = false
-                activateSearch()
-            }
-        }
-        .onChange(of: library.focusSearchTrigger) { _, _ in
-            if library.pendingSearchFocus {
-                library.pendingSearchFocus = false
-                activateSearch()
-            }
-        }
-    }
-
-    private func activateSearch() {
-        if library.selection == .downloads || library.selection == .settings {
-            library.selection = .allAssets
-        }
-        isSearchActive = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            isSearchFocused = true
-        }
-    }
-
-    private func deactivateSearch() {
-        isSearchFocused = false
-        isSearchActive = false
-        NSApp.keyWindow?.makeFirstResponder(nil)
-    }
-
-    // MARK: - Sidebar Search Tab
-
-    private var searchRow: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(isSearchActive || !library.searchQuery.isEmpty ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                .frame(width: 16, alignment: .center)
-
-            if isSearchActive {
-                TextField("Search", text: $library.searchQuery)
-                    .textFieldStyle(.plain)
-                    .font(StudioTheme.ui(12.5))
-                    .foregroundStyle(StudioTheme.textPrimary)
-                    .focused($isSearchFocused)
-                    .onChange(of: library.searchQuery) { _, newValue in
-                        if !newValue.isEmpty && (library.selection == .downloads || library.selection == .settings) {
-                            library.selection = .allAssets
-                        }
-                    }
-                    .onChange(of: isSearchFocused) { _, focused in
-                        if !focused {
-                            isSearchActive = false
-                        }
-                    }
-                    .onExitCommand {
-                        deactivateSearch()
-                    }
-                    .onSubmit {
-                        deactivateSearch()
-                    }
-            } else {
-                Text(library.searchQuery.isEmpty ? "Search" : library.searchQuery)
-                    .font(StudioTheme.ui(12.5))
-                    .foregroundStyle(library.searchQuery.isEmpty ? StudioTheme.textSecondary : StudioTheme.textPrimary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-            }
-
-            if !library.searchQuery.isEmpty {
-                Button {
-                    library.searchQuery = ""
-                    deactivateSearch()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(StudioTheme.textMuted)
-                }
-                .buttonStyle(.plain)
-            } else if !isSearchActive {
-                Text("⌘F")
-                    .font(StudioTheme.mono(10, weight: .medium))
-                    .foregroundStyle(StudioTheme.textMuted)
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                .fill(isSearchActive ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                        .stroke(isSearchActive ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
-                )
-        )
-        .background(
-            OutsideClickMonitor(isActive: isSearchActive) {
-                deactivateSearch()
-            }
-        )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if !isSearchActive {
-                activateSearch()
-            }
         }
     }
 
@@ -1101,6 +961,208 @@ struct OutsideClickMonitor: NSViewRepresentable {
                 self.monitor = nil
             }
         }
+    }
+}
+
+/// Observation-isolated, debounced search bar so typing never rebuilds the entire sidebar folder tree
+/// or re-sorts 10k+ assets synchronously on every keystroke.
+private struct SidebarSearchBar: View {
+    let library: LibraryStore
+    @FocusState private var isSearchFocused: Bool
+    @ViewState private var isSearchActive: Bool = false
+    @ViewState private var draftQuery: String = ""
+    @ViewState private var debounceTask: Task<Void, Never>?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(isSearchActive || !draftQuery.isEmpty ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .frame(width: 16, alignment: .center)
+
+            if isSearchActive {
+                TextField("Search", text: $draftQuery)
+                    .textFieldStyle(.plain)
+                    .font(StudioTheme.ui(12.5))
+                    .foregroundStyle(StudioTheme.textPrimary)
+                    .focused($isSearchFocused)
+                    .onChange(of: draftQuery) { _, newValue in
+                        scheduleQueryApply(newValue)
+                    }
+                    .onChange(of: isSearchFocused) { _, focused in
+                        if !focused {
+                            flushDraftImmediately()
+                            isSearchActive = false
+                        }
+                    }
+                    .onExitCommand {
+                        flushDraftImmediately()
+                        deactivateSearch()
+                    }
+                    .onSubmit {
+                        flushDraftImmediately()
+                        deactivateSearch()
+                    }
+            } else {
+                Text(draftQuery.isEmpty ? "Search" : draftQuery)
+                    .font(StudioTheme.ui(12.5))
+                    .foregroundStyle(draftQuery.isEmpty ? StudioTheme.textSecondary : StudioTheme.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+
+            if !draftQuery.isEmpty {
+                Button {
+                    debounceTask?.cancel()
+                    debounceTask = nil
+                    draftQuery = ""
+                    library.searchQuery = ""
+                    deactivateSearch()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(StudioTheme.textMuted)
+                }
+                .buttonStyle(.plain)
+            } else if !isSearchActive {
+                Text("⌘F")
+                    .font(StudioTheme.mono(10, weight: .medium))
+                    .foregroundStyle(StudioTheme.textMuted)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                .fill(isSearchActive ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .stroke(isSearchActive ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
+                )
+        )
+        .background(
+            OutsideClickMonitor(isActive: isSearchActive) {
+                flushDraftImmediately()
+                deactivateSearch()
+            }
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if !isSearchActive {
+                activateSearch()
+            }
+        }
+        .onAppear {
+            draftQuery = library.searchQuery
+            if library.pendingSearchFocus {
+                library.pendingSearchFocus = false
+                activateSearch()
+            }
+        }
+        .onChange(of: library.searchQuery) { _, externalValue in
+            if externalValue != draftQuery && debounceTask == nil {
+                draftQuery = externalValue
+            }
+        }
+        .onChange(of: library.focusSearchTrigger) { _, _ in
+            if library.pendingSearchFocus {
+                library.pendingSearchFocus = false
+                activateSearch()
+            }
+        }
+        .onDisappear {
+            debounceTask?.cancel()
+            debounceTask = nil
+        }
+    }
+
+    private func scheduleQueryApply(_ value: String) {
+        debounceTask?.cancel()
+        debounceTask = nil
+        if !value.isEmpty && (library.selection == .downloads || library.selection == .settings) {
+            library.selection = .allAssets
+        }
+        if value.isEmpty {
+            if library.searchQuery != "" {
+                library.searchQuery = ""
+            }
+            return
+        }
+        debounceTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(90))
+            guard !Task.isCancelled else { return }
+            debounceTask = nil
+            if library.searchQuery != value {
+                library.searchQuery = value
+            }
+        }
+    }
+
+    private func flushDraftImmediately() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        if library.searchQuery != draftQuery {
+            library.searchQuery = draftQuery
+        }
+    }
+
+    private func activateSearch() {
+        if library.selection == .downloads || library.selection == .settings {
+            library.selection = .allAssets
+        }
+        isSearchActive = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            isSearchFocused = true
+        }
+    }
+
+    private func deactivateSearch() {
+        isSearchFocused = false
+        isSearchActive = false
+        NSApp.keyWindow?.makeFirstResponder(nil)
+    }
+}
+
+/// Observation-isolated Downloads button so active download progress ticks never rebuild the sidebar tree.
+private struct SidebarDownloadsButton: View {
+    let library: LibraryStore
+    let downloads: DownloadManager
+
+    var body: some View {
+        let activeCount = downloads.activeJobCount
+        let isActive = library.selection == .downloads
+        Button {
+            library.selection = .downloads
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 17.5, weight: .regular))
+                    .foregroundStyle(
+                        activeCount > 0
+                            ? StudioTheme.accentDownload
+                            : (isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                    )
+                    .frame(width: 38, height: 38)
+                    .background(
+                        Circle()
+                            .fill(isActive ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
+                            .overlay(
+                                Circle()
+                                    .stroke(isActive ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
+                            )
+                    )
+                    .contentShape(Circle())
+
+                if activeCount > 0 {
+                    Circle()
+                        .fill(StudioTheme.accentDownload)
+                        .frame(width: 6, height: 6)
+                        .offset(x: -5, y: 5)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .help(activeCount > 0 ? "Downloads (\(activeCount) active) · ⌘D" : "Downloads (⌘D)")
     }
 }
 

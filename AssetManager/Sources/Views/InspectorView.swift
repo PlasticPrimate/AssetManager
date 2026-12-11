@@ -183,7 +183,7 @@ struct InspectorView: View {
                 .frame(maxWidth: .infinity)
             }
         }
-        .frame(width: library.inspectorWidth)
+        .frame(maxWidth: .infinity)
         .background(StudioTheme.bgSidebar)
         .overlay(alignment: .leading) {
             Rectangle()

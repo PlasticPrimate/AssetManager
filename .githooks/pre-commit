@@ -1,12 +1,60 @@
 #!/bin/sh
-# Warns, never blocks, when agent docs outgrow their budget (see "Keeping docs clean" in AGENTS.md).
-# Turned on per clone with: git config core.hooksPath .githooks
-check() {
+# Fast pre-commit checks (<1s). Turned on per clone with: git config core.hooksPath .githooks
+# - Blocking: only obvious public-repo leaks (private keys, secrets, build/DB artifacts).
+# - Warn-only (never blocks): doc line budgets, oversized Swift files (>800 lines), signed-off UI files.
+
+staged=$(git diff --cached --name-only --diff-filter=ACM)
+[ -z "$staged" ] && exit 0
+
+OLD_IFS=$IFS
+IFS='
+'
+
+blocked=0
+for f in $staged; do
+  case "$f" in
+    .env|.env.*|*.key|*.pem|*.p12|*.dmg|*.sqlite|*.sqlite-*|*.db|build/*|dist/*)
+      echo "❌ Blocked: '$f' looks like a secret, database, or build artifact (this repo is public)." >&2
+      blocked=1
+      ;;
+  esac
+  if git show ":$f" 2>/dev/null | grep -qE -- '-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----'; then
+    echo "❌ Blocked: '$f' contains a private key header (this repo is public)." >&2
+    blocked=1
+  fi
+done
+
+if [ "$blocked" -ne 0 ]; then
+  IFS=$OLD_IFS
+  exit 1
+fi
+
+# Warn-only: doc budgets
+check_doc() {
   [ -f "$1" ] || return 0
   n=$(wc -l < "$1" | tr -d ' ')
-  [ "$n" -gt "$2" ] && echo "⚠️  $1 is $n lines (budget $2). Clean it up: delete finished items, move lessons to the rules or architecture docs." >&2
+  [ "$n" -gt "$2" ] && echo "⚠️  $1 is $n lines (budget $2). Trim finished items or move lessons to ARCHITECTURE.md." >&2
   return 0
 }
-check AGENTS.md 60
-check HANDOFF.md 30
+check_doc AGENTS.md 60
+check_doc HANDOFF.md 30
+
+# Warn-only: oversized staged Swift files & owner-signed-off files
+for f in $staged; do
+  case "$f" in
+    *.swift)
+      if [ -f "$f" ]; then
+        n=$(wc -l < "$f" | tr -d ' ')
+        [ "$n" -gt 800 ] && echo "⚠️  $f is $n lines (>800). Consider splitting distinct subsystems into focused files." >&2
+      fi
+      ;;
+  esac
+  case "$f" in
+    */WindowChrome.swift|*/LoadingViews.swift)
+      echo "⚠️  $f is an owner-signed-off area (traffic lights / loading screen). Confirm the owner asked for this change." >&2
+      ;;
+  esac
+done
+
+IFS=$OLD_IFS
 exit 0

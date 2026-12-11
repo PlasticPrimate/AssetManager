@@ -909,11 +909,13 @@ struct AssetManagerTestMain {
             heroHost.apply(zoom: endZoom, image: sample, containerSize: CGSize(width: 1200, height: 800), origin: .zero) { _ in }
             let hasCAFlight = (heroLayer.animation(forKey: "heroFlight") as? CAAnimationGroup)?.animations?.count == 3
             let endPosOK = abs(heroLayer.position.x - 600) < 0.01 && abs(heroLayer.position.y - 400) < 0.01
+            let expectedScale = NSScreen.main?.backingScaleFactor ?? 2.0
+            let retinaScaleOK = abs(heroLayer.contentsScale - expectedScale) < 0.01
 
             TestRunner.check(
-                sameMin && sameMag && bothHaveCG && zeroRadius && halfPointAligned && startPosOK && endPosOK && hasCAFlight,
-                "HeroZoom GPU CAAnimationGroup and Lightbox share trilinear/linear filtering, CGImage contents, and exact coordinate alignment",
-                "sameMin=\(sameMin) sameMag=\(sameMag) bothHaveCG=\(bothHaveCG) zeroRadius=\(zeroRadius) halfPoint=\(halfPointAligned) startPos=\(startPosOK) endPos=\(endPosOK) caFlight=\(hasCAFlight)"
+                sameMin && sameMag && bothHaveCG && zeroRadius && halfPointAligned && startPosOK && endPosOK && hasCAFlight && retinaScaleOK,
+                "HeroZoom GPU CAAnimationGroup and Lightbox share trilinear/linear filtering, Retina contentsScale, CGImage contents, and exact alignment",
+                "sameMin=\(sameMin) sameMag=\(sameMag) bothHaveCG=\(bothHaveCG) zeroRadius=\(zeroRadius) halfPoint=\(halfPointAligned) startPos=\(startPosOK) endPos=\(endPosOK) caFlight=\(hasCAFlight) retinaScale=\(retinaScaleOK)"
             )
 
             // Close zoom must always reuse the exact sharp on-screen Lightbox image even if fullImageCache evicted it

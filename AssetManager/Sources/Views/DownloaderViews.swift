@@ -21,6 +21,8 @@ struct DownloadCenterView: View {
     @ViewState private var destinationURL: URL?
     @ViewState private var politeRateLimit: Bool = true
     @ViewState private var showOptions: Bool = false
+    @ViewState private var isFormatMenuOpen: Bool = false
+    @ViewState private var formatMenuFrame = StudioDropdownFrameBox()
     @ViewState private var filter: DownloadFilter = .active
     @ViewState private var expandedLogJobID: UUID?
     @FocusState private var isURLFocused: Bool
@@ -68,26 +70,50 @@ struct DownloadCenterView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
+        ZStack(alignment: .topLeading) {
+            VStack(spacing: 0) {
+                headerBar
 
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 28) {
-                    composerSection
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 28) {
+                        composerSection
 
-                    if !downloads.allToolsInstalled || downloads.isInstallingTools || downloads.toolInstallError != nil {
-                        toolInstallerBanner
+                        if !downloads.allToolsInstalled || downloads.isInstallingTools || downloads.toolInstallError != nil {
+                            toolInstallerBanner
+                        }
+
+                        queueSection
                     }
-
-                    queueSection
+                    .padding(.horizontal, 36)
+                    .padding(.vertical, 28)
+                    .frame(maxWidth: 780, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .center)
                 }
-                .padding(.horizontal, 36)
-                .padding(.vertical, 28)
-                .frame(maxWidth: 780, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .center)
             }
+            .background(StudioTheme.bgDarkroom)
+
+            StudioDropdownOverlay(
+                isOpen: isFormatMenuOpen,
+                alignment: .leading,
+                menuWidth: 224,
+                frameBox: formatMenuFrame,
+                onDismiss: { isFormatMenuOpen = false }
+            ) {
+                ForEach(VideoFormat.allCases) { fmt in
+                    StudioDropdownRow(
+                        title: fmt.shortLabel,
+                        subtitle: formatSubtitle(for: fmt),
+                        isSelected: videoFormat == fmt
+                    ) {
+                        withAnimation(StudioDropdownMotion.animation) {
+                            videoFormat = fmt
+                            isFormatMenuOpen = false
+                        }
+                    }
+                }
+            }
+            .zIndex(20)
         }
-        .background(StudioTheme.bgDarkroom)
         .onAppear {
             if destinationURL == nil {
                 destinationURL = library.defaultDownloadFolder
@@ -97,7 +123,15 @@ struct DownloadCenterView: View {
             } else {
                 filter = .active
             }
+            library.dismissActiveDropdown = {
+                guard isFormatMenuOpen else { return false }
+                withAnimation(StudioDropdownMotion.animation) { isFormatMenuOpen = false }
+                return true
+            }
             isURLFocused = true
+        }
+        .onDisappear {
+            library.dismissActiveDropdown = nil
         }
         .onChange(of: downloads.focusURLInputTrigger) { _, _ in
             isURLFocused = true
@@ -294,42 +328,15 @@ struct DownloadCenterView: View {
                 )
 
                 if selectedEngine != .galleryDl {
-                    Menu {
-                        ForEach(VideoFormat.allCases) { fmt in
-                            Button {
-                                videoFormat = fmt
-                            } label: {
-                                HStack {
-                                    Text(fmt.menuLabel)
-                                    if videoFormat == fmt {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(videoFormat.shortLabel)
-                                .font(StudioTheme.mono(10.5, weight: .medium))
-                                .foregroundStyle(StudioTheme.textPrimary)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8.5, weight: .semibold))
-                                .foregroundStyle(StudioTheme.textMuted)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7)
-                                .fill(Self.controlFill)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7)
-                                        .stroke(Self.controlBorder, lineWidth: 1)
-                                )
-                        )
+                    StudioDropdownTrigger(
+                        label: videoFormat.shortLabel,
+                        isOpen: isFormatMenuOpen,
+                        height: 27,
+                        useMono: true,
+                        frameBox: formatMenuFrame
+                    ) {
+                        isFormatMenuOpen.toggle()
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
                 }
 
                 Spacer(minLength: 8)
@@ -735,6 +742,16 @@ struct DownloadCenterView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(StudioTheme.bgDarkroom, in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func formatSubtitle(for fmt: VideoFormat) -> String {
+        switch fmt {
+        case .mp4:  return "Best compatibility"
+        case .mkv:  return "Highest quality"
+        case .webm: return "Native YouTube"
+        case .mp3:  return "Audio only"
+        case .wav:  return "Lossless audio"
+        }
     }
 
     private func statusDotColor(for status: DownloadJobStatus) -> Color {

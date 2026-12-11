@@ -139,6 +139,8 @@ final class LibraryStore {
             }
         }
     }
+    /// Active custom dropdown dismiss handler (Settings / Downloads) so `Esc` closes it cleanly.
+    @ObservationIgnored var dismissActiveDropdown: (() -> Bool)?
     /// True whenever a modal overlay (Sort/Layout toolbar menu or Lightbox/hero zoom) sits above the grid
     /// so the grid's AppKit interaction view ignores hover, clicks, drags, and context menus beneath it.
     var isGridInteractionBlocked: Bool {

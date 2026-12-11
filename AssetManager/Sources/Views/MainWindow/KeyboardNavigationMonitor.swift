@@ -110,6 +110,9 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
         }
 
         private func handleKeyDown(_ event: NSEvent) -> Bool {
+            if event.keyCode == 53, let dismiss = library.dismissActiveDropdown, dismiss() {
+                return true
+            }
             if library.isSortMenuOpen || library.isLayoutMenuOpen, event.keyCode == 53 {
                 withAnimation(MainWindowView.sortMenuAnimation) {
                     library.isSortMenuOpen = false

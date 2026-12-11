@@ -10,6 +10,8 @@ struct SettingsView: View {
     @ViewState private var isClearing = false
     @ViewState private var isMovingFolder = false
     @ViewState private var isRestoring = false
+    @ViewState private var isCacheMenuOpen = false
+    @ViewState private var cacheMenuFrame = StudioDropdownFrameBox()
     @ViewState private var errorMessage: String?
 
     private static let cardFill = Color(hex: 0x101013)
@@ -21,27 +23,60 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
+        ZStack(alignment: .topLeading) {
+            VStack(spacing: 0) {
+                headerBar
 
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 28) {
-                    previewCacheSection
-                    diskUsageSection
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 28) {
+                        previewCacheSection
+                        diskUsageSection
 
-                    if let errorMessage {
-                        Text(errorMessage)
-                            .font(StudioTheme.ui(12))
-                            .foregroundStyle(StudioTheme.accentError)
+                        if let errorMessage {
+                            Text(errorMessage)
+                                .font(StudioTheme.ui(12))
+                                .foregroundStyle(StudioTheme.accentError)
+                        }
+                    }
+                    .padding(.horizontal, 36)
+                    .padding(.vertical, 28)
+                    .frame(maxWidth: 740, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                }
+            }
+            .background(StudioTheme.bgDarkroom)
+
+            StudioDropdownOverlay(
+                isOpen: isCacheMenuOpen,
+                alignment: .trailing,
+                menuWidth: 164,
+                frameBox: cacheMenuFrame,
+                onDismiss: { isCacheMenuOpen = false }
+            ) {
+                ForEach(ViewerCacheLimit.allCases) { option in
+                    StudioDropdownRow(
+                        title: option.label,
+                        isSelected: cacheSettings.limit == option
+                    ) {
+                        withAnimation(StudioDropdownMotion.animation) {
+                            cacheSettings.limit = option
+                            isCacheMenuOpen = false
+                        }
                     }
                 }
-                .padding(.horizontal, 36)
-                .padding(.vertical, 28)
-                .frame(maxWidth: 740, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .center)
+            }
+            .zIndex(20)
+        }
+        .onAppear {
+            library.dismissActiveDropdown = {
+                guard isCacheMenuOpen else { return false }
+                withAnimation(StudioDropdownMotion.animation) { isCacheMenuOpen = false }
+                return true
             }
         }
-        .background(StudioTheme.bgDarkroom)
+        .onDisappear {
+            library.dismissActiveDropdown = nil
+        }
         .task {
             await cacheSettings.refreshStats()
         }
@@ -127,44 +162,15 @@ struct SettingsView: View {
 
                     Spacer(minLength: 16)
 
-                    Menu {
-                        ForEach(ViewerCacheLimit.allCases) { option in
-                            Button {
-                                cacheSettings.limit = option
-                            } label: {
-                                HStack {
-                                    Text(option.label)
-                                    if cacheSettings.limit == option {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            Text(cacheSettings.limit.label)
-                                .font(StudioTheme.ui(12.5))
-                                .foregroundStyle(StudioTheme.textPrimary)
-                            Spacer(minLength: 8)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(StudioTheme.textMuted)
-                        }
-                        .padding(.horizontal, 11)
-                        .frame(width: 132, height: 32)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7)
-                                .fill(Color(hex: 0x141418))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7)
-                                        .stroke(Color(hex: 0x282832), lineWidth: 1)
-                                )
-                        )
-                        .contentShape(Rectangle())
+                    StudioDropdownTrigger(
+                        label: cacheSettings.limit.label,
+                        isOpen: isCacheMenuOpen,
+                        width: 132,
+                        height: 32,
+                        frameBox: cacheMenuFrame
+                    ) {
+                        isCacheMenuOpen.toggle()
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 15)

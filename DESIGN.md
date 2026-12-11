@@ -35,6 +35,7 @@ The Figma source is at https://www.figma.com/design/ma6nSyZ6tA7BBXMHOi1scX. It d
 
 ## Shapes
 - Strict 2-radius system: `6pt` (`radiusCard` / `radiusControl`) for cards, inputs, tooltips, and buttons; `10pt` (`radiusMenu`) for floating menus.
+- **All dropdowns use `StudioDropdown`** (`StudioDropdown.swift`), matching the Layout and Sort menus (`bgSurface` fill, `borderStrong` stroke, `10pt` radius, `0.2s` scale+opacity motion, `bgChip` active row, `bgSurfaceHover` hover row) — never native macOS pop-up menus.
 
 ## Settings & Downloads
 - Both keep the main Library/Sources sidebar intact and share a T3 Code–inspired Studio Dark layout on `bgDarkroom` (`#0A0A0C`) with a `48pt` top bar (`13.5pt` medium title + `×` to return to the last library folder), crisp `14pt` medium sans section headings, and ultra-quiet `10pt` hairline-bordered row groups (`#101013` fill, `#1F1F26` stroke, `#1C1C22` internal row dividers).

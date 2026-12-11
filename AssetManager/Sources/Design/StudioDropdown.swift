@@ -1,0 +1,180 @@
+import AppKit
+import SwiftUI
+
+/// Non-observed holder for a dropdown trigger's global frame so resizing/scrolling never invalidates views.
+final class StudioDropdownFrameBox {
+    var frame: CGRect = .zero
+}
+
+/// Shared motion and styling for all app-styled dropdowns (matches Layout & Sort menus exactly).
+enum StudioDropdownMotion {
+    static let animation = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.2)
+
+    static func transition(anchor: UnitPoint) -> AnyTransition {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return .opacity }
+        return .opacity.combined(with: .scale(scale: 0.95, anchor: anchor))
+    }
+}
+
+/// Studio Dark dropdown trigger button with a single rotating chevron (zero native macOS Menu chrome).
+struct StudioDropdownTrigger: View {
+    let label: String
+    let isOpen: Bool
+    var width: CGFloat? = nil
+    var height: CGFloat = 30
+    var useMono: Bool = false
+    let frameBox: StudioDropdownFrameBox
+    let onToggle: () -> Void
+
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button {
+            withAnimation(StudioDropdownMotion.animation) {
+                onToggle()
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Text(label)
+                    .font(useMono ? StudioTheme.mono(11, weight: .medium) : StudioTheme.ui(12.5))
+                    .foregroundStyle(StudioTheme.textPrimary)
+                    .lineLimit(1)
+
+                if width != nil {
+                    Spacer(minLength: 4)
+                }
+
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(isOpen ? StudioTheme.textPrimary : StudioTheme.textMuted)
+                    .rotationEffect(.degrees(isOpen ? 180 : 0))
+            }
+            .padding(.horizontal, 10)
+            .frame(width: width, height: height)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(isOpen || isHovered ? Color(hex: 0x1A1A21) : Color(hex: 0x141418))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .stroke(isOpen ? StudioTheme.borderStrong : Color(hex: 0x282832), lineWidth: 1)
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .onGeometryChange(for: CGRect.self) { geo in
+            geo.frame(in: .global)
+        } action: { rect in
+            frameBox.frame = rect
+        }
+    }
+}
+
+/// One option row inside a `StudioDropdownOverlay` — identical look & hover feel to `ToolbarMenuRow`.
+struct StudioDropdownRow: View {
+    let title: String
+    var subtitle: String? = nil
+    let isSelected: Bool
+    let action: () -> Void
+
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(StudioTheme.ui(12.5, weight: isSelected ? .medium : .regular))
+                        .foregroundStyle(isSelected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(StudioTheme.ui(11))
+                            .foregroundStyle(StudioTheme.textMuted)
+                    }
+                }
+                Spacer(minLength: 8)
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, subtitle == nil ? 7 : 6)
+            .background(
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                    .fill(isSelected ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+/// Floating Studio Dark dropdown overlay anchored directly under its trigger button (matches Layout & Sort
+/// menus: `bgSurface` fill, `borderStrong` border, `10pt` radius, permanent click-outside dismiss layer).
+struct StudioDropdownOverlay<MenuContent: View>: View {
+    let isOpen: Bool
+    let alignment: HorizontalAlignment
+    let menuWidth: CGFloat
+    let frameBox: StudioDropdownFrameBox
+    let onDismiss: () -> Void
+    @ViewBuilder let content: () -> MenuContent
+
+    private var anchor: UnitPoint {
+        alignment == .trailing ? .topTrailing : .topLeading
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            // Permanent click-outside layer (never removed on close so the next click is never lost).
+            Color.black.opacity(0.001)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    withAnimation(StudioDropdownMotion.animation) {
+                        onDismiss()
+                    }
+                }
+                .allowsHitTesting(isOpen)
+
+            if isOpen {
+                GeometryReader { geo in
+                    let origin = geo.frame(in: .global).origin
+                    let trigger = frameBox.frame
+                    let top = max(8, trigger.maxY - origin.y + 6)
+                    let left: CGFloat = {
+                        if alignment == .trailing {
+                            let ideal = (trigger.maxX - origin.x) - menuWidth
+                            return max(8, min(ideal, geo.size.width - menuWidth - 8))
+                        } else {
+                            let ideal = trigger.minX - origin.x
+                            return max(8, min(ideal, geo.size.width - menuWidth - 8))
+                        }
+                    }()
+
+                    VStack(spacing: 2) {
+                        content()
+                    }
+                    .padding(5)
+                    .frame(width: menuWidth)
+                    .background(
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
+                            .fill(StudioTheme.bgSurface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
+                                    .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                            )
+                            .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
+                    )
+                    .transition(StudioDropdownMotion.transition(anchor: anchor))
+                    .offset(x: left, y: top)
+                }
+                .transition(.identity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .allowsHitTesting(isOpen)
+    }
+}

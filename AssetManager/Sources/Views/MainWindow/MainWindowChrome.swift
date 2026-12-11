@@ -1,0 +1,427 @@
+import AppKit
+import SwiftUI
+
+struct NativePaneDivider: NSViewRepresentable {
+    let isLeadingPane: Bool
+    let currentWidth: () -> CGFloat
+    let minWidth: CGFloat
+    let maxWidth: CGFloat
+    let defaultWidth: CGFloat
+    let onResize: (CGFloat) -> Void
+    let onEnd: () -> Void
+
+    func makeNSView(context: Context) -> DividerNSView {
+        let view = DividerNSView()
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: DividerNSView, context: Context) {
+        update(nsView)
+    }
+
+    private func update(_ view: DividerNSView) {
+        view.isLeadingPane = isLeadingPane
+        view.currentWidth = currentWidth
+        view.minWidth = minWidth
+        view.maxWidth = maxWidth
+        view.defaultWidth = defaultWidth
+        view.onResize = onResize
+        view.onEnd = onEnd
+    }
+
+    final class DividerNSView: NSView {
+        var isLeadingPane: Bool = true
+        var currentWidth: () -> CGFloat = { 240 }
+        var minWidth: CGFloat = 190
+        var maxWidth: CGFloat = 380
+        var defaultWidth: CGFloat = 240
+        var onResize: (CGFloat) -> Void = { _ in }
+        var onEnd: () -> Void = {}
+
+        private var isHovered = false {
+            didSet { needsDisplay = true }
+        }
+        private var isDragging = false {
+            didSet { needsDisplay = true }
+        }
+        private var trackingArea: NSTrackingArea?
+
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let trackingArea { removeTrackingArea(trackingArea) }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            trackingArea = area
+        }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .resizeLeftRight)
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            isHovered = true
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            isHovered = false
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            super.draw(dirtyRect)
+            if isHovered || isDragging {
+                NSColor(white: 1.0, alpha: isDragging ? 0.28 : 0.16).setFill()
+                let lineX = (bounds.width - 2) / 2
+                NSRect(x: lineX, y: 0, width: 2, height: bounds.height).fill()
+            }
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 2 {
+                onResize(defaultWidth)
+                onEnd()
+                return
+            }
+
+            guard let window else { return }
+            isDragging = true
+            let startScreenX = NSEvent.mouseLocation.x
+            let startWidth = currentWidth()
+            NSCursor.resizeLeftRight.set()
+
+            window.trackEvents(
+                matching: [.leftMouseDragged, .leftMouseUp],
+                timeout: NSEvent.foreverDuration,
+                mode: .eventTracking
+            ) { dragEvent, stop in
+                guard let dragEvent else { return }
+                if dragEvent.type == .leftMouseDragged {
+                    let currentScreenX = NSEvent.mouseLocation.x
+                    let delta = self.isLeadingPane
+                        ? (currentScreenX - startScreenX)
+                        : (startScreenX - currentScreenX)
+                    let clamped = min(max(startWidth + delta, self.minWidth), self.maxWidth)
+                    self.onResize(clamped)
+                } else if dragEvent.type == .leftMouseUp {
+                    self.isDragging = false
+                    self.onEnd()
+                    stop.pointee = true
+                }
+            }
+        }
+    }
+}
+
+
+struct StudioTooltipModifier: ViewModifier {
+    let title: String
+    let shortcut: String
+    let alignment: HorizontalAlignment
+
+    @ViewState private var isVisible: Bool = false
+    @ViewState private var hoverTask: Task<Void, Never>?
+
+    func body(content: Content) -> some View {
+        content
+            .simultaneousGesture(TapGesture().onEnded {
+                hoverTask?.cancel()
+                hoverTask = nil
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) { isVisible = false }
+            })
+            .onHover { hovering in
+                hoverTask?.cancel()
+                if hovering {
+                    hoverTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(220))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            isVisible = true
+                        }
+                    }
+                } else {
+                    withAnimation(.easeOut(duration: 0.08)) {
+                        isVisible = false
+                    }
+                }
+            }
+            .overlay(alignment: alignment == .leading ? .bottomLeading : .bottomTrailing) {
+                if isVisible {
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(StudioTheme.ui(11, weight: .medium))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                        Text(shortcut)
+                            .font(StudioTheme.mono(10, weight: .medium))
+                            .foregroundStyle(StudioTheme.textSecondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(StudioTheme.bgChip, in: RoundedRectangle(cornerRadius: 4))
+                    }
+                    .fixedSize()
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(StudioTheme.bgSurface.opacity(0.98))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                            )
+                            .shadow(color: Color.black.opacity(0.45), radius: 10, y: 4)
+                    )
+                    .offset(y: 34)
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .offset(y: -3)))
+                }
+            }
+    }
+}
+
+extension View {
+    func studioTooltip(_ title: String, shortcut: String, alignment: HorizontalAlignment = .trailing) -> some View {
+        modifier(StudioTooltipModifier(title: title, shortcut: shortcut, alignment: alignment))
+    }
+}
+
+
+struct StudioToastPill: View {
+    let toast: ToastNotice
+    let onUndo: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if let icon = toast.icon {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(toast.isError ? StudioTheme.accentOffline : StudioTheme.textSecondary)
+            }
+
+            Text(toast.message)
+                .font(StudioTheme.ui(12, weight: .medium))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .lineLimit(1)
+
+            if let undoLabel = toast.undoLabel {
+                Rectangle()
+                    .fill(StudioTheme.borderStrong)
+                    .frame(width: 1, height: 12)
+
+                Button(undoLabel) {
+                    onUndo()
+                }
+                .buttonStyle(.plain)
+                .font(StudioTheme.ui(12, weight: .semibold))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(
+            Capsule()
+                .fill(StudioTheme.bgSurface.opacity(0.96))
+                .overlay(
+                    Capsule()
+                        .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                )
+                .shadow(color: Color.black.opacity(0.45), radius: 14, y: 6)
+        )
+        .onTapGesture {
+            if toast.undoLabel == nil {
+                onDismiss()
+            }
+        }
+    }
+}
+
+
+/// Box behind a toolbar icon, shown only while that control is active.
+struct ToolbarActiveBox: View {
+    let isActive: Bool
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 6)
+            .fill(StudioTheme.bgChip)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(StudioTheme.borderHairline, lineWidth: 1)
+            )
+            .opacity(isActive ? 1 : 0)
+    }
+}
+
+/// App-styled Sort menu: Alphabetical, Date, Custom. Choosing the active option again flips its direction.
+struct SortMenuView: View {
+    @Bindable var library: LibraryStore
+
+    var body: some View {
+        VStack(spacing: 2) {
+            ForEach(SortKind.allCases, id: \.self) { kind in
+                SortMenuRow(
+                    kind: kind,
+                    isActive: library.sortOrder.kind == kind,
+                    isReversed: library.sortOrder.isReversed
+                ) {
+                    library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+                    // The menu stays open after a pick; click outside or press Esc to close it.
+                    // No animation here: the grid plays its own fade-in for the new order.
+                    library.chooseSort(kind)
+                }
+            }
+        }
+        .modifier(ToolbarMenuPanel())
+    }
+}
+
+/// App-styled Layout menu: Uniform, Masonry, Justified, Mosaic. Looks and moves exactly like the Sort menu.
+struct LayoutMenuView: View {
+    @Bindable var library: LibraryStore
+
+    var body: some View {
+        VStack(spacing: 2) {
+            ForEach(GridViewMode.allCases) { mode in
+                ToolbarMenuRow(title: mode.label, isActive: library.viewMode == mode) {
+                    LayoutGlyph(mode: mode)
+                } trailing: {
+                    EmptyView()
+                } action: {
+                    library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+                    // The menu stays open after a pick, like Sort; the grid glides into the new layout.
+                    withAnimation(GridMotion.layoutChange) {
+                        library.viewMode = mode
+                    }
+                }
+            }
+        }
+        .modifier(ToolbarMenuPanel())
+    }
+}
+
+/// The panel both toolbar menus sit in.
+struct ToolbarMenuPanel: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(5)
+            .frame(width: 188)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(StudioTheme.bgSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
+            )
+    }
+}
+
+struct SortMenuRow: View {
+    let kind: SortKind
+    let isActive: Bool
+    let isReversed: Bool
+    let action: () -> Void
+
+    var body: some View {
+        ToolbarMenuRow(title: kind.title, isActive: isActive) {
+            Image(systemName: kind.icon)
+                .font(.system(size: 12.5, weight: .medium))
+        } trailing: {
+            if isActive && kind != .custom {
+                // First click ↓ (A→Z, newest first); second click ↑ (Z→A, oldest first).
+                Image(systemName: isReversed ? "arrow.up" : "arrow.down")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(StudioTheme.textPrimary)
+                    .contentTransition(.symbolEffect(.replace))
+            }
+        } action: { action() }
+    }
+}
+
+/// One row in a toolbar menu: icon, title, and an optional mark on the right.
+struct ToolbarMenuRow<Icon: View, Trailing: View>: View {
+    let title: String
+    let isActive: Bool
+    @ViewBuilder let icon: () -> Icon
+    @ViewBuilder let trailing: () -> Trailing
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                icon()
+                    .frame(width: 18)
+                    .foregroundStyle(isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                Text(title)
+                    .font(StudioTheme.ui(12.5, weight: isActive ? .medium : .regular))
+                    .foregroundStyle(isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                Spacer(minLength: 8)
+                trailing()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isActive ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+/// The Layout icon, drawn as four outlined tiles so it can morph from one layout to the next.
+/// Masonry: three plain columns. Justified: three plain rows (the owner's pick, so the direction reads at a
+/// glance). Mosaic: big, wide and tall, interlocking. Uniform: 2×2 squares.
+struct LayoutGlyph: View {
+    let mode: GridViewMode
+
+    private var tiles: [CGRect] {
+        switch mode {
+        case .masonry:
+            // Three columns; the right one is drawn twice so there are always four tiles to morph.
+            return [CGRect(x: 0, y: 0, width: 4.4, height: 14), CGRect(x: 5.8, y: 0, width: 4.4, height: 14),
+                    CGRect(x: 11.6, y: 0, width: 4.4, height: 14), CGRect(x: 11.6, y: 0, width: 4.4, height: 14)]
+        case .mosaic:
+            // The wide tile is drawn twice, so Uniform's two bottom squares merge into it.
+            return [CGRect(x: 0, y: 0, width: 9.2, height: 8.6), CGRect(x: 0, y: 10, width: 9.2, height: 4),
+                    CGRect(x: 0, y: 10, width: 9.2, height: 4), CGRect(x: 10.6, y: 0, width: 4, height: 14)]
+        case .justified:
+            // Three rows; the bottom one is drawn twice.
+            return [CGRect(x: 0, y: 0, width: 16, height: 3.73), CGRect(x: 0, y: 5.13, width: 16, height: 3.73),
+                    CGRect(x: 0, y: 10.27, width: 16, height: 3.73), CGRect(x: 0, y: 10.27, width: 16, height: 3.73)]
+        case .uniform:
+            return [CGRect(x: 0, y: 0, width: 6.6, height: 6.3), CGRect(x: 0, y: 7.7, width: 6.6, height: 6.3),
+                    CGRect(x: 8, y: 0, width: 6.6, height: 6.3), CGRect(x: 8, y: 7.7, width: 6.6, height: 6.3)]
+        }
+    }
+
+    /// Uniform and Mosaic are 14.6 wide; centre them in the 16-wide box the lanes use.
+    private var inset: CGFloat { mode == .masonry || mode == .justified ? 0 : 0.7 }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(0..<4, id: \.self) { i in
+                let t = tiles[i]
+                RoundedRectangle(cornerRadius: 1.6)
+                    .strokeBorder(lineWidth: 1.25)
+                    .frame(width: t.width, height: t.height)
+                    .offset(x: t.minX + inset, y: t.minY)
+            }
+        }
+        .frame(width: 16, height: 14, alignment: .topLeading)
+        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: mode)
+    }
+}

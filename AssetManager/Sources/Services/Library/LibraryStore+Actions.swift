@@ -1,0 +1,419 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+extension LibraryStore {
+    func toggleFavorite(_ item: AssetItem) {
+        let path = item.id
+        let favTitle = builtInTitle(for: .favorites)
+        if favoritePaths.contains(path) {
+            favoritePaths.remove(path)
+            catalog.saveFavorites(favoritePaths)
+            showToast("Removed from \(favTitle)", icon: "star", undoLabel: "Undo") { [weak self] in
+                guard let self else { return }
+                self.favoritePaths.insert(path)
+                self.catalog.saveFavorites(self.favoritePaths)
+                self.showToast("Restored to \(favTitle)", icon: "star.fill")
+            }
+        } else {
+            favoritePaths.insert(path)
+            catalog.saveFavorites(favoritePaths)
+            showToast("Added to \(favTitle)", icon: "star.fill")
+        }
+    }
+
+    func isFavorite(_ item: AssetItem) -> Bool {
+        favoritePaths.contains(item.id)
+    }
+
+    func addStorageRootViaPanel() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            let panel = NSOpenPanel()
+            panel.title = "Choose Local or ZimaOS SMB Folder"
+            panel.message = "Select a local folder or a mounted ZimaOS SMB share under /Volumes."
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.allowsMultipleSelection = false
+            panel.canCreateDirectories = true
+
+            let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+                guard response == .OK, let url = panel.url else { return }
+                Task { @MainActor [weak self] in
+                    self?.addStorageRoot(url: url)
+                }
+            }
+
+            if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+                panel.beginSheetModal(for: window, completionHandler: completion)
+            } else {
+                panel.begin(completionHandler: completion)
+            }
+        }
+    }
+
+    func addStorageRoot(url: URL, customName: String? = nil) {
+        let normalized = StorageDeviceResolver.normalizePath(url.standardizedFileURL.path)
+
+        // 1. Exact duplicate -> jump to it.
+        if let existing = roots.first(where: { StorageDeviceResolver.normalizePath($0.path) == normalized }) {
+            let devID = effectiveDeviceID(for: existing)
+            if collapsedDeviceIDs.remove(devID) != nil {
+                persistSidebarExpansion()
+            }
+            selection = .root(existing.id)
+            return
+        }
+
+        // 2. Subfolder of an existing root -> keep the parent as the sole owner and navigate straight to it.
+        if let parentRoot = roots.first(where: { StorageDeviceResolver.isPath(normalized, inside: $0.path) }) {
+            let devID = effectiveDeviceID(for: parentRoot)
+            if collapsedDeviceIDs.remove(devID) != nil {
+                persistSidebarExpansion()
+            }
+            expandedFolderPaths.insert(StorageDeviceResolver.normalizePath(parentRoot.path))
+            persistSidebarExpansion()
+            selection = .folder(URL(fileURLWithPath: normalized, isDirectory: true), rootID: parentRoot.id)
+            showToast("Already inside \(displayName(for: parentRoot))", icon: "folder")
+            return
+        }
+
+        // 3. Parent of one or more existing roots -> absorb child roots cleanly so no file has two owners.
+        let childRoots = roots.filter { StorageDeviceResolver.isPath($0.path, inside: normalized) }
+        let name = customName ?? url.lastPathComponent
+        let root = StorageRoot(name: name, path: normalized)
+
+        if !childRoots.isEmpty {
+            let childIDs = Set(childRoots.map(\.id))
+            roots.removeAll { childIDs.contains($0.id) }
+            for cid in childIDs {
+                subfoldersByRoot.removeValue(forKey: cid)
+                scanGenerationByRoot[cid, default: 0] += 1
+            }
+            // Reassign cached assets from absorbed child roots to the new parent until rescan completes.
+            allAssets = allAssets.map { item in
+                guard childIDs.contains(item.rootID) else { return item }
+                return AssetItem(
+                    url: item.url,
+                    rootID: root.id,
+                    filename: item.filename,
+                    fileExtension: item.fileExtension,
+                    mediaType: item.mediaType,
+                    fileSize: item.fileSize,
+                    dateModified: item.dateModified,
+                    dateAdded: item.dateAdded,
+                    pixelWidth: item.pixelWidth,
+                    pixelHeight: item.pixelHeight,
+                    durationSeconds: item.durationSeconds,
+                    sourceURL: item.sourceURL,
+                    sourceTool: item.sourceTool,
+                    metadataProbed: item.metadataProbed
+                )
+            }
+            catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
+        }
+
+        roots.append(root)
+        let devID = effectiveDeviceID(for: root)
+        if collapsedDeviceIDs.remove(devID) != nil {
+            persistSidebarExpansion()
+        }
+        persistRoots()
+        if !childRoots.isEmpty {
+            showToast("Combined into \(displayName(for: root))", icon: "folder.badge.plus")
+        }
+        // Counts as scanning straight away, so a brand-new empty view shows the loading screen, not "No assets".
+        activeScans += 1
+        selection = .root(root.id)
+        Task {
+            await refresh(roots: [root])
+            activeScans -= 1
+        }
+    }
+
+    func removeStorageRoot(_ root: StorageRoot) {
+        let previousIndex = roots.firstIndex(where: { $0.id == root.id }) ?? roots.count
+        let removedSubfolders = subfoldersByRoot[root.id]
+        let removedAssets = allAssets.filter { $0.rootID == root.id }
+        let removedDeviceID = effectiveDeviceID(for: root)
+        let previousSelection = selection
+        let remainingOnSameDevice = roots.filter { $0.id != root.id && effectiveDeviceID(for: $0) == removedDeviceID }
+        let shouldResetSelection: Bool
+        switch selection {
+        case .root(let id) where id == root.id:
+            shouldResetSelection = true
+        case .folder(_, let rootID) where rootID == root.id:
+            shouldResetSelection = true
+        case .device(let devID) where devID == removedDeviceID && remainingOnSameDevice.isEmpty:
+            shouldResetSelection = true
+        default:
+            shouldResetSelection = false
+        }
+
+        let removedIDs = Set(removedAssets.map(\.id))
+        scanGenerationByRoot[root.id, default: 0] += 1
+        roots.removeAll { $0.id == root.id }
+        subfoldersByRoot.removeValue(forKey: root.id)
+        allAssets.removeAll { $0.rootID == root.id }
+        if let sel = selectedAssetID, removedIDs.contains(sel) {
+            selectedAssetID = nil
+        }
+        if let lb = lightboxAssetID, removedIDs.contains(lb) {
+            endHeroZoomNow()
+            lightboxAssetID = nil
+        }
+        if shouldResetSelection {
+            selection = .allAssets
+        }
+        persistRoots()
+        catalog.saveAssets([], forRootIDs: [root.id], subfolders: subfoldersByRoot)
+        if previewPrepTask != nil { prepareSmallCopies() }
+
+        let rootLabel = displayName(for: root)
+        showToast("Removed \(rootLabel)", icon: "folder.badge.minus", undoLabel: "Undo") { [weak self] in
+            guard let self else { return }
+            let norm = StorageDeviceResolver.normalizePath(root.path)
+            let overlaps = self.roots.contains {
+                let p = StorageDeviceResolver.normalizePath($0.path)
+                return p == norm || StorageDeviceResolver.isPath(norm, inside: p) || StorageDeviceResolver.isPath(p, inside: norm)
+            }
+            guard !overlaps else { return }
+            let insertAt = min(previousIndex, self.roots.count)
+            self.roots.insert(root, at: insertAt)
+            if let removedSubfolders {
+                self.subfoldersByRoot[root.id] = removedSubfolders
+            }
+            let existingPaths = Set(self.allAssets.map(\.id))
+            let dedupedRestored = removedAssets.filter { !existingPaths.contains($0.id) }
+            self.allAssets = (self.allAssets + dedupedRestored).sorted { $0.dateModified > $1.dateModified }
+            if shouldResetSelection {
+                self.selection = previousSelection
+            }
+            self.persistRoots()
+            self.catalog.saveAssets(dedupedRestored, forRootIDs: [root.id], subfolders: self.subfoldersByRoot)
+            self.showToast("Restored \(rootLabel)", icon: "folder")
+        }
+    }
+
+    func revealInFinder(_ item: AssetItem) {
+        NSWorkspace.shared.activateFileViewerSelecting([item.url])
+    }
+
+    func copyPath(_ item: AssetItem) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(item.url.path, forType: .string)
+        showToast("Copied path", icon: "doc.on.doc")
+    }
+
+    func trashItem(_ item: AssetItem) {
+        do {
+            var trashedURL: NSURL?
+            try FileManager.default.trashItem(at: item.url, resultingItemURL: &trashedURL)
+            // Bump scan generation so an in-flight scan cannot resurrect the trashed item.
+            scanGenerationByRoot[item.rootID, default: 0] += 1
+            allAssets.removeAll { $0.id == item.id }
+            let wasFavorite = favoritePaths.remove(item.url.path) != nil
+            if wasFavorite {
+                catalog.saveFavorites(favoritePaths)
+            }
+            var removedFromFolderIDs: [UUID] = []
+            for idx in libraryFolders.indices {
+                if libraryFolders[idx].assetPaths.contains(item.url.path) {
+                    removedFromFolderIDs.append(libraryFolders[idx].id)
+                    libraryFolders[idx].assetPaths.removeAll { $0 == item.url.path }
+                }
+            }
+            if !removedFromFolderIDs.isEmpty { persistLibrarySidebar() }
+            catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
+            if selectedAssetID == item.id { selectedAssetID = nil }
+            if lightboxAssetID == item.id {
+                endHeroZoomNow()
+                lightboxAssetID = nil
+            }
+
+            let originalURL = item.url
+            if let movedTo = trashedURL as URL? {
+                showToast("Moved \(item.filename) to Trash", icon: "trash", undoLabel: "Undo") { [weak self] in
+                    guard let self else { return }
+                    do {
+                        try FileManager.default.moveItem(at: movedTo, to: originalURL)
+                        guard self.roots.contains(where: { $0.id == item.rootID }) else {
+                            self.showToast("Restored \(item.filename) to disk", icon: "arrow.uturn.backward")
+                            return
+                        }
+                        self.scanGenerationByRoot[item.rootID, default: 0] += 1
+                        if !self.allAssets.contains(where: { $0.id == item.id }) {
+                            self.allAssets.append(item)
+                            self.allAssets.sort { $0.dateModified != $1.dateModified ? $0.dateModified > $1.dateModified : $0.id < $1.id }
+                        }
+                        if wasFavorite {
+                            self.favoritePaths.insert(originalURL.path)
+                            self.catalog.saveFavorites(self.favoritePaths)
+                        }
+                        if !removedFromFolderIDs.isEmpty {
+                            for id in removedFromFolderIDs {
+                                if let idx = self.libraryFolders.firstIndex(where: { $0.id == id }),
+                                   !self.libraryFolders[idx].assetPaths.contains(originalURL.path) {
+                                    self.libraryFolders[idx].assetPaths.append(originalURL.path)
+                                }
+                            }
+                            self.persistLibrarySidebar()
+                        }
+                        self.catalog.replaceAllAssets(self.allAssets, subfolders: self.subfoldersByRoot)
+                        self.selectedAssetID = item.id
+                        self.showToast("Restored \(item.filename)", icon: "arrow.uturn.backward")
+                    } catch {
+                        self.showToast("Couldn't restore file", icon: "exclamationmark.triangle", isError: true)
+                    }
+                }
+            } else {
+                showToast("Moved \(item.filename) to Trash", icon: "trash")
+            }
+        } catch {
+            showToast("Couldn't move to Trash", icon: "exclamationmark.triangle", isError: true)
+        }
+    }
+
+    func stepGridSelection(_ direction: GridNavDirection) {
+        let list = filteredAssets
+        guard !list.isEmpty else { return }
+
+        guard let currentID = selectedAssetID,
+              let idx = list.firstIndex(where: { $0.id == currentID }) else {
+            selectedAssetID = list[0].id
+            keyboardNavTrigger += 1
+            return
+        }
+
+        // Reuse cached grid frames when current width/layout matches so arrow-key navigation in big folders is instant.
+        let frames: [CGRect]
+        if let cached = drag.cachedLayout,
+           cached.key.listVersion == listVersion,
+           cached.key.mode == viewMode,
+           cached.key.columns == renderedGridColumns,
+           abs(cached.key.width - gridLayoutWidth) < 0.5,
+           cached.key.columnMemoryVersion == (viewMode == .masonry ? columnMemoryVersion : 0),
+           cached.key.mosaicRolesVersion == (viewMode == .mosaic ? mosaicRolesVersion : 0),
+           cached.result.frames.count == list.count {
+            frames = cached.result.frames
+        } else {
+            frames = AssetGalleryLayout.computeFrames(
+                containerWidth: gridLayoutWidth,
+                columns: renderedGridColumns,
+                spacing: 14,
+                mode: viewMode,
+                aspectRatios: list.map(\.aspectRatio),
+                pixelSizes: list.map(\.pixelSize),
+                sizeSeeds: list.map(\.layoutSeed),
+                sizeRoles: mosaicRoleOverrides(for: list),
+                columnHints: columnHints(for: list, columns: renderedGridColumns),
+                count: list.count
+            ).frames
+        }
+        guard idx < frames.count else { return }
+
+        let current = frames[idx]
+        let indexed = Array(frames.enumerated())
+        let target: Int
+
+        // Justified and Mosaic tiles have no columns, so there are no clean columns to follow: left/right step
+        // through the reading order, up/down go to the nearest tile under or over the card's centre.
+        if viewMode.wholePictures {
+            switch direction {
+            case .right: target = min(idx + 1, list.count - 1)
+            case .left: target = max(idx - 1, 0)
+            case .down:
+                target = indexed
+                    .filter { $0.element.minY >= current.maxY - 1 && $0.element.minX <= current.midX && $0.element.maxX >= current.midX }
+                    .min(by: { $0.element.minY < $1.element.minY })?
+                    .offset ?? idx
+            case .up:
+                target = indexed
+                    .filter { $0.element.maxY <= current.minY + 1 && $0.element.minX <= current.midX && $0.element.maxX >= current.midX }
+                    .max(by: { $0.element.maxY < $1.element.maxY })?
+                    .offset ?? idx
+            }
+            if target != idx {
+                hoverFrozenAt = NSEvent.mouseLocation
+                selectedAssetID = list[target].id
+                keyboardNavTrigger += 1
+            }
+            return
+        }
+
+        switch direction {
+        case .down:
+            // Literally the next tile directly below in the exact same column
+            target = indexed
+                .filter { abs($0.element.minX - current.minX) < 1 && $0.element.minY > current.minY + 1 }
+                .min(by: { $0.element.minY < $1.element.minY })?
+                .offset ?? idx
+
+        case .up:
+            // Literally the previous tile directly above in the exact same column
+            target = indexed
+                .filter { abs($0.element.minX - current.minX) < 1 && $0.element.minY < current.minY - 1 }
+                .max(by: { $0.element.minY < $1.element.minY })?
+                .offset ?? idx
+
+        case .right:
+            let toRight = indexed.filter { $0.element.minX > current.minX + 1 }
+            if let nearestColX = toRight.map(\.element.minX).min() {
+                target = toRight
+                    .filter { abs($0.element.minX - nearestColX) < 1 }
+                    .min(by: { abs($0.element.midY - current.midY) < abs($1.element.midY - current.midY) })?
+                    .offset ?? idx
+            } else if let leftmostX = frames.map(\.minX).min() {
+                // Wrap from rightmost column to the next tile down in the leftmost column
+                target = indexed
+                    .filter { abs($0.element.minX - leftmostX) < 1 && $0.element.midY > current.midY }
+                    .min(by: { $0.element.midY < $1.element.midY })?
+                    .offset ?? idx
+            } else {
+                target = idx
+            }
+
+        case .left:
+            let toLeft = indexed.filter { $0.element.minX < current.minX - 1 }
+            if let nearestColX = toLeft.map(\.element.minX).max() {
+                target = toLeft
+                    .filter { abs($0.element.minX - nearestColX) < 1 }
+                    .min(by: { abs($0.element.midY - current.midY) < abs($1.element.midY - current.midY) })?
+                    .offset ?? idx
+            } else if let rightmostX = frames.map(\.minX).max() {
+                // Wrap from leftmost column to the previous tile up in the rightmost column
+                target = indexed
+                    .filter { abs($0.element.minX - rightmostX) < 1 && $0.element.midY < current.midY }
+                    .max(by: { $0.element.midY < $1.element.midY })?
+                    .offset ?? idx
+            } else {
+                target = idx
+            }
+        }
+
+        if target != idx {
+            hoverFrozenAt = NSEvent.mouseLocation
+            selectedAssetID = list[target].id
+            keyboardNavTrigger += 1
+        }
+    }
+
+    func stepLightbox(by offset: Int) {
+        endHeroZoomNow()
+        let list = filteredAssets
+        guard let currentID = lightboxAssetID else { return }
+        if let idx = list.firstIndex(where: { $0.id == currentID }) {
+            let next = idx + offset
+            guard list.indices.contains(next) else { return }
+            lightboxAssetID = list[next].id
+            selectedAssetID = list[next].id
+        } else if let fallback = offset >= 0 ? list.first : list.last {
+            // Viewed asset was filtered out (e.g., unfavorited inside Favorites): step cleanly to the next available item.
+            lightboxAssetID = fallback.id
+            selectedAssetID = fallback.id
+        } else {
+            lightboxAssetID = nil
+        }
+    }
+}

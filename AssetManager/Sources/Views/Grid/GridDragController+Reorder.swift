@@ -1,0 +1,407 @@
+import SwiftUI
+
+extension GridDragController {
+    /// Pointer position (global), from where the tile was grabbed plus how far it has travelled.
+    private var pointerGlobal: CGPoint {
+        CGPoint(x: liftStartOrigin.x + grabPoint.x + dragDelta.width,
+                y: liftStartOrigin.y + grabPoint.y + dragDelta.height)
+    }
+
+    private func startEdgeScrolling() {
+        stopEdgeScrolling()
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        // One step per screen refresh, in step with the display (a plain timer drifts against the
+        // refresh and judders). Common run-loop modes: the system drag runs its own tracking loop.
+        let target = EdgeScrollLinkTarget { [weak self] dt in self?.edgeScrollTick(dt: dt) }
+        let link = window.displayLink(target: target, selector: #selector(EdgeScrollLinkTarget.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        edgeLinkTarget = target
+        edgeLink = link
+    }
+
+    func stopEdgeScrolling() {
+        edgeLink?.invalidate()
+        edgeLink = nil
+        edgeLinkTarget = nil
+        edgeEnteredAt = nil
+        edgeDirection = 0
+        edgeVelocity = 0
+    }
+
+    private func edgeScrollTick(dt rawDt: CFTimeInterval) {
+        guard draggingID != nil, settleTarget == nil, !isOutsideWindow, gridViewport != .zero else {
+            edgeEnteredAt = nil
+            edgeVelocity = 0
+            return
+        }
+        let p = pointerGlobal
+        let vp = gridViewport
+        var direction: CGFloat = 0
+        var depth: CGFloat = 0
+        if p.x >= vp.minX, p.x <= vp.maxX {
+            if p.y < vp.minY + Self.edgeZone, scrollOffsetY > 0 {
+                direction = -1
+                depth = (vp.minY + Self.edgeZone - p.y) / Self.edgeZone
+            } else if p.y > vp.maxY - Self.edgeZone, scrollOffsetY < maxScrollOffsetY {
+                direction = 1
+                depth = (p.y - (vp.maxY - Self.edgeZone)) / Self.edgeZone
+            }
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = CGFloat(min(1.0 / 30.0, max(0, rawDt)))
+        guard direction != 0 else {
+            edgeEnteredAt = nil
+            edgeDirection = 0
+            edgeVelocity = 0
+            return
+        }
+        if edgeDirection != direction || edgeEnteredAt == nil {
+            edgeDirection = direction
+            edgeEnteredAt = now
+            edgeVelocity = 0
+            return
+        }
+        let elapsed = now - (edgeEnteredAt ?? now)
+        guard elapsed >= Self.edgeHold else { return }
+
+        let ramp = min(1, (elapsed - Self.edgeHold) / Self.edgeRamp)
+        let easedRamp = CGFloat(ramp * ramp * (3 - 2 * ramp))
+        let d = min(1, max(0, depth))
+        let targetVelocity = direction * Self.edgeMaxSpeed * (0.15 + 0.85 * d * d) * easedRamp
+        // Ease toward the target speed so small pointer wobbles don't make the scroll lurch.
+        edgeVelocity += (targetVelocity - edgeVelocity) * min(1, dt * 12)
+
+        let next = min(maxScrollOffsetY, max(0, scrollOffsetY + edgeVelocity * dt))
+        guard abs(next - scrollOffsetY) > 0.01 else { return }
+        let moved = next - scrollOffsetY
+        scrollOffsetY = next
+        scrollToY?(next)
+        // The grid moved under a still pointer: keep the drop target current.
+        updateDrop(at: CGPoint(x: p.x - layoutOrigin.x, y: p.y - layoutOrigin.y + moved))
+    }
+
+    func beginDrag(
+        itemID: String,
+        library: LibraryStore,
+        image: NSImage?,
+        grab: CGPoint
+    ) {
+        let items = library.filteredAssets
+        let columns = library.renderedGridColumns
+        let mode = library.viewMode
+        let width = library.gridLayoutWidth
+        let hints = mode == .masonry ? library.columnHints(for: items, columns: columns) : []
+        let roles = library.mosaicRoleOverrides(for: items)
+        beginDrag(
+            itemID: itemID,
+            items: items,
+            columns: columns,
+            mode: mode,
+            columnHints: hints,
+            sizeRoles: roles,
+            width: width,
+            image: image,
+            grab: grab
+        )
+    }
+
+    func beginDrag(
+        itemID: String,
+        items: [AssetItem],
+        columns: Int,
+        mode: GridViewMode,
+        columnHints: [Int],
+        sizeRoles: [Int],
+        width: CGFloat,
+        image: NSImage?,
+        grab: CGPoint
+    ) {
+        let ids = items.map(\.id)
+        let ratios = items.map(\.aspectRatio)
+        let frames = AssetGalleryLayout.computeFrames(
+            containerWidth: width,
+            columns: columns,
+            spacing: 14,
+            mode: mode,
+            aspectRatios: ratios,
+            pixelSizes: items.map(\.pixelSize),
+            sizeSeeds: items.map(\.layoutSeed),
+            sizeRoles: sizeRoles,
+            columnHints: columnHints,
+            count: items.count
+        ).frames
+
+        guard let idx = ids.firstIndex(of: itemID), idx < frames.count else { return }
+
+        draggingID = itemID
+        hoveredID = nil
+        hoveredStep = nil
+        snapshotIDs = ids
+        snapshotRatios = ratios
+        snapshotSizes = items.map(\.pixelSize)
+        snapshotSeeds = items.map(\.layoutSeed)
+        snapshotRoles = sizeRoles
+        if mode == .masonry, let first = frames.first {
+            let step = first.width + 14
+            snapshotHints = frames.map { Int(($0.minX / step).rounded()) }
+        } else {
+            snapshotHints = []
+        }
+        snapshotFrames = frames
+        snapshotColumns = columns
+        snapshotMode = mode
+        snapshotWidth = width
+        sourceIndex = idx
+        sourceFrame = frames[idx]
+        targetIndex = nil
+        targetColumn = nil
+        landingFrame = nil
+
+        settleToken = UUID()
+        didCommit = false
+        settleTarget = nil
+        settleClip = nil
+        isOutsideWindow = false
+        dragDelta = .zero
+        liftSize = frames[idx].size
+        liftImage = image
+        liftStartOrigin = CGPoint(x: layoutOrigin.x + frames[idx].minX, y: layoutOrigin.y + frames[idx].minY)
+        let tileSize = frames[idx].size
+        liftGrabAnchor = UnitPoint(
+            x: min(1, max(0, grab.x / max(1, tileSize.width))),
+            y: min(1, max(0, grab.y / max(1, tileSize.height)))
+        )
+        compactSize = Self.compactPreviewSize(tileWidth: tileSize.width, aspectRatio: ratios[idx])
+        hiddenID = itemID
+        grabPoint = grab
+        startEdgeScrolling()
+    }
+
+    /// Successful drop on the grid: the lifted tile flies into its new slot while the rest glide.
+    /// Returns the visible IDs and target index to commit, or nil if there is nothing to move.
+    /// The new order of the pictures on screen, and in Masonry every picture's column after the move
+    /// (only the moved one changes).
+    func commitDrop() -> (newOrder: [String], columns: [String: Int]?, columnCount: Int)? {
+        guard let id = draggingID, let src = sourceIndex, let position = targetIndex,
+              let landing = landingFrame else { return nil }
+        var newOrder = snapshotIDs
+        newOrder.remove(at: src)
+        newOrder.insert(id, at: min(position, newOrder.count))
+        var columns: [String: Int]? = nil
+        if snapshotHints.count == snapshotIDs.count {
+            var map = Dictionary(snapshotIDs.indices.map { (snapshotIDs[$0], snapshotHints[$0]) }, uniquingKeysWith: { a, _ in a })
+            if let targetColumn { map[id] = targetColumn }
+            columns = map
+        }
+        let result = (newOrder, columns, snapshotColumns)
+        didCommit = true
+        settle(into: landing, clip: .grid)
+        return result
+    }
+
+    /// Called when a carried tile is dropped onto a Library folder or Favorites in the sidebar.
+    func completeSidebarDrop() {
+        didCommit = true
+        endDrag()
+    }
+
+    /// The system drag ended. Commits were already handled in `commitDrop`; anything else flies back home,
+    /// except a successful copy out to another app, where the tile simply reappears in its slot.
+    func dragSessionEnded(operation: NSDragOperation) {
+        guard draggingID != nil, !didCommit else { return }
+        if isOutsideWindow && !operation.isEmpty {
+            endDrag()
+            return
+        }
+        isOutsideWindow = false
+        guard let src = sourceFrame else {
+            endDrag()
+            return
+        }
+        let home = CGRect(
+            x: layoutOrigin.x + src.minX,
+            y: layoutOrigin.y + src.minY,
+            width: src.width,
+            height: src.height
+        )
+        // Home in view: fly back whole (never cut off over the sidebar/top bar).
+        // Home scrolled out of view: fly toward it and slide under the top/bottom edge of the grid,
+        // like a picture being scrolled away, instead of drawing across the top bar.
+        let homeVisible = gridViewport == .zero || gridViewport.contains(home)
+        settle(into: src, clip: homeVisible ? .none : .gridTopAndBottom)
+    }
+
+    /// The grid moved on screen (scrolling, resizing). If the carried copy is still gliding into place, it
+    /// lives above the grid and wouldn't move with it, so hand over to the real tile right away instead.
+    func layoutMoved(to origin: CGPoint) {
+        if settleTarget != nil, origin != layoutOrigin {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { endDrag() }
+        }
+        layoutOrigin = origin
+    }
+
+    enum SettleClip { case none, grid, gridTopAndBottom }
+
+    private func settle(into layoutFrame: CGRect, clip: SettleClip) {
+        stopEdgeScrolling()
+        sourceFrame = nil
+        landingFrame = nil
+        targetIndex = nil
+        let target = CGRect(
+            x: layoutOrigin.x + layoutFrame.minX,
+            y: layoutOrigin.y + layoutFrame.minY,
+            width: layoutFrame.width,
+            height: layoutFrame.height
+        )
+        switch clip {
+        case _ where gridViewport == .zero, .none:
+            settleClip = nil
+        case .grid:
+            settleClip = gridViewport
+        case .gridTopAndBottom:
+            // Only the grid's top and bottom edges cut it off; sideways (over the sidebar) it stays whole.
+            settleClip = CGRect(x: gridViewport.minX - 10_000, y: gridViewport.minY,
+                                width: gridViewport.width + 20_000, height: gridViewport.height)
+        }
+        withAnimation(Self.settleAnimation) {
+            settleTarget = target
+        }
+        let token = settleToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleDuration) { [weak self] in
+            guard let self, self.settleToken == token else { return }
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { self.endDrag() }
+        }
+    }
+
+    /// Where the dragged picture would land: its position in the order with it taken out (`targetIndex`),
+    /// and in Masonry the column it joins (`targetColumn`).
+    /// - Masonry: the column under the pointer; above the first card in it whose middle is below the
+    ///   pointer. A gap between two cards means between those two; a card's top half means above it.
+    /// - Mosaic and Uniform: the card under (or nearest) the pointer; its left half means before it.
+    /// Before this, the nearest card's centre won and the picture took that card's place, so a drop
+    /// clearly between two cards could land in the next column or on the far side of a card.
+    func updateDrop(at point: CGPoint) {
+        guard settleTarget == nil, let srcIdx = sourceIndex, !snapshotFrames.isEmpty else { return }
+        let others = snapshotFrames.indices.filter { $0 != srcIdx }
+        guard !others.isEmpty else { return }
+
+        var position: Int          // index into `others` to insert before (others.count = at the end)
+        var column: Int? = nil
+        if snapshotMode == .masonry, snapshotHints.count == snapshotFrames.count {
+            let colWidth = snapshotFrames[srcIdx].width
+            let step = colWidth + 14
+            let col = min(max(0, Int(((point.x + 7) / step).rounded(.down))), max(0, snapshotColumns - 1))
+            column = col
+            let inColumn = others.enumerated().filter { snapshotHints[$0.element] == col }
+            if let below = inColumn.first(where: { snapshotFrames[$0.element].midY > point.y }) {
+                position = below.offset
+            } else if let last = inColumn.last {
+                position = last.offset + 1
+            } else {
+                // Empty column: after the last picture that sits above the pointer anywhere.
+                position = (others.lastIndex { snapshotFrames[$0].minY <= point.y } ?? -1) + 1
+            }
+        } else {
+            if let maxY = snapshotFrames.map(\.maxY).max(), point.y > maxY {
+                position = others.count
+            } else {
+                let hit: Int
+                if let direct = others.first(where: { snapshotFrames[$0].contains(point) }) {
+                    hit = direct
+                } else {
+                    hit = others.min(by: { a, b in
+                        hypot(snapshotFrames[a].midX - point.x, snapshotFrames[a].midY - point.y)
+                            < hypot(snapshotFrames[b].midX - point.x, snapshotFrames[b].midY - point.y)
+                    })!
+                }
+                let hitPos = others.firstIndex(of: hit)!
+                position = point.x < snapshotFrames[hit].midX ? hitPos : hitPos + 1
+            }
+        }
+
+        var order = others
+        order.insert(srcIdx, at: position)
+        let unchanged = order == Array(snapshotFrames.indices)
+            && (column == nil || column == snapshotHints[srcIdx])
+        if unchanged {
+            targetIndex = nil
+            targetColumn = nil
+            landingFrame = nil
+            return
+        }
+        if targetIndex == position, targetColumn == column { return }
+        targetIndex = position
+        targetColumn = column
+
+        // The honest landing slot: lay out the new order (only the moved picture changes column).
+        var hints: [Int] = []
+        if !snapshotHints.isEmpty {
+            hints = order.map { $0 == srcIdx ? (column ?? snapshotHints[srcIdx]) : snapshotHints[$0] }
+        }
+        let newFrames = AssetGalleryLayout.computeFrames(
+            containerWidth: snapshotWidth,
+            columns: snapshotColumns,
+            spacing: 14,
+            mode: snapshotMode,
+            aspectRatios: order.map { snapshotRatios[$0] },
+            pixelSizes: snapshotSizes.count == order.count ? order.map { snapshotSizes[$0] } : [],
+            sizeSeeds: snapshotSeeds.count == order.count ? order.map { snapshotSeeds[$0] } : [],
+            sizeRoles: snapshotRoles.count == order.count ? order.map { snapshotRoles[$0] } : [],
+            columnHints: hints,
+            count: order.count
+        ).frames
+        landingFrame = position < newFrames.count ? newFrames[position] : nil
+    }
+
+    func clearTarget() {
+        targetIndex = nil
+        targetColumn = nil
+        landingFrame = nil
+    }
+
+    func endDrag() {
+        stopEdgeScrolling()
+        settleToken = UUID()
+        didCommit = false
+        hiddenID = nil
+        liftImage = nil
+        settleTarget = nil
+        settleClip = nil
+        isOutsideWindow = false
+        dragDelta = .zero
+        draggingID = nil
+        sourceFrame = nil
+        targetIndex = nil
+        targetColumn = nil
+        landingFrame = nil
+        sourceIndex = nil
+        snapshotIDs = []
+        snapshotRatios = []
+        snapshotSizes = []
+        snapshotSeeds = []
+        snapshotRoles = []
+        snapshotHints = []
+        snapshotFrames = []
+    }
+}
+
+/// Bridges a display link (which needs an Objective-C target) to the drag controller.
+@MainActor
+final class EdgeScrollLinkTarget: NSObject {
+    private let onTick: (CFTimeInterval) -> Void
+    private var lastTimestamp: CFTimeInterval?
+
+    init(onTick: @escaping (CFTimeInterval) -> Void) {
+        self.onTick = onTick
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        let dt = lastTimestamp.map { link.timestamp - $0 } ?? link.duration
+        lastTimestamp = link.timestamp
+        onTick(dt)
+    }
+}

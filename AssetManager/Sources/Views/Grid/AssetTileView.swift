@@ -1,0 +1,275 @@
+import SwiftUI
+
+/// Where a newly built card sits relative to the viewport when created, so visible cards get immediate
+/// local decoding, ahead cards prefetch at low priority, and cards behind the scroll direction never cut in line.
+enum TileLoadZone: Sendable {
+    case visible
+    case ahead
+    case behind
+}
+
+/// Featherweight pure-SwiftUI grid card: zero per-card AppKit NSViews, zero per-card tracking areas,
+/// zero per-card context menus, and zero per-card scroll-visibility observers. All pointer, hover,
+/// drag, and context-menu handling is consolidated into the single `GridInteractionOverlay` above the grid.
+struct AssetTileView: View, Equatable {
+    let item: AssetItem
+    let library: LibraryStore
+    /// Mosaic: this card's size (0 small, 1 medium, 2 big), shown with − and + in its name bar on hover.
+    var mosaicRole: Int? = nil
+    /// Grid preview size this card needs to look sharp (see ThumbnailCache.gridTier).
+    let previewTier: Int
+    /// Passed in by `GridContent` so selecting/hovering only re-renders the 2 affected tiles.
+    let isSelected: Bool
+    let isHovered: Bool
+    let hoveredStep: Int?
+    /// Driven by `GridContent`'s coarse window (never per-frame `.onScrollVisibilityChange`).
+    let isInViewport: Bool
+    /// Only used when a brand-new card is initialized (excluded from `==` so scrolling never rebuilds existing cards).
+    let initialZone: TileLoadZone
+
+    @ViewState private var thumbnail: NSImage?
+    /// Current decoded tier held in `thumbnail` (0 = none, 80 = micro, 560 = small, 1600 = large).
+    @ViewState private var loadedTier: Int = 0
+
+    nonisolated static func == (lhs: AssetTileView, rhs: AssetTileView) -> Bool {
+        lhs.item == rhs.item
+            && lhs.mosaicRole == rhs.mosaicRole
+            && lhs.previewTier == rhs.previewTier
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isHovered == rhs.isHovered
+            && lhs.hoveredStep == rhs.hoveredStep
+            && lhs.isInViewport == rhs.isInViewport
+    }
+
+    init(item: AssetItem, library: LibraryStore, mosaicRole: Int? = nil,
+         previewTier: Int, isSelected: Bool, isHovered: Bool, hoveredStep: Int?,
+         isInViewport: Bool, initialZone: TileLoadZone = .visible) {
+        self.item = item
+        self.library = library
+        self.mosaicRole = mosaicRole
+        self.previewTier = previewTier
+        self.isSelected = isSelected
+        self.isHovered = isHovered
+        self.hoveredStep = hoveredStep
+        self.isInViewport = isInViewport
+        self.initialZone = initialZone
+        // Pure 0ms RAM lookup on frame 1 (1,600 -> 560 -> 80 micro), never decoding on the main thread.
+        if let best = ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: previewTier) {
+            _thumbnail = SwiftUI.State(initialValue: best.image)
+            _loadedTier = SwiftUI.State(initialValue: best.tier)
+        } else {
+            _thumbnail = SwiftUI.State(initialValue: nil)
+            _loadedTier = SwiftUI.State(initialValue: 0)
+        }
+    }
+
+    /// Hidden while a copy of it fades on screen during a rearrange (see GhostCards).
+    private var isGlideHidden: Bool { library.drag.glideHidden.contains(item.id) }
+
+    private var showsSizeButtons: Bool {
+        mosaicRole != nil && isHovered
+    }
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            // Fills the tile without a GeometryReader, so moving/resizing doesn't re-measure every frame.
+            Color.clear
+                .overlay {
+                    if let thumbnail {
+                        Image(nsImage: thumbnail)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    } else {
+                        StudioTheme.bgSurface
+                            .overlay {
+                                Image(systemName: item.mediaType == .video ? "film" : "photo")
+                                    .font(.system(size: 18, weight: .light))
+                                    .foregroundStyle(StudioTheme.textMuted.opacity(0.5))
+                            }
+                    }
+                }
+                .clipped()
+
+            // Subtle Format / Duration Badge (top-right)
+            if let badge = item.badgeText {
+                Text(badge)
+                    .font(StudioTheme.mono(10, weight: .medium))
+                    .foregroundStyle(StudioTheme.textPrimary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(Color.black.opacity(0.72))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4)
+                                    .stroke(Color.white.opacity(0.12), lineWidth: 0.75)
+                            )
+                    )
+                    .padding(8)
+            }
+
+            // Quiet Hover / Selection Bottom Scrim
+            if isHovered || isSelected {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 8) {
+                        Text(library.displayName(for: item))
+                            .font(StudioTheme.ui(11, weight: .medium))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.trailing, showsSizeButtons ? SizeStepMetrics.totalWidth : 0)
+                    .padding(.vertical, 7)
+                    .background(Color.black.opacity(0.74))
+                }
+            }
+        }
+        // Move and resize the whole tile as one piece during reflows and column changes.
+        .geometryGroup()
+        .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
+        .overlay(
+            RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                .stroke(
+                    isSelected ? StudioTheme.accentFocus : Color.white.opacity(isHovered ? 0.16 : 0.06),
+                    lineWidth: isSelected ? 2 : 1
+                )
+        )
+        .overlay(alignment: .bottomTrailing) {
+            if showsSizeButtons, let role = mosaicRole {
+                HStack(spacing: SizeStepMetrics.spacing) {
+                    SizeStepButton(symbol: "minus", enabled: role > 0, hovered: hoveredStep == -1)
+                    SizeStepButton(symbol: "plus", enabled: role < 2, hovered: hoveredStep == 1)
+                }
+                .padding(.trailing, SizeStepMetrics.trailing)
+                .padding(.bottom, SizeStepMetrics.bottom)
+            }
+        }
+        .opacity(library.drag.hiddenID == item.id || isGlideHidden ? 0 : 1)
+        .animation(nil, value: isGlideHidden)
+        .allowsHitTesting(false)
+        // Stable base-preview load (upgrades micro/empty -> 560px): keyed by file identity + mod stamp so
+        // crossing onto screen never cancels it, while in-place file edits still reload fresh pixels.
+        .task(id: "\(item.id)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSinceReferenceDate))") {
+            let base = ThumbnailCache.smallTier
+            if loadedTier >= base { return }
+            if initialZone == .behind && !isInViewport { return }
+            if let best = ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: previewTier),
+               best.tier > loadedTier {
+                thumbnail = best.image
+                loadedTier = best.tier
+                if loadedTier >= base { return }
+            }
+            if let img = await ThumbnailCache.shared.thumbnail(
+                for: item, maxPixelSize: CGFloat(base), generate: false,
+                highPriority: isInViewport || initialZone == .visible
+            )?.nsImage, !Task.isCancelled, loadedTier < base {
+                thumbnail = img
+                loadedTier = base
+            }
+        }
+        .task(id: "\(item.id)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSinceReferenceDate))|\(isInViewport ? previewTier : 0)") {
+            let base = ThumbnailCache.smallTier
+            guard isInViewport else {
+                if loadedTier > base,
+                   let quick = ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: base),
+                   quick !== thumbnail {
+                    thumbnail = quick
+                    loadedTier = base
+                }
+                return
+            }
+            let tier = previewTier
+            if let best = ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: tier),
+               best.tier > loadedTier {
+                thumbnail = best.image
+                loadedTier = best.tier
+            }
+            if loadedTier < base,
+               let img = await ThumbnailCache.shared.thumbnail(
+                   for: item, maxPixelSize: CGFloat(base), highPriority: true
+               )?.nsImage,
+               !Task.isCancelled, loadedTier < base {
+                thumbnail = img
+                loadedTier = base
+            }
+            guard !Task.isCancelled, tier > base, loadedTier < tier else { return }
+            if ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: tier) == nil {
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled else { return }
+            }
+            if let img = await ThumbnailCache.shared.thumbnail(
+                for: item, maxPixelSize: CGFloat(tier), highPriority: true
+            )?.nsImage, !Task.isCancelled {
+                thumbnail = img
+                loadedTier = tier
+            }
+        }
+    }
+}
+
+/// Single overlay over AssetGalleryLayout drawing the empty slot the carried tile was picked up from.
+/// No target highlight: the landing spot is computed silently and only used for the drop glide.
+struct GridDragOverlay: View {
+    let controller: GridDragController
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if let src = controller.sourceFrame {
+                RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                    .strokeBorder(StudioTheme.borderStrong, lineWidth: 1)
+                    .frame(width: src.width, height: src.height)
+                    .offset(x: src.minX, y: src.minY)
+            }
+
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Native AppKit drag source & click handler:
+/// - Single click: instant 0ms selection
+/// - Double click: opens Lightbox
+/// - Control-click: passes through to context menu
+/// - Drag inside window: 1:1 full-size tile snapshot at exact tile bounds
+/// - Drag outside window (Finder, Desktop, Figma, Slack, etc.): swaps to compact thumbnail preview with `.copy` ONLY
+/// Where the Mosaic − and + buttons sit in a card's name bar (bottom-right). Shared by the drawing and
+/// the card's click handling, so a click lands on exactly the button you see.
+enum SizeStepMetrics {
+    static let size: CGFloat = 20
+    static let spacing: CGFloat = 3
+    static let trailing: CGFloat = 5
+    static let bottom: CGFloat = 4
+    static var totalWidth: CGFloat { size * 2 + spacing + trailing }
+
+    /// -1 for −, 1 for +, nil elsewhere. `point` is measured from the card's top-left. The hit area is a
+    /// little larger than the drawn circle.
+    static func step(at point: CGPoint, cardSize: CGSize) -> Int? {
+        let slop: CGFloat = 2
+        let top = cardSize.height - bottom - size - slop
+        guard point.y >= top, point.y <= cardSize.height else { return nil }
+        let plusLeft = cardSize.width - trailing - size
+        let minusLeft = plusLeft - spacing - size
+        if point.x >= plusLeft - slop, point.x <= cardSize.width { return 1 }
+        if point.x >= minusLeft - slop, point.x < plusLeft - slop { return -1 }
+        return nil
+    }
+}
+
+/// One of the Mosaic − and + buttons: a small circle in the name bar.
+struct SizeStepButton: View {
+    let symbol: String
+    let enabled: Bool
+    let hovered: Bool
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(enabled ? StudioTheme.textPrimary : StudioTheme.textMuted.opacity(0.45))
+            .frame(width: SizeStepMetrics.size, height: SizeStepMetrics.size)
+            .background(Circle().fill(Color.white.opacity(enabled && hovered ? 0.26 : 0.12)))
+            .animation(.easeOut(duration: 0.1), value: hovered)
+    }
+}

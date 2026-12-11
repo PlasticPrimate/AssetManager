@@ -1,0 +1,466 @@
+import SwiftUI
+
+/// Unified single-identity SwiftUI Layout for Masonry, Mosaic and Uniform.
+/// Because every tile keeps the exact same view identity across column changes and mode switches,
+/// SwiftUI physically glides and resizes every image with zero cross-dissolve or ghosting.
+struct AssetGalleryLayout: Layout {
+    let columns: Int
+    let spacing: CGFloat
+    let mode: GridViewMode
+    /// One per picture in the view, built or not.
+    let aspectRatios: [CGFloat]
+    /// Real pixel sizes, one per picture (Mosaic only; empty otherwise).
+    var pixelSizes: [CGSize] = []
+    /// Mosaic: each picture's fixed nudge seed (AssetItem.layoutSeed); empty otherwise.
+    var sizeSeeds: [UInt64] = []
+    /// Mosaic: sizes chosen with − and + per picture (-1 = automatic); empty when none.
+    var sizeRoles: [Int] = []
+    /// Remembered Masonry column per picture (-1 = none; empty when not remembering).
+    var columnHints: [Int] = []
+    /// O(1) cache key for Mosaic slice trees so width/column layout passes skip hashing all items.
+    var fastMosaicCacheKey: Int? = nil
+    /// Precomputed true aspect ratios for Justified/Mosaic so live resizes skip remapping N items.
+    var precomputedTrueRatios: [CGFloat] = []
+    /// Precomputed column assignments & cumulative inverse ratios for O(1)/O(visible) Masonry resizes.
+    var masonryPlan: MasonryResizePlan? = nil
+    /// Shared 1-slot live-width cache so `keepTopCard` and `AssetGalleryLayout` never compute twice.
+    var liveResizeBox: GridDragController.LiveResizeLayoutBox? = nil
+    var listVersion: Int = -1
+    var columnMemoryVersion: Int = 0
+    var mosaicRolesVersion: Int = 0
+    /// Which pictures the subviews are (in order). nil = every picture is built.
+    var builtIndices: [Int]? = nil
+    /// Settled-width frames already computed by `GridContent`, so scrolling never runs `computeFrames` twice.
+    var precomputedWidth: CGFloat = -1
+    var precomputedResult: LayoutResult? = nil
+
+    struct LayoutResult {
+        let frames: [CGRect]
+        let totalHeight: CGFloat
+    }
+
+    /// Column assignments in Masonry never change with width (judged at fixed 240pt), so each card's
+    /// frame at any live width `W` is an O(1) linear formula: `y = colWidth(W) * invSumAbove + spacing * countAbove`.
+    struct MasonryResizePlan {
+        struct Slot {
+            let col: Int
+            let invRatio: CGFloat
+            let invSumAbove: CGFloat
+            let countAbove: Int
+        }
+        let columns: Int
+        let spacing: CGFloat
+        let slots: [Slot]
+        let colTotalInvSum: [CGFloat]
+        let colTotalCount: [Int]
+
+        func colWidth(for containerWidth: CGFloat) -> CGFloat {
+            let colCount = max(1, columns)
+            return max(40, (containerWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
+        }
+
+        func totalHeight(for containerWidth: CGFloat) -> CGFloat {
+            guard !slots.isEmpty, containerWidth.isFinite, containerWidth > 0 else { return 0 }
+            let cw = colWidth(for: containerWidth)
+            var maxH: CGFloat = 0
+            for c in 0..<colTotalInvSum.count {
+                let h = cw * colTotalInvSum[c] + spacing * CGFloat(colTotalCount[c])
+                if h > maxH { maxH = h }
+            }
+            return max(0, maxH - spacing)
+        }
+
+        func frame(at idx: Int, containerWidth: CGFloat) -> CGRect {
+            let cw = colWidth(for: containerWidth)
+            let s = slots[idx]
+            let x = CGFloat(s.col) * (cw + spacing)
+            let y = cw * s.invSumAbove + spacing * CGFloat(s.countAbove)
+            return CGRect(x: x, y: y, width: cw, height: cw * s.invRatio)
+        }
+    }
+
+    static func uniformTotalHeight(count: Int, containerWidth: CGFloat, columns: Int, spacing: CGFloat) -> CGFloat {
+        guard count > 0, containerWidth.isFinite, containerWidth > 0 else { return 0 }
+        let colCount = max(1, columns)
+        let cw = max(40, (containerWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
+        let rows = (count + colCount - 1) / colCount
+        return CGFloat(rows) * cw + CGFloat(max(0, rows - 1)) * spacing
+    }
+
+    /// Maps a live viewport `[liveOffsetY, liveOffsetY + viewportHeight]` at `liveWidth` into the exact
+    /// settled-layout Y band `[visTop, visBot]` in O(1)/O(log N), eliminating deep-scroll linear drift.
+    static func settledVisibleBand(
+        liveOffsetY: CGFloat,
+        viewportHeight: CGFloat,
+        liveWidth: CGFloat,
+        liveHeight: CGFloat,
+        settledFrames: [CGRect],
+        settledHeight: CGFloat,
+        mode: GridViewMode,
+        columns: Int,
+        spacing: CGFloat,
+        masonryPlan: MasonryResizePlan?,
+        liveFrames: [CGRect]?
+    ) -> (visTop: CGFloat, visBot: CGFloat) {
+        let pad: CGFloat = 20
+        let liveTop = max(0, liveOffsetY - pad)
+        let viewH = max(300, viewportHeight)
+        let liveBot = liveTop + viewH
+        let count = settledFrames.count
+        guard count > 0, settledHeight > 0 else { return (liveTop, liveBot) }
+        if abs(settledHeight - liveHeight) < 2 {
+            return (liveTop, liveBot)
+        }
+        let colCount = max(1, columns)
+        if mode == .uniform, liveWidth.isFinite, liveWidth > 40 {
+            let liveCW = max(40, (liveWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
+            let liveStep = liveCW + spacing
+            let r0 = max(0, Int(floor(liveTop / max(1, liveStep))))
+            let r1 = max(r0, Int(ceil(liveBot / max(1, liveStep))))
+            let i0 = min(count - 1, r0 * colCount)
+            let i1 = min(count - 1, (r1 + 1) * colCount - 1)
+            return (settledFrames[i0].minY, settledFrames[i1].maxY)
+        }
+        if mode == .masonry, let plan = masonryPlan, plan.slots.count == count, liveWidth.isFinite, liveWidth > 40 {
+            var lo = 0, hi = count - 1
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if plan.frame(at: mid, containerWidth: liveWidth).maxY < liveTop {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            let topIdx = lo
+            lo = topIdx; hi = count - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                if plan.frame(at: mid, containerWidth: liveWidth).minY > liveBot {
+                    hi = mid - 1
+                } else {
+                    lo = mid
+                }
+            }
+            let botIdx = lo
+            let slack = colCount * 2
+            let scanStart = max(0, topIdx - slack)
+            let scanEnd = min(count - 1, botIdx + slack)
+            var minSettled = CGFloat.infinity
+            var maxSettled: CGFloat = 0
+            for k in scanStart...scanEnd {
+                let lf = plan.frame(at: k, containerWidth: liveWidth)
+                if lf.maxY >= liveTop && lf.minY <= liveBot {
+                    let sf = settledFrames[k]
+                    if sf.minY < minSettled { minSettled = sf.minY }
+                    if sf.maxY > maxSettled { maxSettled = sf.maxY }
+                }
+            }
+            if minSettled.isFinite && maxSettled >= minSettled {
+                return (minSettled, maxSettled)
+            }
+            return (settledFrames[topIdx].minY, settledFrames[botIdx].maxY)
+        }
+        if let liveFrames, liveFrames.count == count {
+            var lo = 0, hi = count - 1
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if liveFrames[mid].maxY < liveTop { lo = mid + 1 } else { hi = mid }
+            }
+            let topIdx = lo
+            lo = topIdx; hi = count - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                if liveFrames[mid].minY > liveBot { hi = mid - 1 } else { lo = mid }
+            }
+            let botIdx = lo
+            let slack = 16
+            let scanStart = max(0, topIdx - slack)
+            let scanEnd = min(count - 1, botIdx + slack)
+            var minSettled = CGFloat.infinity
+            var maxSettled: CGFloat = 0
+            for k in scanStart...scanEnd {
+                let lf = liveFrames[k]
+                if lf.maxY >= liveTop && lf.minY <= liveBot {
+                    let sf = settledFrames[k]
+                    if sf.minY < minSettled { minSettled = sf.minY }
+                    if sf.maxY > maxSettled { maxSettled = sf.maxY }
+                }
+            }
+            if minSettled.isFinite && maxSettled >= minSettled {
+                return (minSettled, maxSettled)
+            }
+            return (settledFrames[topIdx].minY, settledFrames[botIdx].maxY)
+        }
+        let scale = settledHeight / max(1, liveHeight)
+        return (liveTop * scale, liveBot * scale)
+    }
+
+    static func uniformFrame(at idx: Int, containerWidth: CGFloat, columns: Int, spacing: CGFloat) -> CGRect {
+        let colCount = max(1, columns)
+        let cw = max(40, (containerWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
+        let col = idx % colCount
+        let row = idx / colCount
+        return CGRect(x: CGFloat(col) * (cw + spacing), y: CGFloat(row) * (cw + spacing), width: cw, height: cw)
+    }
+
+    static func computeMasonryWithPlan(
+        containerWidth: CGFloat,
+        columns: Int,
+        spacing: CGFloat,
+        aspectRatios: [CGFloat],
+        columnHints: [Int] = [],
+        count: Int
+    ) -> (result: LayoutResult, plan: MasonryResizePlan) {
+        let colCount = max(1, columns)
+        guard count > 0, containerWidth > 0 else {
+            return (
+                LayoutResult(frames: [], totalHeight: 0),
+                MasonryResizePlan(columns: colCount, spacing: spacing, slots: [], colTotalInvSum: [], colTotalCount: [])
+            )
+        }
+        let colWidth = max(40, (containerWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
+        var frames: [CGRect] = []
+        frames.reserveCapacity(count)
+        var slots: [MasonryResizePlan.Slot] = []
+        slots.reserveCapacity(count)
+        var colInvSum = Array(repeating: CGFloat(0), count: colCount)
+        var colCountSoFar = Array(repeating: 0, count: colCount)
+        var refHeights = Array(repeating: CGFloat(0), count: colCount)
+        let refWidth: CGFloat = 240
+        for idx in 0..<count {
+            let base = idx % colCount
+            var col = base
+            if base > 0, refHeights[base - 1] < refHeights[col] - 0.5 { col = base - 1 }
+            if base + 1 < colCount, refHeights[base + 1] < refHeights[col] - 0.5 { col = base + 1 }
+            if idx < columnHints.count, columnHints[idx] >= 0, columnHints[idx] < colCount { col = columnHints[idx] }
+            let rawRatio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
+            let safeRatio = (rawRatio.isFinite && rawRatio > 0) ? min(max(rawRatio, 0.35), 4.0) : 1.0
+            let invRatio = 1.0 / safeRatio
+            let invAbove = colInvSum[col]
+            let cntAbove = colCountSoFar[col]
+            slots.append(MasonryResizePlan.Slot(col: col, invRatio: invRatio, invSumAbove: invAbove, countAbove: cntAbove))
+            let x = CGFloat(col) * (colWidth + spacing)
+            let y = colWidth * invAbove + spacing * CGFloat(cntAbove)
+            let tileH = colWidth * invRatio
+            frames.append(CGRect(x: x, y: y, width: colWidth, height: tileH))
+            colInvSum[col] = invAbove + invRatio
+            colCountSoFar[col] = cntAbove + 1
+            refHeights[col] += refWidth * invRatio + spacing
+        }
+        let plan = MasonryResizePlan(
+            columns: colCount, spacing: spacing, slots: slots,
+            colTotalInvSum: colInvSum, colTotalCount: colCountSoFar
+        )
+        return (LayoutResult(frames: frames, totalHeight: plan.totalHeight(for: containerWidth)), plan)
+    }
+
+    static func computeFrames(
+        containerWidth: CGFloat,
+        columns: Int,
+        spacing: CGFloat,
+        mode: GridViewMode,
+        aspectRatios: [CGFloat],
+        pixelSizes: [CGSize] = [],
+        sizeSeeds: [UInt64] = [],
+        sizeRoles: [Int] = [],
+        columnHints: [Int] = [],
+        fastMosaicCacheKey: Int? = nil,
+        precomputedTrueRatios: [CGFloat]? = nil,
+        count: Int
+    ) -> LayoutResult {
+        guard count > 0 else {
+            return LayoutResult(frames: [], totalHeight: 0)
+        }
+        // SwiftUI sometimes asks how the grid would look in an endless or zero width (v0.5.99).
+        // Sanitize for ALL modes so Uniform/Masonry never produce NaN/Inf frames or crash Mosaic.
+        if !containerWidth.isFinite || containerWidth <= 0 {
+            if containerWidth <= 0 && containerWidth.isFinite {
+                return LayoutResult(frames: [], totalHeight: 0)
+            }
+            let fallback: CGFloat = 1000
+            return computeFrames(
+                containerWidth: fallback, columns: columns, spacing: spacing, mode: mode,
+                aspectRatios: aspectRatios, pixelSizes: pixelSizes, sizeSeeds: sizeSeeds, sizeRoles: sizeRoles,
+                columnHints: columnHints, fastMosaicCacheKey: fastMosaicCacheKey,
+                precomputedTrueRatios: precomputedTrueRatios, count: count
+            )
+        }
+        let colCount = max(1, columns)
+        let totalSpacing = spacing * CGFloat(colCount - 1)
+        let colWidth = max(40, (containerWidth - totalSpacing) / CGFloat(colCount))
+
+        var frames: [CGRect] = []
+        frames.reserveCapacity(count)
+
+        if mode == .justified {
+            return justifiedFrames(
+                containerWidth: containerWidth, unit: colWidth, spacing: spacing,
+                aspectRatios: aspectRatios, pixelSizes: pixelSizes,
+                precomputedTrueRatios: precomputedTrueRatios, count: count
+            )
+        }
+        if mode == .mosaic {
+            return mosaicFrames(
+                containerWidth: containerWidth, columns: colCount, unit: colWidth, spacing: spacing,
+                aspectRatios: aspectRatios, pixelSizes: pixelSizes, sizeSeeds: sizeSeeds,
+                sizeRoles: sizeRoles, fastCacheKey: fastMosaicCacheKey,
+                precomputedTrueRatios: precomputedTrueRatios, count: count
+            )
+        } else if mode == .uniform {
+            for idx in 0..<count {
+                let col = idx % colCount
+                let row = idx / colCount
+                let x = CGFloat(col) * (colWidth + spacing)
+                let y = CGFloat(row) * (colWidth + spacing)
+                frames.append(CGRect(x: x, y: y, width: colWidth, height: colWidth))
+            }
+            let rows = Int(ceil(Double(count) / Double(colCount)))
+            let totalH = CGFloat(rows) * colWidth + CGFloat(max(0, rows - 1)) * spacing
+            return LayoutResult(frames: frames, totalHeight: totalH)
+        } else {
+            // Shorter of the nearest columns (see below), so pictures side by side stay close in the order
+            // and moving one only reflows the pictures after it, like text. Dealing strictly row by row
+            // let columns drift apart, until side-by-side pictures were 15+ places apart in the order and
+            // a one-spot move sent pictures all over the screen jumping columns.
+            // A picture with a remembered column (Custom sort, see LibraryStore.columnHints) stays in it.
+            // Which column is shortest is judged at a fixed reference width, not the live one: the gaps
+            // stay 14 points while pictures scale with the window, so near-ties flipped as the window was
+            // resized and cards jumped columns. Now the columns only change with the column count.
+            var colHeights = Array(repeating: CGFloat(0), count: colCount)
+            var refHeights = Array(repeating: CGFloat(0), count: colCount)
+            let refWidth: CGFloat = 240
+            for idx in 0..<count {
+                // Nearest columns only: a picture goes into its Uniform column (idx % colCount) or the one
+                // beside it, whichever is shorter (its own on a tie). Any column let 46% of pictures jump two
+                // or more columns on a Uniform <-> Masonry switch; this caps it at one, and one step is
+                // enough to keep the columns nearly even (bottoms 545 vs 360pt apart in a 400-picture test).
+                let base = idx % colCount
+                var col = base
+                if base > 0, refHeights[base - 1] < refHeights[col] - 0.5 { col = base - 1 }
+                if base + 1 < colCount, refHeights[base + 1] < refHeights[col] - 0.5 { col = base + 1 }
+                if idx < columnHints.count, columnHints[idx] >= 0, columnHints[idx] < colCount { col = columnHints[idx] }
+                let rawRatio = idx < aspectRatios.count ? aspectRatios[idx] : 1.0
+                let safeRatio = (rawRatio.isFinite && rawRatio > 0) ? min(max(rawRatio, 0.35), 4.0) : 1.0
+                let tileH = colWidth / safeRatio
+                let x = CGFloat(col) * (colWidth + spacing)
+                frames.append(CGRect(x: x, y: colHeights[col], width: colWidth, height: tileH))
+                colHeights[col] += tileH + spacing
+                refHeights[col] += refWidth / safeRatio + spacing
+            }
+            let maxH = max(0, (colHeights.max() ?? 0) - spacing)
+            return LayoutResult(frames: frames, totalHeight: maxH)
+        }
+    }
+
+    private func computeFrames(containerWidth: CGFloat, count: Int) -> LayoutResult {
+        Self.computeFrames(
+            containerWidth: containerWidth,
+            columns: columns,
+            spacing: spacing,
+            mode: mode,
+            aspectRatios: aspectRatios,
+            pixelSizes: pixelSizes,
+            sizeSeeds: sizeSeeds,
+            sizeRoles: sizeRoles,
+            columnHints: columnHints,
+            fastMosaicCacheKey: fastMosaicCacheKey,
+            precomputedTrueRatios: precomputedTrueRatios.isEmpty ? nil : precomputedTrueRatios,
+            count: count
+        )
+    }
+
+
+    /// Positions for the last width, so sizing and placing in one layout pass share the work.
+    /// (SwiftUI rebuilds the cache whenever the layout's inputs change.)
+    struct Cache {
+        var width: CGFloat = -1
+        var result = LayoutResult(frames: [], totalHeight: 0)
+    }
+
+    func makeCache(subviews: Subviews) -> Cache { Cache() }
+
+    private func frames(for width: CGFloat, subviews: Subviews, cache: inout Cache) -> LayoutResult {
+        let count = builtIndices == nil ? subviews.count : aspectRatios.count
+        if let precomputedResult, abs(width - precomputedWidth) < 0.5,
+           precomputedResult.frames.count == count {
+            return precomputedResult
+        }
+        if abs(cache.width - width) < 0.25, cache.result.frames.count == count {
+            return cache.result
+        }
+        if let liveResizeBox, listVersion >= 0,
+           let shared = liveResizeBox.lookup(
+               listVersion: listVersion, mode: mode, columns: columns,
+               columnMemoryVersion: columnMemoryVersion, mosaicRolesVersion: mosaicRolesVersion,
+               width: width, count: count
+           ) {
+            cache = Cache(width: width, result: shared)
+            return shared
+        }
+        let result = computeFrames(containerWidth: width, count: count)
+        if let liveResizeBox, listVersion >= 0 {
+            liveResizeBox.store(
+                listVersion: listVersion, mode: mode, columns: columns,
+                columnMemoryVersion: columnMemoryVersion, mosaicRolesVersion: mosaicRolesVersion,
+                width: width, result: result
+            )
+        }
+        cache = Cache(width: width, result: result)
+        return result
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        let rawWidth = proposal.width ?? 1000
+        let width = rawWidth.isFinite ? max(0, rawWidth) : 1000
+        let count = builtIndices == nil ? subviews.count : aspectRatios.count
+        if mode == .uniform {
+            return CGSize(width: width, height: Self.uniformTotalHeight(count: count, containerWidth: width, columns: columns, spacing: spacing))
+        }
+        if mode == .masonry, let plan = masonryPlan, plan.columns == max(1, columns), plan.slots.count == count {
+            return CGSize(width: width, height: plan.totalHeight(for: width))
+        }
+        return CGSize(width: width, height: frames(for: width, subviews: subviews, cache: &cache).totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        guard bounds.width.isFinite, bounds.width > 0 else { return }
+        let count = builtIndices == nil ? subviews.count : aspectRatios.count
+        if mode == .uniform, bounds.width.isFinite {
+            for (k, subview) in subviews.enumerated() {
+                let idx = builtIndices.map { k < $0.count ? $0[k] : -1 } ?? k
+                guard idx >= 0, idx < count else { continue }
+                let f = Self.uniformFrame(at: idx, containerWidth: bounds.width, columns: columns, spacing: spacing)
+                subview.place(
+                    at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: f.width, height: f.height)
+                )
+            }
+            return
+        }
+        if mode == .masonry, bounds.width.isFinite, let plan = masonryPlan, plan.columns == max(1, columns), plan.slots.count == count {
+            for (k, subview) in subviews.enumerated() {
+                let idx = builtIndices.map { k < $0.count ? $0[k] : -1 } ?? k
+                guard idx >= 0, idx < count else { continue }
+                let f = plan.frame(at: idx, containerWidth: bounds.width)
+                subview.place(
+                    at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: f.width, height: f.height)
+                )
+            }
+            return
+        }
+        let result = frames(for: bounds.width, subviews: subviews, cache: &cache)
+        for (k, subview) in subviews.enumerated() {
+            let idx = builtIndices.map { k < $0.count ? $0[k] : -1 } ?? k
+            guard idx >= 0, idx < result.frames.count else { continue }
+            let f = result.frames[idx]
+            subview.place(
+                at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: f.width, height: f.height)
+            )
+        }
+    }
+}

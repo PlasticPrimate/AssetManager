@@ -620,5 +620,56 @@ struct AssetManagerTestMain {
             let roles = AssetGalleryLayout.mosaicRoles(pixelSizes: sizes, count: sizes.count)
             TestRunner.check(roles.count == 21 && roles.allSatisfy { (0...2).contains($0) }, "mosaicRoles produces valid deterministic roles with strict weak ordering")
         }
+
+        // 9. 5,000-photo big-folder layout & 60-frame live window resize performance smoke test
+        //    Guards against O(N²) regressions in Masonry, Uniform, Mosaic, and deep-scroll resize mapping
+        //    (generous budget accounts for -Onone debug builds while catching algorithmic blowups immediately).
+        do {
+            let n = 5000
+            let ratios: [CGFloat] = (0..<n).map { i in 0.65 + CGFloat(i % 9) * 0.15 }
+            let sizes: [CGSize] = ratios.map { r in CGSize(width: 1200 * r, height: 1200) }
+
+            let t0 = ProcessInfo.processInfo.systemUptime
+            let masonry = AssetGalleryLayout.computeMasonryWithPlan(
+                containerWidth: 1400, columns: 6, spacing: 14, aspectRatios: ratios, count: n
+            )
+            let uniform = AssetGalleryLayout.computeFrames(
+                containerWidth: 1400, columns: 6, spacing: 14, mode: .uniform, aspectRatios: ratios, count: n
+            )
+            let mosaicKey = GridDragController.mosaicCacheKey(listVersion: 5000, columns: 6, mosaicRolesVersion: 0)
+            let mosaic = AssetGalleryLayout.mosaicFrames(
+                containerWidth: 1400, columns: 6, unit: 220, spacing: 14,
+                aspectRatios: ratios, pixelSizes: sizes, fastCacheKey: mosaicKey, count: n
+            )
+            let tLayoutMs = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
+
+            // 60-frame live window resize sweep (1400pt -> 500pt) at mid-folder scroll depth
+            let t1 = ProcessInfo.processInfo.systemUptime
+            let settledH = masonry.result.totalHeight + 40
+            var validBands = 0
+            for step in 0..<60 {
+                let w = CGFloat(1400 - step * 15)
+                let liveH = masonry.plan.totalHeight(for: w) + 40
+                let liveY = masonry.plan.frame(at: n / 2, containerWidth: w).minY + 20
+                let band = AssetGalleryLayout.settledVisibleBand(
+                    liveOffsetY: liveY, viewportHeight: 900,
+                    liveWidth: w, liveHeight: liveH,
+                    settledFrames: masonry.result.frames, settledHeight: settledH,
+                    mode: .masonry, columns: 6, spacing: 14,
+                    masonryPlan: masonry.plan, liveFrames: nil
+                )
+                if band.visBot > band.visTop { validBands += 1 }
+            }
+            let tResizeMs = (ProcessInfo.processInfo.systemUptime - t1) * 1000.0
+
+            let countsOK = masonry.result.frames.count == n && uniform.frames.count == n && mosaic.frames.count == n && validBands == 60
+            // Release builds run ~10x faster; 2,500ms layout / 500ms 60-frame resize catches O(N²) on -Onone without thermal flake
+            let fastOK = tLayoutMs < 2500.0 && tResizeMs < 500.0
+            TestRunner.check(
+                countsOK && fastOK,
+                "5,000-photo layout + 60-frame live resize stays linear & fast (layout=\(Int(tLayoutMs))ms, 60-frame resize=\(Int(tResizeMs))ms)",
+                "countsOK=\(countsOK) layoutMs=\(Int(tLayoutMs)) resizeMs=\(Int(tResizeMs))"
+            )
+        }
     }
 }

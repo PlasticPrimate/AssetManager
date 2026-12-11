@@ -55,7 +55,7 @@ RELEASE_NOTES="..." ./scripts/release.sh   # bump, sign, publish a GitHub releas
 ./scripts/release.sh 0.6.0                 # explicit version
 ```
 
-- Builds use Command Line Tools and a copy of Sparkle in `Vendor/Sparkle`. That folder isn't in git: `scripts/fetch_sparkle.sh` downloads and verifies it, and the build and release scripts call it. `AssetManager.xcodeproj` is kept for anyone who prefers Xcode.
+- Builds use Command Line Tools and SwiftPM (`Package.swift`, which also opens directly in Xcode if preferred) plus a copy of Sparkle in `Vendor/Sparkle`. That folder isn't in git: `scripts/fetch_sparkle.sh` downloads and verifies it, and the build and release scripts call it.
 - The Sparkle signing key is stored outside the repo, in `~/.config/asset-manager/`. A copy is kept as a GitHub Actions secret for the cloud fallback (`.github/workflows/release.yml`).
 
 ## Roadmap

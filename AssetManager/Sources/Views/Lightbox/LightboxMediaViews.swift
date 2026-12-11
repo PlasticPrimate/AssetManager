@@ -1,0 +1,409 @@
+import AppKit
+import AVKit
+import SwiftUI
+
+/// Pure GPU layer-backed AppKit `NSScrollView` + `NSImageView` (matching macOS Preview):
+/// - Zero SwiftUI `NSHostingView` re-layout or texture re-upload on pinch start (0ms latency)
+/// - 120Hz cursor-centered trackpad pinch magnification + native inertia panning
+/// - Syncs slider only on pinch end (or throttled when top bar is visible) so SwiftUI never fights pinch
+struct ZoomableImageScrollView: NSViewRepresentable {
+    let image: NSImage
+    @Binding var zoomScale: Double
+    let contentSize: CGSize
+    let assetID: String
+    let isChromeless: Bool
+    let brightness: Double
+    let contrast: Double
+    let saturation: Double
+    let rotationDegrees: Double
+    let onToggleChromeless: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(zoomScale: $zoomScale, onToggleChromeless: onToggleChromeless)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = ResponsiveZoomScrollView()
+        let clipView = CenteringClipView()
+        clipView.drawsBackground = false
+        scrollView.contentView = clipView
+
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasHorizontalScroller = false
+        scrollView.hasVerticalScroller = false
+        scrollView.allowsMagnification = true
+        scrollView.minMagnification = 0.5
+        scrollView.maxMagnification = 12.0
+        scrollView.magnification = CGFloat(zoomScale)
+        scrollView.wantsLayer = true
+
+        let imageView = ClickableImageView()
+        imageView.wantsLayer = true
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        imageView.imageAlignment = .alignCenter
+        imageView.image = image
+        imageView.frame = NSRect(origin: .zero, size: contentSize)
+        imageView.onSingleClick = {
+            context.coordinator.onToggleChromeless()
+        }
+        scrollView.documentView = imageView
+
+        context.coordinator.scrollView = scrollView
+        context.coordinator.imageView = imageView
+        context.coordinator.lastAssetID = assetID
+        context.coordinator.isChromeless = isChromeless
+        context.coordinator.startObserving(scrollView)
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.zoomScale = $zoomScale
+        context.coordinator.isChromeless = isChromeless
+        context.coordinator.onToggleChromeless = onToggleChromeless
+
+        if let imageView = context.coordinator.imageView {
+            if imageView.image !== image {
+                imageView.image = image
+            }
+            let targetSize = NSSize(width: max(1, contentSize.width), height: max(1, contentSize.height))
+            Self.applyLayout(to: imageView, targetSize: targetSize, rotationDegrees: rotationDegrees)
+            if !context.coordinator.isLiveMagnifying, scrollView.magnification <= 1.001 {
+                let constrained = scrollView.contentView.constrainBoundsRect(scrollView.contentView.bounds)
+                if abs(scrollView.contentView.bounds.origin.x - constrained.origin.x) > 0.25
+                    || abs(scrollView.contentView.bounds.origin.y - constrained.origin.y) > 0.25 {
+                    scrollView.contentView.scroll(to: constrained.origin)
+                }
+            }
+
+            // Apply Core Image filters only when actively adjusting Quick Edit sliders (no blur-up jolt at handoff).
+            var filters: [CIFilter] = []
+            if abs(brightness) > 0.001 || abs(contrast - 1.0) > 0.001 || abs(saturation - 1.0) > 0.001,
+               let color = CIFilter(name: "CIColorControls") {
+                color.setValue(brightness, forKey: kCIInputBrightnessKey)
+                color.setValue(contrast, forKey: kCIInputContrastKey)
+                color.setValue(saturation, forKey: kCIInputSaturationKey)
+                filters.append(color)
+            }
+            if filters.isEmpty {
+                if !(imageView.contentFilters.isEmpty) {
+                    imageView.contentFilters = []
+                }
+            } else {
+                imageView.contentFilters = filters
+            }
+        }
+
+        // Photo changed: snap magnification back to 1.0 without animation
+        if context.coordinator.lastAssetID != assetID {
+            context.coordinator.lastAssetID = assetID
+            scrollView.magnification = 1.0
+            let constrained = scrollView.contentView.constrainBoundsRect(scrollView.contentView.bounds)
+            scrollView.contentView.scroll(to: constrained.origin)
+            return
+        }
+
+        // Only push SwiftUI zoomScale -> NSScrollView when not actively pinching on trackpad
+        if !context.coordinator.isLiveMagnifying {
+            let desired = CGFloat(zoomScale)
+            if abs(scrollView.magnification - desired) > 0.005 {
+                let doc = scrollView.documentView
+                let center = NSPoint(
+                    x: (doc?.bounds.midX ?? contentSize.width / 2),
+                    y: (doc?.bounds.midY ?? contentSize.height / 2)
+                )
+                scrollView.setMagnification(desired, centeredAt: center)
+            }
+        }
+    }
+
+    /// Resets `frameCenterRotation` and `frame.origin` before resizing so rotating a photo 90°/270°
+    /// and stepping to the next photo never permanently corrupts `imageView.frame.origin`.
+    @MainActor
+    static func applyLayout(to imageView: NSImageView, targetSize: NSSize, rotationDegrees: Double) {
+        let targetRot = CGFloat(-rotationDegrees)
+        let rotChanged = abs(imageView.frameCenterRotation - targetRot) > 0.01
+        let sizeChanged = abs(imageView.bounds.width - targetSize.width) > 0.25
+            || abs(imageView.bounds.height - targetSize.height) > 0.25
+        let originDrifted = abs(targetRot) < 0.01
+            && (abs(imageView.frame.origin.x) > 0.25 || abs(imageView.frame.origin.y) > 0.25)
+        guard rotChanged || sizeChanged || originDrifted else { return }
+        imageView.frameCenterRotation = 0
+        imageView.frame = NSRect(origin: .zero, size: targetSize)
+        if abs(targetRot) > 0.01 {
+            imageView.frameCenterRotation = targetRot
+        }
+    }
+
+    static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        coordinator.stopObserving()
+    }
+
+    @MainActor
+    final class Coordinator {
+        var zoomScale: Binding<Double>
+        var onToggleChromeless: () -> Void
+        var isChromeless: Bool = false
+        weak var scrollView: NSScrollView?
+        var imageView: ClickableImageView?
+        var lastAssetID: String = ""
+        var isLiveMagnifying: Bool = false
+        private var lastSliderSync: TimeInterval = 0
+        private var observers: [NSObjectProtocol] = []
+
+        init(zoomScale: Binding<Double>, onToggleChromeless: @escaping () -> Void) {
+            self.zoomScale = zoomScale
+            self.onToggleChromeless = onToggleChromeless
+        }
+
+        func startObserving(_ scrollView: NSScrollView) {
+            let nc = NotificationCenter.default
+            observers.append(
+                nc.addObserver(forName: NSScrollView.willStartLiveMagnifyNotification, object: scrollView, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.isLiveMagnifying = true
+                    }
+                }
+            )
+            observers.append(
+                nc.addObserver(forName: NSScrollView.didEndLiveMagnifyNotification, object: scrollView, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let sv = self.scrollView else { return }
+                        self.isLiveMagnifying = false
+                        var mag = Double(sv.magnification)
+                        if abs(mag - 1.0) < 0.05 {
+                            mag = 1.0
+                            let center = NSPoint(
+                                x: sv.documentView?.bounds.midX ?? 0,
+                                y: sv.documentView?.bounds.midY ?? 0
+                            )
+                            sv.animator().setMagnification(1.0, centeredAt: center)
+                        }
+                        self.zoomScale.wrappedValue = mag
+                    }
+                }
+            )
+            // Throttle slider sync during live pinch (and skip completely in Total Full Screen where slider is hidden)
+            observers.append(
+                nc.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.isLiveMagnifying, !self.isChromeless, let sv = self.scrollView else { return }
+                        let now = ProcessInfo.processInfo.systemUptime
+                        guard now - self.lastSliderSync >= 0.06 else { return }
+                        self.lastSliderSync = now
+                        let current = Double(sv.magnification)
+                        if abs(self.zoomScale.wrappedValue - current) > 0.015 {
+                            self.zoomScale.wrappedValue = current
+                        }
+                    }
+                }
+            )
+            scrollView.contentView.postsBoundsChangedNotifications = true
+        }
+
+        func stopObserving() {
+            for obs in observers {
+                NotificationCenter.default.removeObserver(obs)
+            }
+            observers.removeAll()
+        }
+    }
+}
+
+private final class ResponsiveZoomScrollView: NSScrollView {
+    override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+}
+
+final class ClickableImageView: NSImageView {
+    var onSingleClick: () -> Void = {}
+    private var downPoint: NSPoint?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func mouseDown(with event: NSEvent) {
+        downPoint = event.locationInWindow
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let start = downPoint else { return }
+        downPoint = nil
+        let dx = event.locationInWindow.x - start.x
+        let dy = event.locationInWindow.y - start.y
+        if hypot(dx, dy) < 4 {
+            onSingleClick()
+        }
+    }
+}
+
+/// Keeps the document view centered inside the scroll view whenever it is smaller than the viewport.
+private final class CenteringClipView: NSClipView {
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        let constrained = constrainBoundsRect(bounds)
+        if bounds.origin != constrained.origin {
+            scroll(to: constrained.origin)
+        }
+    }
+
+    override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
+        var rect = super.constrainBoundsRect(proposedBounds)
+        guard let docView = documentView else { return rect }
+        let docFrame = docView.frame
+        if rect.width > docFrame.width {
+            rect.origin.x = ((docFrame.minX + (docFrame.width - rect.width) / 2.0) * 2).rounded() / 2
+        }
+        if rect.height > docFrame.height {
+            rect.origin.y = ((docFrame.minY + (docFrame.height - rect.height) / 2.0) * 2).rounded() / 2
+        }
+        return rect
+    }
+}
+
+struct StudioVideoPlayerView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .floating
+        view.showsFullScreenToggleButton = true
+        view.showsSharingServiceButton = false
+        view.videoGravity = .resizeAspect
+        view.player = player
+        return view
+    }
+
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {
+        if nsView.player !== player {
+            nsView.player = player
+        }
+    }
+
+    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: ()) {
+        nsView.player?.pause()
+        nsView.player = nil
+    }
+}
+
+struct FilmstripThumb: View {
+    let item: AssetItem
+    let isActive: Bool
+    let action: () -> Void
+
+    @ViewState private var thumb: NSImage?
+
+    var body: some View {
+        let displayThumb = thumb
+            ?? ThumbnailCache.shared.syncPreviewImage(for: item)
+            ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item)
+
+        Button(action: action) {
+            Color.clear
+                .frame(width: isActive ? 68 : 50, height: isActive ? 48 : 38)
+                .overlay {
+                    if let displayThumb {
+                        Image(nsImage: displayThumb)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .allowsHitTesting(false)
+                    } else {
+                        StudioTheme.bgSurface
+                    }
+                }
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .stroke(isActive ? StudioTheme.accentFocus : Color.white.opacity(0.08), lineWidth: isActive ? 2 : 1)
+                )
+                .opacity(isActive ? 1.0 : 0.62)
+                .frame(height: 68)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .task(id: item.id) {
+            if let hot = ThumbnailCache.shared.syncPreviewImage(for: item) {
+                thumb = hot
+                return
+            }
+            let smallSize = CGFloat(ThumbnailCache.smallTier)
+            thumb = await ThumbnailCache.shared.thumbnail(
+                for: item, maxPixelSize: smallSize, lane: .grid, highPriority: isActive
+            )?.nsImage
+        }
+    }
+}
+
+
+/// The zoom slider, drawn exactly like the grid's size slider but without its size marks.
+///
+/// macOS gives a slider with size marks a narrower, upright knob than one without. So this is set up
+/// with marks, like the grid's slider (same knob), and simply doesn't draw them. It still slides smoothly
+/// (it doesn't snap to the marks).
+struct MarkFreeZoomSlider: NSViewRepresentable {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    var onEditingChanged: (Bool) -> Void
+    var onDoubleClick: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeNSView(context: Context) -> ZoomNSSlider {
+        let slider = ZoomNSSlider()
+        slider.cell = MarkFreeSliderCell()
+        slider.controlSize = .mini
+        slider.isContinuous = true
+        slider.numberOfTickMarks = 7          // same as the grid's slider, so the knob matches
+        slider.allowsTickMarkValuesOnly = false
+        slider.trackFillColor = NSColor(StudioTheme.textSecondary)
+        slider.minValue = range.lowerBound
+        slider.maxValue = range.upperBound
+        slider.doubleValue = value
+        slider.target = context.coordinator
+        slider.action = #selector(Coordinator.changed(_:))
+        slider.coordinator = context.coordinator
+        return slider
+    }
+
+    func updateNSView(_ slider: ZoomNSSlider, context: Context) {
+        context.coordinator.parent = self
+        if slider.controlSize != .mini { slider.controlSize = .mini }
+        if abs(slider.doubleValue - value) > 0.0005 {
+            slider.doubleValue = value
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var parent: MarkFreeZoomSlider
+        init(parent: MarkFreeZoomSlider) { self.parent = parent }
+
+        @objc func changed(_ sender: NSSlider) {
+            parent.value = sender.doubleValue
+        }
+    }
+
+    final class ZoomNSSlider: NSSlider {
+        weak var coordinator: Coordinator?
+
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 2 {
+                coordinator?.parent.onDoubleClick()
+                return
+            }
+            coordinator?.parent.onEditingChanged(true)
+            super.mouseDown(with: event) // tracks the drag until the mouse is released
+            coordinator?.parent.onEditingChanged(false)
+        }
+    }
+
+    /// Draws the bar and knob only, not the size marks.
+    final class MarkFreeSliderCell: NSSliderCell {
+        override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
+            drawBar(inside: barRect(flipped: controlView.isFlipped), flipped: controlView.isFlipped)
+            drawKnob()
+        }
+
+        override func drawTickMarks() {}
+    }
+}

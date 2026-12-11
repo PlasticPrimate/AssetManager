@@ -11,19 +11,19 @@ AssetManager browses pictures and videos **where they already are**, on the Mac 
 
 ## The main parts (`AssetManager/Sources/`)
 
-| File | What it does |
+| File / Folder | What it does |
 |---|---|
-| `Services/LibraryStore.swift` | The app's memory: folders, files, selection, sort, custom order, two-Mac `.board` sync. |
+| `Services/Library/` | `LibraryStore` split by topic: core state (`LibraryStore.swift`), `+VirtualFolders`, `+Devices`, `+BoardSync`, `+Filtering`, `+Actions`, `+Scanning`, `+Persistence`. |
 | `Services/CatalogStore.swift` | Single local SQLite catalog (`catalog.sqlite`, WAL mode, serialized writes) migrating legacy JSON/defaults. |
 | `Services/LibraryScanner.swift` | Background folder enumerator, image/video metadata reader, and sidecar parser. |
 | `Services/ThumbnailCache.swift` | Two-tier local preview cache (560 / 1,600 px, PNG for transparent assets, JPEG for opaque). |
 | `Services/MicroThumbnailStore.swift` | Packed local SQLite cache of ~112 px micro-thumbnails derived from local 560 px previews. |
 | `Services/PreviewLoader.swift` | Runs slow NAS reads a few at a time in lanes with shared keys and priority promotion. |
 | `Services/DownloadManager.swift` | `gallery-dl` / `yt-dlp` downloads. Stages locally, copies safely with unique names; never overwrites. |
-| `Views/MainWindowView.swift` | Window layout, top bar, Sort/Layout menus, main-window-scoped keyboard/mouse shortcuts. |
-| `Views/AssetGridViews.swift` | Grid layout, cards, dragging, edge scrolling, fade-in. The most delicate file. |
+| `Views/MainWindow/` | `MainWindowView`, `MainWindowChrome` (menus/toasts/divider), `MainWindowSheets`, and `KeyboardNavigationMonitor`. |
+| `Views/Grid/` | Grid subsystem split into focused files: `GridDragController` (+ `+Reorder`), `AssetGridContainer`, `GridScroller` (+ `+Transitions`), `GridMotion`, `AssetGalleryLayout`, `AssetTileView`, `GridInteractionOverlay`. |
 | `Views/LoadingViews.swift` | Loading screen and the "preparing previews" bar. |
-| `Views/LightboxView.swift` | Full-screen viewer: zoom, video, filmstrip, full-resolution crop export with edits/rotation. |
+| `Views/Lightbox/` | `LightboxView`, `LightboxView+CropAndFilmstrip`, and `LightboxMediaViews` (zoom scroll view, video, filmstrip). |
 | `Design/WindowChrome.swift` | Hidden title bar and traffic lights. |
 
 The app's own data lives in a single local SQLite database at `~/Library/Application Support/AssetManager/catalog.sqlite` (originals stay on the NAS; legacy JSON files are imported once on upgrade and kept as a backup). Roots track macOS `volumeUUID` so NAS remounts (`/Volumes/Media-1`) rebase cleanly, and overlapping folders are absorbed into the outermost parent so each file has one owner. Picture copies live in `~/Library/Caches/com.atelier.AssetManager/Thumbnails/`; macOS may clear them, and they're rebuilt when needed.

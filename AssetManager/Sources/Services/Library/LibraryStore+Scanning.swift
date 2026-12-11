@@ -1,0 +1,263 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+extension LibraryStore {
+    func refreshAll() async {
+        await remapRemountedVolumesAsync()
+        await refresh(roots: roots)
+    }
+
+    /// Re-checks the drive that holds `url` (after a download or a saved crop). Folders outside every
+    /// added drive aren't in the library, so nothing is scanned.
+    func refresh(containing url: URL) async {
+        let path = StorageDeviceResolver.normalizePath(url.standardizedFileURL.path)
+        guard let root = roots.first(where: {
+            let rootPath = StorageDeviceResolver.normalizePath($0.path)
+            return path == rootPath || StorageDeviceResolver.isPath(path, inside: rootPath)
+        }) else { return }
+        await refresh(roots: [root])
+    }
+
+    /// Scans only `targets`, keeping every other drive's pictures as they are, then makes small copies
+    /// ahead of time for any new pictures. Per-root generation tokens prevent an older scan from ever
+    /// replacing a newer scan's results, and the final merge happens *after* preview preparation so edits
+    /// made during the wait are never wiped out.
+    func refresh(roots targets: [StorageRoot]) async {
+        guard !targets.isEmpty else { return }
+        activeScans += 1
+        defer { activeScans -= 1 }
+        scanToken += 1
+        let token = scanToken
+        scanProgress = ScanProgress(phase: .finding, done: 0, total: 0)
+
+        var expectedGenerations: [UUID: Int] = [:]
+        for root in targets {
+            let gen = (scanGenerationByRoot[root.id] ?? 0) + 1
+            scanGenerationByRoot[root.id] = gen
+            expectedGenerations[root.id] = gen
+        }
+
+        let targetIDs = Set(targets.map(\.id))
+        let existingAssets = allAssets.filter { targetIDs.contains($0.rootID) }
+        let existingSubfolders = subfoldersByRoot.filter { targetIDs.contains($0.key) }
+        let wasEmpty = filteredAssets.isEmpty
+
+        let reporter = ScanReporter { [weak self] progress in
+            Task { @MainActor in
+                guard let self, self.scanToken == token else { return }
+                self.scanProgress = progress
+            }
+        }
+        let scanned = await Task.detached(priority: .userInitiated) {
+            await LibraryScanner.scanRoots(
+                targets,
+                existingAssets: existingAssets,
+                existingSubfolders: existingSubfolders,
+                reporter: reporter
+            )
+        }.value
+
+        // If the user is waiting on the loading screen (empty view), prepare missing small previews
+        // before revealing the grid (keeping the first 24 hot in RAM and saving the rest to SSD).
+        if wasEmpty {
+            let previewMerged = computeFreshMerge(
+                scannedAssets: scanned.assets,
+                expectedGenerations: expectedGenerations
+            ).merged
+            let ordered = filterAndSort(previewMerged)
+            let firstScreenIDs = Set(ordered.prefix(24).map(\.id))
+            let size = ThumbnailCache.smallTier
+            let missing = await Task.detached(priority: .userInitiated) {
+                let existingFiles = ThumbnailCache.shared.savedDiskFilenames()
+                return ordered.filter { !ThumbnailCache.shared.hasSavedCopy(for: $0, size: size, in: existingFiles) }
+            }.value
+
+            if !missing.isEmpty {
+                if scanToken == token {
+                    scanProgress = ScanProgress(phase: .preparing, done: 0, total: missing.count)
+                }
+                var done = 0
+                await withTaskGroup(of: Void.self) { group in
+                    var next = 0
+                    for _ in 0..<min(3, missing.count) {
+                        let item = missing[next]; next += 1
+                        let keepInRAM = firstScreenIDs.contains(item.id)
+                        group.addTask {
+                            if keepInRAM {
+                                _ = await ThumbnailCache.shared.thumbnail(
+                                    for: item,
+                                    maxPixelSize: CGFloat(size),
+                                    lane: .grid
+                                )
+                            } else {
+                                await ThumbnailCache.shared.prepareSavedCopy(
+                                    for: item,
+                                    size: size,
+                                    lane: .grid
+                                )
+                            }
+                        }
+                    }
+                    while await group.next() != nil {
+                        done += 1
+                        if self.scanToken == token && (done % 3 == 0 || done == missing.count) {
+                            self.scanProgress = ScanProgress(phase: .preparing, done: done, total: missing.count)
+                        }
+                        if next < missing.count {
+                            let item = missing[next]; next += 1
+                            let keepInRAM = firstScreenIDs.contains(item.id)
+                            group.addTask {
+                                if keepInRAM {
+                                    _ = await ThumbnailCache.shared.thumbnail(
+                                        for: item,
+                                        maxPixelSize: CGFloat(size),
+                                        lane: .grid
+                                    )
+                                } else {
+                                    await ThumbnailCache.shared.prepareSavedCopy(
+                                        for: item,
+                                        size: size,
+                                        lane: .grid
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute the final merge *after* all awaits against current live state, accepting only roots
+        // whose scan generation is still the newest.
+        let result = computeFreshMerge(
+            scannedAssets: scanned.assets,
+            expectedGenerations: expectedGenerations
+        )
+        for (id, online) in scanned.reachability where result.acceptedRootIDs.contains(id) {
+            if rootReachability[id] != online {
+                rootReachability[id] = online
+            }
+        }
+        let freshDevices = scanned.resolvedDevices.filter { result.acceptedRootIDs.contains($0.key) }
+        applyResolvedDevices(freshDevices)
+
+        var didAssetsChange = false
+        if !result.acceptedRootIDs.isEmpty {
+            let assetsChanged = allAssets != result.merged
+            didAssetsChange = assetsChanged
+            var subfoldersChanged = false
+            for id in result.acceptedRootIDs {
+                let nextFolders = scanned.subfolders[id] ?? []
+                if subfoldersByRoot[id] != nextFolders {
+                    subfoldersByRoot[id] = nextFolders
+                    subfoldersChanged = true
+                }
+            }
+            if assetsChanged {
+                allAssets = result.merged
+            }
+            // Skip full UI rebuild and SQLite rewrite when a background refresh found zero changes.
+            if assetsChanged || subfoldersChanged {
+                catalog.saveAssets(result.freshAssets, forRootIDs: result.acceptedRootIDs, subfolders: subfoldersByRoot)
+            }
+        }
+        if scanToken == token { scanProgress = nil }
+        if wasEmpty, !filteredAssets.isEmpty { gridRevealToken += 1 }
+        prepareSmallCopies()
+        if didAssetsChange || microWarmTask == nil {
+            warmMicroThumbnails()
+        }
+    }
+
+    func computeFreshMerge(
+        scannedAssets: [AssetItem],
+        expectedGenerations: [UUID: Int]
+    ) -> (acceptedRootIDs: Set<UUID>, freshAssets: [AssetItem], merged: [AssetItem]) {
+        let liveRootIDs = Set(roots.map(\.id))
+        let acceptedRootIDs = Set(expectedGenerations.compactMap { id, gen -> UUID? in
+            guard liveRootIDs.contains(id), scanGenerationByRoot[id] == gen else { return nil }
+            return id
+        })
+        let kept = allAssets.filter { liveRootIDs.contains($0.rootID) && !acceptedRootIDs.contains($0.rootID) }
+        var seen = Set(kept.map(\.id))
+        let fresh = scannedAssets.filter { acceptedRootIDs.contains($0.rootID) && seen.insert($0.id).inserted }
+        let merged = (kept + fresh).sorted { $0.dateModified > $1.dateModified }
+        return (acceptedRootIDs, fresh, merged)
+    }
+
+    /// Makes the small copy of every picture that doesn't have one saved yet, in the background, so
+    /// browsing is instant afterwards (what Photos and Lightroom do on import). Runs again after each scan;
+    /// pictures that already have a copy are skipped, so each copy is only ever made once.
+    /// Warms ~112px micro-thumbnails into RAM for the entire library (current view first), reading
+    /// solely from local SSD caches so rapid scrollbar drags never hit a wall of placeholders.
+    func warmMicroThumbnails() {
+        microWarmTask?.cancel()
+        var seen = Set<String>()
+        seen.reserveCapacity(allAssets.count)
+        var ordered: [AssetItem] = []
+        ordered.reserveCapacity(allAssets.count)
+        for item in filteredAssets where seen.insert(item.id).inserted {
+            ordered.append(item)
+        }
+        for item in allAssets where seen.insert(item.id).inserted {
+            ordered.append(item)
+        }
+        let batch = ordered
+        guard !batch.isEmpty else { return }
+        microWarmTask = Task.detached(priority: .userInitiated) {
+            await ThumbnailCache.shared.warmMicroThumbnails(for: batch)
+        }
+    }
+
+    func prepareSmallCopies() {
+        previewPrepTask?.cancel()
+        let reachable = Set(roots.filter { isRootAccessible($0) }.map(\.id))
+        // Prioritize the currently visible folder's order first so browsing it finishes preparing fastest.
+        let visibleOrdered = filteredAssets.filter { reachable.contains($0.rootID) }
+        var seen = Set<String>()
+        seen.reserveCapacity(allAssets.count)
+        var items: [AssetItem] = []
+        items.reserveCapacity(allAssets.count)
+        for item in visibleOrdered where seen.insert(item.id).inserted {
+            items.append(item)
+        }
+        for item in allAssets where reachable.contains(item.rootID) && seen.insert(item.id).inserted {
+            items.append(item)
+        }
+        let prepItems = items
+        let size = ThumbnailCache.smallTier
+        previewPrepTask = Task { [weak self] in
+            let missing = await Task.detached(priority: .utility) {
+                let existingFiles = ThumbnailCache.shared.savedDiskFilenames()
+                return prepItems.filter { !ThumbnailCache.shared.hasSavedCopy(for: $0, size: size, in: existingFiles) }
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            guard !missing.isEmpty else {
+                self.previewPrep = nil
+                return
+            }
+            self.previewPrep = PreviewPrepProgress(done: 0, total: missing.count)
+            var done = 0
+            await withTaskGroup(of: Void.self) { group in
+                var next = 0
+                for _ in 0..<min(4, missing.count) {
+                    let item = missing[next]; next += 1
+                    group.addTask { await ThumbnailCache.shared.prepareSavedCopy(for: item, size: size) }
+                }
+                while await group.next() != nil {
+                    if Task.isCancelled { group.cancelAll(); break }
+                    done += 1
+                    if done % 5 == 0 || done == missing.count {
+                        self.previewPrep = PreviewPrepProgress(done: done, total: missing.count)
+                    }
+                    if next < missing.count {
+                        let item = missing[next]; next += 1
+                        group.addTask { await ThumbnailCache.shared.prepareSavedCopy(for: item, size: size) }
+                    }
+                }
+            }
+            if !Task.isCancelled { self.previewPrep = nil }
+        }
+    }
+}

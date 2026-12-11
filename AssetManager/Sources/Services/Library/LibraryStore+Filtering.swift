@@ -1,0 +1,436 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+extension LibraryStore {
+    /// One per picture (-1 = automatic); empty when none is chosen or not in Mosaic.
+    func mosaicRoleOverrides(for items: [AssetItem]) -> [Int] {
+        guard viewMode == .mosaic, let chosen = mosaicRoles[currentViewKey], !chosen.isEmpty else { return [] }
+        return items.map { chosen[$0.id] ?? -1 }
+    }
+
+    func setMosaicRole(_ item: AssetItem, to role: Int) {
+        mosaicRoles[currentViewKey, default: [:]][item.id] = min(max(role, 0), 2)
+        persistMosaicRoles()
+        markBoardChanged([.mosaic])
+    }
+
+    func hasChosenMosaicRole(_ item: AssetItem) -> Bool {
+        mosaicRoles[currentViewKey]?[item.id] != nil
+    }
+
+    func resetMosaicRole(_ item: AssetItem) {
+        guard mosaicRoles[currentViewKey]?.removeValue(forKey: item.id) != nil else { return }
+        persistMosaicRoles()
+        markBoardChanged([.mosaic])
+    }
+
+    func persistMosaicRoles() {
+        catalog.saveMosaicRoles(mosaicRoles)
+    }
+
+    func columnHints(for items: [AssetItem], columns: Int) -> [Int] {
+        guard viewMode == .masonry, sortOrder == .custom,
+              let memory = columnMemory["\(currentViewKey)|\(columns)"], !memory.isEmpty else { return [] }
+        return items.map { memory[$0.id] ?? -1 }
+    }
+
+    func tidyColumns() {
+        guard columnMemory.removeValue(forKey: "\(currentViewKey)|\(renderedGridColumns)") != nil else { return }
+        persistColumnMemory()
+        markBoardChanged([.columns])
+    }
+
+    func persistColumnMemory() {
+        catalog.saveColumnMemory(columnMemory)
+    }
+
+    func renameAsset(_ item: AssetItem, to rawInput: String) {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if trimmed.contains("/") || trimmed.contains(":") || trimmed == "." || trimmed == ".." || trimmed.hasPrefix(".") {
+            showToast("Name can't start with . or contain / or :", icon: "exclamationmark.triangle", isError: true)
+            return
+        }
+
+        let ext = item.url.pathExtension
+        let finalName: String
+        if !ext.isEmpty && !trimmed.lowercased().hasSuffix(".\(ext.lowercased())") {
+            finalName = "\(trimmed).\(ext)"
+        } else {
+            finalName = trimmed
+        }
+
+        let oldDisplay = displayName(for: item)
+        guard finalName != oldDisplay else { return }
+
+        let rootKind = roots.first(where: { $0.id == item.rootID })?.kind
+        let isSMB = rootKind == .smb || (rootKind == nil && item.url.path.hasPrefix("/Volumes/"))
+        if isSMB {
+            let previousVirtual = customNamesByPath[item.url.path]
+            if finalName == item.filename {
+                customNamesByPath.removeValue(forKey: item.url.path)
+            } else {
+                customNamesByPath[item.url.path] = finalName
+            }
+            persistCustomNames()
+            showToast("Renamed to \(finalName)", icon: "pencil", undoLabel: "Undo") { [weak self] in
+                guard let self else { return }
+                if let previousVirtual {
+                    self.customNamesByPath[item.url.path] = previousVirtual
+                } else {
+                    self.customNamesByPath.removeValue(forKey: item.url.path)
+                }
+                self.persistCustomNames()
+                self.showToast("Restored name", icon: "arrow.uturn.backward")
+            }
+        } else {
+            let oldURL = item.url
+            let newURL = oldURL.deletingLastPathComponent().appendingPathComponent(finalName)
+            guard oldURL != newURL else { return }
+            let isCaseOnlyRename = oldURL.path.lowercased() == newURL.path.lowercased()
+            if !isCaseOnlyRename, FileManager.default.fileExists(atPath: newURL.path) {
+                showToast("A file named \(finalName) already exists", icon: "exclamationmark.triangle", isError: true)
+                return
+            }
+            do {
+                try FileManager.default.moveItem(at: oldURL, to: newURL)
+                replaceAssetURL(from: oldURL, to: newURL)
+                showToast("Renamed to \(finalName)", icon: "pencil", undoLabel: "Undo") { [weak self] in
+                    guard let self else { return }
+                    do {
+                        try FileManager.default.moveItem(at: newURL, to: oldURL)
+                        self.replaceAssetURL(from: newURL, to: oldURL)
+                        self.showToast("Restored \(oldURL.lastPathComponent)", icon: "arrow.uturn.backward")
+                    } catch {
+                        self.showToast("Couldn't undo rename", icon: "exclamationmark.triangle", isError: true)
+                    }
+                }
+            } catch {
+                showToast("Rename failed: \(error.localizedDescription)", icon: "exclamationmark.triangle", isError: true)
+            }
+        }
+    }
+
+    func replaceAssetURL(from oldURL: URL, to newURL: URL) {
+        let oldPath = oldURL.path
+        let newPath = newURL.path
+        if let idx = allAssets.firstIndex(where: { $0.url.path == oldPath }) {
+            let old = allAssets[idx]
+            // Invalidate any in-flight background scan for this root so it cannot revert the rename.
+            scanGenerationByRoot[old.rootID, default: 0] += 1
+            allAssets[idx] = AssetItem(
+                url: newURL,
+                rootID: old.rootID,
+                filename: newURL.lastPathComponent,
+                fileExtension: newURL.pathExtension.lowercased(),
+                mediaType: old.mediaType,
+                fileSize: old.fileSize,
+                dateModified: old.dateModified,
+                dateAdded: old.dateAdded,
+                pixelWidth: old.pixelWidth,
+                pixelHeight: old.pixelHeight,
+                durationSeconds: old.durationSeconds,
+                sourceURL: old.sourceURL,
+                sourceTool: old.sourceTool,
+                metadataProbed: old.metadataProbed
+            )
+            catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
+        }
+        if let virtualName = customNamesByPath.removeValue(forKey: oldPath) {
+            customNamesByPath[newPath] = virtualName
+            persistCustomNames()
+        }
+        if favoritePaths.remove(oldPath) != nil {
+            favoritePaths.insert(newPath)
+            catalog.saveFavorites(favoritePaths)
+        }
+        for (viewKey, list) in customOrderByView {
+            if list.contains(oldPath) {
+                customOrderByView[viewKey] = list.map { $0 == oldPath ? newPath : $0 }
+            }
+        }
+        persistCustomOrder()
+        var movedColumns = false
+        for (key, memory) in columnMemory {
+            if let column = memory[oldPath] {
+                columnMemory[key]?[oldPath] = nil
+                columnMemory[key]?[newPath] = column
+                movedColumns = true
+            }
+        }
+        if movedColumns { persistColumnMemory() }
+        var movedRoles = false
+        for (key, chosen) in mosaicRoles {
+            if let role = chosen[oldPath] {
+                mosaicRoles[key]?[oldPath] = nil
+                mosaicRoles[key]?[newPath] = role
+                movedRoles = true
+            }
+        }
+        if movedRoles { persistMosaicRoles() }
+        var movedLibraryFolders = false
+        for idx in libraryFolders.indices {
+            if libraryFolders[idx].assetPaths.contains(oldPath) {
+                libraryFolders[idx].assetPaths = libraryFolders[idx].assetPaths.map { $0 == oldPath ? newPath : $0 }
+                movedLibraryFolders = true
+            }
+        }
+        if movedLibraryFolders { persistLibrarySidebar() }
+        markBoardChangedAfterRename(newPath)
+        if selectedAssetID == oldPath { selectedAssetID = newPath }
+        if lightboxAssetID == oldPath { lightboxAssetID = newPath }
+    }
+
+    func persistCustomOrder() {
+        orderSaveTask?.cancel()
+        let snapshot = customOrderByView
+        orderSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, let self else { return }
+            self.catalog.saveCustomOrder(snapshot)
+        }
+    }
+
+    func persistCustomNames() {
+        catalog.saveCustomNames(customNamesByPath)
+    }
+
+    var filteredAssets: [AssetItem] {
+        // Read every input so screens watching this list still update when one changes.
+        _ = (allAssets, roots, favoritePaths, selection, searchQuery, sortOrder, customOrderByView, customNamesByPath, libraryFolders)
+        if cachedListVersion == listVersion { return cachedList }
+        let list = buildFilteredAssets()
+        cachedList = list
+        cachedListVersion = listVersion
+        return list
+    }
+
+    func buildFilteredAssets() -> [AssetItem] {
+        filterAndSort(allAssets)
+    }
+
+    func filterAndSort(_ source: [AssetItem], ignoreSearch: Bool = false) -> [AssetItem] {
+        let base: [AssetItem]
+        switch selection {
+        case .allAssets:
+            base = source
+        case .recent:
+            let cutoff = Date().addingTimeInterval(-7 * 24 * 3600)
+            base = source.filter { $0.dateModified >= cutoff }
+        case .favorites:
+            base = source.filter { favoritePaths.contains($0.id) }
+        case .downloads:
+            base = []
+        case .libraryFolder(let folderID):
+            let paths = recursiveAssetPaths(forLibraryFolder: folderID)
+            base = source.filter { paths.contains($0.id) }
+        case .device(let deviceID):
+            let rootIDs = Set(roots(forDevice: deviceID).map(\.id))
+            base = source.filter { rootIDs.contains($0.rootID) }
+        case .root(let rootID):
+            base = source.filter { $0.rootID == rootID }
+        case .folder(let folderURL, _):
+            let prefix = folderURL.path.hasSuffix("/") ? folderURL.path : folderURL.path + "/"
+            base = source.filter { $0.id.hasPrefix(prefix) }
+        }
+
+        let q = ignoreSearch ? "" : searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let matched: [AssetItem]
+        if q.isEmpty {
+            matched = base
+        } else {
+            matched = base.filter { item in
+                displayName(for: item).lowercased().contains(q)
+                || item.filename.lowercased().contains(q)
+                || item.fileExtension.lowercased().contains(q)
+                || (item.sourceURL?.lowercased().contains(q) ?? false)
+                || (item.sourceTool?.lowercased().contains(q) ?? false)
+            }
+        }
+
+        switch sortOrder {
+        case .dateNewest:
+            return matched.sorted { $0.dateAdded != $1.dateAdded ? $0.dateAdded > $1.dateAdded : $0.id < $1.id }
+        case .dateOldest:
+            return matched.sorted { $0.dateAdded != $1.dateAdded ? $0.dateAdded < $1.dateAdded : $0.id < $1.id }
+        case .nameAsc:
+            // Pre-extract display names once so O(N log N) comparisons avoid repeated dictionary lookups.
+            let keyed = matched.map { (item: $0, name: displayName(for: $0)) }
+            return keyed.sorted {
+                let cmp = $0.name.localizedStandardCompare($1.name)
+                return cmp != .orderedSame ? cmp == .orderedAscending : $0.item.id < $1.item.id
+            }.map(\.item)
+        case .nameDesc:
+            let keyed = matched.map { (item: $0, name: displayName(for: $0)) }
+            return keyed.sorted {
+                let cmp = $0.name.localizedStandardCompare($1.name)
+                return cmp != .orderedSame ? cmp == .orderedDescending : $0.item.id < $1.item.id
+            }.map(\.item)
+        case .custom:
+            guard let order = customOrderByView[currentViewKey], !order.isEmpty else {
+                return matched.sorted { $0.dateModified != $1.dateModified ? $0.dateModified > $1.dateModified : $0.id < $1.id }
+            }
+            var rank: [String: Int] = [:]
+            rank.reserveCapacity(order.count)
+            for (i, id) in order.enumerated() {
+                rank[id] = i
+            }
+            return matched.sorted { a, b in
+                switch (rank[a.id], rank[b.id]) {
+                case let (ra?, rb?): return ra < rb
+                case (nil, _?): return true   // Newly added items appear at the top
+                case (_?, nil): return false
+                case (nil, nil): return a.dateModified != b.dateModified ? a.dateModified > b.dateModified : a.id < b.id
+                }
+            }
+        }
+    }
+
+    func persistPaneWidths() {
+        persistUIState()
+    }
+
+    var selectedAsset: AssetItem? {
+        guard let id = selectedAssetID else { return nil }
+        rebuildLookupsIfNeeded()
+        return cachedByID[id]
+    }
+
+    var lightboxAsset: AssetItem? {
+        guard let id = lightboxAssetID else { return nil }
+        rebuildLookupsIfNeeded()
+        return cachedByID[id]
+    }
+
+    var currentViewTitle: String {
+        switch selection {
+        case .allAssets: return builtInTitle(for: .allAssets)
+        case .recent: return builtInTitle(for: .recent)
+        case .favorites: return builtInTitle(for: .favorites)
+        case .downloads: return "Download Center"
+        case .libraryFolder(let folderID):
+            return libraryFolder(withID: folderID)?.name ?? "Folder"
+        case .device(let deviceID):
+            return devices.first(where: { $0.id == deviceID })?.name ?? "Sources"
+        case .root(let id):
+            if let root = roots.first(where: { $0.id == id }) {
+                return displayName(for: root)
+            }
+            return "Folder"
+        case .folder(let url, _):
+            return url.lastPathComponent
+        }
+    }
+
+    var breadcrumbSegments: [BreadcrumbSegment] {
+        switch selection {
+        case .allAssets:
+            return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: builtInTitle(for: .allAssets), selection: nil)]
+        case .recent:
+            return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: builtInTitle(for: .recent), selection: nil)]
+        case .favorites:
+            return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: builtInTitle(for: .favorites), selection: nil)]
+        case .downloads:
+            return [BreadcrumbSegment(title: "Downloads", selection: nil), BreadcrumbSegment(title: "Download Center", selection: nil)]
+        case .libraryFolder(let folderID):
+            var chain: [LibraryFolder] = []
+            var cursor: UUID? = folderID
+            var visited = Set<UUID>()
+            while let id = cursor, visited.insert(id).inserted, let folder = libraryFolder(withID: id) {
+                chain.append(folder)
+                cursor = folder.parentID
+            }
+            chain.reverse()
+            guard !chain.isEmpty else {
+                return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: "Folder", selection: nil)]
+            }
+            var full: [BreadcrumbSegment] = [BreadcrumbSegment(title: "Library", selection: .allAssets)]
+            for (idx, folder) in chain.enumerated() {
+                let isLast = idx == chain.count - 1
+                full.append(BreadcrumbSegment(title: folder.name, selection: isLast ? nil : .libraryFolder(folder.id)))
+            }
+            if full.count > 4 {
+                return [
+                    full[0],
+                    BreadcrumbSegment(title: "…", selection: nil),
+                    full[full.count - 2],
+                    full[full.count - 1]
+                ]
+            }
+            return full
+        case .device(let deviceID):
+            let name = devices.first(where: { $0.id == deviceID })?.name ?? "Sources"
+            return [BreadcrumbSegment(title: "Sources", selection: nil), BreadcrumbSegment(title: name, selection: nil)]
+        case .root(let id):
+            guard let root = roots.first(where: { $0.id == id }) else {
+                return [BreadcrumbSegment(title: "Sources", selection: nil), BreadcrumbSegment(title: "Folder", selection: nil)]
+            }
+            let devID = effectiveDeviceID(for: root)
+            let devName = device(for: root)?.name ?? "Sources"
+            return [
+                BreadcrumbSegment(title: devName, selection: .device(devID)),
+                BreadcrumbSegment(title: displayName(for: root), selection: nil)
+            ]
+        case .folder(let url, let rootID):
+            guard let root = roots.first(where: { $0.id == rootID }) else {
+                return [BreadcrumbSegment(title: "Sources", selection: nil), BreadcrumbSegment(title: url.lastPathComponent, selection: nil)]
+            }
+            let devID = effectiveDeviceID(for: root)
+            let devName = device(for: root)?.name ?? "Sources"
+            let rootPath = StorageDeviceResolver.normalizePath(root.path)
+            let targetPath = StorageDeviceResolver.normalizePath(url.path)
+
+            var full: [BreadcrumbSegment] = [
+                BreadcrumbSegment(title: devName, selection: .device(devID)),
+                BreadcrumbSegment(title: displayName(for: root), selection: .root(rootID))
+            ]
+
+            if targetPath.hasPrefix(rootPath + "/") {
+                let relative = String(targetPath.dropFirst(rootPath.count + 1))
+                let parts = relative.split(separator: "/").map(String.init)
+                var runningURL = URL(fileURLWithPath: rootPath, isDirectory: true)
+                for (index, part) in parts.enumerated() {
+                    runningURL.appendPathComponent(part, isDirectory: true)
+                    let isLast = index == parts.count - 1
+                    full.append(BreadcrumbSegment(
+                        title: part,
+                        selection: isLast ? nil : .folder(runningURL, rootID: rootID)
+                    ))
+                }
+            } else {
+                full.append(BreadcrumbSegment(title: url.lastPathComponent, selection: nil))
+            }
+
+            if full.count > 4 {
+                return [
+                    full[0],
+                    BreadcrumbSegment(title: "…", selection: nil),
+                    full[full.count - 2],
+                    full[full.count - 1]
+                ]
+            }
+            return full
+        }
+    }
+
+    var defaultDownloadFolder: URL? {
+        switch selection {
+        case .folder(let url, _):
+            return url
+        case .root(let id):
+            return roots.first(where: { $0.id == id })?.url
+        case .device(let deviceID):
+            let deviceRoots = roots(forDevice: deviceID)
+            return deviceRoots.first(where: { isRootAccessible($0) })?.url ?? deviceRoots.first?.url
+        default:
+            return roots.first(where: { isRootAccessible($0) })?.url
+                ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        }
+    }
+
+    func assetCount(for rootID: UUID) -> Int {
+        rebuildLookupsIfNeeded()
+        return cachedCountByRoot[rootID] ?? 0
+    }
+}

@@ -979,6 +979,29 @@ struct AssetManagerTestMain {
                 "Sidebar LIBRARY/SOURCES collapse states persist across sidebar close/open and restart",
                 "lib=\(sbLib2.isSidebarLibraryExpanded) src=\(sbLib2.isSidebarSourcesExpanded)"
             )
+
+            // Opening Sort or Layout menu clears grid hover and blocks GridInteractionNSView hit-testing
+            let gridView = GridInteractionOverlay.GridInteractionNSView(frame: NSRect(x: 0, y: 0, width: 400, height: 400))
+            gridView.library = sbLib2
+            let hitBefore = gridView.hitTest(NSPoint(x: 50, y: 50)) === gridView
+            sbLib2.drag.hoveredID = "card-under-menu"
+            sbLib2.drag.hoveredStep = 1
+            sbLib2.isSortMenuOpen = true
+            let sortClearedHover = sbLib2.drag.hoveredID == nil && sbLib2.drag.hoveredStep == nil
+            let sortBlockedHit = gridView.hitTest(NSPoint(x: 50, y: 50)) == nil && sbLib2.isGridInteractionBlocked
+            sbLib2.isSortMenuOpen = false
+            sbLib2.drag.hoveredID = "card-under-layout"
+            sbLib2.drag.hoveredStep = -1
+            sbLib2.isLayoutMenuOpen = true
+            let layoutClearedHover = sbLib2.drag.hoveredID == nil && sbLib2.drag.hoveredStep == nil
+            let layoutBlockedHit = gridView.hitTest(NSPoint(x: 50, y: 50)) == nil && sbLib2.isGridInteractionBlocked
+            sbLib2.isLayoutMenuOpen = false
+            let hitAfter = gridView.hitTest(NSPoint(x: 50, y: 50)) === gridView && !sbLib2.isGridInteractionBlocked
+            TestRunner.check(
+                hitBefore && sortClearedHover && sortBlockedHit && layoutClearedHover && layoutBlockedHit && hitAfter,
+                "Sort and Layout menus clear grid hover and block GridInteractionNSView hit-testing beneath them",
+                "before=\(hitBefore) sortClear=\(sortClearedHover) sortBlock=\(sortBlockedHit) layoutClear=\(layoutClearedHover) layoutBlock=\(layoutBlockedHit) after=\(hitAfter)"
+            )
         }
     }
 }

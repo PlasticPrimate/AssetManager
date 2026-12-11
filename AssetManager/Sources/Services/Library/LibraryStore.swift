@@ -104,8 +104,27 @@ final class LibraryStore {
     func persistViewSettings() {
         catalog.saveViewSettings(viewSettings)
     }
-    var isSortMenuOpen = false
-    var isLayoutMenuOpen = false
+    var isSortMenuOpen = false {
+        didSet {
+            if isSortMenuOpen {
+                drag.hoveredID = nil
+                drag.hoveredStep = nil
+            }
+        }
+    }
+    var isLayoutMenuOpen = false {
+        didSet {
+            if isLayoutMenuOpen {
+                drag.hoveredID = nil
+                drag.hoveredStep = nil
+            }
+        }
+    }
+    /// True whenever a modal overlay (Sort/Layout toolbar menu or Lightbox/hero zoom) sits above the grid
+    /// so the grid's AppKit interaction view ignores hover, clicks, drags, and context menus beneath it.
+    var isGridInteractionBlocked: Bool {
+        isSortMenuOpen || isLayoutMenuOpen || lightboxAssetID != nil || heroZoom != nil
+    }
     /// Changes whenever the user picks a sort or opens another folder, in the same update as the
     /// new order, so the tiles hide and replay their entrance without a flash of the new layout.
     var gridRevealToken = 0 {

@@ -61,6 +61,8 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                         guard let self,
                               self.isMainWindowActive(for: event),
                               self.library.lightboxAssetID == nil,
+                              !self.library.isSortMenuOpen,
+                              !self.library.isLayoutMenuOpen,
                               self.library.selectedAssetID != nil else { return }
 
                         // Preserve selection when clicking upper-right controls (slider, grid mode, inspector)
@@ -78,6 +80,8 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                         // Run right after SwiftUI processes any tile tap on this mouseUp
                         DispatchQueue.main.async {
                             guard self.library.lightboxAssetID == nil,
+                                  !self.library.isSortMenuOpen,
+                                  !self.library.isLayoutMenuOpen,
                                   self.library.selectedAssetID != nil else { return }
                             let elapsed = ProcessInfo.processInfo.systemUptime - self.library.lastSelectionPreservingTap
                             if elapsed > 0.08 {

@@ -38,6 +38,11 @@ struct GridInteractionOverlay: NSViewRepresentable {
         override var isFlipped: Bool { true }
         override var mouseDownCanMoveWindow: Bool { false }
 
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            if library?.isGridInteractionBlocked == true { return nil }
+            return super.hitTest(point)
+        }
+
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
             guard trackingArea == nil else { return }
@@ -159,6 +164,11 @@ struct GridInteractionOverlay: NSViewRepresentable {
 
         override func mouseMoved(with event: NSEvent) {
             guard let library else { return }
+            if library.isGridInteractionBlocked {
+                if library.drag.hoveredID != nil { library.drag.hoveredID = nil }
+                if library.drag.hoveredStep != nil { library.drag.hoveredStep = nil }
+                return
+            }
             if let frozen = library.hoverFrozenAt {
                 if NSEvent.mouseLocation == frozen {
                     if library.drag.hoveredID != nil { library.drag.hoveredID = nil }
@@ -195,7 +205,7 @@ struct GridInteractionOverlay: NSViewRepresentable {
         }
 
         override func mouseDown(with event: NSEvent) {
-            guard let library else { return }
+            guard let library, !library.isGridInteractionBlocked else { return }
             if event.modifierFlags.contains(.control) {
                 super.mouseDown(with: event)
                 return
@@ -245,7 +255,7 @@ struct GridInteractionOverlay: NSViewRepresentable {
         }
 
         override func mouseDragged(with event: NSEvent) {
-            guard !didStartDrag, let library, let startPt = mouseDownPoint,
+            guard !didStartDrag, let library, !library.isGridInteractionBlocked, let startPt = mouseDownPoint,
                   let pressed = pressedCard, let window else { return }
             let dx = event.locationInWindow.x - startPt.x
             let dy = event.locationInWindow.y - startPt.y
@@ -295,7 +305,7 @@ struct GridInteractionOverlay: NSViewRepresentable {
         }
 
         override func menu(for event: NSEvent) -> NSMenu? {
-            guard let library else { return nil }
+            guard let library, !library.isGridInteractionBlocked else { return nil }
             let pt = convert(event.locationInWindow, from: nil)
             guard let hit = hitTestCard(at: pt) else { return nil }
             let item = hit.item

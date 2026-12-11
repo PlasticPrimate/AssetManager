@@ -53,9 +53,9 @@ struct LightboxView: View {
         library.heroHiddenID == asset.id || library.pendingHeroOpen?.assetID == asset.id
     }
 
-    /// True during the first ~160ms of a HeroZoom open flight: keeps the exact stage geometry
-    /// mounted so `beginHeroOpen` targets 0.0px alignment, while deferring heavy `NSScrollView`
-    /// bitmap upload and 81-item filmstrip construction so Core Animation never drops frames mid-flight.
+    /// True while `ZoomableImageScrollView` is deferred until the open spring is ~99.5% settled:
+    /// keeps the exact stage geometry mounted so `beginHeroOpen` targets 0.0px alignment without
+    /// dropping frames during the visible glide.
     var deferStageMount: Bool {
         !isStageReady && (library.heroZoom?.isOpening == true || library.pendingHeroOpen != nil)
     }
@@ -108,7 +108,7 @@ struct LightboxView: View {
                                 if !deferStageMount {
                                     mediaStage(in: stageGeo.size)
                                         // Hidden while the zoom flies in or out; the flying copy stands in for it.
-                                        // Never animate this opacity or insertion so handoff at 0.32s never dips dark.
+                                        // Never animate this opacity or insertion so handoff never dips dark.
                                         .opacity(isHeroFlying ? 0 : 1)
                                         .transition(.identity)
                                         .animation(nil, value: isHeroFlying)
@@ -230,8 +230,7 @@ struct LightboxView: View {
                 isOpeningChromeReady = true
                 return
             }
-            // When HeroZoom launched immediately on Tick 0 (`isAnimated == true`), start the filmstrip &
-            // nav-chevron spring right here after Frame 0 renders at `offset(y: 28), opacity(0)`.
+            // If HeroZoom already launched before `.task` started, launch the filmstrip & chevrons now.
             if library.heroZoom?.isAnimated == true && !isOpeningChromeReady {
                 isOpeningChromeReady = true
             }
@@ -401,7 +400,11 @@ struct LightboxView: View {
                 }
             }
 
-            // Never compete with the 0.42s spring open flight on either local or NAS folders:
+            // Cancel spinner immediately once the active asset finishes loading (before the post-flight
+            // neighbor preload sleep) so `showDelayedSpinner` never fires mid-glide at +300ms.
+            spinnerTask.cancel()
+
+            // Never compete with the spring open flight on either local or NAS folders:
             // wait until the flight has landed before warming neighbors.
             if library.heroZoom != nil || library.pendingHeroOpen != nil {
                 try? await Task.sleep(for: .milliseconds(HeroZoom.ChromeTiming.neighborPreloadDelayMs))

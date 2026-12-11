@@ -479,6 +479,14 @@ struct AssetManagerTestMain {
             let lightboxSrc = (try? String(contentsOf: lightboxPath, encoding: .utf8)) ?? ""
             let bgDarkroomCount = lightboxSrc.components(separatedBy: "StudioTheme.bgDarkroom").count - 1
             let singleDarkroomOK = !lightboxSrc.isEmpty && bgDarkroomCount == 1
+            // Delayed loading spinner must be cancelled once the asset finishes loading, BEFORE
+            // sleeping `neighborPreloadDelayMs`, so `showDelayedSpinner` never mutates state mid-glide.
+            let spinnerCancelBeforeSleepOK: Bool = {
+                guard let deferRange = lightboxSrc.range(of: "defer { spinnerTask.cancel() }"),
+                      let sleepRange = lightboxSrc.range(of: "neighborPreloadDelayMs") else { return false }
+                let between = lightboxSrc[deferRange.upperBound..<sleepRange.lowerBound]
+                return between.contains("spinnerTask.cancel()")
+            }()
             // Centered 2pt selection ring overlay matches AssetTileView's `.stroke(accentFocus, lineWidth: 2)`
             // (+1pt outer expansion, cornerRadius + 1, unclipped sibling layer above imageLayer).
             let heroHost = HeroLayerHostView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
@@ -539,9 +547,9 @@ struct AssetManagerTestMain {
                 && backdropHost.backdropLayer.isHidden
                 && backdropHost.backdropLayer.opacity == 0
             TestRunner.check(
-                timingOK && singleDarkroomOK && borderAlignedOK && oddEdgesOK && glideStableOK && persistentIdleOK,
+                timingOK && singleDarkroomOK && spinnerCancelBeforeSleepOK && borderAlignedOK && oddEdgesOK && glideStableOK && persistentIdleOK,
                 "Viewer transition contract prevents top-bar overlap, lingering close chrome, duplicate darkroom bands, border/edge catch, and mid-glide instability",
-                "timingOK=\(timingOK) revDur=\(revAnimDuration) bgDarkroomCount=\(bgDarkroomCount) borderAligned=\(borderAlignedOK) oddEdges=\(oddEdgesOK) glideStable=\(glideStableOK) idle=\(persistentIdleOK)"
+                "timingOK=\(timingOK) revDur=\(revAnimDuration) bgDarkroomCount=\(bgDarkroomCount) spinnerCancel=\(spinnerCancelBeforeSleepOK) borderAligned=\(borderAlignedOK) oddEdges=\(oddEdgesOK) glideStable=\(glideStableOK) idle=\(persistentIdleOK)"
             )
 
             // 7. HeroZoom.awaitWithBudget returns fast decodes immediately and caps slow decodes cleanly

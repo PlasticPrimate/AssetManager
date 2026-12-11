@@ -335,12 +335,14 @@ struct AssetManagerTestMain {
             let activeFlightToken = lib.heroZoom?.token
             lib.openLightboxZooming(item, cardImage: sampleImg)
             let tripleClickIgnored = lib.heroZoom?.token == activeFlightToken && lib.heroZoom?.isAnimated == true
-            lib.endHeroZoomNow()
+            // Toggling Inspector mid-flight must end the flight immediately so the image never lands off-center
+            lib.isInspectorVisible.toggle()
+            let inspectorClearedFlight = lib.heroZoom == nil && lib.heroHiddenID == nil
             lib.lightboxAssetID = nil
 
-            TestRunner.check(mountedImmediatelyAtCard && openIsOpening && launchedAfterCommit && closedLightbox && closeFlightIsClosing && cleanedUp && tripleClickIgnored,
-                             "HeroZoom open/close state machine mounts at card immediately, ignores triple-click duplicates, and clears blocked flights",
-                             "mounted=\(mountedImmediatelyAtCard) openIsOpening=\(openIsOpening) launched=\(launchedAfterCommit) closed=\(closedLightbox) closeClosing=\(closeFlightIsClosing) cleaned=\(cleanedUp) tripleClickIgnored=\(tripleClickIgnored)")
+            TestRunner.check(mountedImmediatelyAtCard && openIsOpening && launchedAfterCommit && closedLightbox && closeFlightIsClosing && cleanedUp && tripleClickIgnored && inspectorClearedFlight,
+                             "HeroZoom state machine mounts immediately, ignores triple-click, clears on Inspector toggle & blocked flights",
+                             "mounted=\(mountedImmediatelyAtCard) openIsOpening=\(openIsOpening) launched=\(launchedAfterCommit) closed=\(closedLightbox) closeClosing=\(closeFlightIsClosing) cleaned=\(cleanedUp) tripleClickIgnored=\(tripleClickIgnored) inspectorCleared=\(inspectorClearedFlight)")
             win.close()
         } catch {
             TestRunner.check(false, "HeroZoom test setup", "\(error)")

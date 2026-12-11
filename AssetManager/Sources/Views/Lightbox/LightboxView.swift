@@ -82,6 +82,11 @@ struct LightboxView: View {
                         }
                         .frame(width: stageGeo.size.width, height: stageGeo.size.height)
                         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { stage in
+                            if let prev = library.lightboxStageFrame,
+                               library.heroZoom?.isAnimated == true,
+                               abs(prev.width - stage.width) > 1 || abs(prev.height - stage.height) > 1 || abs(prev.minX - stage.minX) > 1 {
+                                library.endHeroZoomNow()
+                            }
                             library.lightboxStageFrame = stage
                             library.beginHeroOpen(stage: stage)
                         }

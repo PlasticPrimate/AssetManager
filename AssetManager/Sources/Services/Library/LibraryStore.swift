@@ -209,7 +209,13 @@ final class LibraryStore {
     var sidebarButtonLeading: CGFloat { isWindowFullScreen ? 16 : 82 }
     /// Room the top bars keep at the left for the traffic lights + sidebar button (sidebar hidden).
     var topBarLeadingClearance: CGFloat { sidebarButtonLeading + 20 }
-    var isInspectorVisible: Bool = false
+    var isInspectorVisible: Bool = false {
+        didSet {
+            if oldValue != isInspectorVisible {
+                endHeroZoomNow()
+            }
+        }
+    }
     /// Scans in progress (several can overlap, e.g. a download finishing during a refresh).
     var activeScans = 0
     var isScanning: Bool { activeScans > 0 }

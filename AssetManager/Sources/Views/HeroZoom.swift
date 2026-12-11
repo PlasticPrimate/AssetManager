@@ -372,6 +372,13 @@ extension LibraryStore {
                                 isAnimated: false, isOpening: isOpening)
             heroHiddenID = assetID
         }
+        // Safety net: if a close flight never launches within 250ms, clear hero state so nothing strands on screen.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self else { return }
+            if self.heroZoom?.token == mountToken && self.heroZoom?.isAnimated == false {
+                self.endHeroZoomNow()
+            }
+        }
     }
 
     /// Called by `HeroZoomLayer` once Frame 0 (`from`) has been committed to Core Animation,

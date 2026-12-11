@@ -159,6 +159,10 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                         return true
                     }
                     return false
+                } else if library.pendingOpenWaitTask != nil {
+                    library.pendingOpenWaitTask?.cancel()
+                    library.pendingOpenWaitTask = nil
+                    return true
                 } else {
                     if let item = library.selectedAsset ?? library.filteredAssets.first {
                         library.openLightboxZooming(item, cardImage: nil)

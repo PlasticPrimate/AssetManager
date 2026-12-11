@@ -256,9 +256,11 @@ struct LightboxView: View {
                 }
             }
 
-            // Avoid competing with the 0.34s open glide before warming neighboring full-res images.
+            // Avoid competing with the open glide on slow NAS reads; local photos warm neighbors right away
+            // so pressing Right/Left immediately after opening stays instant.
             if library.heroZoom != nil {
-                try? await Task.sleep(for: .milliseconds(360))
+                let waitMs = LibraryStore.isLocalFastPath(item: asset, roots: library.roots) ? 40 : 360
+                try? await Task.sleep(for: .milliseconds(waitMs))
                 guard !Task.isCancelled else { return }
             }
             preloadNeighbors()

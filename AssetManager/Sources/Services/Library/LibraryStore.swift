@@ -55,6 +55,8 @@ final class LibraryStore {
         didSet {
             listVersion &+= 1
             if oldValue != selection {
+                pendingOpenWaitTask?.cancel()
+                pendingOpenWaitTask = nil
                 isSortMenuOpen = false
                 isLayoutMenuOpen = false
                 gridRevealToken += 1

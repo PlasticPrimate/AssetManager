@@ -165,6 +165,13 @@ struct AssetManagerTestMain {
             let midKept = fm.fileExists(atPath: fMid.path)
             let newKept = fm.fileExists(atPath: fNew.path)
             let rejectsUnmounted = !CacheSettingsStore.isUsableCacheBase(URL(fileURLWithPath: "/Volumes/DefinitelyUnmountedCache_\(UUID().uuidString)"))
+            let nested = CacheSettingsStore.normalizedCacheBase(tmp.appendingPathComponent("ViewerPreviews", isDirectory: true))
+            let noDoubleNest = nested.standardizedFileURL == tmp.standardizedFileURL
+            let roDir = tmp.appendingPathComponent("readonly", isDirectory: true)
+            try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: roDir.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roDir.path) }
+            let rejectsReadOnly = CacheSettingsStore.validateCacheBase(roDir) != nil
 
             let localRoot = StorageRoot(name: "Local", path: "/Users/test/Pictures", kind: .local)
             let smbRoot = StorageRoot(name: "NAS", path: "/Volumes/Media", kind: .smb)
@@ -174,9 +181,9 @@ struct AssetManagerTestMain {
                 && !LibraryStore.isLocalFastPath(item: smbItem, roots: [localRoot, smbRoot])
 
             TestRunner.check(
-                unlim.removedCount == 0 && pruned.removedCount == 1 && oldGone && midKept && newKept && rejectsUnmounted && fastPathOK,
-                "Viewer cache LRU prunes oldest unused files, blocks unmounted /Volumes, and local selection preload skips NAS",
-                "unlim=\(unlim.removedCount) pruned=\(pruned.removedCount) oldGone=\(oldGone) mid=\(midKept) new=\(newKept) unmounted=\(rejectsUnmounted) fast=\(fastPathOK)"
+                unlim.removedCount == 0 && pruned.removedCount == 1 && oldGone && midKept && newKept && rejectsUnmounted && noDoubleNest && rejectsReadOnly && fastPathOK,
+                "Viewer cache LRU prunes oldest unused files, blocks unmounted/read-only/nested folders, and local selection preload skips NAS",
+                "unlim=\(unlim.removedCount) pruned=\(pruned.removedCount) oldGone=\(oldGone) mid=\(midKept) new=\(newKept) unmounted=\(rejectsUnmounted) nest=\(noDoubleNest) ro=\(rejectsReadOnly) fast=\(fastPathOK)"
             )
         } catch {
             TestRunner.check(false, "Viewer cache LRU test setup", "\(error)")

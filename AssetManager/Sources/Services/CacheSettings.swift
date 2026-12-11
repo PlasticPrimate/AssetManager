@@ -192,16 +192,19 @@ final class CacheSettingsStore {
 
     /// Switches the viewer cache base folder, moving existing cached 1,600 px previews cleanly.
     func setCustomDirectory(_ url: URL) async -> String? {
-        let standardized = url.standardizedFileURL
-        guard Self.isUsableCacheBase(standardized) else {
-            return "Choose a mounted, writable folder (unmounted /Volumes paths aren't allowed)."
+        let base = Self.normalizedCacheBase(url)
+        if let validationError = Self.validateCacheBase(base) {
+            return validationError
         }
         let oldDir = viewerCacheDirectory
-        let newDir = standardized.appendingPathComponent("ViewerPreviews", isDirectory: true)
+        let newDir = base.appendingPathComponent("ViewerPreviews", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: newDir, withIntermediateDirectories: true)
         } catch {
             return "Couldn't create cache folder: \(error.localizedDescription)"
+        }
+        guard FileManager.default.isWritableFile(atPath: newDir.path) else {
+            return "That folder is read-only. Choose a writable folder on a local or external drive."
         }
 
         if oldDir.standardizedFileURL != newDir.standardizedFileURL {
@@ -210,8 +213,8 @@ final class CacheSettingsStore {
             }.value
         }
 
-        customBasePath = standardized.path
-        UserDefaults.standard.set(standardized.path, forKey: Self.customPathDefaultsKey)
+        customBasePath = base.path
+        UserDefaults.standard.set(base.path, forKey: Self.customPathDefaultsKey)
         CacheRuntimeConfig.shared.update(viewerCacheDir: newDir)
         schedulePrune(force: true)
         await refreshStats()
@@ -236,6 +239,7 @@ final class CacheSettingsStore {
 
     func clearViewerCache() async {
         let dir = viewerCacheDirectory
+        ThumbnailCache.shared.clearViewerMemoryCache()
         await Task.detached(priority: .utility) {
             let fm = FileManager.default
             guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
@@ -248,12 +252,33 @@ final class CacheSettingsStore {
 
     // MARK: - Pure File Helpers (Testable Offline)
 
-    nonisolated static func isUsableCacheBase(_ url: URL) -> Bool {
+    /// If the user picked `.../ViewerPreviews` directly, normalize to its parent so we never nest `ViewerPreviews/ViewerPreviews`.
+    nonisolated static func normalizedCacheBase(_ url: URL) -> URL {
+        let standardized = url.standardizedFileURL
+        if standardized.lastPathComponent == "ViewerPreviews" {
+            return standardized.deletingLastPathComponent()
+        }
+        return standardized
+    }
+
+    nonisolated static func validateCacheBase(_ url: URL) -> String? {
         let path = url.standardizedFileURL.path
         if path.hasPrefix("/Volumes/") && !StorageDeviceResolver.isMountedVolumePath(path) {
-            return false
+            return "That drive isn't mounted. Choose a local or mounted external folder."
         }
-        return true
+        if let vals = try? url.resourceValues(forKeys: [.volumeIsLocalKey]),
+           vals.volumeIsLocal == false {
+            return "Choose a local or external drive folder, not a network NAS share."
+        }
+        if FileManager.default.fileExists(atPath: path),
+           !FileManager.default.isWritableFile(atPath: path) {
+            return "That folder is read-only. Choose a writable folder on a local or external drive."
+        }
+        return nil
+    }
+
+    nonisolated static func isUsableCacheBase(_ url: URL) -> Bool {
+        validateCacheBase(url) == nil
     }
 
     nonisolated static func directoryUsage(_ dir: URL) -> (bytes: Int64, count: Int) {

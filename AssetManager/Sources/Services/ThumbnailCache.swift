@@ -31,6 +31,10 @@ private final class SendableImageCache: @unchecked Sendable {
             cache.setObject(image, forKey: key as NSString)
         }
     }
+
+    func removeAll() {
+        cache.removeAllObjects()
+    }
 }
 
 /// Deterministic, thread-safe in-memory LRU store for tiny ~80px micro-thumbnails.
@@ -428,6 +432,11 @@ actor ThumbnailCache {
     /// Instant RAM lookup for an *exact* preview tier (used by the fast-scroll debounce check).
     nonisolated func cachedExactGridThumbnail(for item: AssetItem, tier: Int) -> NSImage? {
         memoryCache(for: tier).object(forKey: cacheKey(for: item, size: tier))
+    }
+
+    /// Clears cached 1,600 px viewer previews from RAM (called alongside disk clear in Settings).
+    nonisolated func clearViewerMemoryCache() {
+        largeMemoryCache.removeAll()
     }
 
     /// Synchronous 0ms RAM lookup for an already-decoded full-screen image (3,200px RAM-only copy).

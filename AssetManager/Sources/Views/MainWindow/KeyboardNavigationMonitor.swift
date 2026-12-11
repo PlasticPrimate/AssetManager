@@ -183,7 +183,12 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
             case 125: // Down Arrow
                 library.stepGridSelection(.down)
                 return true
-            case 53: // Escape — clear grid selection
+            case 53: // Escape — cancel pending local open wait or clear grid selection
+                if library.pendingOpenWaitTask != nil {
+                    library.pendingOpenWaitTask?.cancel()
+                    library.pendingOpenWaitTask = nil
+                    return true
+                }
                 if library.selectedAssetID != nil {
                     var t = Transaction()
                     t.disablesAnimations = true

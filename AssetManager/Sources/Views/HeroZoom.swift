@@ -168,11 +168,14 @@ extension LibraryStore {
         if item.mediaType == .image,
            Self.isLocalFastPath(item: item, roots: roots),
            FileManager.default.fileExists(atPath: item.url.path) {
+            let expectedViewKey = currentViewKey
             pendingOpenWaitTask = Task { @MainActor [weak self] in
                 let decoded = await HeroZoom.awaitWithBudget(milliseconds: 150) {
                     await ThumbnailCache.shared.fullImage(for: item, lane: .viewer)
                 }?.nsImage
-                guard !Task.isCancelled, let self, self.selectedAssetID == itemID else { return }
+                guard !Task.isCancelled, let self,
+                      self.selectedAssetID == itemID,
+                      self.currentViewKey == expectedViewKey else { return }
                 self.pendingOpenWaitTask = nil
                 self.finishOpenLightboxZooming(item, cardImage: cardImage, resolvedFull: decoded)
             }
@@ -251,6 +254,8 @@ extension LibraryStore {
     /// - If the card is completely off-screen (e.g. after a big window resize), scroll it into view
     ///   and fade out cleanly instead of stalling in a polling loop.
     func closeLightbox() {
+        pendingOpenWaitTask?.cancel()
+        pendingOpenWaitTask = nil
         guard let id = lightboxAssetID else { return }
         if heroZoom?.assetID == id, pendingHeroFlight?.assetID == id {
             // Open flight hasn't left the card yet: cancel cleanly.

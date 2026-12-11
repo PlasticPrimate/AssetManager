@@ -267,7 +267,7 @@ final class GridDragController {
         let result: AssetGalleryLayout.LayoutResult
     }
     @ObservationIgnored var cachedLayout: CachedGridLayout?
-    @ObservationIgnored private var cachedInputs: ItemLayoutInputs?
+    @ObservationIgnored var cachedInputs: ItemLayoutInputs?
     @ObservationIgnored private var cachedLayoutLRU: [CachedGridLayout] = []
     @ObservationIgnored var crossfadeBuiltIndices: [Int] = []
     @ObservationIgnored private var mosaicPrewarmTask: Task<Void, Never>?

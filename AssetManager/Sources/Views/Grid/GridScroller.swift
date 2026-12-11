@@ -59,6 +59,8 @@ struct GridScroller: View {
                 }
                 dragController.scrollOffsetY = value.x
                 if !library.isWindowLiveResizing,
+                   Date() >= dragController.glideUntil,
+                   Date() >= dragController.resizeKeepUntil,
                    let expected = dragController.lastResizeScrollY,
                    abs(value.x - expected) > 24 {
                     dragController.resizeAnchor = nil
@@ -91,7 +93,10 @@ struct GridScroller: View {
                 let liveHeight = max(1, geo.contentSize.height)
                 let settled = dragController.settledContentHeight
                 let viewH = max(300, geo.containerSize.height)
-                let liveWidth = library.gridLayoutWidth
+                // Use the width from THIS same ScrollGeometry snapshot (minus 48pt horizontal padding)
+                // so liveWidth can never lag a frame behind geo.contentSize.height during fast resizes.
+                let snapshotWidth = geo.contentSize.width > 148 ? (geo.contentSize.width - 48) : library.gridLayoutWidth
+                let liveWidth = snapshotWidth
                 let mode = library.viewMode
                 let cached = dragController.cachedLayout
                 let colMemVer = mode == .masonry ? library.columnMemoryVersion : 0
@@ -103,7 +108,16 @@ struct GridScroller: View {
                         width: liveWidth, count: cached!.result.frames.count
                     )?.frames
                     : nil
-                let band = AssetGalleryLayout.settledVisibleBand(
+                let anchorInfo: (idx: Int?, ratio: CGFloat) = {
+                    guard let anchor = dragController.resizeAnchor,
+                          let cached,
+                          let inputs = dragController.cachedInputs,
+                          inputs.listVersion == library.listVersion,
+                          let idx = inputs.indexByID[anchor.id],
+                          idx < cached.result.frames.count else { return (nil, 0) }
+                    return (idx, anchor.ratio)
+                }()
+                let band = AssetGalleryLayout.resizeSafeSettledBand(
                     liveOffsetY: geo.contentOffset.y,
                     viewportHeight: viewH,
                     liveWidth: liveWidth,
@@ -114,7 +128,9 @@ struct GridScroller: View {
                     columns: columns,
                     spacing: 14,
                     masonryPlan: (cached?.key.mode == .masonry && cached?.key.columns == columns && cached?.key.columnMemoryVersion == colMemVer) ? cached?.masonryPlan : nil,
-                    liveFrames: liveFrames
+                    liveFrames: liveFrames,
+                    anchorIndex: anchorInfo.idx,
+                    anchorRatio: anchorInfo.ratio
                 )
                 let visTop = band.visTop
                 let visBot = band.visBot

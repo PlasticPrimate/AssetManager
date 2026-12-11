@@ -671,5 +671,65 @@ struct AssetManagerTestMain {
                 "countsOK=\(countsOK) layoutMs=\(Int(tLayoutMs)) resizeMs=\(Int(tResizeMs))"
             )
         }
+
+        // 10. Fast window resize blank-canvas regression: 1-frame contentSize/contentOffset desync
+        //     and previewLayoutWidth settle must never unmount the anchored viewport cards.
+        do {
+            let ratios: [CGFloat] = Array(repeating: 0.65, count: 2500) + Array(repeating: 1.7, count: 2500)
+            let settled1400 = AssetGalleryLayout.computeMasonryWithPlan(
+                containerWidth: 1400, columns: 8, spacing: 14, aspectRatios: ratios, count: 5000
+            )
+            let settled550 = AssetGalleryLayout.computeMasonryWithPlan(
+                containerWidth: 550, columns: 8, spacing: 14, aspectRatios: ratios, count: 5000
+            )
+            let anchorIdx = 2500
+            let f1400 = settled1400.result.frames[anchorIdx]
+            let f550 = settled550.result.frames[anchorIdx]
+            let h1400 = settled1400.result.totalHeight + 40
+            let h550 = settled550.result.totalHeight + 40
+
+            // Desync A: contentSize shrunk to 550 while contentOffset is still stale at 1400pt offset
+            let bandDesyncA = AssetGalleryLayout.resizeSafeSettledBand(
+                liveOffsetY: f1400.minY + 20, viewportHeight: 900,
+                liveWidth: 550, liveHeight: h550,
+                settledFrames: settled1400.result.frames, settledHeight: h1400,
+                mode: .masonry, columns: 8, spacing: 14,
+                masonryPlan: settled1400.plan, liveFrames: nil,
+                anchorIndex: anchorIdx, anchorRatio: 0
+            )
+            let okDesyncA = bandDesyncA.visTop <= f1400.minY + 1 && bandDesyncA.visBot >= f1400.maxY - 1
+
+            // Desync B: contentOffset already jumped to 550pt offset while contentSize is still stale at 1400
+            let bandDesyncB = AssetGalleryLayout.resizeSafeSettledBand(
+                liveOffsetY: f550.minY + 20, viewportHeight: 900,
+                liveWidth: 1400, liveHeight: h1400,
+                settledFrames: settled1400.result.frames, settledHeight: h1400,
+                mode: .masonry, columns: 8, spacing: 14,
+                masonryPlan: settled1400.plan, liveFrames: nil,
+                anchorIndex: anchorIdx, anchorRatio: 0
+            )
+            let okDesyncB = bandDesyncB.visTop <= f1400.minY + 1 && bandDesyncB.visBot >= f1400.maxY - 1
+
+            // Settle C: previewLayoutWidth updates 1400 -> 550 while window.basis is still h1400
+            let staleWindow = GridWindow(low: max(0, f1400.minY - 650), high: f1400.minY + 1900, basis: h1400)
+            let settledVis = AssetGalleryLayout.settledVisibleBand(
+                liveOffsetY: f550.minY + 20, viewportHeight: 900,
+                liveWidth: 550, liveHeight: h550,
+                settledFrames: settled550.result.frames, settledHeight: h550,
+                mode: .masonry, columns: 8, spacing: 14,
+                masonryPlan: settled550.plan, liveFrames: nil
+            )
+            let rangeC = AssetGalleryLayout.effectiveBuildRange(
+                window: staleWindow, settledHeight: h550, visBand: settledVis,
+                anchorSettledFrame: nil, viewportHeight: 900
+            )
+            let okSettleC = rangeC.low <= f550.minY + 1 && rangeC.high >= f550.maxY - 1
+
+            TestRunner.check(
+                okDesyncA && okDesyncB && okSettleC,
+                "Fast resize desync (size-first, offset-first, and width-settle) keeps anchored cards mounted",
+                "desyncA=\(okDesyncA) desyncB=\(okDesyncB) settleC=\(okSettleC)"
+            )
+        }
     }
 }

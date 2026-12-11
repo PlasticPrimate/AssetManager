@@ -195,6 +195,117 @@ struct AssetGalleryLayout: Layout {
         return (liveTop * scale, liveBot * scale)
     }
 
+    /// Resize-safe visible band in settled coordinates. During a rapid window resize, SwiftUI can
+    /// deliver `contentSize` and `contentOffset` on separate passes; computing the expected live
+    /// offset for the active `resizeAnchor` at the *same* `liveWidth` keeps the anchored cards
+    /// mounted regardless of pass order (eliminating transient blank-canvas flashes).
+    static func resizeSafeSettledBand(
+        liveOffsetY: CGFloat,
+        viewportHeight: CGFloat,
+        liveWidth: CGFloat,
+        liveHeight: CGFloat,
+        settledFrames: [CGRect],
+        settledHeight: CGFloat,
+        mode: GridViewMode,
+        columns: Int,
+        spacing: CGFloat,
+        masonryPlan: MasonryResizePlan?,
+        liveFrames: [CGRect]?,
+        anchorIndex: Int?,
+        anchorRatio: CGFloat
+    ) -> (visTop: CGFloat, visBot: CGFloat) {
+        let pad: CGFloat = 20
+        let viewH = max(300, viewportHeight)
+        let count = settledFrames.count
+        if let idx = anchorIndex, idx >= 0, idx < count, settledHeight > 0 {
+            let liveAnchorFrame: CGRect? = {
+                if mode == .uniform, liveWidth.isFinite, liveWidth > 40 {
+                    return uniformFrame(at: idx, containerWidth: liveWidth, columns: columns, spacing: spacing)
+                }
+                if mode == .masonry, let plan = masonryPlan, idx < plan.slots.count, liveWidth.isFinite, liveWidth > 40 {
+                    return plan.frame(at: idx, containerWidth: liveWidth)
+                }
+                if let liveFrames, idx < liveFrames.count {
+                    return liveFrames[idx]
+                }
+                return nil
+            }()
+            if let lf = liveAnchorFrame {
+                let rawExpected = lf.minY + anchorRatio * lf.height + pad
+                let maxScroll = max(0, liveHeight - viewH)
+                let expectedOffsetY = min(max(0, rawExpected), maxScroll)
+                return settledVisibleBand(
+                    liveOffsetY: expectedOffsetY,
+                    viewportHeight: viewH,
+                    liveWidth: liveWidth,
+                    liveHeight: liveHeight,
+                    settledFrames: settledFrames,
+                    settledHeight: settledHeight,
+                    mode: mode,
+                    columns: columns,
+                    spacing: spacing,
+                    masonryPlan: masonryPlan,
+                    liveFrames: liveFrames
+                )
+            }
+            // Fallback (e.g. Mosaic/Justified before liveFrames is cached at this width):
+            // anchor directly on the card's known settled frame so it can never be unmounted.
+            let sf = settledFrames[idx]
+            let anchorTop = max(0, sf.minY + anchorRatio * sf.height)
+            let span = viewH * max(1, settledHeight / max(1, liveHeight))
+            return (anchorTop, anchorTop + span)
+        }
+        return settledVisibleBand(
+            liveOffsetY: liveOffsetY,
+            viewportHeight: viewH,
+            liveWidth: liveWidth,
+            liveHeight: liveHeight,
+            settledFrames: settledFrames,
+            settledHeight: settledHeight,
+            mode: mode,
+            columns: columns,
+            spacing: spacing,
+            masonryPlan: masonryPlan,
+            liveFrames: liveFrames
+        )
+    }
+
+    /// Computes the settled Y band `[low, high]` of cards `GridContent` must build.
+    /// Avoids linear `settledHeight / window.basis` drift when `previewLayoutWidth` settles after a
+    /// resize by switching immediately to the exact `visBand`, and guarantees any active resize
+    /// anchor stays mounted so the canvas can never briefly go blank.
+    static func effectiveBuildRange(
+        window: GridWindow,
+        settledHeight: CGFloat,
+        visBand: (visTop: CGFloat, visBot: CGFloat),
+        anchorSettledFrame: CGRect?,
+        viewportHeight: CGFloat
+    ) -> (low: CGFloat, high: CGFloat) {
+        let visH = max(300, max(viewportHeight, visBand.visBot - visBand.visTop))
+        var low: CGFloat
+        var high: CGFloat
+        if window.basis > 0 && abs(window.basis - settledHeight) >= 1 {
+            low = max(0, visBand.visTop - min(visH * 0.45, 650))
+            high = visBand.visBot + min(visH * 0.75, 1000)
+        } else {
+            low = window.low
+            high = window.high
+        }
+        if let anchor = anchorSettledFrame {
+            let anchorLow = max(0, anchor.minY - min(visH * 0.45, 650))
+            let anchorHigh = anchor.maxY + visH + min(visH * 0.75, 1000)
+            // Keep anchor coverage bounded to the active band (never span a huge gap).
+            if anchorHigh < low || anchorLow > high {
+                low = anchorLow
+                high = anchorHigh
+            } else {
+                low = min(low, anchorLow)
+                high = max(high, anchorHigh)
+            }
+        }
+        return (low, high)
+    }
+
     static func uniformFrame(at idx: Int, containerWidth: CGFloat, columns: Int, spacing: CGFloat) -> CGRect {
         let colCount = max(1, columns)
         let cw = max(40, (containerWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))

@@ -173,20 +173,6 @@ struct GridContent: View, Equatable {
         // Which cards to build: the hysteresis band around the viewport plus any dragged/gliding cards.
         let settledHeight = cached.result.totalHeight + 40 // plus the grid's top and bottom padding
         let _ = recordSettledHeight(settledHeight)
-        let basisScale: CGFloat = window.basis > 0 ? settledHeight / window.basis : 1
-        let low = window.low * basisScale
-        let high = window.high * basisScale
-        let pinned: Set<String> = (dragController.draggingID != nil || dragController.hiddenID != nil)
-            ? Set([dragController.draggingID, dragController.hiddenID].compactMap { $0 })
-            : []
-        let keep: Set<String> = Date() < dragController.switchUntil ? dragController.glideKeepBuilt : []
-        let resizeKeep: Set<Int> = Date() < dragController.resizeKeepUntil ? dragController.resizeKeepIndices : []
-        let built: [Int] = (isCrossfading && !dragController.crossfadeBuiltIndices.isEmpty && (dragController.crossfadeBuiltIndices.last ?? -1) < items.count)
-            ? dragController.crossfadeBuiltIndices
-            : visibleBuiltIndices(
-                items: items, frames: frames, low: low, high: high, pinned: pinned, keep: keep, resizeKeep: resizeKeep
-            )
-
         let viewH = max(400, dragController.gridViewport.height > 50 ? dragController.gridViewport.height : 900)
         let colMemVer = mode == .masonry ? library.columnMemoryVersion : 0
         let rolesVer = mode == .mosaic ? library.mosaicRolesVersion : 0
@@ -207,7 +193,15 @@ struct GridContent: View, Equatable {
             }
             return settledHeight
         }()
-        let visBand = AssetGalleryLayout.settledVisibleBand(
+        let anchorInfo: (idx: Int?, ratio: CGFloat) = {
+            guard let anchor = dragController.resizeAnchor,
+                  let inputs = dragController.cachedInputs,
+                  inputs.listVersion == library.listVersion,
+                  let idx = inputs.indexByID[anchor.id],
+                  idx < frames.count else { return (nil, 0) }
+            return (idx, anchor.ratio)
+        }()
+        let visBand = AssetGalleryLayout.resizeSafeSettledBand(
             liveOffsetY: dragController.scrollOffsetY,
             viewportHeight: viewH,
             liveWidth: liveWidth,
@@ -218,8 +212,31 @@ struct GridContent: View, Equatable {
             columns: renderedColumns,
             spacing: 14,
             masonryPlan: cached.masonryPlan,
-            liveFrames: liveFrames
+            liveFrames: liveFrames,
+            anchorIndex: anchorInfo.idx,
+            anchorRatio: anchorInfo.ratio
         )
+        let anchorSettledFrame = anchorInfo.idx.map { frames[$0] }
+        let buildRange = AssetGalleryLayout.effectiveBuildRange(
+            window: window,
+            settledHeight: settledHeight,
+            visBand: visBand,
+            anchorSettledFrame: anchorSettledFrame,
+            viewportHeight: viewH
+        )
+        let low = buildRange.low
+        let high = buildRange.high
+        let pinned: Set<String> = (dragController.draggingID != nil || dragController.hiddenID != nil)
+            ? Set([dragController.draggingID, dragController.hiddenID].compactMap { $0 })
+            : []
+        let keep: Set<String> = Date() < dragController.switchUntil ? dragController.glideKeepBuilt : []
+        let resizeKeep: Set<Int> = Date() < dragController.resizeKeepUntil ? dragController.resizeKeepIndices : []
+        let built: [Int] = (isCrossfading && !dragController.crossfadeBuiltIndices.isEmpty && (dragController.crossfadeBuiltIndices.last ?? -1) < items.count)
+            ? dragController.crossfadeBuiltIndices
+            : visibleBuiltIndices(
+                items: items, frames: frames, low: low, high: high, pinned: pinned, keep: keep, resizeKeep: resizeKeep
+            )
+
         let visLow = visBand.visTop - 220
         let visHigh = visBand.visBot + 220
         let scrollDir = dragController.scrollDirection
@@ -298,10 +315,10 @@ struct GridContent: View, Equatable {
         .onGeometryChange(for: CGFloat.self) { geo in
             max(100, geo.size.width)
         } action: { oldWidth, newWidth in
+            library.gridLayoutWidth = newWidth
             if oldWidth > 100, abs(newWidth - oldWidth) > 0.25 {
                 dragController.keepTopCard?(oldWidth, newWidth, renderedColumns)
             }
-            library.gridLayoutWidth = newWidth
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 20)

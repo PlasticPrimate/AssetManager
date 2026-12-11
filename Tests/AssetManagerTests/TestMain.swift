@@ -1439,19 +1439,19 @@ struct AssetManagerTestMain {
             let colorCat = CatalogStore(directory: colorDir, userDefaults: colorDefs)
             let cRootID = UUID()
             let now = Date()
-            let mkItem: (String) -> AssetItem = { name in
+            let mkItem: (String, Int64) -> AssetItem = { name, size in
                 AssetItem(
                     url: colorDir.appendingPathComponent(name), rootID: cRootID,
                     filename: name, fileExtension: "jpg", mediaType: .image,
-                    fileSize: 100, dateModified: now, dateAdded: now,
+                    fileSize: size, dateModified: now, dateAdded: now,
                     pixelWidth: 100, pixelHeight: 100, durationSeconds: nil,
                     sourceURL: nil, sourceTool: nil
                 )
             }
-            let itemBlue = mkItem("blue.jpg")
-            let itemRed = mkItem("red.jpg")
-            let itemBlack = mkItem("black.jpg")
-            let itemUnanalyzed = mkItem("unanalyzed.jpg")
+            let itemBlue = mkItem("blue.jpg", 500)
+            let itemRed = mkItem("red.jpg", 200)
+            let itemBlack = mkItem("black.jpg", 900)
+            let itemUnanalyzed = mkItem("unanalyzed.jpg", 50)
             colorCat.saveAssetColors([
                 itemBlue.id: kBlue.packed,
                 itemRed.id: kLightRed.packed,
@@ -1471,8 +1471,14 @@ struct AssetManagerTestMain {
             let ascOrder = colorLib.filteredAssets.map(\.filename)
             colorLib.chooseSort(.color)
             let descOrder = colorLib.filteredAssets.map(\.filename)
+            colorLib.chooseSort(.fileSize)
+            let sizeLargestOrder = colorLib.filteredAssets.map(\.filename)
+            colorLib.chooseSort(.fileSize)
+            let sizeSmallestOrder = colorLib.filteredAssets.map(\.filename)
             let libSortOK = ascOrder == ["red.jpg", "blue.jpg", "black.jpg", "unanalyzed.jpg"]
                 && descOrder == ["black.jpg", "blue.jpg", "red.jpg", "unanalyzed.jpg"]
+                && sizeLargestOrder == ["black.jpg", "blue.jpg", "red.jpg", "unanalyzed.jpg"]
+                && sizeSmallestOrder == ["unanalyzed.jpg", "red.jpg", "blue.jpg", "black.jpg"]
 
             TestRunner.check(
                 spectrumOK && posterAndStickerOK && persistedOK && libSortOK,

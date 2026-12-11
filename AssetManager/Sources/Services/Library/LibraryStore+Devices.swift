@@ -270,6 +270,12 @@ extension LibraryStore {
             }
             sortOrder = .colorAsc
             warmColorSortKeys()
+        case .fileSize:
+            if sortOrder.kind == .fileSize {
+                sortOrder = sortOrder == .sizeLargest ? .sizeSmallest : .sizeLargest
+                return
+            }
+            sortOrder = .sizeLargest
         case .custom:
             if sortOrder == .custom { return }
             // Never arranged here: start from the full view's current order, so nothing jumps and

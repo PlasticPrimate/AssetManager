@@ -332,6 +332,16 @@ extension LibraryStore {
                     return a.item.dateAdded != b.item.dateAdded ? a.item.dateAdded > b.item.dateAdded : a.item.id < b.item.id
                 }
             }.map(\.item)
+        case .sizeLargest:
+            return matched.sorted {
+                if $0.fileSize != $1.fileSize { return $0.fileSize > $1.fileSize }
+                return $0.dateAdded != $1.dateAdded ? $0.dateAdded > $1.dateAdded : $0.id < $1.id
+            }
+        case .sizeSmallest:
+            return matched.sorted {
+                if $0.fileSize != $1.fileSize { return $0.fileSize < $1.fileSize }
+                return $0.dateAdded != $1.dateAdded ? $0.dateAdded > $1.dateAdded : $0.id < $1.id
+            }
         case .custom:
             guard let order = customOrderByView[currentViewKey], !order.isEmpty else {
                 return matched.sorted { $0.dateModified != $1.dateModified ? $0.dateModified > $1.dateModified : $0.id < $1.id }

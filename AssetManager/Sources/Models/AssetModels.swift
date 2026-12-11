@@ -500,15 +500,16 @@ enum GridViewMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// The four choices in the Sort menu. Alphabetical, Date, and Color flip direction when chosen again.
+/// The five choices in the Sort menu. Alphabetical, Date, Color, and File Size flip direction when chosen again.
 enum SortKind: CaseIterable, Sendable {
-    case alphabetical, date, color, custom
+    case alphabetical, date, color, fileSize, custom
 
     var title: String {
         switch self {
         case .alphabetical: return "Alphabetical"
         case .date: return "Date"
         case .color: return "Color"
+        case .fileSize: return "File Size"
         case .custom: return "Custom"
         }
     }
@@ -518,6 +519,7 @@ enum SortKind: CaseIterable, Sendable {
         case .alphabetical: return "textformat"
         case .date: return "calendar"
         case .color: return "paintpalette"
+        case .fileSize: return "scalemass"
         case .custom: return "hand.draw"
         }
     }
@@ -530,6 +532,8 @@ enum AssetSortOrder: String, CaseIterable, Identifiable, Sendable {
     case nameDesc
     case colorAsc
     case colorDesc
+    case sizeLargest
+    case sizeSmallest
     case custom
 
     var id: String { rawValue }
@@ -539,12 +543,13 @@ enum AssetSortOrder: String, CaseIterable, Identifiable, Sendable {
         case .nameAsc, .nameDesc: return .alphabetical
         case .dateNewest, .dateOldest: return .date
         case .colorAsc, .colorDesc: return .color
+        case .sizeLargest, .sizeSmallest: return .fileSize
         case .custom: return .custom
         }
     }
 
-    /// Z→A, oldest first, or reversed color spectrum (the second click).
-    var isReversed: Bool { self == .nameDesc || self == .dateOldest || self == .colorDesc }
+    /// Z→A, oldest first, reversed color spectrum, or smallest first (the second click).
+    var isReversed: Bool { self == .nameDesc || self == .dateOldest || self == .colorDesc || self == .sizeSmallest }
 }
 
 enum AssetMediaType: String, Codable, Sendable {

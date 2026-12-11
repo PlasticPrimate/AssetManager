@@ -28,7 +28,7 @@ struct HeroZoom: Equatable {
     var isAnimated = false
     var isOpening = true
 
-    /// Critically damped Apple Photos fluid spring run on Core Animation's GPU render server (120Hz off main thread).
+    /// Critically damped Apple Photos fluid spring run on Core Animation's GPU render server (native display refresh off main thread).
     /// Zero initial velocity (v₀ = 0) eliminates Frame-1 teleport whip, zero bounce (ζ = 1.0), and `response = 0.33s`
     /// keeps peak 60Hz per-frame pixel steps inside Apple Photos's smooth visual-fusion range, settling to
     /// 99.91% (< 0.5pt) by `flightDuration = 0.49s`. Shared identically with SwiftUI's `.spring(response:dampingFraction:)`.
@@ -425,8 +425,8 @@ extension LibraryStore {
         }
     }
 
-    /// Start a GPU Core Animation flight immediately (no 2-step mount flush needed because
-    /// `CASpringAnimation` takes explicit `fromValue`/`toValue`, or reads `presentation()` on mid-air reversals).
+    /// Start a single-step GPU Core Animation flight (used for close flights and mid-air reversals;
+    /// fresh opens mount stationary at `from` first and launch on Tick 1 via `beginHeroOpen`).
     private func flyHero(assetID: String, image: NSImage, from: CGRect, to: CGRect, corner: CGFloat,
                          cardRect: CGRect, titleText: String? = nil, isOpening: Bool) {
         if let existing = heroZoom, existing.assetID == assetID {

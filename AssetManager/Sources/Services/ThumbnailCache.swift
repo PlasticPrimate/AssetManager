@@ -943,12 +943,42 @@ actor ThumbnailCache {
         return false
     }
 
-    private nonisolated static func cleanupLegacyFiles(in dir: URL) {
+    nonisolated static let legacyLargeSweepKey = "AssetManager.didSweepLegacyLargeThumbnails.v1"
+
+    /// Removes pre-v2 files and (once per install) any leftover pre-v0.5.182 large (>560px)
+    /// viewer previews that were stored inside `Thumbnails/` before `ViewerPreviews/` existed.
+    @discardableResult
+    nonisolated static func cleanupLegacyFiles(
+        in dir: URL,
+        userDefaults: UserDefaults = .standard
+    ) -> Int {
         let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return }
+        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return 0 }
+        var removed = 0
         for name in names where !name.hasPrefix(cacheFilePrefix) && !name.hasPrefix(".") {
-            try? fm.removeItem(at: dir.appendingPathComponent(name))
+            if (try? fm.removeItem(at: dir.appendingPathComponent(name))) != nil {
+                removed += 1
+            }
         }
+
+        if !userDefaults.bool(forKey: legacyLargeSweepKey) {
+            for name in names where name.hasPrefix(cacheFilePrefix) {
+                let url = dir.appendingPathComponent(name)
+                guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                      let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
+                    continue
+                }
+                let w = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0
+                let h = (props[kCGImagePropertyPixelHeight] as? Int) ?? 0
+                if max(w, h) > smallTier {
+                    if (try? fm.removeItem(at: url)) != nil {
+                        removed += 1
+                    }
+                }
+            }
+            userDefaults.set(true, forKey: legacyLargeSweepKey)
+        }
+        return removed
     }
 
     // MARK: - Generation

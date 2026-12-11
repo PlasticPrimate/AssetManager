@@ -232,7 +232,7 @@ struct SettingsView: View {
                                     .font(StudioTheme.mono(11))
                                     .foregroundStyle(StudioTheme.textMuted)
                             }
-                            Text("· \(cacheSettings.stats.viewerCount) \(cacheSettings.stats.viewerCount == 1 ? "photo" : "photos") · Grid thumbnails \(formatBytes(cacheSettings.stats.gridBytes))")
+                            Text("· \(cacheSettings.stats.viewerCount) \(cacheSettings.stats.viewerCount == 1 ? "photo" : "photos")")
                                 .font(StudioTheme.mono(11))
                                 .foregroundStyle(StudioTheme.textMuted)
                                 .lineLimit(1)

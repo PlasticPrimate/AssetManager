@@ -1189,6 +1189,43 @@ struct AssetManagerTestMain {
                 "Downloader builds per-folder archive, smart --no-playlist, browser cookies, quality cap, and item limits",
                 "archive=\(hasArchiveStable) playlist=\(hasSmartPlaylist) yt=\(hasYtFlags) gdl=\(hasGdlFlags)"
             )
+
+            // One-time cleanup removes leftover >560px viewer previews from Thumbnails/ while preserving 560px grid thumbs
+            let thumbSweepDir = tempBase.appendingPathComponent("ThumbSweep", isDirectory: true)
+            try? FileManager.default.createDirectory(at: thumbSweepDir, withIntermediateDirectories: true)
+            func writeTestJPEG(width: Int, height: Int, to url: URL) {
+                let rep = NSBitmapImageRep(
+                    bitmapDataPlanes: nil,
+                    pixelsWide: width,
+                    pixelsHigh: height,
+                    bitsPerSample: 8,
+                    samplesPerPixel: 4,
+                    hasAlpha: true,
+                    isPlanar: false,
+                    colorSpaceName: .deviceRGB,
+                    bytesPerRow: 0,
+                    bitsPerPixel: 0
+                )!
+                if let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.5]) {
+                    try? data.write(to: url)
+                }
+            }
+            let smallThumb = thumbSweepDir.appendingPathComponent("v2_smallkeep.jpg")
+            let largeLeftover = thumbSweepDir.appendingPathComponent("v2_largeold.jpg")
+            let preV2Legacy = thumbSweepDir.appendingPathComponent("oldhash.jpg")
+            writeTestJPEG(width: 560, height: 420, to: smallThumb)
+            writeTestJPEG(width: 1600, height: 1200, to: largeLeftover)
+            writeTestJPEG(width: 400, height: 300, to: preV2Legacy)
+
+            let sweepCount = ThumbnailCache.cleanupLegacyFiles(in: thumbSweepDir, userDefaults: testDefaults)
+            let smallKept = FileManager.default.fileExists(atPath: smallThumb.path)
+            let largeGone = !FileManager.default.fileExists(atPath: largeLeftover.path)
+            let legacyGone = !FileManager.default.fileExists(atPath: preV2Legacy.path)
+            TestRunner.check(
+                sweepCount == 2 && smallKept && largeGone && legacyGone,
+                "Legacy thumbnail sweep removes pre-v2 and leftover >560px files while preserving 560px grid thumbnails",
+                "removed=\(sweepCount) smallKept=\(smallKept) largeGone=\(largeGone) legacyGone=\(legacyGone)"
+            )
         }
     }
 }

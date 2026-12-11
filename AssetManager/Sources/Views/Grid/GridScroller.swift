@@ -56,6 +56,9 @@ struct GridScroller: View {
                 let delta = value.x - dragController.scrollOffsetY
                 if abs(delta) > 1 {
                     dragController.scrollDirection = delta > 0 ? 1 : -1
+                    if Date() >= dragController.glideUntil {
+                        dragController.lastScrollEventTime = ProcessInfo.processInfo.systemUptime
+                    }
                 }
                 dragController.scrollOffsetY = value.x
                 if !library.isWindowLiveResizing,
@@ -176,6 +179,7 @@ struct GridScroller: View {
                     crossfadeColumns(from: from, to: to, change: change)
                 }
                 dragController.followPicture = { id, change in
+                    dragController.recentSizeChangeUntil = ProcessInfo.processInfo.systemUptime + 1.0
                     let before = layoutFrame(of: id)
                     let spring = Animation.spring(response: 0.4, dampingFraction: 0.9)
                     withAnimation(spring) { change() }

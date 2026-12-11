@@ -1041,6 +1041,16 @@ struct AssetManagerTestMain {
                 "CrossfadePlan animates when lower rows resize even if top anchor row keeps its width (Mosaic/Justified)",
                 "sameTop=\(planSameTop) noChange=\(planNoChange) scaled=\(planScaled) dissolveOK=\(dissolveOK)"
             )
+
+            // Large 1600px sharpness upgrade uses 0ms delay on size changes and stationary views, debouncing only active fast scrolls
+            let delaySizeChange = ThumbnailCache.largeUpgradeDelayMs(isScrollingActively: true, isRecentSizeChange: true)
+            let delayStationary = ThumbnailCache.largeUpgradeDelayMs(isScrollingActively: false, isRecentSizeChange: false)
+            let delayScrolling = ThumbnailCache.largeUpgradeDelayMs(isScrollingActively: true, isRecentSizeChange: false)
+            TestRunner.check(
+                delaySizeChange == 0 && delayStationary == 0 && delayScrolling == 120,
+                "Large preview sharpness upgrade starts immediately (0ms) after size changes or when stationary, debouncing only active scrolls",
+                "sizeChange=\(delaySizeChange) stationary=\(delayStationary) scrolling=\(delayScrolling)"
+            )
         }
     }
 }

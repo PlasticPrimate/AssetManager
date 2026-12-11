@@ -343,13 +343,14 @@ actor ThumbnailCache {
     private nonisolated let fullImageCache = SendableImageCache(countLimit: 14, totalCostLimit: 280 * 1024 * 1024)
     /// Separate SSD decode lanes so slow 1,600px upgrades never block fast 560px grid cards.
     private nonisolated let smallDiskQueue = DiskDecodeQueue(maxConcurrent: 10)
-    private nonisolated let largeDiskQueue = DiskDecodeQueue(maxConcurrent: 2)
+    private nonisolated let largeDiskQueue = DiskDecodeQueue(maxConcurrent: 4)
     private nonisolated let diskCacheDir: URL
     private nonisolated let microStore: MicroThumbnailStore
     private let paletteCache = NSCache<NSString, NSArray>()
     /// Monotonic counter so out-of-order scroll preheat Tasks never let an older tick prune the active screen.
     private nonisolated let preheatSeqLock = NSLock()
     private nonisolated(unsafe) var preheatSeq: UInt64 = 0
+    private nonisolated(unsafe) var largePrewarmTask: Task<Void, Never>?
     /// Negative cache for 0-byte, corrupt, or unsupported files (keyed by path + size + mtime) so scrolling
     /// never re-hammers the NAS repeatedly for permanently unreadable files.
     private nonisolated let failedKeysLock = NSLock()
@@ -592,6 +593,42 @@ actor ThumbnailCache {
         Task(priority: .userInitiated) {
             await smallDiskQueue.updatePrefetch(seq: seq, high: highEntries, low: lowEntries)
         }
+    }
+
+    /// Debounce (in ms) before generating an uncached 1,600px preview from the original file:
+    /// 0ms when stationary or right after a grid size/layout change (instant settle like Apple Photos),
+    /// 120ms only while actively scrolling fast so flings never flood the NAS.
+    nonisolated static func largeUpgradeDelayMs(isScrollingActively: Bool, isRecentSizeChange: Bool) -> Int {
+        guard isScrollingActively && !isRecentSizeChange else { return 0 }
+        return 120
+    }
+
+    /// Immediately pre-warms visible 1,600px cards at Frame 0 of a size or layout change so local SSD
+    /// copies finish decoding during the 0.34s dissolve and uncached originals start sharpening immediately.
+    nonisolated func prewarmVisibleLarge(items: [AssetItem]) {
+        preheatSeqLock.lock()
+        largePrewarmTask?.cancel()
+        guard !items.isEmpty else {
+            largePrewarmTask = nil
+            preheatSeqLock.unlock()
+            return
+        }
+        let batch = Array(items.prefix(24))
+        let task = Task.detached(priority: .userInitiated) { [self] in
+            let largeSize = CGFloat(Self.largeTier)
+            await withTaskGroup(of: Void.self) { group in
+                for item in batch {
+                    if Task.isCancelled { break }
+                    if self.cachedExactGridThumbnail(for: item, tier: Self.largeTier) != nil { continue }
+                    group.addTask {
+                        guard !Task.isCancelled else { return }
+                        _ = await self.thumbnail(for: item, maxPixelSize: largeSize, generate: true, highPriority: true)
+                    }
+                }
+            }
+        }
+        largePrewarmTask = task
+        preheatSeqLock.unlock()
     }
 
     /// One-shot background preheat (used at startup and folder switch) through the rolling queue.

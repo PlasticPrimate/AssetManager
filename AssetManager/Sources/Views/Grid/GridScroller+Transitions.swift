@@ -318,6 +318,7 @@ extension GridScroller {
         var hidden = Set<String>()
         var copies: [GhostCard] = []
         var missing: [(copy: String, item: AssetItem)] = []
+        var visibleLarge: [AssetItem] = []
         let selected = library.selectedAssetID
         for k in items.indices {
             let id = items[k].id
@@ -325,6 +326,9 @@ extension GridScroller {
             let slack: CGFloat = 60
             let before = a.maxY > -slack && a.minY < viewHeight + slack
             let after = b.maxY > -slack && b.minY < viewHeight + slack
+            if after, ThumbnailCache.gridTier(forCard: new[k].size, aspectRatio: items[k].aspectRatio, scale: 2) > ThumbnailCache.smallTier {
+                visibleLarge.append(items[k])
+            }
             if before || after { keep.insert(id) }
             if before && after { continue }
             hidden.insert(id)
@@ -336,6 +340,8 @@ extension GridScroller {
         }
         dragController.glideKeepBuilt = keep
         dragController.switchUntil = Date().addingTimeInterval(0.8)
+        dragController.recentSizeChangeUntil = ProcessInfo.processInfo.systemUptime + 1.0
+        ThumbnailCache.shared.prewarmVisibleLarge(items: visibleLarge)
         let next = ghostTarget + 1
         var t = Transaction()
         t.disablesAnimations = true
@@ -491,13 +497,22 @@ extension GridScroller {
         let reach = max(0, k - 1) * view.height + 60
         var visibleIndices: [Int] = []
         visibleIndices.reserveCapacity(96)
+        var visibleLarge: [AssetItem] = []
+        visibleLarge.reserveCapacity(24)
         for idx in 0..<new.count {
             let f = new[idx]
             let y = f.minY + padY - landed
             if f.maxY + padY - landed > -reach && y < view.height + reach {
                 visibleIndices.append(idx)
+                let item = items[idx]
+                if f.maxY + padY - landed > 0 && y < view.height,
+                   ThumbnailCache.gridTier(forCard: f.size, aspectRatio: item.aspectRatio, scale: 2) > ThumbnailCache.smallTier {
+                    visibleLarge.append(item)
+                }
             }
         }
+        dragController.recentSizeChangeUntil = ProcessInfo.processInfo.systemUptime + 1.0
+        ThumbnailCache.shared.prewarmVisibleLarge(items: visibleLarge)
         dragController.crossfadeBuiltIndices = visibleIndices
         dragController.settledContentHeight = contentHeight
         // If the scroll view can't take the spot yet (or shrinks and clamps before landing), ask again

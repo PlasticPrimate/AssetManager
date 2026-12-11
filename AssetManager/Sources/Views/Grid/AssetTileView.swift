@@ -195,8 +195,22 @@ struct AssetTileView: View, Equatable {
                 loadedTier = base
             }
             guard !Task.isCancelled, tier > base, loadedTier < tier else { return }
-            if ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: tier) == nil {
-                try? await Task.sleep(for: .milliseconds(150))
+            // Step 1: decode already-cached local SSD 1,600px copy with 0ms delay (zero NAS I/O).
+            if let ssdImg = await ThumbnailCache.shared.thumbnail(
+                for: item, maxPixelSize: CGFloat(tier), generate: false, highPriority: true
+            )?.nsImage, !Task.isCancelled {
+                thumbnail = ssdImg
+                loadedTier = tier
+                return
+            }
+            guard !Task.isCancelled, loadedTier < tier else { return }
+            // Step 2: only debounce uncached generation while actively scrolling fast (0ms right after size/layout change).
+            let delayMs = ThumbnailCache.largeUpgradeDelayMs(
+                isScrollingActively: library.drag.isScrollingActively,
+                isRecentSizeChange: library.drag.isRecentSizeChange
+            )
+            if delayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMs))
                 guard !Task.isCancelled else { return }
             }
             if let img = await ThumbnailCache.shared.thumbnail(

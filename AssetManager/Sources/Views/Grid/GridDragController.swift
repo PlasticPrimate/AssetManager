@@ -127,6 +127,18 @@ final class GridDragController {
     @ObservationIgnored var glideExpectedMaxY: CGFloat = 0
     @ObservationIgnored var glideUntil: Date = .distantPast
     @ObservationIgnored var glideRetriesLeft: Int = 0
+    /// Last monotonic timestamp of a real user scroll (distinguishes active fast scrolls from stationary/size-change).
+    @ObservationIgnored var lastScrollEventTime: TimeInterval = 0
+    /// Monotonic deadline after a grid size or layout change during which 1,600px upgrades start with 0ms delay.
+    @ObservationIgnored var recentSizeChangeUntil: TimeInterval = 0
+
+    var isScrollingActively: Bool {
+        (ProcessInfo.processInfo.systemUptime - lastScrollEventTime) < 0.14
+    }
+
+    var isRecentSizeChange: Bool {
+        ProcessInfo.processInfo.systemUptime < recentSizeChangeUntil
+    }
 
     /// The card held in place during a resize, and how far down its own height the view's top edge sits
     /// (negative: the card starts below the edge). Kept until the resizing stops, so it can't drift.

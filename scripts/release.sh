@@ -17,15 +17,13 @@ SIGN_UPDATE="Vendor/Sparkle/bin/sign_update"
 [ -x "$SIGN_UPDATE" ] || { echo "sign_update not found at $SIGN_UPDATE" >&2; exit 1; }
 
 # Release gate: refuse to ship uncommitted tracked edits or failing tests.
-# Untracked scratch files are allowed; set SKIP_TESTS=1 only for an explicit emergency override.
+# Untracked scratch files are allowed.
 if ! git diff --quiet || ! git diff --cached --quiet; then
   echo "Refusing to release: you have uncommitted edits in tracked files. Commit them first so the shipped build matches Git." >&2
   git status -s -uno >&2
   exit 1
 fi
-if [ "${SKIP_TESTS:-0}" != "1" ]; then
-  ./scripts/test.sh
-fi
+./scripts/test.sh
 
 CUR="$(tr -d '[:space:]' < VERSION)"
 if [ -n "${1:-}" ]; then

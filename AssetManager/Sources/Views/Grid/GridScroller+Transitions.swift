@@ -470,11 +470,12 @@ extension GridScroller {
         }
         let k = plan.scale
         let pivot = plan.pivot
-        // The copies: every card showing now, with whatever picture is already in memory.
+        // The copies: every card showing now plus offscreen reach when shrinking so no edge pulls into view.
+        let ghostReach = CrossfadePlan.ghostReach(scale: k, viewportHeight: view.height)
         var copies: [GhostCard] = []
         for (idx, f) in old.enumerated() {
             let r = f.offsetBy(dx: padX, dy: padY - scroll)
-            guard r.maxY > 0, r.minY < view.height else { continue }
+            guard r.maxY > -ghostReach, r.minY < view.height + ghostReach else { continue }
             let item = items[idx]
             copies.append(GhostCard(
                 id: item.id, rect: r,

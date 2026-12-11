@@ -119,6 +119,22 @@ struct CrossfadePlan: Equatable {
         }
         return CrossfadePlan(shouldAnimate: false, scale: 1, pivot: .zero)
     }
+
+    /// Vertical offscreen margin (in pt) for outgoing snapshot cards so shrinking (`scale < 1`)
+    /// never pulls an empty bottom or top edge into the viewport mid-dissolve.
+    static func ghostReach(scale: CGFloat, viewportHeight: CGFloat) -> CGFloat {
+        guard scale < 1 else { return 60 }
+        let needed = ((1 / max(scale, 0.25)) - 1) * viewportHeight + 80
+        return min(max(60, needed), viewportHeight * 1.2)
+    }
+
+    /// Smoothstep dissolve for the outgoing snapshot layer: holds solid briefly as scale starts,
+    /// melts smoothly through the middle with zero brightness dip, and lands at 0.
+    static func outgoingOpacity(progress t: CGFloat) -> Double {
+        let clamped = min(1, max(0, t))
+        let smooth = clamped * clamped * (3 - 2 * clamped)
+        return Double(1 - smooth)
+    }
 }
 
 /// How far a crossfade has got (0 → 1) from an up-counting phase (see GlideShift).
@@ -130,8 +146,8 @@ private func scaled(about p: CGPoint, by s: CGFloat) -> CGAffineTransform {
     CGAffineTransform(translationX: p.x, y: p.y).scaledBy(x: s, y: s).translatedBy(x: -p.x, y: -p.y)
 }
 
-/// The real grid during a crossfade: starts scaled by 1 ÷ growth (so the top card matches its copy),
-/// ends at normal size; fades in twice as fast as the copy fades out, so the screen never dips.
+/// The real grid during a crossfade: stays at 100% full opacity from frame 0 underneath the dissolving
+/// outgoing snapshot (zero brightness dip / flash), scaling from `1 ÷ growth` to `1` in lockstep.
 struct GridFadeIn: ViewModifier, @preconcurrency Animatable {
     var phase: Double
     let target: Double
@@ -146,12 +162,12 @@ struct GridFadeIn: ViewModifier, @preconcurrency Animatable {
         let t = crossfadeProgress(phase: phase, target: target)
         let s = (1 + (scale - 1) * t) / scale
         content
-            .opacity(active ? Double(min(1, 2 * t)) : 1)
-            .transformEffect(scale == 1 ? .identity : scaled(about: pivot, by: s))
+            .transformEffect(active && scale != 1 ? scaled(about: pivot, by: s) : .identity)
     }
 }
 
-/// The copy of the old grid, pinned over the screen: grows by the same amount and fades out.
+/// The copy of the old grid, pinned over the screen as one solid composited sheet (opaque canvas
+/// behind the old cards so new cards never bleed through gaps): scales in lockstep and dissolves away.
 struct GhostGrid: View, @preconcurrency Animatable {
     let fade: GridCrossfade
     var phase: Double
@@ -182,8 +198,10 @@ struct GhostGrid: View, @preconcurrency Animatable {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .transformEffect(scaled(about: fade.pivot, by: 1 + (fade.scale - 1) * t))
-        .opacity(Double(1 - t))
+        .transformEffect(fade.scale == 1 ? .identity : scaled(about: fade.pivot, by: 1 + (fade.scale - 1) * t))
+        .background(StudioTheme.bgCanvas)
+        .compositingGroup()
+        .opacity(CrossfadePlan.outgoingOpacity(progress: t))
         .clipped()
     }
 }

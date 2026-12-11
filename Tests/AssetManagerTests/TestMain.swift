@@ -1030,10 +1030,16 @@ struct AssetManagerTestMain {
                 old: oldFrames, new: scaledFrames, anchorIndex: 0,
                 oldScroll: 0, newScroll: 0, padX: 24, padY: 20, viewportHeight: 800
             )
+            let shrinkReach = CrossfadePlan.ghostReach(scale: 0.75, viewportHeight: 800)
+            let growReach = CrossfadePlan.ghostReach(scale: 1.25, viewportHeight: 800)
+            let dissolveOK = CrossfadePlan.outgoingOpacity(progress: 0) == 1
+                && CrossfadePlan.outgoingOpacity(progress: 1) == 0
+                && abs(CrossfadePlan.outgoingOpacity(progress: 0.5) - 0.5) < 0.001
+                && shrinkReach > 300 && growReach == 60
             TestRunner.check(
-                planSameTop.shouldAnimate && planSameTop.scale == 1 && !planNoChange.shouldAnimate && planScaled.shouldAnimate && abs(planScaled.scale - 0.75) < 0.001,
+                planSameTop.shouldAnimate && planSameTop.scale == 1 && !planNoChange.shouldAnimate && planScaled.shouldAnimate && abs(planScaled.scale - 0.75) < 0.001 && dissolveOK,
                 "CrossfadePlan animates when lower rows resize even if top anchor row keeps its width (Mosaic/Justified)",
-                "sameTop=\(planSameTop) noChange=\(planNoChange) scaled=\(planScaled)"
+                "sameTop=\(planSameTop) noChange=\(planNoChange) scaled=\(planScaled) dissolveOK=\(dissolveOK)"
             )
         }
     }

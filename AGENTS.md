@@ -16,8 +16,8 @@
 - Record failed attempts under their HANDOFF item while the work is open, then move them to ARCHITECTURE.md once it ships.
 
 ## Testing
-- **Automated safety net (default-on):** run fast, offline checks on synthetic/isolated data (zero NAS or live-catalog access) before releasing — covering factual behavior (file safety, layout/scroll math, zoom state, sorting/filtering, sync). When fixing a real bug, add one small permanent regression test so no agent backtracks on it.
-- **One-shot local proof:** for timing/state races, big-folder slowdowns, or matching control looks (offscreen PNG comparison), reproduce the cause and verify the fix once locally on synthetic data before releasing. Never run repeated benchmark or tuning loops.
+- **Automated safety net (default-on):** run `./scripts/test.sh` (fast offline suite on synthetic data, zero NAS or live-catalog access) before releasing. When fixing a real bug, prove the cause first and add one small permanent regression test so no agent backtracks on it.
+- **Bounded checks (no doom loops):** cap retries at 2–3 attempts per hypothesis before rethinking or escalating; use one-shot local proof for timing races, big-folder speed, or control looks (offscreen PNG comparison)—never unbounded benchmark or tuning loops.
 - **Human QA (owner on the MacBook Air):** visual taste, motion feel, and real NAS behavior via Sparkle releases. "Commit it so I can test" means release it; don't offer branches or local builds instead.
 - Build with `./scripts/build.sh release` (not raw `swift build`), which records a source fingerprint so `release.sh` skips a redundant ~28s recompile.
 

@@ -210,6 +210,20 @@ final class DownloadManager {
         return .galleryDl
     }
 
+    /// Validates that a user-pasted line is a safe `http`/`https` URL (never a CLI flag like `--exec=...`
+    /// or `file://` path).
+    nonisolated static func validateDownloadURL(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("-") else { return nil }
+        guard let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = comps.host, !host.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     func enqueue(
         rawURLs: String,
         engine: DownloadEngine,
@@ -224,7 +238,22 @@ final class DownloadManager {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        for urlStr in lines {
+        for rawLine in lines {
+            guard let urlStr = Self.validateDownloadURL(rawLine) else {
+                var rejected = DownloadJob(
+                    sourceURL: rawLine,
+                    resolvedEngine: engine == .auto ? .ytDlp : engine,
+                    destinationFolder: destination,
+                    stageLocally: stageLocally,
+                    saveMetadata: saveMetadata,
+                    politeRateLimit: politeRateLimit,
+                    videoFormat: videoFormat
+                )
+                rejected.status = .failed
+                rejected.detailText = "Invalid URL (only http:// and https:// links are allowed)"
+                jobs.insert(rejected, at: 0)
+                continue
+            }
             let resolved = engine == .auto ? detectEngine(for: urlStr) : engine
             let job = DownloadJob(
                 sourceURL: urlStr,
@@ -242,6 +271,10 @@ final class DownloadManager {
 
     func retryJob(_ id: UUID) {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+        if jobs[idx].stageLocally {
+            let dir = stagingRoot.appendingPathComponent(id.uuidString, isDirectory: true)
+            try? FileManager.default.removeItem(at: dir)
+        }
         ytDlpStreamStage[id] = 0
         jobs[idx].status = .queued
         jobs[idx].progress = 0
@@ -258,14 +291,24 @@ final class DownloadManager {
             activeProcesses.removeValue(forKey: id)
         }
         if let idx = jobs.firstIndex(where: { $0.id == id }) {
+            let wasMoving = jobs[idx].status == .movingToDestination
             let staged = jobs[idx].stageLocally
             jobs[idx].status = .cancelled
             jobs[idx].detailText = "Cancelled"
-            if staged {
+            // Never delete the staging folder concurrently while `moveContents` is still copying from it;
+            // `handleCompletion` cleans it up as soon as the copy finishes.
+            if staged && !wasMoving {
                 let dir = stagingRoot.appendingPathComponent(id.uuidString, isDirectory: true)
                 Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: dir) }
             }
         }
+    }
+
+    func terminateAllActiveProcesses() {
+        for (_, proc) in activeProcesses where proc.isRunning {
+            proc.terminate()
+        }
+        activeProcesses.removeAll()
     }
 
     func clearCompleted() {
@@ -293,11 +336,22 @@ final class DownloadManager {
             return
         }
 
+        guard let safeURL = Self.validateDownloadURL(job.sourceURL) else {
+            jobs[idx].status = .failed
+            jobs[idx].detailText = "Invalid URL (only http:// and https:// links are allowed)"
+            return
+        }
+
         let workDir: URL
         if job.stageLocally {
             workDir = stagingRoot.appendingPathComponent(job.id.uuidString, isDirectory: true)
             try? FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
         } else {
+            guard StorageDeviceResolver.isMountedVolumePath(job.destinationFolder.path) else {
+                jobs[idx].status = .failed
+                jobs[idx].detailText = "Destination drive is offline or unmounted"
+                return
+            }
             workDir = job.destinationFolder
         }
 
@@ -314,7 +368,8 @@ final class DownloadManager {
             if job.saveMetadata {
                 args.append("--write-info-json")
             }
-            args.append(job.sourceURL)
+            args.append("--")
+            args.append(safeURL)
         } else {
             args.append(contentsOf: ["-d", workDir.path])
             if job.politeRateLimit {
@@ -328,7 +383,8 @@ final class DownloadManager {
             if job.saveMetadata {
                 args.append("--write-metadata")
             }
-            args.append(job.sourceURL)
+            args.append("--")
+            args.append(safeURL)
         }
 
         jobs[idx].status = .downloading
@@ -379,7 +435,12 @@ final class DownloadManager {
 
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+            if data.isEmpty {
+                // Stop EOF busy-spin on GCD's I/O thread.
+                handle.readabilityHandler = nil
+                return
+            }
+            let chunk = String(decoding: data, as: UTF8.self)
             Task { @MainActor [weak self] in
                 self?.handleOutput(chunk, for: id)
             }
@@ -396,6 +457,7 @@ final class DownloadManager {
         do {
             try process.run()
         } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
             jobs[idx].status = .failed
             jobs[idx].detailText = "Failed to launch: \(error.localizedDescription)"
             activeProcesses.removeValue(forKey: id)
@@ -405,10 +467,11 @@ final class DownloadManager {
     /// Runs a single-item gallery-dl metadata probe (`--range 1 --dump-json`) to read album title
     /// and total photo count (e.g. Flickr `album.count` / `count`) for a real determinate progress bar.
     private nonisolated static func probeGalleryMetadata(executable: String, url: String, binDir: String) async -> (totalCount: Int?, title: String?) {
-        await Task.detached(priority: .userInitiated) {
+        guard let safeURL = validateDownloadURL(url) else { return (nil, nil) }
+        return await Task.detached(priority: .userInitiated) {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: executable)
-            proc.arguments = ["--range", "1", "--dump-json", url]
+            proc.arguments = ["--range", "1", "--dump-json", "--", safeURL]
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = "\(binDir):/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
             proc.environment = env
@@ -594,8 +657,14 @@ final class DownloadManager {
             }.value
 
             // Re-lookup by permanent ID: adding jobs or clicking Clear Finished shifts array indices during the await.
-            guard let currentIdx = jobs.firstIndex(where: { $0.id == id }) else { return }
-            if jobs[currentIdx].status == .cancelled { return }
+            guard let currentIdx = jobs.firstIndex(where: { $0.id == id }) else {
+                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: workDir) }
+                return
+            }
+            if jobs[currentIdx].status == .cancelled {
+                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: workDir) }
+                return
+            }
 
             if let moveError {
                 jobs[currentIdx].status = .failed
@@ -633,8 +702,11 @@ final class DownloadManager {
         }
     }
 
-    private nonisolated static func moveContents(from sourceDir: URL, to destDir: URL) -> String? {
+    nonisolated static func moveContents(from sourceDir: URL, to destDir: URL) -> String? {
         let fm = FileManager.default
+        guard StorageDeviceResolver.isMountedVolumePath(destDir.path) else {
+            return "Destination drive is offline or unmounted (refused to create local folder under /Volumes)"
+        }
         do {
             try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
             let items = try fm.contentsOfDirectory(at: sourceDir, includingPropertiesForKeys: nil)

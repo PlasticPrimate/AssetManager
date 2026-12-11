@@ -75,7 +75,7 @@ final class LibraryStore {
 
     /// Each folder and view remembers its own Layout and Sort, like Finder's per-folder view options
     /// (owner, v0.5.154). Saved only when chosen there; a folder never set shows what was last on screen.
-    @ObservationIgnored private var viewSettings: [String: StoredViewSettings] = [:]
+    @ObservationIgnored var viewSettings: [String: StoredViewSettings] = [:]
     /// True while a folder's saved Layout and Sort are put back: no glide, and nothing saved.
     @ObservationIgnored private var isApplyingViewSettings = false
 
@@ -361,7 +361,7 @@ final class LibraryStore {
     @ObservationIgnored nonisolated(unsafe) private var volumeObservers: [NSObjectProtocol] = []
     @ObservationIgnored nonisolated(unsafe) private var appActiveObserver: NSObjectProtocol?
 
-    init(catalog: CatalogStore = CatalogStore()) {
+    init(catalog: CatalogStore = CatalogStore(), startMonitoring: Bool = true) {
         self.catalog = catalog
         self.catalog.onWriteError = { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -373,6 +373,7 @@ final class LibraryStore {
         loadPersistedState()
         isApplyingViewSettings = false
         applyViewSettings()
+        guard startMonitoring else { return }
         setupVolumeMonitoring()
         // Start decoding the first screenful of saved SSD thumbnails into RAM immediately, and warm
         // ~112px micro-thumbnails for the entire library in the background (100% local SSD, zero NAS reads)
@@ -1607,8 +1608,8 @@ final class LibraryStore {
     func renameAsset(_ item: AssetItem, to rawInput: String) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if trimmed.contains("/") || trimmed.contains(":") || trimmed == "." || trimmed == ".." {
-            showToast("Name can't contain / or :", icon: "exclamationmark.triangle", isError: true)
+        if trimmed.contains("/") || trimmed.contains(":") || trimmed == "." || trimmed == ".." || trimmed.hasPrefix(".") {
+            showToast("Name can't start with . or contain / or :", icon: "exclamationmark.triangle", isError: true)
             return
         }
 
@@ -1623,7 +1624,8 @@ final class LibraryStore {
         let oldDisplay = displayName(for: item)
         guard finalName != oldDisplay else { return }
 
-        let isSMB = item.url.path.hasPrefix("/Volumes/")
+        let rootKind = roots.first(where: { $0.id == item.rootID })?.kind
+        let isSMB = rootKind == .smb || (rootKind == nil && item.url.path.hasPrefix("/Volumes/"))
         if isSMB {
             let previousVirtual = customNamesByPath[item.url.path]
             if finalName == item.filename {
@@ -1646,7 +1648,8 @@ final class LibraryStore {
             let oldURL = item.url
             let newURL = oldURL.deletingLastPathComponent().appendingPathComponent(finalName)
             guard oldURL != newURL else { return }
-            if FileManager.default.fileExists(atPath: newURL.path) {
+            let isCaseOnlyRename = oldURL.path.lowercased() == newURL.path.lowercased()
+            if !isCaseOnlyRename, FileManager.default.fileExists(atPath: newURL.path) {
                 showToast("A file named \(finalName) already exists", icon: "exclamationmark.triangle", isError: true)
                 return
             }
@@ -1674,6 +1677,8 @@ final class LibraryStore {
         let newPath = newURL.path
         if let idx = allAssets.firstIndex(where: { $0.url.path == oldPath }) {
             let old = allAssets[idx]
+            // Invalidate any in-flight background scan for this root so it cannot revert the rename.
+            scanGenerationByRoot[old.rootID, default: 0] += 1
             allAssets[idx] = AssetItem(
                 url: newURL,
                 rootID: old.rootID,
@@ -1753,7 +1758,7 @@ final class LibraryStore {
 
     var filteredAssets: [AssetItem] {
         // Read every input so screens watching this list still update when one changes.
-        _ = (allAssets, favoritePaths, selection, searchQuery, sortOrder, customOrderByView, customNamesByPath, libraryFolders)
+        _ = (allAssets, roots, favoritePaths, selection, searchQuery, sortOrder, customOrderByView, customNamesByPath, libraryFolders)
         if cachedListVersion == listVersion { return cachedList }
         let list = buildFilteredAssets()
         cachedList = list
@@ -1806,19 +1811,25 @@ final class LibraryStore {
 
         switch sortOrder {
         case .dateNewest:
-            return matched.sorted { $0.dateAdded > $1.dateAdded }
+            return matched.sorted { $0.dateAdded != $1.dateAdded ? $0.dateAdded > $1.dateAdded : $0.id < $1.id }
         case .dateOldest:
-            return matched.sorted { $0.dateAdded < $1.dateAdded }
+            return matched.sorted { $0.dateAdded != $1.dateAdded ? $0.dateAdded < $1.dateAdded : $0.id < $1.id }
         case .nameAsc:
             // Pre-extract display names once so O(N log N) comparisons avoid repeated dictionary lookups.
             let keyed = matched.map { (item: $0, name: displayName(for: $0)) }
-            return keyed.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }.map(\.item)
+            return keyed.sorted {
+                let cmp = $0.name.localizedStandardCompare($1.name)
+                return cmp != .orderedSame ? cmp == .orderedAscending : $0.item.id < $1.item.id
+            }.map(\.item)
         case .nameDesc:
             let keyed = matched.map { (item: $0, name: displayName(for: $0)) }
-            return keyed.sorted { $0.name.localizedStandardCompare($1.name) == .orderedDescending }.map(\.item)
+            return keyed.sorted {
+                let cmp = $0.name.localizedStandardCompare($1.name)
+                return cmp != .orderedSame ? cmp == .orderedDescending : $0.item.id < $1.item.id
+            }.map(\.item)
         case .custom:
             guard let order = customOrderByView[currentViewKey], !order.isEmpty else {
-                return matched.sorted { $0.dateModified > $1.dateModified }
+                return matched.sorted { $0.dateModified != $1.dateModified ? $0.dateModified > $1.dateModified : $0.id < $1.id }
             }
             var rank: [String: Int] = [:]
             rank.reserveCapacity(order.count)
@@ -1830,7 +1841,7 @@ final class LibraryStore {
                 case let (ra?, rb?): return ra < rb
                 case (nil, _?): return true   // Newly added items appear at the top
                 case (_?, nil): return false
-                case (nil, nil): return a.dateModified > b.dateModified
+                case (nil, nil): return a.dateModified != b.dateModified ? a.dateModified > b.dateModified : a.id < b.id
                 }
             }
         }
@@ -2131,10 +2142,18 @@ final class LibraryStore {
             shouldResetSelection = false
         }
 
+        let removedIDs = Set(removedAssets.map(\.id))
         scanGenerationByRoot[root.id, default: 0] += 1
         roots.removeAll { $0.id == root.id }
         subfoldersByRoot.removeValue(forKey: root.id)
         allAssets.removeAll { $0.rootID == root.id }
+        if let sel = selectedAssetID, removedIDs.contains(sel) {
+            selectedAssetID = nil
+        }
+        if let lb = lightboxAssetID, removedIDs.contains(lb) {
+            endHeroZoomNow()
+            lightboxAssetID = nil
+        }
         if shouldResetSelection {
             selection = .allAssets
         }
@@ -2182,6 +2201,8 @@ final class LibraryStore {
         do {
             var trashedURL: NSURL?
             try FileManager.default.trashItem(at: item.url, resultingItemURL: &trashedURL)
+            // Bump scan generation so an in-flight scan cannot resurrect the trashed item.
+            scanGenerationByRoot[item.rootID, default: 0] += 1
             allAssets.removeAll { $0.id == item.id }
             let wasFavorite = favoritePaths.remove(item.url.path) != nil
             if wasFavorite {
@@ -2197,7 +2218,10 @@ final class LibraryStore {
             if !removedFromFolderIDs.isEmpty { persistLibrarySidebar() }
             catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
             if selectedAssetID == item.id { selectedAssetID = nil }
-            if lightboxAssetID == item.id { lightboxAssetID = nil }
+            if lightboxAssetID == item.id {
+                endHeroZoomNow()
+                lightboxAssetID = nil
+            }
 
             let originalURL = item.url
             if let movedTo = trashedURL as URL? {
@@ -2205,9 +2229,14 @@ final class LibraryStore {
                     guard let self else { return }
                     do {
                         try FileManager.default.moveItem(at: movedTo, to: originalURL)
+                        guard self.roots.contains(where: { $0.id == item.rootID }) else {
+                            self.showToast("Restored \(item.filename) to disk", icon: "arrow.uturn.backward")
+                            return
+                        }
+                        self.scanGenerationByRoot[item.rootID, default: 0] += 1
                         if !self.allAssets.contains(where: { $0.id == item.id }) {
                             self.allAssets.append(item)
-                            self.allAssets.sort { $0.dateModified > $1.dateModified }
+                            self.allAssets.sort { $0.dateModified != $1.dateModified ? $0.dateModified > $1.dateModified : $0.id < $1.id }
                         }
                         if wasFavorite {
                             self.favoritePaths.insert(originalURL.path)
@@ -2771,12 +2800,19 @@ final class LibraryStore {
         for r in probe.remaps {
             if let idx = roots.firstIndex(where: { $0.id == r.rootID }) {
                 roots[idx].path = r.newRootPath
+                scanGenerationByRoot[r.rootID, default: 0] += 1
                 remaps.append((r.oldRootPath, r.newRootPath))
                 changedRoots = true
             }
         }
         guard changedRoots, !remaps.isEmpty else { return }
+        applyVolumeRemaps(remaps)
+    }
 
+    /// Rebases every path-keyed store safely after a volume remount (`/Volumes/Media` <-> `/Volumes/Media-1`),
+    /// resolving duplicate keys without trapping and updating subfolders, view settings, layout memory, and selection.
+    func applyVolumeRemaps(_ remaps: [(oldPrefix: String, newPrefix: String)]) {
+        guard !remaps.isEmpty else { return }
         func rebase(_ path: String) -> String {
             for (oldP, newP) in remaps {
                 if path == oldP { return newP }
@@ -2785,6 +2821,20 @@ final class LibraryStore {
                 }
             }
             return path
+        }
+        func rebaseViewKey(_ key: String) -> String {
+            key.hasPrefix("folder:") ? "folder:" + rebase(String(key.dropFirst(7))) : key
+        }
+        func rebaseFolderNodes(_ nodes: [FolderNode]) -> [FolderNode] {
+            nodes.map { node in
+                FolderNode(
+                    name: node.name,
+                    url: URL(fileURLWithPath: rebase(node.url.path), isDirectory: true),
+                    rootID: node.rootID,
+                    itemCount: node.itemCount,
+                    children: rebaseFolderNodes(node.children)
+                )
+            }
         }
 
         allAssets = allAssets.map { item in
@@ -2807,16 +2857,56 @@ final class LibraryStore {
                 metadataProbed: item.metadataProbed
             )
         }
+        subfoldersByRoot = subfoldersByRoot.mapValues(rebaseFolderNodes)
         favoritePaths = Set(favoritePaths.map(rebase))
         for idx in libraryFolders.indices {
             libraryFolders[idx].assetPaths = libraryFolders[idx].assetPaths.map(rebase)
         }
-        customOrderByView = Dictionary(uniqueKeysWithValues: customOrderByView.map { k, list in
-            let nk = k.hasPrefix("folder:") ? "folder:" + rebase(String(k.dropFirst(7))) : k
-            return (nk, list.map(rebase))
-        })
-        customNamesByPath = Dictionary(uniqueKeysWithValues: customNamesByPath.map { (rebase($0.key), $0.value) })
+        customOrderByView = Dictionary(
+            customOrderByView.map { (rebaseViewKey($0.key), $0.value.map(rebase)) },
+            uniquingKeysWith: { existing, incoming in existing.count >= incoming.count ? existing : incoming }
+        )
+        customNamesByPath = Dictionary(
+            customNamesByPath.map { (rebase($0.key), $0.value) },
+            uniquingKeysWith: { existing, _ in existing }
+        )
+        columnMemory = Dictionary(
+            columnMemory.map { k, map in
+                let nk: String
+                if let sep = k.lastIndex(of: "|") {
+                    nk = rebaseViewKey(String(k[..<sep])) + String(k[sep...])
+                } else {
+                    nk = rebaseViewKey(k)
+                }
+                let nmap = Dictionary(map.map { (rebase($0.key), $0.value) }, uniquingKeysWith: { a, _ in a })
+                return (nk, nmap)
+            },
+            uniquingKeysWith: { a, b in a.merging(b) { cur, _ in cur } }
+        )
+        mosaicRoles = Dictionary(
+            mosaicRoles.map { k, map in
+                let nmap = Dictionary(map.map { (rebase($0.key), $0.value) }, uniquingKeysWith: { a, _ in a })
+                return (rebaseViewKey(k), nmap)
+            },
+            uniquingKeysWith: { a, b in a.merging(b) { cur, _ in cur } }
+        )
+        viewSettings = Dictionary(
+            viewSettings.map { (rebaseViewKey($0.key), $0.value) },
+            uniquingKeysWith: { a, _ in a }
+        )
+        boardStamps = Dictionary(
+            boardStamps.map { (rebaseViewKey($0.key), $0.value) },
+            uniquingKeysWith: { a, b in a.merging(b) { $0.at >= $1.at ? $0 : $1 } }
+        )
         expandedFolderPaths = Set(expandedFolderPaths.map(rebase))
+        if case .folder(let url, let rootID) = selection {
+            let np = rebase(url.path)
+            if np != url.path {
+                selection = .folder(URL(fileURLWithPath: np, isDirectory: true), rootID: rootID)
+            }
+        }
+        if let sel = selectedAssetID { selectedAssetID = rebase(sel) }
+        if let lb = lightboxAssetID { lightboxAssetID = rebase(lb) }
 
         persistRoots()
         catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
@@ -2824,7 +2914,19 @@ final class LibraryStore {
         persistLibrarySidebar()
         persistCustomOrder()
         persistCustomNames()
+        persistColumnMemory()
+        persistMosaicRoles()
+        persistViewSettings()
+        persistBoardStamps()
         persistUIState()
+    }
+
+    /// Flushes debounced saves and waits for pending SQLite transactions before app termination.
+    func flushPendingWrites() {
+        orderSaveTask?.cancel()
+        orderSaveTask = nil
+        catalog.saveCustomOrder(customOrderByView)
+        catalog.flush()
     }
 
     private func persistRoots() {

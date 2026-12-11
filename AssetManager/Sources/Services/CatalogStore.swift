@@ -55,8 +55,30 @@ final class CatalogStore: @unchecked Sendable {
     private let userDefaults: UserDefaults
     private var db: OpaquePointer?
 
-    /// Called on the main queue if a database write fails so the app can notify the user instead of failing silently.
-    var onWriteError: (@Sendable (String) -> Void)?
+    private let errorLock = NSLock()
+    private var _onWriteError: (@Sendable (String) -> Void)?
+    private var pendingErrors: [String] = []
+
+    /// Called on the main queue if a database open, read, or write fails so the app can notify the user
+    /// instead of failing silently (replays any early init/corruption errors immediately on attach).
+    var onWriteError: (@Sendable (String) -> Void)? {
+        get {
+            errorLock.lock(); defer { errorLock.unlock() }
+            return _onWriteError
+        }
+        set {
+            errorLock.lock()
+            _onWriteError = newValue
+            let queued = newValue != nil ? pendingErrors : []
+            if newValue != nil { pendingErrors.removeAll() }
+            errorLock.unlock()
+            if let handler = newValue, !queued.isEmpty {
+                DispatchQueue.main.async {
+                    for msg in queued { handler(msg) }
+                }
+            }
+        }
+    }
 
     init(directory: URL? = nil, userDefaults: UserDefaults = .standard) {
         let dir: URL
@@ -246,7 +268,21 @@ final class CatalogStore: @unchecked Sendable {
         );
         """
         if sqlite3_exec(handle, schema, nil, nil, nil) != SQLITE_OK {
-            reportError(lastErrorMessage())
+            let msg = lastErrorMessage()
+            sqlite3_close_v2(handle)
+            self.db = nil
+            reportError("Local catalog database error: \(msg)")
+            return
+        }
+        var checkStmt: OpaquePointer?
+        if sqlite3_prepare_v2(handle, "PRAGMA quick_check(1);", -1, &checkStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(checkStmt) }
+            if sqlite3_step(checkStmt) == SQLITE_ROW, let status = columnString(checkStmt, 0), status.lowercased() != "ok" {
+                sqlite3_close_v2(handle)
+                self.db = nil
+                reportError("Local catalog database appears corrupted: \(status)")
+                return
+            }
         }
     }
 
@@ -257,7 +293,9 @@ final class CatalogStore: @unchecked Sendable {
 
     private func migrateLegacyDataIfNeeded() {
         guard db != nil else { return }
-        if readKVDataLocked("migrated_v1") != nil { return }
+        // Only migrate when the sentinel key is genuinely missing; never overwrite newer SQLite data
+        // on a transient SQLITE_BUSY / read error.
+        guard case .missing = readKVResultLocked("migrated_v1") else { return }
 
         var snapshot = CatalogSnapshot()
         let decoder = JSONDecoder()
@@ -362,7 +400,10 @@ final class CatalogStore: @unchecked Sendable {
     }
 
     private func inTransactionLocked(_ body: () throws -> Void) {
-        guard let db else { return }
+        guard let db else {
+            reportError("Local catalog database is unavailable")
+            return
+        }
         guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
             reportError(lastErrorMessage())
             return
@@ -491,28 +532,56 @@ final class CatalogStore: @unchecked Sendable {
         try execute("INSERT OR REPLACE INTO kv(key, value) VALUES (?, ?);", bindings: [.text(key), .blob(data)])
     }
 
-    private func readKVDataLocked(_ key: String) -> Data? {
-        guard let db else { return nil }
+    private enum KVReadResult {
+        case found(Data)
+        case missing
+        case error(String)
+    }
+
+    private func readKVResultLocked(_ key: String) -> KVReadResult {
+        guard let db else { return .error("Database not open") }
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, "SELECT value FROM kv WHERE key = ?;", -1, &stmt, nil) == SQLITE_OK else {
-            return nil
+            return .error(lastErrorMessage())
         }
         sqlite3_bind_text(stmt, 1, key, -1, sqliteTransient)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        let len = Int(sqlite3_column_bytes(stmt, 0))
-        guard len > 0, let ptr = sqlite3_column_blob(stmt, 0) else { return Data() }
-        return Data(bytes: ptr, count: len)
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_ROW {
+            let len = Int(sqlite3_column_bytes(stmt, 0))
+            guard len > 0, let ptr = sqlite3_column_blob(stmt, 0) else { return .found(Data()) }
+            return .found(Data(bytes: ptr, count: len))
+        }
+        if rc == SQLITE_DONE { return .missing }
+        return .error(lastErrorMessage())
+    }
+
+    private func readKVDataLocked(_ key: String) -> Data? {
+        switch readKVResultLocked(key) {
+        case .found(let data): return data
+        case .missing: return nil
+        case .error(let msg):
+            reportError("Catalog read failed (\(key)): \(msg)")
+            return nil
+        }
     }
 
     private func readKVJSONLocked<T: Decodable>(_ key: String, as type: T.Type, decoder: JSONDecoder) -> T? {
         guard let data = readKVDataLocked(key) else { return nil }
-        return try? decoder.decode(type, from: data)
+        do {
+            return try decoder.decode(type, from: data)
+        } catch {
+            reportError("Catalog key \(key) failed to decode: \(error.localizedDescription)")
+            return nil
+        }
     }
 
     private func readSnapshotLocked() -> CatalogSnapshot {
         var snap = CatalogSnapshot()
-        guard let db else { return snap }
+        guard let db else {
+            reportError("Local catalog database could not be read")
+            return snap
+        }
 
         // Roots (use stored metadata directly — never probe SMB volumes synchronously on startup)
         var rootUUIDCache: [String: UUID] = [:]
@@ -678,9 +747,16 @@ final class CatalogStore: @unchecked Sendable {
     }
 
     private func reportError(_ message: String) {
-        let handler = onWriteError
-        DispatchQueue.main.async {
-            handler?(message)
+        errorLock.lock()
+        let handler = _onWriteError
+        if handler == nil {
+            pendingErrors.append(message)
+        }
+        errorLock.unlock()
+        if let handler {
+            DispatchQueue.main.async {
+                handler(message)
+            }
         }
     }
 }

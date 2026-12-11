@@ -27,9 +27,142 @@ struct AssetManagerTestMain {
     static func main() async {
         print("Running AssetManager offline safety-net tests...")
         await runLayoutAndResizeTests()
+        await runDataSafetyAndScannerTests()
 
         print("\nSummary: \(TestRunner.passed) passed, \(TestRunner.failed) failed")
         exit(TestRunner.failed == 0 ? 0 : 1)
+    }
+
+    // MARK: - Data Safety, Catalog, Scanner & Downloader Tests (v0.5.177)
+
+    static func runDataSafetyAndScannerTests() async {
+        print("\n[Data Safety, Catalog, Scanner & Downloader]")
+
+        // 1. Corrupt catalog.sqlite surfaces error via buffered onWriteError instead of silent blank library
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-corrupt-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            try Data("CORRUPTED NOT SQLITE".utf8).write(to: tmp.appendingPathComponent("catalog.sqlite"))
+            let defaults = UserDefaults(suiteName: "com.test.am.corrupt.\(UUID().uuidString)")!
+            let store = CatalogStore(directory: tmp, userDefaults: defaults)
+            let box = NSLock()
+            nonisolated(unsafe) var errors: [String] = []
+            store.onWriteError = { msg in box.lock(); errors.append(msg); box.unlock() }
+            _ = store.loadSnapshot()
+            try? await Task.sleep(for: .milliseconds(50))
+            let count: Int = { box.lock(); defer { box.unlock() }; return errors.count }()
+            TestRunner.check(count > 0, "Corrupt catalog.sqlite reports an error instead of silently looking empty", "errors=\(count)")
+        } catch {
+            TestRunner.check(false, "Corrupt catalog.sqlite test setup", "\(error)")
+        }
+
+        // 2. LibraryScanner resolves symlinked root subfolders, preserves catalog on unreadable root, skips dotfiles
+        do {
+            let base = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-scan-\(UUID().uuidString)")
+            let realDir = base.appendingPathComponent("real", isDirectory: true)
+            let subDir = realDir.appendingPathComponent("Subfolder", isDirectory: true)
+            let linkDir = base.appendingPathComponent("link", isDirectory: true)
+            try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: linkDir, withDestinationURL: realDir)
+            defer { try? FileManager.default.removeItem(at: base) }
+            try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: subDir.appendingPathComponent("real.jpg"))
+            try Data([0x00, 0x05, 0x16, 0x07]).write(to: realDir.appendingPathComponent("._appledouble.jpg"))
+            let root = StorageRoot(name: "TestLink", path: linkDir.path, kind: .local)
+            let result = await LibraryScanner.scanRoots([root], existingAssets: [], existingSubfolders: [:])
+            let hasSub = (result.subfolders[root.id]?.count ?? 0) == 1
+            let skippedDot = !result.assets.contains { $0.filename == "._appledouble.jpg" }
+            TestRunner.check(hasSub && skippedDot, "LibraryScanner finds subfolders under symlinked roots and skips ._ dotfiles", "subs=\(result.subfolders[root.id]?.count ?? 0)")
+
+            // Unreadable root (chmod 000) must preserve existingAssets instead of wiping them
+            let lockedDir = base.appendingPathComponent("locked", isDirectory: true)
+            try FileManager.default.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedDir.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path) }
+            let lockedRoot = StorageRoot(name: "Locked", path: lockedDir.path, kind: .local)
+            let existing = AssetItem(
+                url: lockedDir.appendingPathComponent("keep.jpg"),
+                rootID: lockedRoot.id,
+                filename: "keep.jpg",
+                fileExtension: "jpg",
+                mediaType: .image,
+                fileSize: 100,
+                dateModified: Date(),
+                dateAdded: Date(),
+                pixelWidth: nil,
+                pixelHeight: nil,
+                durationSeconds: nil,
+                sourceURL: nil,
+                sourceTool: nil
+            )
+            let lockedRes = await LibraryScanner.scanRoots([lockedRoot], existingAssets: [existing], existingSubfolders: [:])
+            TestRunner.check(lockedRes.assets.contains { $0.id == existing.id } && lockedRes.reachability[lockedRoot.id] == false,
+                             "Unreadable/disconnected root preserves existing cached assets instead of wiping catalog")
+        } catch {
+            TestRunner.check(false, "LibraryScanner test setup", "\(error)")
+        }
+
+        // 3. DownloadManager URL validation blocks CLI flag injection & non-http schemes; moveContents blocks unmounted /Volumes
+        do {
+            let blocked1 = DownloadManager.validateDownloadURL("--exec=touch /tmp/pwn") == nil
+            let blocked2 = DownloadManager.validateDownloadURL("file:///etc/passwd") == nil
+            let blocked3 = DownloadManager.validateDownloadURL("-o evil") == nil
+            let allowed = DownloadManager.validateDownloadURL("https://example.com/gallery/123") != nil
+            TestRunner.check(blocked1 && blocked2 && blocked3 && allowed, "DownloadManager rejects CLI flags and file:// URLs while allowing https://")
+
+            let fakeSrc = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-dl-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: fakeSrc, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: fakeSrc) }
+            let fakeUnmounted = URL(fileURLWithPath: "/Volumes/DefinitelyUnmountedNAS_\(UUID().uuidString)/Sub", isDirectory: true)
+            let err = DownloadManager.moveContents(from: fakeSrc, to: fakeUnmounted)
+            let didNotCreate = !FileManager.default.fileExists(atPath: fakeUnmounted.path)
+            TestRunner.check(err != nil && didNotCreate, "DownloadManager refuses to create local folders under unmounted /Volumes paths")
+        }
+
+        // 4. Volume remount rebasing handles duplicate colliding keys without crashing and rebases all stores
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-remap-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let defaults = UserDefaults(suiteName: "com.test.am.remap.\(UUID().uuidString)")!
+            let cat = CatalogStore(directory: tmp, userDefaults: defaults)
+            let lib = LibraryStore(catalog: cat, startMonitoring: false)
+            let rootID = UUID()
+            let oldP = "/Volumes/FakeNAS/Photos"
+            let newP = "/Volumes/FakeNAS-1/Photos"
+            let oldFile = oldP + "/a.jpg"
+            let newFile = newP + "/a.jpg"
+            lib.roots = [StorageRoot(storedID: rootID, name: "Photos", path: newP, kind: .smb, deviceID: "d", deviceName: "NAS", volumeUUID: "v")]
+            lib.allAssets = [AssetItem(
+                url: URL(fileURLWithPath: oldFile), rootID: rootID, filename: "a.jpg", fileExtension: "jpg",
+                mediaType: .image, fileSize: 10, dateModified: Date(), dateAdded: Date(),
+                pixelWidth: nil, pixelHeight: nil, durationSeconds: nil, sourceURL: nil, sourceTool: nil
+            )]
+            lib.subfoldersByRoot[rootID] = [FolderNode(name: "Sub", url: URL(fileURLWithPath: oldP + "/Sub", isDirectory: true), rootID: rootID, itemCount: 1)]
+            // Deliberately seed COLLIDING old and new keys to reproduce the old Dictionary(uniqueKeysWithValues:) crash!
+            lib.customOrderByView["folder:" + oldP] = [oldFile]
+            lib.customOrderByView["folder:" + newP] = [newFile]
+            lib.customNamesByPath[oldFile] = "OldName.jpg"
+            lib.customNamesByPath[newFile] = "NewName.jpg"
+            lib.columnMemory["folder:\(oldP)|4"] = [oldFile: 2]
+            lib.mosaicRoles["folder:\(oldP)"] = [oldFile: 2]
+            lib.viewSettings["folder:\(oldP)"] = StoredViewSettings(mode: GridViewMode.mosaic.rawValue, sort: AssetSortOrder.custom.rawValue)
+            lib.selection = .folder(URL(fileURLWithPath: oldP + "/Sub", isDirectory: true), rootID: rootID)
+            lib.selectedAssetID = oldFile
+            lib.lightboxAssetID = oldFile
+
+            lib.applyVolumeRemaps([(oldPrefix: oldP, newPrefix: newP)])
+            let rebasedOK = lib.allAssets.first?.id == newFile
+                && lib.subfoldersByRoot[rootID]?.first?.url.path == newP + "/Sub"
+                && lib.columnMemory["folder:\(newP)|4"]?[newFile] == 2
+                && lib.mosaicRoles["folder:\(newP)"]?[newFile] == 2
+                && lib.viewSettings["folder:\(newP)"]?.mode == GridViewMode.mosaic.rawValue
+                && lib.selectedAssetID == newFile
+                && lib.lightboxAssetID == newFile
+            TestRunner.check(rebasedOK, "Volume remount handles colliding keys without crashing and rebases all 6 stores")
+        } catch {
+            TestRunner.check(false, "Volume remount test setup", "\(error)")
+        }
     }
 
     // MARK: - Grid, Layout Math & Deep-Scroll Resize Tests (v0.5.176)

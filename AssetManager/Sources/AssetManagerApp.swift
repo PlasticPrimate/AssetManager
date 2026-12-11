@@ -1,8 +1,19 @@
+import AppKit
 import Sparkle
 import SwiftUI
 
+@MainActor
+private final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
+    var onWillTerminate: (@MainActor () -> Void)?
+
+    func applicationWillTerminate(_ notification: Notification) {
+        onWillTerminate?()
+    }
+}
+
 @main
 struct AssetManagerApp: App {
+    @NSApplicationDelegateAdaptor(AppLifecycleDelegate.self) private var appDelegate
     @ViewState private var library = LibraryStore()
     @ViewState private var downloads = DownloadManager()
     private let updaterController: SPUStandardUpdaterController
@@ -20,6 +31,14 @@ struct AssetManagerApp: App {
             MainWindowView(library: library, downloads: downloads)
                 // Smallest size that still fits the sidebar, Inspector and a usable grid.
                 .frame(minWidth: 720, minHeight: 480)
+                .onAppear {
+                    let lib = library
+                    let dl = downloads
+                    appDelegate.onWillTerminate = {
+                        lib.flushPendingWrites()
+                        dl.terminateAllActiveProcesses()
+                    }
+                }
         }
         .windowStyle(.hiddenTitleBar)
         // The window itself stops at that size. Without this only the content refused to shrink: the

@@ -56,17 +56,45 @@ enum LibraryScanner {
                 .isDirectoryKey,
                 .isPackageKey,
                 .isRegularFileKey,
+                .isAliasFileKey,
                 .fileSizeKey,
                 .contentModificationDateKey,
                 .addedToDirectoryDateKey
             ]
             let keySet = Set(keys)
+            let resolvedRootURL = root.url.resolvingSymlinksInPath()
+            let rootPath = StorageDeviceResolver.normalizePath(resolvedRootURL.path)
+
+            func preserveExistingForRoot() {
+                reachability[root.id] = false
+                foldersMap[root.id] = existingSubfolders[root.id] ?? []
+                for item in existingAssets where item.rootID == root.id {
+                    if seenPaths.insert(item.id).inserted {
+                        collectedAssets.append(item)
+                    }
+                }
+            }
+
+            guard fm.isReadableFile(atPath: resolvedRootURL.path) else {
+                preserveExistingForRoot()
+                continue
+            }
+
+            var rootEnumerationDisconnected = false
             guard let enumerator = fm.enumerator(
-                at: root.url,
+                at: resolvedRootURL,
                 includingPropertiesForKeys: keys,
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+                options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                errorHandler: { errURL, _ in
+                    let errPath = StorageDeviceResolver.normalizePath(errURL.resolvingSymlinksInPath().path)
+                    if errPath == rootPath || !root.isAccessible {
+                        rootEnumerationDisconnected = true
+                        return false
+                    }
+                    return true
+                }
             ) else {
-                foldersMap[root.id] = []
+                preserveExistingForRoot()
                 continue
             }
 
@@ -75,16 +103,21 @@ enum LibraryScanner {
             var existingJSONPaths = Set<String>()
 
             while let fileURL = enumerator.nextObject() as? URL {
+                if Task.isCancelled { break }
                 let rv = try? fileURL.resourceValues(forKeys: keySet)
+                let name = fileURL.lastPathComponent
                 if rv?.isDirectory == true {
-                    if rv?.isPackage == true || fileURL.lastPathComponent.hasPrefix(".") {
+                    if rv?.isPackage == true || name.hasPrefix(".") {
                         enumerator.skipDescendants()
                         continue
                     }
-                    let parentPath = StorageDeviceResolver.normalizePath(fileURL.deletingLastPathComponent().path)
+                    let parentPath = StorageDeviceResolver.normalizePath(fileURL.resolvingSymlinksInPath().deletingLastPathComponent().path)
                     childDirsByParent[parentPath, default: []].append(fileURL)
                     continue
                 }
+
+                // Skip dotfiles (including AppleDouble `._*` sidecars exposed on Samba SMB shares) and Finder aliases.
+                if name.hasPrefix(".") || rv?.isAliasFile == true { continue }
 
                 let ext = fileURL.pathExtension.lowercased()
                 if ext == "json" {
@@ -99,6 +132,12 @@ enum LibraryScanner {
                 let addDate = rv?.addedToDirectoryDate ?? modDate
                 candidateFiles.append((fileURL, ext, size, modDate, addDate))
                 reporter?.report(ScanProgress(phase: .finding, done: candidateFiles.count, total: 0))
+            }
+
+            // If the NAS dropped mid-enumeration or the scan was cancelled, never overwrite cached catalog rows.
+            if Task.isCancelled || rootEnumerationDisconnected || !root.isAccessible {
+                preserveExistingForRoot()
+                continue
             }
 
             var rootAssets: [AssetItem] = []
@@ -215,7 +254,6 @@ enum LibraryScanner {
                 }
             }
 
-            let rootPath = StorageDeviceResolver.normalizePath(root.url.path)
             var visited: Set<String> = [rootPath]
             let tree = buildFolderTree(
                 parentPath: rootPath,
@@ -249,7 +287,7 @@ enum LibraryScanner {
         nodes.reserveCapacity(childURLs.count)
 
         for url in childURLs {
-            let dirPath = StorageDeviceResolver.normalizePath(url.path)
+            let dirPath = StorageDeviceResolver.normalizePath(url.resolvingSymlinksInPath().path)
             guard visited.insert(dirPath).inserted else { continue }
             let children = buildFolderTree(
                 parentPath: dirPath,

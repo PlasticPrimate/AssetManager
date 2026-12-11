@@ -78,6 +78,25 @@ enum StorageDeviceResolver {
         return String(path.dropLast())
     }
 
+    /// Returns true if `path` is either outside `/Volumes/` or sits on an actually mounted volume
+    /// (preventing stale empty `/Volumes/<Share>` stub directories on the boot disk from looking online
+    /// or letting downloads write onto the boot disk when a NAS disconnects).
+    static func isMountedVolumePath(_ path: String) -> Bool {
+        guard let volName = volumeComponent(from: path) else { return true }
+        let mountPath = "/Volumes/\(volName)"
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: mountPath, isDirectory: &isDir), isDir.boolValue else {
+            return false
+        }
+        let mountURL = URL(fileURLWithPath: mountPath, isDirectory: true)
+        let rootURL = URL(fileURLWithPath: "/", isDirectory: true)
+        guard let mountVol = (try? mountURL.resourceValues(forKeys: [.volumeURLKey]))?.volume?.standardizedFileURL,
+              let bootVol = (try? rootURL.resourceValues(forKeys: [.volumeURLKey]))?.volume?.standardizedFileURL else {
+            return false
+        }
+        return mountVol != bootVol
+    }
+
     static func volumeComponent(from path: String) -> String? {
         let parts = path.split(separator: "/")
         guard parts.count >= 2, parts[0] == "Volumes" else { return nil }
@@ -300,6 +319,7 @@ struct StorageRoot: Identifiable, Codable, Hashable, Sendable {
     var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
 
     var isAccessible: Bool {
+        guard StorageDeviceResolver.isMountedVolumePath(path) else { return false }
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
     }

@@ -260,9 +260,14 @@ struct DownloadCenterView: View {
                         let active = selectedEngine == eng
                         Button {
                             selectedEngine = active ? .auto : eng
+                            if selectedEngine == .galleryDl && isFormatMenuOpen {
+                                withAnimation(StudioDropdownMotion.animation) {
+                                    isFormatMenuOpen = false
+                                }
+                            }
                         } label: {
                             Text(eng.label)
-                                .font(StudioTheme.mono(10.5, weight: active ? .medium : .regular))
+                                .font(StudioTheme.mono(10.5, weight: .medium))
                                 .foregroundStyle(active ? StudioTheme.textPrimary : StudioTheme.textMuted)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
@@ -290,17 +295,17 @@ struct DownloadCenterView: View {
                         )
                 )
 
-                if selectedEngine != .galleryDl {
-                    StudioDropdownTrigger(
-                        label: videoFormat.shortLabel,
-                        isOpen: isFormatMenuOpen,
-                        height: 27,
-                        useMono: true,
-                        frameBox: formatMenuFrame
-                    ) {
-                        isFormatMenuOpen.toggle()
-                    }
+                StudioDropdownTrigger(
+                    label: videoFormat.shortLabel,
+                    isOpen: isFormatMenuOpen,
+                    height: 27,
+                    useMono: true,
+                    isDisabled: selectedEngine == .galleryDl,
+                    frameBox: formatMenuFrame
+                ) {
+                    isFormatMenuOpen.toggle()
                 }
+                .help(selectedEngine == .galleryDl ? "Format applies to yt-dlp video/audio downloads only" : "Output format for yt-dlp downloads")
 
                 Spacer(minLength: 8)
 

@@ -23,6 +23,7 @@ struct StudioDropdownTrigger: View {
     var width: CGFloat? = nil
     var height: CGFloat = 30
     var useMono: Bool = false
+    var isDisabled: Bool = false
     let frameBox: StudioDropdownFrameBox
     let onToggle: () -> Void
 
@@ -30,6 +31,7 @@ struct StudioDropdownTrigger: View {
 
     var body: some View {
         Button {
+            guard !isDisabled else { return }
             withAnimation(StudioDropdownMotion.animation) {
                 onToggle()
             }
@@ -37,7 +39,7 @@ struct StudioDropdownTrigger: View {
             HStack(spacing: 8) {
                 Text(label)
                     .font(useMono ? StudioTheme.mono(11, weight: .medium) : StudioTheme.ui(12.5))
-                    .foregroundStyle(StudioTheme.textPrimary)
+                    .foregroundStyle(isDisabled ? StudioTheme.textMuted : StudioTheme.textPrimary)
                     .lineLimit(1)
 
                 if width != nil {
@@ -46,22 +48,24 @@ struct StudioDropdownTrigger: View {
 
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(isOpen ? StudioTheme.textPrimary : StudioTheme.textMuted)
-                    .rotationEffect(.degrees(isOpen ? 180 : 0))
+                    .foregroundStyle(isDisabled ? StudioTheme.textMuted : (isOpen ? StudioTheme.textPrimary : StudioTheme.textMuted))
+                    .rotationEffect(.degrees(isOpen && !isDisabled ? 180 : 0))
             }
             .padding(.horizontal, 10)
             .frame(width: width, height: height)
             .background(
                 RoundedRectangle(cornerRadius: 7)
-                    .fill(isOpen || isHovered ? Color(hex: 0x1A1A21) : Color(hex: 0x141418))
+                    .fill(!isDisabled && (isOpen || isHovered) ? Color(hex: 0x1A1A21) : Color(hex: 0x141418))
                     .overlay(
                         RoundedRectangle(cornerRadius: 7)
-                            .stroke(isOpen ? StudioTheme.borderStrong : Color(hex: 0x282832), lineWidth: 1)
+                            .stroke(!isDisabled && isOpen ? StudioTheme.borderStrong : Color(hex: 0x282832), lineWidth: 1)
                     )
             )
+            .opacity(isDisabled ? 0.45 : 1)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(isDisabled)
         .onHover { isHovered = $0 }
         .onGeometryChange(for: CGRect.self) { geo in
             geo.frame(in: .global)

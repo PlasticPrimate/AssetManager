@@ -313,10 +313,7 @@ extension LightboxView {
             }
         }
         .frame(height: 68)
-        .background(StudioTheme.bgCanvas)
-        .overlay(alignment: .top) {
-            Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
-        }
+        .background(Color.clear)
     }
 
     func preloadNeighbors() {

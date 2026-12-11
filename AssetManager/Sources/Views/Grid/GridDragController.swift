@@ -126,10 +126,17 @@ final class GridDragController {
         displayedImages.removeValue(forKey: id)
     }
 
-    /// Returns the sharpest available image for dragging or hero-zooming `item`: prefers whichever is
-    /// higher resolution between what the card is visibly showing and `ThumbnailCache`'s RAM cache,
-    /// falling back to the micro-thumbnail only if neither exists.
-    func bestDragImage(for item: AssetItem) -> NSImage? {
+    /// Returns the exact image the card is currently displaying on screen (falling back to RAM cache
+    /// only if unavailable) so picking up and placing a card never pops or desharpens on handoff.
+    func dragImage(for item: AssetItem) -> NSImage? {
+        displayedImages[item.id]
+            ?? ThumbnailCache.shared.syncPreviewImage(for: item)
+            ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item)
+    }
+
+    /// Returns the sharpest available image for hero-zooming into the Lightbox: prefers whichever is
+    /// higher resolution between what the card is visibly showing and `ThumbnailCache`'s RAM cache.
+    func bestZoomImage(for item: AssetItem) -> NSImage? {
         let onScreen = displayedImages[item.id]
         let cached = ThumbnailCache.shared.syncPreviewImage(for: item)
         if let onScreen, let cached {

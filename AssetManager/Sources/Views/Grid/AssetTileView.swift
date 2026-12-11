@@ -180,7 +180,8 @@ struct AssetTileView: View, Equatable {
         .task(id: "\(item.id)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSinceReferenceDate))|\(isInViewport ? previewTier : 0)") {
             let base = ThumbnailCache.smallTier
             guard isInViewport else {
-                if loadedTier > base,
+                if library.drag.draggingID != item.id && library.drag.hiddenID != item.id,
+                   loadedTier > base,
                    let quick = ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: base),
                    quick !== thumbnail {
                     thumbnail = quick

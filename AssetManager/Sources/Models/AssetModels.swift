@@ -507,7 +507,7 @@ enum SortKind: CaseIterable, Sendable {
     var title: String {
         switch self {
         case .alphabetical: return "Alphabetical"
-        case .date: return "Date"
+        case .date: return "Date Added"
         case .color: return "Color"
         case .fileSize: return "File Size"
         case .custom: return "Custom"

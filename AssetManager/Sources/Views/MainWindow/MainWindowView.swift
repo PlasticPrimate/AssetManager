@@ -62,50 +62,42 @@ struct MainWindowView: View {
                         .transition(.move(edge: .leading))
                 }
 
-                if library.selection == .downloads {
-                    DownloadCenterView(downloads: downloads, library: library)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if library.selection == .settings {
-                    SettingsView(cacheSettings: CacheSettingsStore.shared, library: library)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    // The top bar spans the grid AND the Inspector, so opening the Inspector never
-                    // moves the top bar's controls (the Inspector button stays under the cursor).
-                    VStack(spacing: 0) {
-                        topToolbar
-                            .zIndex(5)
-                        HStack(spacing: 0) {
-                            AssetGridContainer(library: library)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // The top bar spans the grid AND the Inspector, so opening the Inspector never
+                // moves the top bar's controls (the Inspector button stays under the cursor).
+                VStack(spacing: 0) {
+                    topToolbar
+                        .zIndex(5)
+                    HStack(spacing: 0) {
+                        AssetGridContainer(library: library)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                            if library.isInspectorVisible {
-                                InspectorView(library: library)
-                                    .overlay(alignment: .leading) {
-                                        NativePaneDivider(
-                                            isLeadingPane: false,
-                                            currentWidth: { library.inspectorWidth },
-                                            minWidth: 240,
-                                            maxWidth: 440,
-                                            defaultWidth: 296,
-                                            onResize: { library.inspectorWidth = $0 },
-                                            onEnd: { library.persistPaneWidths() }
-                                        )
-                                        .frame(width: 8)
-                                        .offset(x: -4)
-                                    }
-                                    .zIndex(2)
-                                    .transition(.move(edge: .trailing).combined(with: .opacity))
-                            }
+                        if library.isInspectorVisible {
+                            InspectorView(library: library)
+                                .overlay(alignment: .leading) {
+                                    NativePaneDivider(
+                                        isLeadingPane: false,
+                                        currentWidth: { library.inspectorWidth },
+                                        minWidth: 240,
+                                        maxWidth: 440,
+                                        defaultWidth: 296,
+                                        onResize: { library.inspectorWidth = $0 },
+                                        onEnd: { library.persistPaneWidths() }
+                                    )
+                                    .frame(width: 8)
+                                    .offset(x: -4)
+                                }
+                                .zIndex(2)
+                                .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(StudioTheme.bgCanvas)
             .ignoresSafeArea(.container, edges: .top)
 
             // Single pixel-locked sidebar toggle button (never moves or flashes when toggling)
-            if library.lightboxAsset == nil {
+            if library.lightboxAsset == nil && library.activeUtilityPane == nil {
                 Button {
                     withAnimation(.easeOut(duration: 0.18)) {
                         library.isSidebarVisible.toggle()
@@ -196,6 +188,40 @@ struct MainWindowView: View {
                 .id(hero.flightID)
                 .transition(.identity)
                 .zIndex(25)
+            }
+
+            // Full-Size Floating Settings / Downloads Pane (T3 Code style, inset below traffic lights)
+            if let pane = library.activeUtilityPane {
+                ZStack {
+                    Color.black.opacity(0.62)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            library.returnFromUtilityView()
+                        }
+
+                    Group {
+                        switch pane {
+                        case .downloads:
+                            DownloadCenterView(downloads: downloads, library: library)
+                        case .settings:
+                            SettingsView(cacheSettings: CacheSettingsStore.shared, library: library)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(Color(hex: 0x262630), lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.65), radius: 36, y: 18)
+                    .padding(.top, 38)
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 24)
+                    .ignoresSafeArea(.container, edges: .top)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                }
+                .transition(.opacity)
+                .zIndex(22)
             }
 
             // Quiet Bottom-Center Studio Dark Confirmation / Undo Toast

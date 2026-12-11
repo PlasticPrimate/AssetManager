@@ -1102,6 +1102,19 @@ struct AssetManagerTestMain {
                 "Dropping into a visible top-row slot uses .none clip (no top-bar slice); off-screen slots still clip",
                 "top=\(clipTop) off=\(clipOff)"
             )
+
+            // Opening floating Settings/Downloads pane blocks grid interaction without disturbing active folder selection
+            sbLib2.selection = .root(rootA)
+            sbLib2.drag.hoveredID = "hover-card"
+            sbLib2.activeUtilityPane = .settings
+            let paneBlocksGrid = sbLib2.isGridInteractionBlocked && sbLib2.drag.hoveredID == nil && sbLib2.selection == .root(rootA)
+            sbLib2.returnFromUtilityView()
+            let paneClosedClean = sbLib2.activeUtilityPane == nil && !sbLib2.isGridInteractionBlocked && sbLib2.selection == .root(rootA)
+            TestRunner.check(
+                paneBlocksGrid && paneClosedClean,
+                "Floating Settings/Downloads pane blocks grid hover/clicks and preserves active folder selection",
+                "blocks=\(paneBlocksGrid) closed=\(paneClosedClean)"
+            )
         }
     }
 }

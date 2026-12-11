@@ -33,6 +33,11 @@ struct ToastNotice: Identifiable, Equatable {
     let isError: Bool
 }
 
+enum UtilityPane: Equatable {
+    case downloads
+    case settings
+}
+
 @MainActor
 @Observable
 final class LibraryStore {
@@ -51,12 +56,36 @@ final class LibraryStore {
     var favoritePaths: Set<String> = [] {
         didSet { invalidateFilteredData() }
     }
-    /// Remembers the last non-utility folder/view so closing Settings or Downloads (`×`) returns right back to it.
-    @ObservationIgnored var lastLibrarySelection: SidebarSelection = .allAssets
+    /// Full-size floating overlay pane (Settings or Downloads) shown over the dimmed workspace so the
+    /// grid stays mounted underneath with zero scroll or selection loss.
+    var activeUtilityPane: UtilityPane? = nil {
+        didSet {
+            if activeUtilityPane != nil {
+                isSortMenuOpen = false
+                isLayoutMenuOpen = false
+                drag.hoveredID = nil
+                drag.hoveredStep = nil
+            }
+        }
+    }
+
+    func openUtilityPane(_ pane: UtilityPane) {
+        withAnimation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.18)) {
+            activeUtilityPane = pane
+        }
+    }
 
     func returnFromUtilityView() {
-        selection = lastLibrarySelection
+        withAnimation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.16)) {
+            activeUtilityPane = nil
+        }
+        if selection == .downloads || selection == .settings {
+            selection = lastLibrarySelection
+        }
     }
+
+    /// Remembers the last non-utility folder/view so closing Settings or Downloads returns right back to it.
+    @ObservationIgnored var lastLibrarySelection: SidebarSelection = .allAssets
 
     var selection: SidebarSelection = .allAssets {
         didSet {
@@ -139,10 +168,10 @@ final class LibraryStore {
             }
         }
     }
-    /// True whenever a modal overlay (Sort/Layout toolbar menu or Lightbox/hero zoom) sits above the grid
-    /// so the grid's AppKit interaction view ignores hover, clicks, drags, and context menus beneath it.
+    /// True whenever a modal overlay (Sort/Layout toolbar menu, floating Settings/Downloads pane,
+    /// or Lightbox/hero zoom) sits above the grid so AppKit ignores hover, clicks, drags, and context menus.
     var isGridInteractionBlocked: Bool {
-        isSortMenuOpen || isLayoutMenuOpen || lightboxAssetID != nil || heroZoom != nil
+        isSortMenuOpen || isLayoutMenuOpen || activeUtilityPane != nil || lightboxAssetID != nil || heroZoom != nil
     }
     /// Changes whenever the user picks a sort or opens another folder, in the same update as the
     /// new order, so the tiles hide and replay their entrance without a flash of the new layout.

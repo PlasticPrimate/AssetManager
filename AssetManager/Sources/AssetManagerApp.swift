@@ -54,7 +54,7 @@ struct AssetManagerApp: App {
                 Button("Settings…") {
                     library.endHeroZoomNow()
                     library.lightboxAssetID = nil
-                    library.selection = .settings
+                    library.openUtilityPane(.settings)
                 }
                 .keyboardShortcut(",", modifiers: .command)
             }
@@ -63,7 +63,7 @@ struct AssetManagerApp: App {
                 Button("Download from URL...") {
                     library.endHeroZoomNow()
                     library.lightboxAssetID = nil
-                    library.selection = .downloads
+                    library.openUtilityPane(.downloads)
                     downloads.focusURLInputTrigger += 1
                 }
                 .keyboardShortcut("d", modifiers: .command)

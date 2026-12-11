@@ -150,6 +150,8 @@ final class LibraryStore {
     @ObservationIgnored var lightboxIsChromeless = false
     /// Zoomed in, cropping or rotated: the picture isn't at its plain fitted spot, so close fades instead.
     @ObservationIgnored var lightboxBlocksZoomBack = false
+    /// True while Lightbox crop overlay is open so Space doesn't accidentally dismiss the viewer.
+    @ObservationIgnored var isLightboxCropping = false
     var isSidebarVisible: Bool = true
     /// In macOS full screen the traffic lights only show in macOS's slide-down bar, so the room kept
     /// for them at the top left is given back to the interface. Set as the transition starts.
@@ -343,6 +345,7 @@ final class LibraryStore {
 
     func requestSearchFocus() {
         if lightboxAssetID != nil {
+            endHeroZoomNow()
             lightboxAssetID = nil
         }
         if selection == .downloads {
@@ -2391,13 +2394,21 @@ final class LibraryStore {
     }
 
     func stepLightbox(by offset: Int) {
+        endHeroZoomNow()
         let list = filteredAssets
-        guard let currentID = lightboxAssetID,
-              let idx = list.firstIndex(where: { $0.id == currentID }) else { return }
-        let next = idx + offset
-        guard list.indices.contains(next) else { return }
-        lightboxAssetID = list[next].id
-        selectedAssetID = list[next].id
+        guard let currentID = lightboxAssetID else { return }
+        if let idx = list.firstIndex(where: { $0.id == currentID }) {
+            let next = idx + offset
+            guard list.indices.contains(next) else { return }
+            lightboxAssetID = list[next].id
+            selectedAssetID = list[next].id
+        } else if let fallback = offset >= 0 ? list.first : list.last {
+            // Viewed asset was filtered out (e.g., unfavorited inside Favorites): step cleanly to the next available item.
+            lightboxAssetID = fallback.id
+            selectedAssetID = fallback.id
+        } else {
+            lightboxAssetID = nil
+        }
     }
 
     func refreshAll() async {

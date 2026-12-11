@@ -52,6 +52,8 @@ struct AssetManagerApp: App {
 
             CommandGroup(after: .newItem) {
                 Button("Download from URL...") {
+                    library.endHeroZoomNow()
+                    library.lightboxAssetID = nil
                     library.selection = .downloads
                     downloads.focusURLInputTrigger += 1
                 }
@@ -104,7 +106,7 @@ struct AssetManagerApp: App {
                 .disabled(library.viewMode != .masonry || library.sortOrder != .custom)
 
                 Button("Smaller Thumbnails") {
-                    if library.lightboxAssetID != nil {
+                    if library.lightboxAsset != nil {
                         library.pendingLightboxZoomDelta = -0.25
                         library.lightboxZoomTrigger += 1
                     } else {
@@ -114,7 +116,7 @@ struct AssetManagerApp: App {
                 .keyboardShortcut("-", modifiers: .command)
 
                 Button("Larger Thumbnails") {
-                    if library.lightboxAssetID != nil {
+                    if library.lightboxAsset != nil {
                         library.pendingLightboxZoomDelta = 0.25
                         library.lightboxZoomTrigger += 1
                     } else {

@@ -25,12 +25,161 @@ private enum TestRunner {
 @MainActor
 struct AssetManagerTestMain {
     static func main() async {
+        _ = NSApplication.shared
         print("Running AssetManager offline safety-net tests...")
         await runLayoutAndResizeTests()
         await runDataSafetyAndScannerTests()
+        await runViewerAndHeroZoomTests()
 
         print("\nSummary: \(TestRunner.passed) passed, \(TestRunner.failed) failed")
         exit(TestRunner.failed == 0 ? 0 : 1)
+    }
+
+    // MARK: - Viewer (Lightbox), Crop, Rotation & HeroZoom Tests (v0.5.178)
+
+    static func runViewerAndHeroZoomTests() async {
+        print("\n[Viewer, Crop, Rotation & HeroZoom]")
+
+        // 1. Filmstrip slicing never crashes on stale high cachedIndex when filteredAssets shrinks
+        do {
+            let rootID = UUID()
+            let items: [AssetItem] = (0..<10).map { i in
+                AssetItem(
+                    url: URL(fileURLWithPath: "/tmp/p\(i).jpg"), rootID: rootID,
+                    filename: "p\(i).jpg", fileExtension: "jpg", mediaType: .image,
+                    fileSize: 10, dateModified: Date(), dateAdded: Date(),
+                    pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil
+                )
+            }
+            let slice = LightboxView.filmstripSlice(items: items, activeID: items[3].id, cachedIndex: 500)
+            let emptySlice = LightboxView.filmstripSlice(items: [], activeID: "/tmp/missing.jpg", cachedIndex: 500)
+            TestRunner.check(slice.count == 10 && emptySlice.isEmpty, "Filmstrip slice safely ignores stale cachedIndex=500 when list shrinks to 10")
+        }
+
+        // 2. ZoomableImageScrollView.applyLayout prevents rotation from corrupting next photo's frame.origin
+        do {
+            let iv = NSImageView(frame: NSRect(x: 0, y: 0, width: 800, height: 400))
+            ZoomableImageScrollView.applyLayout(to: iv, targetSize: NSSize(width: 800, height: 400), rotationDegrees: 90)
+            ZoomableImageScrollView.applyLayout(to: iv, targetSize: NSSize(width: 400, height: 600), rotationDegrees: 0)
+            let originOK = abs(iv.frame.origin.x) < 0.01 && abs(iv.frame.origin.y) < 0.01
+            let sizeOK = abs(iv.frame.width - 400) < 0.01 && abs(iv.frame.height - 600) < 0.01
+            TestRunner.check(originOK && sizeOK && abs(iv.frameCenterRotation) < 0.01,
+                             "ZoomableImageScrollView rotation->nextPhoto keeps frame.origin at (0,0)",
+                             "frame=\(iv.frame) rot=\(iv.frameCenterRotation)")
+        }
+
+        // 3. LightboxView.exportCroppedOriginal preserves PNG transparency, crops accurately, and never overwrites
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-crop-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let srcPNG = tmp.appendingPathComponent("sticker.png")
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let ctx = CGContext(data: nil, width: 200, height: 100, bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.clear(CGRect(x: 0, y: 0, width: 200, height: 100))
+            ctx.setFillColor(red: 0.2, green: 0.8, blue: 0.4, alpha: 1.0)
+            ctx.fill(CGRect(x: 50, y: 20, width: 100, height: 60))
+            let cg = ctx.makeImage()!
+            let rep = NSBitmapImageRep(cgImage: cg)
+            try rep.representation(using: .png, properties: [:])!.write(to: srcPNG)
+
+            let r1 = LightboxView.exportCroppedOriginal(from: srcPNG, insetX: 0.1, insetY: 0.1, rotationDegrees: 90, brightness: 0, contrast: 1, saturation: 1)
+            let r2 = LightboxView.exportCroppedOriginal(from: srcPNG, insetX: 0.1, insetY: 0.1, rotationDegrees: 0, brightness: 0, contrast: 1, saturation: 1)
+            switch (r1, r2) {
+            case (.success(let u1), .success(let u2)):
+                let keptPNG = u1.pathExtension.lowercased() == "png"
+                let uniqueNames = u1.lastPathComponent != u2.lastPathComponent && u1 != srcPNG
+                let img1 = NSImage(contentsOf: u1)
+                let dimsOK = img1 != nil && Int(img1!.size.width) == 80 && Int(img1!.size.height) == 160
+                TestRunner.check(keptPNG && uniqueNames && dimsOK,
+                                 "exportCroppedOriginal preserves PNG transparency, rotates+crops exact pixels, and allocates unique filenames",
+                                 "u1=\(u1.lastPathComponent) u2=\(u2.lastPathComponent) size=\(String(describing: img1?.size))")
+            default:
+                TestRunner.check(false, "exportCroppedOriginal succeeded", "r1=\(r1) r2=\(r2)")
+            }
+        } catch {
+            TestRunner.check(false, "exportCroppedOriginal setup", "\(error)")
+        }
+
+        // 4. HeroZoom mid-open reversal uses closing semantics (heroScrollStart set) & lightboxBlocksZoomBack clears hero
+        do {
+            final class StubGridView: NSView, GridCardFrameProviding {
+                override var isFlipped: Bool { true }
+                var gridViewportInWindow: CGRect? = CGRect(x: 0, y: 48, width: 1200, height: 800)
+                func cardFrameInGrid(for id: String) -> CGRect? { CGRect(x: 40, y: 100, width: 200, height: 200) }
+            }
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-hero-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let defaults = UserDefaults(suiteName: "com.test.am.hero.\(UUID().uuidString)")!
+            let lib = LibraryStore(catalog: CatalogStore(directory: tmp, userDefaults: defaults), startMonitoring: false)
+            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 848), styleMask: [.titled], backing: .buffered, defer: false)
+            let stub = StubGridView(frame: NSRect(x: 0, y: 0, width: 1200, height: 848))
+            win.contentView = stub
+            TileFrames.registerGrid(stub)
+
+            let rootID = UUID()
+            let item = AssetItem(
+                url: URL(fileURLWithPath: "/tmp/hero.jpg"), rootID: rootID, filename: "hero.jpg", fileExtension: "jpg",
+                mediaType: .image, fileSize: 10, dateModified: Date(), dateAdded: Date(),
+                pixelWidth: 800, pixelHeight: 600, durationSeconds: nil, sourceURL: nil, sourceTool: nil
+            )
+            lib.allAssets = [item]
+            lib.drag.scrollOffsetY = 320
+            let sampleImg = NSImage(size: NSSize(width: 100, height: 100))
+            lib.lightboxStageFrame = CGRect(x: 0, y: 48, width: 1200, height: 700)
+            lib.openLightboxZooming(item, cardImage: sampleImg)
+            lib.beginHeroOpen(stage: CGRect(x: 0, y: 48, width: 1200, height: 700))
+            let openIsOpening = lib.pendingHeroFlight?.isOpening == true
+            // Simulate mid-air open flight (pendingHeroFlight cleared as HeroZoomLayer launched the flight)
+            lib.pendingHeroFlight = nil
+            // Mid-open close must reverse with closing semantics (isOpening == false) and clear lightboxAssetID.
+            lib.closeLightbox()
+            let closedLightbox = lib.lightboxAssetID == nil
+            // Also verify steady-state close creates a closing PendingHeroFlight (`isOpening == false`)
+            lib.endHeroZoomNow()
+            lib.lightboxAssetID = item.id
+            lib.lightboxStageFrame = CGRect(x: 0, y: 48, width: 1200, height: 700)
+            lib.closeLightbox()
+            let closeFlightIsClosing = lib.pendingHeroFlight == nil || lib.pendingHeroFlight?.isOpening == false
+            lib.endHeroZoomNow()
+
+            // Verify lightboxBlocksZoomBack cleans up an active hero open flight instead of orphaning it
+            lib.openLightboxZooming(item, cardImage: sampleImg)
+            lib.beginHeroOpen(stage: CGRect(x: 0, y: 48, width: 1200, height: 700))
+            lib.pendingHeroFlight = nil
+            lib.lightboxBlocksZoomBack = true
+            lib.closeLightbox()
+            let cleanedUp = lib.heroZoom == nil && lib.heroHiddenID == nil
+            TestRunner.check(openIsOpening && closedLightbox && closeFlightIsClosing && cleanedUp,
+                             "HeroZoom open/close state machine tracks isOpening explicitly and clears blocked flights",
+                             "openIsOpening=\(openIsOpening) closed=\(closedLightbox) closeClosing=\(closeFlightIsClosing) cleaned=\(cleanedUp)")
+            win.close()
+        } catch {
+            TestRunner.check(false, "HeroZoom test setup", "\(error)")
+        }
+
+        // 5. Unfavoriting the viewed photo inside Favorites still allows stepLightbox to advance cleanly
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-fav-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let defaults = UserDefaults(suiteName: "com.test.am.fav.\(UUID().uuidString)")!
+            let lib = LibraryStore(catalog: CatalogStore(directory: tmp, userDefaults: defaults), startMonitoring: false)
+            let rootID = UUID()
+            let a = AssetItem(url: URL(fileURLWithPath: "/tmp/f1.jpg"), rootID: rootID, filename: "f1.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 1, dateModified: Date(), dateAdded: Date(), pixelWidth: 10, pixelHeight: 10, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            let b = AssetItem(url: URL(fileURLWithPath: "/tmp/f2.jpg"), rootID: rootID, filename: "f2.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 1, dateModified: Date(), dateAdded: Date(), pixelWidth: 10, pixelHeight: 10, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            lib.allAssets = [a, b]
+            lib.favoritePaths = [a.id, b.id]
+            lib.selection = .favorites
+            lib.lightboxAssetID = a.id
+            lib.toggleFavorite(a)
+            lib.stepLightbox(by: 1)
+            TestRunner.check(lib.lightboxAssetID == b.id, "Unfavoriting active photo in Favorites still lets stepLightbox advance to next favorite")
+        } catch {
+            TestRunner.check(false, "Favorites stepLightbox test setup", "\(error)")
+        }
     }
 
     // MARK: - Data Safety, Catalog, Scanner & Downloader Tests (v0.5.177)

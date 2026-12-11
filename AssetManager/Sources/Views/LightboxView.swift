@@ -67,10 +67,12 @@ struct LightboxView: View {
                             if !isChromeless && !isCropping {
                                 HStack {
                                     navButton("chevron.left") {
+                                        library.endHeroZoomNow()
                                         library.stepLightbox(by: -1)
                                     }
                                     Spacer()
                                     navButton("chevron.right") {
+                                        library.endHeroZoomNow()
                                         library.stepLightbox(by: 1)
                                     }
                                 }
@@ -131,6 +133,9 @@ struct LightboxView: View {
                   initial: true) { _, value in
             library.lightboxBlocksZoomBack = value
         }
+        .onChange(of: isCropping, initial: true) { _, value in
+            library.isLightboxCropping = value
+        }
         .task(id: asset.id) {
             preloadTask?.cancel()
             preloadTask = nil
@@ -164,7 +169,7 @@ struct LightboxView: View {
 
                 let avAsset = AVURLAsset(url: asset.url)
                 let playable = (try? await avAsset.load(.isPlayable)) ?? false
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, library.lightboxAssetID == targetID else { return }
 
                 if playable {
                     let item = AVPlayerItem(asset: avAsset)
@@ -198,9 +203,29 @@ struct LightboxView: View {
                         loadedAssetID = targetID
                     }
 
+                    // 2b. If we're currently showing a 560px grid preview, check local SSD for an already-saved
+                    // crisp 1,600px preview in parallel (~8ms) so the photo sharpens instantly while the NAS
+                    // streams the 3,200px original.
+                    let needsLargePreviewUpgrade = ThumbnailCache.shared.cachedExactGridThumbnail(
+                        for: asset, tier: ThumbnailCache.largeTier
+                    ) == nil
+                    let largeSSDTask: Task<Void, Never>? = needsLargePreviewUpgrade ? Task { @MainActor in
+                        guard let crisp = await ThumbnailCache.shared.thumbnail(
+                            for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier),
+                            lane: .viewer, generate: false, highPriority: true
+                        )?.nsImage, !Task.isCancelled, loadedAssetID == targetID, fullImage == nil else { return }
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) {
+                            previewImage = crisp
+                        }
+                    } : nil
+                    defer { largeSSDTask?.cancel() }
+
                     // 3. Eagerly decode 3,200px full-res off main thread and swap immediately without animation
                     // (decoupled from HeroZoom so full-res display can never stall behind zoom state).
                     let decoded = await ThumbnailCache.shared.fullImage(for: asset)?.nsImage
+                    largeSSDTask?.cancel()
                     guard !Task.isCancelled else { return }
                     if let decoded {
                         var t = Transaction()
@@ -237,7 +262,11 @@ struct LightboxView: View {
             preloadNeighbors()
         }
         .onDisappear {
-            library.lightboxStageFrame = nil
+            // Only clear stage frame if no replacement Lightbox is already active (prevents rapid close->open race).
+            if library.lightboxAssetID == nil {
+                library.lightboxStageFrame = nil
+                library.isLightboxCropping = false
+            }
             preloadTask?.cancel()
             preloadTask = nil
             player?.pause()
@@ -251,7 +280,11 @@ struct LightboxView: View {
             // Reliable window-wide shortcuts for Lightbox (both normal and Total Full Screen)
             Group {
                 Button("") {
-                    if isChromeless {
+                    if isCropping {
+                        guard !isSavingCrop else { return }
+                        isCropping = false
+                        dragStartCropInsets = nil
+                    } else if isChromeless {
                         setChromeless(false)
                     } else {
                         library.closeLightbox()
@@ -700,7 +733,7 @@ struct LightboxView: View {
                 }
                 .contentShape(Rectangle())
                 .gesture(
-                    DragGesture()
+                    DragGesture(coordinateSpace: .named("cropStage"))
                         .onChanged { value in
                             let start = dragStartCropInsets ?? (cropInsetX, cropInsetY)
                             if dragStartCropInsets == nil { dragStartCropInsets = start }
@@ -751,6 +784,7 @@ struct LightboxView: View {
             }
             .frame(width: imageWidth, height: imageHeight)
         }
+        .coordinateSpace(name: "cropStage")
     }
 
     /// Exports a full-resolution cropped copy off the main thread, preserving rotation, Quick Edit
@@ -758,6 +792,7 @@ struct LightboxView: View {
     private func saveCroppedCopy() {
         guard !isSavingCrop else { return }
         isSavingCrop = true
+        let savedAssetID = asset.id
         let sourceURL = asset.url
         let insetX = cropInsetX
         let insetY = cropInsetY
@@ -779,11 +814,15 @@ struct LightboxView: View {
                 )
             }.value
 
-            isSavingCrop = false
+            if asset.id == savedAssetID {
+                isSavingCrop = false
+            }
             switch outcome {
             case .success(let outURL):
-                isCropping = false
-                dragStartCropInsets = nil
+                if asset.id == savedAssetID {
+                    isCropping = false
+                    dragStartCropInsets = nil
+                }
                 library.showToast("Saved \(outURL.lastPathComponent)", icon: "crop")
                 await library.refresh(containing: outURL)
             case .failure(let error):
@@ -894,17 +933,36 @@ struct LightboxView: View {
 
     // MARK: - Centered, Windowed Bottom Filmstrip
 
+    /// Safely computes the ±40 neighbor window around `activeID`, never trusting a stale cached index
+    /// (preventing `start...end` fatal traps when `filteredAssets` shrinks while Lightbox is open).
+    nonisolated static func filmstripSlice(
+        items: [AssetItem],
+        activeID: String,
+        cachedIndex: Int?,
+        radius: Int = 40
+    ) -> [AssetItem] {
+        guard !items.isEmpty else { return [] }
+        let activeIdx: Int
+        if let idx = cachedIndex, items.indices.contains(idx), items[idx].id == activeID {
+            activeIdx = idx
+        } else if let idx = items.firstIndex(where: { $0.id == activeID }) {
+            activeIdx = idx
+        } else {
+            activeIdx = 0
+        }
+        let clamped = min(max(0, activeIdx), items.count - 1)
+        let start = max(0, clamped - radius)
+        let end = min(items.count - 1, clamped + radius)
+        guard start <= end else { return [] }
+        return Array(items[start...end])
+    }
+
     private var filmstripView: some View {
         let items = library.filteredAssets
-        // Window to ±40 neighbors around the active image: calling `proxy.scrollTo(id)` on a LazyHStack
-        // with thousands of items forced SwiftUI to synchronously create and measure every thumbnail from
-        // index 0..N on the main thread, causing a noticeable delay when opening images lower in big folders.
-        let activeIdx = library.drag.cachedLayout?.indexByID[asset.id]
-            ?? items.firstIndex(where: { $0.id == asset.id })
-            ?? 0
-        let start = max(0, activeIdx - 40)
-        let end = min(items.count - 1, activeIdx + 40)
-        let visibleSlice: [AssetItem] = items.isEmpty ? [] : Array(items[start...end])
+        let cachedIdx: Int? = (library.drag.cachedLayout?.key.listVersion == library.listVersion)
+            ? library.drag.cachedLayout?.indexByID[asset.id]
+            : nil
+        let visibleSlice = Self.filmstripSlice(items: items, activeID: asset.id, cachedIndex: cachedIdx)
 
         return GeometryReader { stripGeo in
             ScrollViewReader { proxy in
@@ -915,6 +973,8 @@ struct LightboxView: View {
                                 item: item,
                                 isActive: item.id == asset.id
                             ) {
+                                guard !isSavingCrop else { return }
+                                library.endHeroZoomNow()
                                 library.lightboxAssetID = item.id
                                 library.selectedAssetID = item.id
                             }
@@ -1020,7 +1080,7 @@ struct LightboxView: View {
 /// - Zero SwiftUI `NSHostingView` re-layout or texture re-upload on pinch start (0ms latency)
 /// - 120Hz cursor-centered trackpad pinch magnification + native inertia panning
 /// - Syncs slider only on pinch end (or throttled when top bar is visible) so SwiftUI never fights pinch
-private struct ZoomableImageScrollView: NSViewRepresentable {
+struct ZoomableImageScrollView: NSViewRepresentable {
     let image: NSImage
     @Binding var zoomScale: Double
     let contentSize: CGSize
@@ -1081,9 +1141,7 @@ private struct ZoomableImageScrollView: NSViewRepresentable {
                 imageView.image = image
             }
             let targetSize = NSSize(width: max(1, contentSize.width), height: max(1, contentSize.height))
-            if abs(imageView.frame.width - targetSize.width) > 0.25 || abs(imageView.frame.height - targetSize.height) > 0.25 {
-                imageView.setFrameSize(targetSize)
-            }
+            Self.applyLayout(to: imageView, targetSize: targetSize, rotationDegrees: rotationDegrees)
             if !context.coordinator.isLiveMagnifying, scrollView.magnification <= 1.001 {
                 let constrained = scrollView.contentView.constrainBoundsRect(scrollView.contentView.bounds)
                 if abs(scrollView.contentView.bounds.origin.x - constrained.origin.x) > 0.25
@@ -1108,7 +1166,6 @@ private struct ZoomableImageScrollView: NSViewRepresentable {
             } else {
                 imageView.contentFilters = filters
             }
-            imageView.frameCenterRotation = CGFloat(-rotationDegrees)
         }
 
         // Photo changed: snap magnification back to 1.0 without animation
@@ -1131,6 +1188,24 @@ private struct ZoomableImageScrollView: NSViewRepresentable {
                 )
                 scrollView.setMagnification(desired, centeredAt: center)
             }
+        }
+    }
+
+    /// Resets `frameCenterRotation` and `frame.origin` before resizing so rotating a photo 90°/270°
+    /// and stepping to the next photo never permanently corrupts `imageView.frame.origin`.
+    @MainActor
+    static func applyLayout(to imageView: NSImageView, targetSize: NSSize, rotationDegrees: Double) {
+        let targetRot = CGFloat(-rotationDegrees)
+        let rotChanged = abs(imageView.frameCenterRotation - targetRot) > 0.01
+        let sizeChanged = abs(imageView.bounds.width - targetSize.width) > 0.25
+            || abs(imageView.bounds.height - targetSize.height) > 0.25
+        let originDrifted = abs(targetRot) < 0.01
+            && (abs(imageView.frame.origin.x) > 0.25 || abs(imageView.frame.origin.y) > 0.25)
+        guard rotChanged || sizeChanged || originDrifted else { return }
+        imageView.frameCenterRotation = 0
+        imageView.frame = NSRect(origin: .zero, size: targetSize)
+        if abs(targetRot) > 0.01 {
+            imageView.frameCenterRotation = targetRot
         }
     }
 
@@ -1214,7 +1289,7 @@ private final class ResponsiveZoomScrollView: NSScrollView {
     override var acceptsFirstResponder: Bool { true }
 }
 
-private final class ClickableImageView: NSImageView {
+final class ClickableImageView: NSImageView {
     var onSingleClick: () -> Void = {}
     private var downPoint: NSPoint?
 
@@ -1250,10 +1325,10 @@ private final class CenteringClipView: NSClipView {
         guard let docView = documentView else { return rect }
         let docFrame = docView.frame
         if rect.width > docFrame.width {
-            rect.origin.x = ((docFrame.width - rect.width) / 2.0 * 2).rounded() / 2
+            rect.origin.x = ((docFrame.minX + (docFrame.width - rect.width) / 2.0) * 2).rounded() / 2
         }
         if rect.height > docFrame.height {
-            rect.origin.y = ((docFrame.height - rect.height) / 2.0 * 2).rounded() / 2
+            rect.origin.y = ((docFrame.minY + (docFrame.height - rect.height) / 2.0) * 2).rounded() / 2
         }
         return rect
     }

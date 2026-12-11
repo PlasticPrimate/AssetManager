@@ -86,6 +86,7 @@ struct PendingHeroFlight {
     let to: CGRect
     let corner: CGFloat
     let cardRect: CGRect
+    let isOpening: Bool
     let token: UUID
 }
 
@@ -161,7 +162,7 @@ extension LibraryStore {
         pendingHeroOpen = nil
         let to = HeroZoom.fittedRect(in: stage, aspect: pending.aspect, chromeless: false)
         flyHero(assetID: pending.assetID, image: pending.image, from: pending.from, to: to, corner: 0,
-                drawSize: to.size, cardRect: pending.from)
+                drawSize: to.size, cardRect: pending.from, isOpening: true)
     }
 
     /// Unified close (Option A — Apple Photos style, zero polling):
@@ -178,24 +179,31 @@ extension LibraryStore {
             lightboxAssetID = nil
             return
         }
+        var launchedCloseFlight = false
         if HeroZoom.isAllowed, !lightboxBlocksZoomBack,
            let asset = lightboxAsset, asset.mediaType != .video {
             if let to = TileFrames.visibleFrame(for: id) {
                 if heroZoom?.assetID == id {
                     let zoom = heroZoom!
                     flyHero(assetID: id, image: zoom.image, from: .zero, to: to, corner: StudioTheme.radiusCard,
-                            drawSize: zoom.drawSize, cardRect: to)
+                            drawSize: zoom.drawSize, cardRect: to, isOpening: false)
+                    launchedCloseFlight = true
                 } else if let stage = lightboxStageFrame,
-                          let image = ThumbnailCache.shared.syncPreviewImage(for: asset)
+                          let image = ThumbnailCache.shared.syncFullImage(for: asset)
+                              ?? ThumbnailCache.shared.syncPreviewImage(for: asset)
                               ?? ThumbnailCache.shared.cachedMicroThumbnail(for: asset) {
                     let aspect = HeroZoom.aspectRatio(for: asset, fallbackImage: image)
                     let from = HeroZoom.fittedRect(in: stage, aspect: aspect, chromeless: lightboxIsChromeless)
                     flyHero(assetID: id, image: image, from: from, to: to, corner: StudioTheme.radiusCard,
-                            drawSize: from.size, cardRect: to)
+                            drawSize: from.size, cardRect: to, isOpening: false)
+                    launchedCloseFlight = true
                 }
             } else {
                 _ = drag.revealPicture?(id)
             }
+        }
+        if !launchedCloseFlight {
+            endHeroZoomNow()
         }
         lightboxAssetID = nil
     }
@@ -216,12 +224,12 @@ extension LibraryStore {
 
     /// Start a flight, or retarget the one in the air (it continues from its on-screen position).
     private func flyHero(assetID: String, image: NSImage, from: CGRect, to: CGRect, corner: CGFloat,
-                         drawSize: CGSize, cardRect: CGRect) {
+                         drawSize: CGSize, cardRect: CGRect, isOpening: Bool) {
         if heroZoom?.assetID != assetID {
             let startCorner: CGFloat = corner == 0 ? StudioTheme.radiusCard : 0
             let mountToken = UUID()
             pendingHeroFlight = PendingHeroFlight(
-                assetID: assetID, to: to, corner: corner, cardRect: cardRect, token: mountToken
+                assetID: assetID, to: to, corner: corner, cardRect: cardRect, isOpening: isOpening, token: mountToken
             )
             var t = Transaction()
             t.disablesAnimations = true
@@ -234,7 +242,7 @@ extension LibraryStore {
             return
         }
         pendingHeroFlight = nil
-        animateHeroTo(assetID: assetID, to: to, corner: corner, cardRect: cardRect)
+        animateHeroTo(assetID: assetID, to: to, corner: corner, cardRect: cardRect, isOpening: isOpening)
     }
 
     /// Called by `HeroZoomLayer` once it has mounted at `from`, so SwiftUI always sees a real
@@ -242,10 +250,10 @@ extension LibraryStore {
     func launchPendingHeroFlight(token: UUID) {
         guard let pending = pendingHeroFlight, pending.token == token else { return }
         pendingHeroFlight = nil
-        animateHeroTo(assetID: pending.assetID, to: pending.to, corner: pending.corner, cardRect: pending.cardRect)
+        animateHeroTo(assetID: pending.assetID, to: pending.to, corner: pending.corner, cardRect: pending.cardRect, isOpening: pending.isOpening)
     }
 
-    private func animateHeroTo(assetID: String, to: CGRect, corner: CGFloat, cardRect: CGRect) {
+    private func animateHeroTo(assetID: String, to: CGRect, corner: CGFloat, cardRect: CGRect, isOpening: Bool) {
         guard var zoom = self.heroZoom, zoom.assetID == assetID else { return }
         let token = UUID()
         zoom.rect = to
@@ -253,7 +261,6 @@ extension LibraryStore {
         zoom.cardRect = cardRect
         zoom.token = token
         // Only a flight back into the grid can be scrolled under (the viewer covers it on the way out).
-        let isOpening = self.lightboxAssetID != nil
         self.heroScrollStart = isOpening ? nil : self.drag.scrollOffsetY
         // On open: finite 0.34s ease-out-quint reaches 0.0px residual cleanly with `.removed`,
         // so full-res swaps and neighbor preloading start immediately at 0.34s (no ~1s spring tail).

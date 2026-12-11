@@ -6,6 +6,33 @@ private final class ToolbarButtonFrames {
     var layout: CGRect = .zero
 }
 
+/// Scopes macOS full-screen and live-resize notifications to the main app window (ignoring AVPlayerView full-screen).
+private struct WindowLifecycleModifier: ViewModifier {
+    let library: LibraryStore
+
+    private static func isMainAppWindow(_ window: NSWindow?) -> Bool {
+        guard let window, !(window is NSPanel), window.sheetParent == nil else { return false }
+        let className = NSStringFromClass(type(of: window))
+        return !className.contains("AVFullScreen") && !className.contains("AVPlayer")
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { note in
+                if Self.isMainAppWindow(note.object as? NSWindow) { library.isWindowFullScreen = true }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { note in
+                if Self.isMainAppWindow(note.object as? NSWindow) { library.isWindowFullScreen = false }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willStartLiveResizeNotification)) { note in
+                if Self.isMainAppWindow(note.object as? NSWindow) { library.beginWindowLiveResize() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndLiveResizeNotification)) { _ in
+                if library.isWindowLiveResizing { library.endWindowLiveResize() }
+            }
+    }
+}
+
 struct MainWindowView: View {
     @Bindable var library: LibraryStore
     @Bindable var downloads: DownloadManager
@@ -191,28 +218,10 @@ struct MainWindowView: View {
         .animation(.spring(response: 0.28, dampingFraction: 0.84), value: library.activeToast)
         .preferredColorScheme(.dark)
         .background(WindowChromeConfigurator(topBarHeight: 48))
-        // Full screen: give the traffic lights' room back to the interface (see `isWindowFullScreen`).
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
-            library.isWindowFullScreen = true
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { _ in
-            library.isWindowFullScreen = false
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willStartLiveResizeNotification)) { note in
-            if let win = note.object as? NSWindow, !(win is NSPanel), win.sheetParent == nil {
-                library.beginWindowLiveResize()
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndLiveResizeNotification)) { _ in
-            if library.isWindowLiveResizing {
-                library.endWindowLiveResize()
-            }
-        }
+        .modifier(WindowLifecycleModifier(library: library))
         .background(KeyboardNavigationMonitor(library: library))
         .background {
             Group {
-                Button("") { library.requestSearchFocus() }
-                    .keyboardShortcut("f", modifiers: .control)
                 Button("") { library.requestSearchFocus() }
                     .keyboardShortcut("k", modifiers: .command)
             }
@@ -575,7 +584,9 @@ private struct RenameAssetSheet: View {
                         )
                 )
                 .onSubmit {
-                    commitRename()
+                    if !draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        commitRename()
+                    }
                 }
 
             HStack {
@@ -658,7 +669,9 @@ private struct RenameDeviceSheet: View {
                         )
                 )
                 .onSubmit {
-                    commitRename()
+                    if !draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        commitRename()
+                    }
                 }
 
             HStack {
@@ -1048,7 +1061,7 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
             guard library.selection != .downloads else { return false }
 
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let isInLightbox = library.lightboxAssetID != nil
+            let isInLightbox = library.lightboxAsset != nil
 
             // ⌘C — Copy selected asset's path
             if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "c" {
@@ -1079,10 +1092,10 @@ private struct KeyboardNavigationMonitor: NSViewRepresentable {
                 return true
             }
 
-            // Space — Quick Look toggle (open Lightbox from grid, close from Lightbox for non-video)
+            // Space — Quick Look toggle (open Lightbox from grid, close from Lightbox for non-video/non-crop)
             if event.keyCode == 49 {
                 if isInLightbox {
-                    if library.lightboxAsset?.mediaType != .video {
+                    if library.lightboxAsset?.mediaType != .video && !library.isLightboxCropping {
                         library.closeLightbox()
                         return true
                     }

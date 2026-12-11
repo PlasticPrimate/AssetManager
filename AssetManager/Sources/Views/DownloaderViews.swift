@@ -19,8 +19,6 @@ struct DownloadCenterView: View {
     @ViewState private var selectedEngine: DownloadEngine = .auto
     @ViewState private var videoFormat: VideoFormat = .mp4
     @ViewState private var destinationURL: URL?
-    @ViewState private var stageLocally: Bool = true
-    @ViewState private var saveMetadata: Bool = true
     @ViewState private var politeRateLimit: Bool = true
     @ViewState private var showOptions: Bool = false
     @ViewState private var filter: DownloadFilter = .active
@@ -253,18 +251,18 @@ struct DownloadCenterView: View {
     }
 
     private var optionsBody: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 0) {
             Rectangle()
                 .fill(Self.rowBorder)
                 .frame(height: 1)
 
             HStack(spacing: 12) {
-                // Engine Switcher
+                // Optional manual engine override (neither selected = automatic detection)
                 HStack(spacing: 2) {
-                    ForEach(DownloadEngine.allCases) { eng in
+                    ForEach([DownloadEngine.ytDlp, DownloadEngine.galleryDl]) { eng in
                         let active = selectedEngine == eng
                         Button {
-                            selectedEngine = eng
+                            selectedEngine = active ? .auto : eng
                         } label: {
                             Text(eng.label)
                                 .font(StudioTheme.mono(10.5, weight: active ? .medium : .regular))
@@ -279,8 +277,10 @@ struct DownloadCenterView: View {
                                                 .stroke(active ? StudioTheme.borderStrong : Color.clear, lineWidth: 1)
                                         )
                                 )
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .help(active ? "Click again to return to automatic engine selection" : "Force \(eng.label) for this download")
                     }
                 }
                 .padding(2)
@@ -331,30 +331,16 @@ struct DownloadCenterView: View {
                     .fixedSize()
                 }
 
-                Spacer()
-            }
-            .padding(.horizontal, 16)
+                Spacer(minLength: 8)
 
-            HStack(spacing: 18) {
                 optionToggle(
-                    "Safe SMB Transfer",
-                    help: "Downloads locally first, then moves to ZimaOS on completion to avoid broken network writes.",
-                    isOn: $stageLocally
-                )
-                optionToggle(
-                    "Keep Source Info",
-                    help: "Saves original URL and uploader metadata (.info.json) alongside downloaded files.",
-                    isOn: $saveMetadata
-                )
-                optionToggle(
-                    "Gentle Speed",
-                    help: "Paces requests and automatically backs off on rate limits (recommended for Flickr & large albums).",
+                    "Avoid site blocks",
+                    help: "Paces requests and automatically backs off on rate limits (recommended for Flickr, Instagram & large albums).",
                     isOn: $politeRateLimit
                 )
-                Spacer()
             }
             .padding(.horizontal, 16)
-            .padding(.bottom, 13)
+            .padding(.vertical, 11)
         }
     }
 
@@ -714,21 +700,21 @@ struct DownloadCenterView: View {
             HStack(spacing: 6) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(isOn.wrappedValue ? StudioTheme.accentOnline.opacity(0.14) : StudioTheme.bgDarkroom)
+                        .fill(isOn.wrappedValue ? StudioTheme.textPrimary : StudioTheme.bgDarkroom)
                         .overlay(
                             RoundedRectangle(cornerRadius: 4)
-                                .stroke(isOn.wrappedValue ? StudioTheme.accentOnline.opacity(0.45) : Self.controlBorder, lineWidth: 1)
+                                .stroke(isOn.wrappedValue ? StudioTheme.textPrimary : Self.controlBorder, lineWidth: 1)
                         )
                         .frame(width: 14, height: 14)
                     if isOn.wrappedValue {
                         Image(systemName: "checkmark")
                             .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(StudioTheme.accentOnline)
+                            .foregroundStyle(StudioTheme.bgDarkroom)
                     }
                 }
                 Text(label)
                     .font(StudioTheme.ui(12))
-                    .foregroundStyle(StudioTheme.textSecondary)
+                    .foregroundStyle(isOn.wrappedValue ? StudioTheme.textPrimary : StudioTheme.textSecondary)
             }
             .contentShape(Rectangle())
         }
@@ -791,8 +777,8 @@ struct DownloadCenterView: View {
             rawURLs: trimmed,
             engine: selectedEngine,
             destination: resolvedDestination,
-            stageLocally: stageLocally,
-            saveMetadata: saveMetadata,
+            stageLocally: true,
+            saveMetadata: true,
             politeRateLimit: politeRateLimit,
             videoFormat: videoFormat
         )

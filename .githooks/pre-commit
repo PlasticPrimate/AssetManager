@@ -1,7 +1,7 @@
 #!/bin/sh
 # Fast pre-commit checks (<1s). Turned on per clone with: git config core.hooksPath .githooks
 # - Blocking: only obvious public-repo leaks (private keys, secrets, build/DB artifacts).
-# - Warn-only (never blocks): doc line budgets, oversized Swift files (>800 lines), signed-off UI files.
+# - Warn-only (never blocks): doc line budgets, oversized Swift files (>800 lines), signed-off UI files, core-subsystem doc reminder.
 
 staged=$(git diff --cached --name-only --diff-filter=ACM)
 [ -z "$staged" ] && exit 0
@@ -39,8 +39,11 @@ check_doc() {
 check_doc AGENTS.md 60
 check_doc HANDOFF.md 30
 
-# Warn-only: oversized staged Swift files & owner-signed-off files
+# Warn-only: oversized staged Swift files, owner-signed-off files, & core-subsystem doc reminder
+core_hit=""
+arch_staged=0
 for f in $staged; do
+  [ "$f" = "ARCHITECTURE.md" ] && arch_staged=1
   case "$f" in
     *.swift)
       if [ -f "$f" ]; then
@@ -53,8 +56,15 @@ for f in $staged; do
     */WindowChrome.swift|*/LoadingViews.swift)
       echo "⚠️  $f is an owner-signed-off area (traffic lights / loading screen). Confirm the owner asked for this change." >&2
       ;;
+    */HeroZoom.swift|*/ThumbnailCache.swift|*/MicroThumbnailStore.swift|*/PreviewLoader.swift|*/CatalogStore.swift|*/BoardSync.swift|*/GridScroller.swift|*/GridScroller+Transitions.swift|*/AssetGalleryLayout.swift|*/LightboxMediaViews.swift)
+      [ -z "$core_hit" ] && core_hit="$f"
+      ;;
   esac
 done
+
+if [ -n "$core_hit" ] && [ "$arch_staged" -eq 0 ]; then
+  echo "⚠️  Core subsystem changed ($core_hit) without updating ARCHITECTURE.md — if behavior or trade-offs changed, record the 'why'." >&2
+fi
 
 IFS=$OLD_IFS
 exit 0

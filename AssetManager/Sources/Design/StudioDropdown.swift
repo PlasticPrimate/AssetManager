@@ -36,14 +36,15 @@ struct StudioDropdownTrigger: View {
                 onToggle()
             }
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: width != nil ? 0 : 6) {
                 Text(label)
                     .font(useMono ? StudioTheme.mono(11, weight: .medium) : StudioTheme.ui(12.5))
                     .foregroundStyle(isDisabled ? StudioTheme.textMuted : StudioTheme.textPrimary)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
                 if width != nil {
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 6)
                 }
 
                 Image(systemName: "chevron.down")

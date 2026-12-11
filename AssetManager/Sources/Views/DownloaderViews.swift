@@ -343,7 +343,7 @@ struct DownloadCenterView: View {
                 StudioDropdownTrigger(
                     label: videoFormat.shortLabel,
                     isOpen: isFormatMenuOpen,
-                    width: 68,
+                    width: 76,
                     height: 27,
                     useMono: true,
                     isDisabled: selectedEngine == .galleryDl,
@@ -357,7 +357,7 @@ struct DownloadCenterView: View {
                 StudioDropdownTrigger(
                     label: videoQuality.shortLabel,
                     isOpen: isQualityMenuOpen,
-                    width: 72,
+                    width: 82,
                     height: 27,
                     useMono: true,
                     isDisabled: isQualityDisabled,
@@ -368,7 +368,12 @@ struct DownloadCenterView: View {
                 }
                 .help(isQualityDisabled ? "Quality cap applies to yt-dlp video downloads only" : "Maximum video resolution for yt-dlp downloads")
 
-                HStack(spacing: 5) {
+                Rectangle()
+                    .fill(Self.cardBorder)
+                    .frame(width: 1, height: 14)
+                    .padding(.horizontal, 2)
+
+                HStack(spacing: 6) {
                     Text("Limit")
                         .font(StudioTheme.ui(11.5))
                         .foregroundStyle(StudioTheme.textSecondary)
@@ -377,7 +382,7 @@ struct DownloadCenterView: View {
                         .font(StudioTheme.mono(11))
                         .foregroundStyle(StudioTheme.textPrimary)
                         .multilineTextAlignment(.center)
-                        .frame(width: 44, height: 27)
+                        .frame(width: 50, height: 27)
                         .background(
                             RoundedRectangle(cornerRadius: 7)
                                 .fill(Color(hex: 0x141418))

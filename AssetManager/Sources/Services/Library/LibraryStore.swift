@@ -191,6 +191,9 @@ final class LibraryStore {
     var pendingHeroOpen: PendingHeroOpen?
     /// Written by the viewer so a close knows where its picture is. Not watched by any view.
     @ObservationIgnored var lightboxStageFrame: CGRect?
+    /// The exact image currently displayed in the viewer, keyed by asset ID, so closing always
+    /// flies the sharp on-screen texture even if `fullImageCache` evicted it. Not watched by any view.
+    @ObservationIgnored var activeLightboxImage: (assetID: String, image: NSImage)?
     @ObservationIgnored var lightboxIsChromeless = false
     /// Zoomed in, cropping or rotated: the picture isn't at its plain fitted spot, so close fades instead.
     @ObservationIgnored var lightboxBlocksZoomBack = false

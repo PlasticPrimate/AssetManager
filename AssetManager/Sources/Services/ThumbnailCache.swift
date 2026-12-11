@@ -339,7 +339,7 @@ actor ThumbnailCache {
     private nonisolated let microMemoryCache = MicroImageMap(maxCount: 10_000)
     private nonisolated let smallMemoryCache = SendableImageCache(countLimit: 1600, totalCostLimit: 500 * 1024 * 1024)
     private nonisolated let largeMemoryCache = SendableImageCache(countLimit: 64, totalCostLimit: 240 * 1024 * 1024)
-    private nonisolated let fullImageCache = SendableImageCache(countLimit: 14, totalCostLimit: 180 * 1024 * 1024)
+    private nonisolated let fullImageCache = SendableImageCache(countLimit: 14, totalCostLimit: 280 * 1024 * 1024)
     /// Separate SSD decode lanes so slow 1,600px upgrades never block fast 560px grid cards.
     private nonisolated let smallDiskQueue = DiskDecodeQueue(maxConcurrent: 6)
     private nonisolated let largeDiskQueue = DiskDecodeQueue(maxConcurrent: 2)

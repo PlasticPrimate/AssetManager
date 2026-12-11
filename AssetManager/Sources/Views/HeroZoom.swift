@@ -268,9 +268,7 @@ extension LibraryStore {
                             cardRect: to, isOpening: false)
                     launchedCloseFlight = true
                 } else if let stage = lightboxStageFrame,
-                          let image = ThumbnailCache.shared.syncFullImage(for: asset)
-                              ?? ThumbnailCache.shared.syncPreviewImage(for: asset)
-                              ?? ThumbnailCache.shared.cachedMicroThumbnail(for: asset) {
+                          let image = resolvedCloseImage(for: asset) {
                     let aspect = HeroZoom.aspectRatio(for: asset, fallbackImage: image)
                     let from = HeroZoom.fittedRect(in: stage, aspect: aspect, chromeless: lightboxIsChromeless)
                     flyHero(assetID: id, image: image, from: from, to: to, corner: StudioTheme.radiusCard,
@@ -284,7 +282,19 @@ extension LibraryStore {
         if !launchedCloseFlight {
             endHeroZoomNow()
         }
+        activeLightboxImage = nil
         lightboxAssetID = nil
+    }
+
+    /// Picks the image for the close zoom animation: always prefers the exact sharp texture currently
+    /// displayed on screen in `LightboxView` before falling back to RAM caches.
+    func resolvedCloseImage(for asset: AssetItem) -> NSImage? {
+        if let active = activeLightboxImage, active.assetID == asset.id {
+            return active.image
+        }
+        return ThumbnailCache.shared.syncFullImage(for: asset)
+            ?? ThumbnailCache.shared.syncPreviewImage(for: asset)
+            ?? ThumbnailCache.shared.cachedMicroThumbnail(for: asset)
     }
 
     /// Ends a flight on the spot: the flying copy and the patch over the card go, and the card shows.

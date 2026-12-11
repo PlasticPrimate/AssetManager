@@ -881,6 +881,34 @@ struct AssetManagerTestMain {
                 "HeroZoom and Lightbox share identical CALayer trilinear/linear filtering, CGImage contents, and half-point Retina alignment",
                 "sameMin=\(sameMin) sameMag=\(sameMag) bothHaveCG=\(bothHaveCG) zeroRadius=\(zeroRadius) halfPoint=\(halfPointAligned)"
             )
+
+            // Close zoom must always reuse the exact sharp on-screen Lightbox image even if fullImageCache evicted it
+            let tmpClose = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-closeimg-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: tmpClose, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpClose) }
+            let closeDefaults = UserDefaults(suiteName: "com.test.am.closeimg.\(UUID().uuidString)")!
+            let closeCat = CatalogStore(directory: tmpClose, userDefaults: closeDefaults)
+            let closeLib = LibraryStore(catalog: closeCat, startMonitoring: false)
+            let closeRootID = UUID()
+            let closeURL = tmpClose.appendingPathComponent("evicted.jpg")
+            let closeItem = AssetItem(
+                url: closeURL, rootID: closeRootID, filename: "evicted.jpg", fileExtension: "jpg",
+                mediaType: .image, fileSize: 1024, dateModified: Date(), dateAdded: Date(),
+                pixelWidth: 3200, pixelHeight: 2400, durationSeconds: nil, sourceURL: nil, sourceTool: nil
+            )
+            let otherItem = AssetItem(
+                url: tmpClose.appendingPathComponent("other.jpg"), rootID: closeRootID, filename: "other.jpg", fileExtension: "jpg",
+                mediaType: .image, fileSize: 1024, dateModified: Date(), dateAdded: Date(),
+                pixelWidth: 3200, pixelHeight: 2400, durationSeconds: nil, sourceURL: nil, sourceTool: nil
+            )
+            closeLib.activeLightboxImage = (assetID: closeItem.id, image: sample)
+            let pickedActive = closeLib.resolvedCloseImage(for: closeItem) === sample
+            let ignoredOther = closeLib.resolvedCloseImage(for: otherItem) == nil
+            TestRunner.check(
+                pickedActive && ignoredOther,
+                "HeroZoom close reuses exact on-screen Lightbox image even when cache-evicted (and isolates by assetID)",
+                "pickedActive=\(pickedActive) ignoredOther=\(ignoredOther)"
+            )
         }
     }
 }

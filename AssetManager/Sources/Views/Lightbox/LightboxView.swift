@@ -188,6 +188,7 @@ struct LightboxView: View {
                     previewImage = nil
                     fullImage = hot
                     loadedAssetID = targetID
+                    library.activeLightboxImage = (assetID: targetID, image: hot)
                 } else {
                     // 2. Synchronous RAM preview first, then local disk cache fallback
                     let ramThumb = ThumbnailCache.shared.syncPreviewImage(for: asset)
@@ -195,12 +196,16 @@ struct LightboxView: View {
                         fullImage = nil
                         previewImage = ramThumb
                         loadedAssetID = targetID
+                        library.activeLightboxImage = (assetID: targetID, image: ramThumb)
                     } else {
                         let diskThumb = await ThumbnailCache.shared.cachedPreview(for: asset)?.nsImage
                         guard !Task.isCancelled else { return }
                         fullImage = nil
                         previewImage = diskThumb
                         loadedAssetID = targetID
+                        if let diskThumb {
+                            library.activeLightboxImage = (assetID: targetID, image: diskThumb)
+                        }
                     }
 
                     // 2b. If we're currently showing a 560px grid preview, check local SSD for an already-saved
@@ -219,6 +224,7 @@ struct LightboxView: View {
                         withTransaction(t) {
                             previewImage = crisp
                         }
+                        library.activeLightboxImage = (assetID: targetID, image: crisp)
                         library.upgradeHeroZoomImage(for: targetID, image: crisp)
                     } : nil
                     defer { largeSSDTask?.cancel() }
@@ -234,9 +240,14 @@ struct LightboxView: View {
                         withTransaction(t) {
                             fullImage = decoded
                         }
+                        library.activeLightboxImage = (assetID: targetID, image: decoded)
                         library.upgradeHeroZoomImage(for: targetID, image: decoded)
                     } else if previewImage == nil {
-                        fullImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier), lane: .viewer)?.nsImage
+                        let fallback = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier), lane: .viewer)?.nsImage
+                        fullImage = fallback
+                        if let fallback {
+                            library.activeLightboxImage = (assetID: targetID, image: fallback)
+                        }
                     }
                 }
             } else {
@@ -254,6 +265,9 @@ struct LightboxView: View {
                 withTransaction(t) {
                     fullImage = rendered
                 }
+                if let rendered {
+                    library.activeLightboxImage = (assetID: targetID, image: rendered)
+                }
             }
 
             // Avoid competing with the open glide on slow NAS reads; local photos warm neighbors right away
@@ -269,6 +283,7 @@ struct LightboxView: View {
             // Only clear stage frame if no replacement Lightbox is already active (prevents rapid close->open race).
             if library.lightboxAssetID == nil {
                 library.lightboxStageFrame = nil
+                library.activeLightboxImage = nil
                 library.isLightboxCropping = false
             }
             preloadTask?.cancel()

@@ -379,6 +379,23 @@ struct AssetManagerTestMain {
                 "HeroZoom mid-flight texture upgrades monotonically without disturbing flight token and downsample preserves aspect without upscaling",
                 "down=\(downOK) noUp=\(noUpOK) wrong=\(ignoredWrongID) mid=\(upgradedMid) full=\(upgradedFull) noDown=\(resistedDowngrade) tok=\(tokenPreserved)"
             )
+
+            // 7. HeroZoom.awaitWithBudget returns fast decodes immediately and caps slow decodes cleanly
+            let fastVal = await HeroZoom.awaitWithBudget(milliseconds: 150) {
+                try? await Task.sleep(for: .milliseconds(15))
+                return 42
+            }
+            let tSlow = ProcessInfo.processInfo.systemUptime
+            let slowVal = await HeroZoom.awaitWithBudget(milliseconds: 60) {
+                try? await Task.sleep(for: .milliseconds(400))
+                return 99
+            }
+            let slowElapsedMs = (ProcessInfo.processInfo.systemUptime - tSlow) * 1000
+            TestRunner.check(
+                fastVal == 42 && slowVal == nil && slowElapsedMs < 250,
+                "HeroZoom pre-flight budget returns fast local decode immediately and caps slow decode without stalling",
+                "fast=\(String(describing: fastVal)) slow=\(String(describing: slowVal)) elapsed=\(Int(slowElapsedMs))ms"
+            )
         } catch {
             TestRunner.check(false, "HeroZoom upgrade test setup", "\(error)")
         }

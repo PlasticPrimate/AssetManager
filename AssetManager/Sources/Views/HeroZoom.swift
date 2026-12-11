@@ -69,6 +69,24 @@ struct HeroZoom: Equatable {
     static func == (a: HeroZoom, b: HeroZoom) -> Bool {
         a.flightID == b.flightID && a.token == b.token && a.rect == b.rect && a.cornerRadius == b.cornerRadius
     }
+
+    /// Races `work` against a millisecond cap so fast local decodes return before the zoom starts,
+    /// while slow decodes never stall the UI past the cap.
+    nonisolated static func awaitWithBudget<T: Sendable>(
+        milliseconds: Int,
+        work: @escaping @Sendable () async -> T?
+    ) async -> T? {
+        await withTaskGroup(of: T?.self) { group in
+            group.addTask { await work() }
+            group.addTask {
+                try? await Task.sleep(for: .milliseconds(milliseconds))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
 }
 
 /// An open that waits for the viewer's first layout, to know where the picture lands.
@@ -131,14 +149,42 @@ protocol GridCardFrameProviding: AnyObject {
 
 extension LibraryStore {
     /// Open the viewer zooming out of the picture's card (fades instead if the card isn't on screen).
-    /// Immediately starts decoding full-res (and checking local SSD 1,600px cache) at click time so
-    /// fast local images sharpen *during* the open zoom instead of popping after it finishes.
+    /// For local-drive images not yet in RAM, waits briefly (up to 150 ms) for full-res decode before
+    /// launching the zoom so the animation carries the sharp 3,200 px photo from Frame 0.
+    /// NAS images always start zooming immediately at 0 ms with their cached preview.
     func openLightboxZooming(_ item: AssetItem, cardImage: NSImage?) {
+        pendingOpenWaitTask?.cancel()
+        pendingOpenWaitTask = nil
         // Cancel any in-flight close animation immediately so it can never clobber this new open.
         endHeroZoomNow()
         selectedAssetID = item.id
         let itemID = item.id
-        let alreadyFull = ThumbnailCache.shared.syncFullImage(for: item)
+
+        if let alreadyFull = ThumbnailCache.shared.syncFullImage(for: item) {
+            finishOpenLightboxZooming(item, cardImage: cardImage, resolvedFull: alreadyFull)
+            return
+        }
+
+        if item.mediaType == .image,
+           Self.isLocalFastPath(item: item, roots: roots),
+           FileManager.default.fileExists(atPath: item.url.path) {
+            pendingOpenWaitTask = Task { @MainActor [weak self] in
+                let decoded = await HeroZoom.awaitWithBudget(milliseconds: 150) {
+                    await ThumbnailCache.shared.fullImage(for: item, lane: .viewer)
+                }?.nsImage
+                guard !Task.isCancelled, let self, self.selectedAssetID == itemID else { return }
+                self.pendingOpenWaitTask = nil
+                self.finishOpenLightboxZooming(item, cardImage: cardImage, resolvedFull: decoded)
+            }
+            return
+        }
+
+        finishOpenLightboxZooming(item, cardImage: cardImage, resolvedFull: nil)
+    }
+
+    private func finishOpenLightboxZooming(_ item: AssetItem, cardImage: NSImage?, resolvedFull: NSImage?) {
+        let itemID = item.id
+        let alreadyFull = resolvedFull ?? ThumbnailCache.shared.syncFullImage(for: item)
         if HeroZoom.isAllowed, item.mediaType != .video,
            let image = alreadyFull
                ?? ThumbnailCache.shared.syncPreviewImage(for: item)
@@ -156,7 +202,7 @@ extension LibraryStore {
                 self.pendingHeroOpen = nil
             }
         }
-        // Start decoding full-res right on click (deduplicated with LightboxView via PreviewLoader).
+        // If full-res isn't ready yet (NAS or huge >150ms local file), keep decoding and upgrade mid-flight.
         if item.mediaType == .image, alreadyFull == nil {
             let hasLargeRAM = ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: ThumbnailCache.largeTier) != nil
             heroPreloadTask = Task { @MainActor [weak self] in
@@ -243,6 +289,8 @@ extension LibraryStore {
 
     /// Ends a flight on the spot: the flying copy and the patch over the card go, and the card shows.
     func endHeroZoomNow() {
+        pendingOpenWaitTask?.cancel()
+        pendingOpenWaitTask = nil
         heroPreloadTask?.cancel()
         heroPreloadTask = nil
         heroScrollStart = nil

@@ -180,6 +180,8 @@ final class LibraryStore {
     var heroHiddenID: String?
     /// In-flight open preload started at click time so local SSD / cached 1,600px copies sharpen mid-zoom.
     @ObservationIgnored var heroPreloadTask: Task<Void, Never>?
+    /// Bounded (≤150ms) pre-zoom wait for local-drive images so the open animation starts at full resolution.
+    @ObservationIgnored var pendingOpenWaitTask: Task<Void, Never>?
     /// Grid scroll position when a closing flight began; scrolling away from it ends the flight.
     @ObservationIgnored var heroScrollStart: CGFloat?
     /// Pending target waiting for `HeroZoomLayer` to mount at `from` before starting the animated flight.

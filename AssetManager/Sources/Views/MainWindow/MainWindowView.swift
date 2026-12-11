@@ -105,29 +105,35 @@ struct MainWindowView: View {
             .ignoresSafeArea(.container, edges: .top)
 
             // Single pixel-locked sidebar toggle button (never moves or flashes when toggling)
-            if library.lightboxAsset == nil {
-                Button {
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        library.isSidebarVisible.toggle()
-                    }
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 13))
-                        .foregroundStyle(library.isSidebarVisible ? StudioTheme.textSecondary : StudioTheme.textPrimary)
-                        .frame(width: 28, height: 26)
-                        .contentShape(Rectangle())
+            Button {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    library.isSidebarVisible.toggle()
                 }
-                .buttonStyle(.plain)
-                .studioTooltip(
-                    library.isSidebarVisible ? "Hide Sidebar" : "Show Sidebar",
-                    shortcut: "⌘\\",
-                    alignment: .leading
-                )
-                .padding(.leading, library.sidebarButtonLeading)
-                .frame(height: 48)
-                .ignoresSafeArea(.container, edges: .top)
-                .zIndex(10)
+            } label: {
+                Image(systemName: "sidebar.left")
+                    .font(.system(size: 13))
+                    .foregroundStyle(library.isSidebarVisible ? StudioTheme.textSecondary : StudioTheme.textPrimary)
+                    .frame(width: 28, height: 26)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .studioTooltip(
+                library.isSidebarVisible ? "Hide Sidebar" : "Show Sidebar",
+                shortcut: "⌘\\",
+                alignment: .leading
+            )
+            .padding(.leading, library.sidebarButtonLeading)
+            .frame(height: 48)
+            .ignoresSafeArea(.container, edges: .top)
+            .opacity(library.lightboxAsset == nil ? 1 : 0)
+            .allowsHitTesting(library.lightboxAsset == nil)
+            .animation(
+                library.lightboxAsset != nil
+                    ? .easeOut(duration: 0.07)
+                    : .easeOut(duration: 0.13).delay(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.06),
+                value: library.lightboxAsset != nil
+            )
+            .zIndex(10)
 
             // Carried tile while dragging to reorder (drawn above every pane, never clipped by the grid)
             LiftedTileLayer(controller: library.drag)
@@ -331,6 +337,14 @@ struct MainWindowView: View {
                 )
             }
         }
+        // Staggered dissolve so library breadcrumbs/controls never overlap viewer filename/controls mid-fade.
+        .opacity(library.lightboxAsset == nil ? 1 : 0)
+        .animation(
+            library.lightboxAsset != nil
+                ? .easeOut(duration: 0.07)
+                : .easeOut(duration: 0.13).delay(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.06),
+            value: library.lightboxAsset != nil
+        )
         .padding(.horizontal, 16)
         .frame(height: 48)
         .background(StudioTheme.bgCanvas)

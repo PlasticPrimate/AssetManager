@@ -34,8 +34,8 @@ struct HeroZoom: Equatable {
     static let timingControlPoints: (Float, Float, Float, Float) = (0.25, 0.85, 0.35, 1.0)
     /// Opening backdrop fades in with a strong ease-out so the darkroom is mostly there by mid-flight.
     static let backdropFade = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.25)
-    /// Closing backdrop & top bar title fade out evenly over 0.24s instead of vanishing in the first 80ms.
-    static let backdropCloseFade = Animation.easeInOut(duration: 0.24)
+    /// Closing backdrop eases out smoothly over 0.19s so darkroom finishes unveiling right as the photo lands.
+    static let backdropCloseFade = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.19)
 
     static var isAllowed: Bool {
         !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -788,8 +788,8 @@ final class HeroBackdropHostView: NSView {
                 let fadeOut = CABasicAnimation(keyPath: "opacity")
                 fadeOut.fromValue = currentOpacity
                 fadeOut.toValue = Float(0.0)
-                fadeOut.duration = 0.24
-                fadeOut.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                fadeOut.duration = 0.19
+                fadeOut.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
                 fadeOut.isRemovedOnCompletion = true
                 backdropLayer.opacity = 0
                 backdropLayer.add(fadeOut, forKey: "backdropFade")

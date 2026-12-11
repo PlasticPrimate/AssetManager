@@ -30,6 +30,7 @@ struct LightboxView: View {
     @ViewState var isSavingCrop: Bool = false
     @ViewState var isStageReady: Bool = false
     @ViewState var isOpeningChromeReady: Bool = false
+    @ViewState var isTopBarContentVisible: Bool = false
     @ViewState var preloadTask: Task<Void, Never>?
 
     var isHeroFlying: Bool {
@@ -112,6 +113,8 @@ struct LightboxView: View {
                                         }
                                     }
                                     .padding(.horizontal, 18)
+                                    .opacity(isClosingViewer ? 0 : 1)
+                                    .animation(.easeOut(duration: 0.11), value: isClosingViewer)
                                     .transition(.opacity)
                                 }
                             }
@@ -146,8 +149,9 @@ struct LightboxView: View {
                             Color.clear
                             if !deferHeavyOpenChrome {
                                 filmstripView
-                                    .offset(y: slideDown ? 28 : 0)
-                                    .animation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.22), value: slideDown)
+                                    .offset(y: slideDown ? 40 : 0)
+                                    .opacity(isClosingViewer ? 0 : 1)
+                                    .animation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.16), value: isClosingViewer)
                                     .transition(Self.filmstripChromeTransition)
                             }
                         }
@@ -179,6 +183,13 @@ struct LightboxView: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .task {
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                isTopBarContentVisible = true
+            } else {
+                withAnimation(.easeOut(duration: 0.13).delay(0.06)) {
+                    isTopBarContentVisible = true
+                }
+            }
             guard isHeroOpening else {
                 isStageReady = true
                 isOpeningChromeReady = true
@@ -574,6 +585,14 @@ struct LightboxView: View {
                 }
             }
         }
+        // Staggered dissolve: clears out fast on close (0.07s) and fades in after library bar clears (0.06s delay).
+        .opacity(isClosingViewer ? 0 : (isTopBarContentVisible ? 1 : 0))
+        .animation(
+            isClosingViewer
+                ? .easeOut(duration: 0.07)
+                : .easeOut(duration: 0.13).delay(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.06),
+            value: isClosingViewer
+        )
         .padding(.horizontal, 16)
         .frame(height: 48)
         .background(StudioTheme.bgCanvas)

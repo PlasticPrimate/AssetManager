@@ -5,6 +5,7 @@ import SwiftUI
 /// deep near-black canvas, crisp sans section headings, ultra-quiet 10pt hairline row groups).
 struct SettingsView: View {
     @Bindable var cacheSettings: CacheSettingsStore
+    @Bindable var downloads: DownloadManager
     @Bindable var library: LibraryStore
 
     @ViewState private var isClearing = false
@@ -12,6 +13,8 @@ struct SettingsView: View {
     @ViewState private var isRestoring = false
     @ViewState private var isCacheMenuOpen = false
     @ViewState private var cacheMenuFrame = StudioDropdownFrameBox()
+    @ViewState private var isCookieMenuOpen = false
+    @ViewState private var cookieMenuFrame = StudioDropdownFrameBox()
     @ViewState private var errorMessage: String?
 
     private static let cardFill = Color(hex: 0x101013)
@@ -19,7 +22,9 @@ struct SettingsView: View {
     private static let rowBorder = Color(hex: 0x1C1C22)
 
     private var hasNonDefaultSettings: Bool {
-        cacheSettings.limit != .gb1 || cacheSettings.customBasePath != nil
+        cacheSettings.limit != .gb1
+            || cacheSettings.customBasePath != nil
+            || downloads.cookieBrowser != .off
     }
 
     var body: some View {
@@ -31,6 +36,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 28) {
                         previewCacheSection
                         diskUsageSection
+                        downloadsSection
 
                         if let errorMessage {
                             Text(errorMessage)
@@ -66,12 +72,38 @@ struct SettingsView: View {
                 }
             }
             .zIndex(20)
+
+            StudioDropdownOverlay(
+                isOpen: isCookieMenuOpen,
+                alignment: .trailing,
+                menuWidth: 164,
+                frameBox: cookieMenuFrame,
+                onDismiss: { isCookieMenuOpen = false }
+            ) {
+                ForEach(BrowserCookieSource.allCases) { browser in
+                    StudioDropdownRow(
+                        title: browser.label,
+                        isSelected: downloads.cookieBrowser == browser
+                    ) {
+                        withAnimation(StudioDropdownMotion.animation) {
+                            downloads.cookieBrowser = browser
+                            isCookieMenuOpen = false
+                        }
+                    }
+                }
+            }
+            .zIndex(20)
         }
         .onAppear {
             library.dismissActiveDropdown = {
-                guard isCacheMenuOpen else { return false }
-                withAnimation(StudioDropdownMotion.animation) { isCacheMenuOpen = false }
-                return true
+                if isCacheMenuOpen || isCookieMenuOpen {
+                    withAnimation(StudioDropdownMotion.animation) {
+                        isCacheMenuOpen = false
+                        isCookieMenuOpen = false
+                    }
+                    return true
+                }
+                return false
             }
         }
         .onDisappear {
@@ -169,6 +201,7 @@ struct SettingsView: View {
                         height: 32,
                         frameBox: cacheMenuFrame
                     ) {
+                        isCookieMenuOpen = false
                         isCacheMenuOpen.toggle()
                     }
                 }
@@ -320,6 +353,95 @@ struct SettingsView: View {
         .frame(height: 4)
     }
 
+    // MARK: - Downloads
+
+    private var downloadsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Downloads")
+                .font(StudioTheme.ui(14, weight: .medium))
+                .foregroundStyle(StudioTheme.textPrimary)
+
+            VStack(spacing: 0) {
+                // Row 1: Browser login cookies
+                HStack(alignment: .center, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Browser login")
+                            .font(StudioTheme.ui(13, weight: .medium))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                        Text("Borrow your browser session for Instagram, X, private Are.na channels, and logged-in galleries.")
+                            .font(StudioTheme.ui(12))
+                            .foregroundStyle(StudioTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 16)
+
+                    StudioDropdownTrigger(
+                        label: downloads.cookieBrowser.label,
+                        isOpen: isCookieMenuOpen,
+                        width: 132,
+                        height: 32,
+                        frameBox: cookieMenuFrame
+                    ) {
+                        isCacheMenuOpen = false
+                        isCookieMenuOpen.toggle()
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 15)
+
+                rowDivider
+
+                // Row 2: Downloader tools updater
+                HStack(alignment: .center, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Downloader tools")
+                            .font(StudioTheme.ui(13, weight: .medium))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                        Text(toolsStatusLine)
+                            .font(StudioTheme.ui(12))
+                            .foregroundStyle(downloads.toolInstallError != nil ? StudioTheme.accentError : StudioTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 16)
+
+                    Button(downloads.isInstallingTools ? "Updating…" : "Update tools") {
+                        Task {
+                            await downloads.updateStandaloneTools()
+                            if downloads.toolInstallError == nil {
+                                library.showToast("Downloader tools updated", icon: "checkmark.circle")
+                            }
+                        }
+                    }
+                    .buttonStyle(T3SettingsButtonStyle())
+                    .disabled(downloads.isInstallingTools || downloads.activeJobCount > 0)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 15)
+            }
+            .background(Self.cardFill, in: RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
+            .overlay(
+                RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
+                    .stroke(Self.cardBorder, lineWidth: 1)
+            )
+        }
+    }
+
+    private var toolsStatusLine: String {
+        if let err = downloads.toolInstallError {
+            return err
+        }
+        if downloads.isInstallingTools, let status = downloads.toolInstallStatus {
+            return status
+        }
+        if let updated = downloads.lastToolUpdateDate {
+            let formatted = updated.formatted(date: .abbreviated, time: .omitted)
+            return "yt-dlp and gallery-dl update automatically every week. Last updated \(formatted)."
+        }
+        return "yt-dlp and gallery-dl update automatically every week."
+    }
+
     private var rowDivider: some View {
         Rectangle()
             .fill(Self.rowBorder)
@@ -330,6 +452,7 @@ struct SettingsView: View {
         isRestoring = true
         errorMessage = nil
         cacheSettings.limit = .gb1
+        downloads.cookieBrowser = .off
         Task {
             if cacheSettings.customBasePath != nil {
                 await cacheSettings.resetToDefaultDirectory()

@@ -66,7 +66,7 @@ struct MainWindowView: View {
                     DownloadCenterView(downloads: downloads, library: library)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if library.selection == .settings {
-                    SettingsView(cacheSettings: CacheSettingsStore.shared, library: library)
+                    SettingsView(cacheSettings: CacheSettingsStore.shared, downloads: downloads, library: library)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     // The top bar spans the grid AND the Inspector, so opening the Inspector never

@@ -1124,6 +1124,71 @@ struct AssetManagerTestMain {
                 "Download destination prompt defaults to the last chosen folder and falls back cleanly if removed",
                 "before=\(beforeRemember.lastPathComponent) after=\(afterRemember.lastPathComponent) missing=\(afterMissing.lastPathComponent)"
             )
+
+            // Download CLI options: per-folder archive, smart --no-playlist, browser cookies, quality cap, and item limit
+            let archiveRoot = tempBase.appendingPathComponent("archives", isDirectory: true)
+            let destA = tempBase.appendingPathComponent("DestA", isDirectory: true)
+            let destB = tempBase.appendingPathComponent("DestB", isDirectory: true)
+            let archA1 = DownloadManager.archiveFileURL(for: destA, appSupportRoot: archiveRoot)
+            let archA2 = DownloadManager.archiveFileURL(for: destA, appSupportRoot: archiveRoot)
+            let archB = DownloadManager.archiveFileURL(for: destB, appSupportRoot: archiveRoot)
+
+            let watchWithList = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL12345"
+            let explicitPlaylist = "https://www.youtube.com/playlist?list=PL12345"
+            let ytJob = DownloadJob(
+                sourceURL: watchWithList,
+                resolvedEngine: .ytDlp,
+                destinationFolder: destA,
+                stageLocally: true,
+                saveMetadata: true,
+                politeRateLimit: true,
+                videoFormat: .mp4,
+                videoQuality: .p1080,
+                itemLimit: 25
+            )
+            let ytArgs = DownloadManager.buildArguments(
+                for: ytJob,
+                safeURL: watchWithList,
+                workDir: tempBase,
+                ffmpegPath: nil,
+                cookieBrowser: .safari,
+                archiveFile: archA1
+            )
+            let gdlJob = DownloadJob(
+                sourceURL: "https://are.na/example/channel",
+                resolvedEngine: .galleryDl,
+                destinationFolder: destA,
+                stageLocally: true,
+                saveMetadata: true,
+                politeRateLimit: true,
+                videoFormat: .mp4,
+                videoQuality: .p720,
+                itemLimit: 50
+            )
+            let gdlArgs = DownloadManager.buildArguments(
+                for: gdlJob,
+                safeURL: gdlJob.sourceURL,
+                workDir: tempBase,
+                ffmpegPath: nil,
+                cookieBrowser: .arc,
+                archiveFile: archA1
+            )
+            let hasArchiveStable = archA1 == archA2 && archA1 != archB && archA1.path.hasPrefix(archiveRoot.path)
+            let hasSmartPlaylist = DownloadManager.shouldDisablePlaylist(for: watchWithList) && !DownloadManager.shouldDisablePlaylist(for: explicitPlaylist)
+            let hasYtFlags = ytArgs.contains("--download-archive")
+                && ytArgs.contains("--no-playlist")
+                && ytArgs.contains("--cookies-from-browser") && ytArgs.contains("safari")
+                && ytArgs.contains("--playlist-end") && ytArgs.contains("25")
+                && ytArgs.contains(where: { $0.contains("height<=1080") })
+            let hasGdlFlags = gdlArgs.contains("--download-archive")
+                && gdlArgs.contains("--range") && gdlArgs.contains("1-50")
+                && gdlArgs.contains("--cookies-from-browser")
+                && gdlArgs.contains(where: { $0.hasPrefix("chrome:") && $0.contains("Arc/User Data") })
+            TestRunner.check(
+                hasArchiveStable && hasSmartPlaylist && hasYtFlags && hasGdlFlags,
+                "Downloader builds per-folder archive, smart --no-playlist, browser cookies, quality cap, and item limits",
+                "archive=\(hasArchiveStable) playlist=\(hasSmartPlaylist) yt=\(hasYtFlags) gdl=\(hasGdlFlags)"
+            )
         }
     }
 }

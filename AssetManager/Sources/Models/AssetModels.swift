@@ -727,6 +727,10 @@ enum VideoFormat: String, CaseIterable, Identifiable, Sendable {
         rawValue.uppercased()
     }
 
+    var isAudioOnly: Bool {
+        self == .mp3 || self == .wav
+    }
+
     var menuLabel: String {
         switch self {
         case .mp4:  return "MP4 (Default · Best Compatibility)"
@@ -738,17 +742,96 @@ enum VideoFormat: String, CaseIterable, Identifiable, Sendable {
     }
 
     var ytDlpArgs: [String] {
+        ytDlpArgs(quality: .best)
+    }
+
+    func ytDlpArgs(quality: VideoQuality) -> [String] {
+        guard let h = quality.maxHeight, !isAudioOnly else {
+            switch self {
+            case .mp4:
+                return ["-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "--merge-output-format", "mp4"]
+            case .mkv:
+                return ["-f", "bv*+ba/b", "--merge-output-format", "mkv"]
+            case .webm:
+                return ["-f", "bv*[ext=webm]+ba[ext=webm]/bv*+ba/b", "--merge-output-format", "webm"]
+            case .mp3:
+                return ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
+            case .wav:
+                return ["-x", "--audio-format", "wav"]
+            }
+        }
         switch self {
         case .mp4:
-            return ["-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "--merge-output-format", "mp4"]
+            return ["-f", "bv*[height<=\(h)][ext=mp4]+ba[ext=m4a]/b[height<=\(h)][ext=mp4]/bv*[height<=\(h)]+ba/b[height<=\(h)]/b", "--merge-output-format", "mp4"]
         case .mkv:
-            return ["-f", "bv*+ba/b", "--merge-output-format", "mkv"]
+            return ["-f", "bv*[height<=\(h)]+ba/b[height<=\(h)]/b", "--merge-output-format", "mkv"]
         case .webm:
-            return ["-f", "bv*[ext=webm]+ba[ext=webm]/bv*+ba/b", "--merge-output-format", "webm"]
-        case .mp3:
-            return ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
-        case .wav:
-            return ["-x", "--audio-format", "wav"]
+            return ["-f", "bv*[height<=\(h)][ext=webm]+ba[ext=webm]/bv*[height<=\(h)]+ba/b[height<=\(h)]/b", "--merge-output-format", "webm"]
+        case .mp3, .wav:
+            return ytDlpArgs
+        }
+    }
+}
+
+enum VideoQuality: String, CaseIterable, Identifiable, Sendable {
+    case best
+    case p1080 = "1080p"
+    case p720 = "720p"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .best:  return "Best"
+        case .p1080: return "1080p"
+        case .p720:  return "720p"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .best:  return "Highest available"
+        case .p1080: return "Full HD cap"
+        case .p720:  return "Compact reference"
+        }
+    }
+
+    var maxHeight: Int? {
+        switch self {
+        case .best:  return nil
+        case .p1080: return 1080
+        case .p720:  return 720
+        }
+    }
+}
+
+enum BrowserCookieSource: String, CaseIterable, Identifiable, Sendable {
+    case off
+    case safari
+    case chrome
+    case arc
+    case firefox
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .off:     return "Off"
+        case .safari:  return "Safari"
+        case .chrome:  return "Chrome"
+        case .arc:     return "Arc"
+        case .firefox: return "Firefox"
+        }
+    }
+
+    /// Value passed to `--cookies-from-browser` in both `yt-dlp` and `gallery-dl`.
+    var cliArgument: String? {
+        switch self {
+        case .off:     return nil
+        case .safari:  return "safari"
+        case .chrome:  return "chrome"
+        case .arc:     return "chrome:\(NSHomeDirectory())/Library/Application Support/Arc/User Data"
+        case .firefox: return "firefox"
         }
     }
 }
@@ -771,6 +854,8 @@ struct DownloadJob: Identifiable, Sendable {
     let saveMetadata: Bool
     let politeRateLimit: Bool
     let videoFormat: VideoFormat
+    let videoQuality: VideoQuality
+    let itemLimit: Int?
     var title: String
     var status: DownloadJobStatus
     var progress: Double
@@ -787,7 +872,9 @@ struct DownloadJob: Identifiable, Sendable {
         stageLocally: Bool,
         saveMetadata: Bool,
         politeRateLimit: Bool = true,
-        videoFormat: VideoFormat = .mp4
+        videoFormat: VideoFormat = .mp4,
+        videoQuality: VideoQuality = .best,
+        itemLimit: Int? = nil
     ) {
         self.id = id
         self.sourceURL = sourceURL
@@ -797,6 +884,8 @@ struct DownloadJob: Identifiable, Sendable {
         self.saveMetadata = saveMetadata
         self.politeRateLimit = politeRateLimit
         self.videoFormat = videoFormat
+        self.videoQuality = videoQuality
+        self.itemLimit = itemLimit
         self.title = URL(string: sourceURL)?.host.map { host in
             let path = URL(string: sourceURL)?.lastPathComponent ?? ""
             return path.isEmpty || path == "/" ? host : "\(host)/\(path)"

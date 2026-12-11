@@ -12,6 +12,18 @@ final class DownloadManager {
     var toolInstallStatus: String?
     var toolInstallError: String?
     var toolAvailabilityVersion: Int = 0
+    var lastToolUpdateDate: Date?
+
+    /// Optional browser session used for `--cookies-from-browser` in both `yt-dlp` and `gallery-dl`.
+    var cookieBrowser: BrowserCookieSource = .off {
+        didSet {
+            UserDefaults.standard.set(cookieBrowser.rawValue, forKey: Self.cookieBrowserDefaultsKey)
+        }
+    }
+
+    nonisolated static let cookieBrowserDefaultsKey = "AssetManager.downloadCookieBrowser"
+    nonisolated static let lastToolUpdateDefaultsKey = "AssetManager.lastToolUpdateDate"
+    private static let weeklyToolUpdateInterval: TimeInterval = 7 * 24 * 3600
 
     private var activeProcesses: [UUID: Process] = [:]
     private var ytDlpStreamStage: [UUID: Int] = [:] // 0 = first stream (video), 1 = second stream (audio)
@@ -31,11 +43,21 @@ final class DownloadManager {
         managedBinDir = appSupport.appendingPathComponent("AssetManager/bin", isDirectory: true)
         try? fm.createDirectory(at: managedBinDir, withIntermediateDirectories: true)
 
+        if let savedBrowser = UserDefaults.standard.string(forKey: Self.cookieBrowserDefaultsKey),
+           let parsed = BrowserCookieSource(rawValue: savedBrowser) {
+            cookieBrowser = parsed
+        }
+        if let savedTime = UserDefaults.standard.object(forKey: Self.lastToolUpdateDefaultsKey) as? Double {
+            lastToolUpdateDate = Date(timeIntervalSince1970: savedTime)
+        }
+
         // Sweep abandoned staging directories left behind by crashes or force-quits (>24h old).
         let staging = stagingRoot
         Task.detached(priority: .background) {
             Self.cleanupStaleStaging(in: staging)
         }
+
+        scheduleWeeklyToolUpdateIfNeeded()
     }
 
     var activeJobCount: Int {
@@ -98,9 +120,67 @@ final class DownloadManager {
             }
 
             toolInstallStatus = "All tools ready"
+            recordToolUpdateNow()
         } catch {
             toolInstallError = error.localizedDescription
             toolInstallStatus = nil
+        }
+    }
+
+    /// Re-downloads the latest `yt-dlp` and `gallery-dl` binaries (and installs `ffmpeg` only if missing).
+    func updateStandaloneTools() async {
+        guard !isInstallingTools, activeJobCount == 0 else { return }
+        isInstallingTools = true
+        toolInstallError = nil
+        defer {
+            isInstallingTools = false
+            toolAvailabilityVersion += 1
+        }
+
+        let binDir = managedBinDir
+
+        do {
+            toolInstallStatus = "Updating yt-dlp…"
+            let ytURL = URL(string: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos")!
+            try await downloadExecutable(from: ytURL, to: binDir.appendingPathComponent("yt-dlp"))
+
+            toolInstallStatus = "Updating gallery-dl…"
+            let gdlURL = URL(string: "https://github.com/gdl-org/builds/releases/latest/download/gallery-dl_macos")!
+            try await downloadExecutable(from: gdlURL, to: binDir.appendingPathComponent("gallery-dl"))
+
+            if ffmpegPath == nil {
+                toolInstallStatus = "Downloading ffmpeg…"
+                let ffURL = URL(string: "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip")!
+                try await downloadAndExtractZipBinary(from: ffURL, binaryName: "ffmpeg", into: binDir)
+            }
+
+            recordToolUpdateNow()
+            toolInstallStatus = "Tools up to date"
+        } catch {
+            toolInstallError = error.localizedDescription
+            toolInstallStatus = nil
+        }
+    }
+
+    private func recordToolUpdateNow() {
+        let now = Date()
+        lastToolUpdateDate = now
+        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastToolUpdateDefaultsKey)
+    }
+
+    private func scheduleWeeklyToolUpdateIfNeeded() {
+        let fm = FileManager.default
+        let hasManagedTools = fm.isExecutableFile(atPath: managedBinDir.appendingPathComponent("yt-dlp").path)
+            || fm.isExecutableFile(atPath: managedBinDir.appendingPathComponent("gallery-dl").path)
+        guard hasManagedTools else { return }
+        if let last = lastToolUpdateDate, Date().timeIntervalSince(last) < Self.weeklyToolUpdateInterval {
+            return
+        }
+        Task { @MainActor [weak self] in
+            // Wait briefly after launch so startup stays instantaneous and never contends with launch work.
+            try? await Task.sleep(for: .seconds(15))
+            guard let self, self.activeJobCount == 0, !self.isInstallingTools else { return }
+            await self.updateStandaloneTools()
         }
     }
 
@@ -256,6 +336,99 @@ final class DownloadManager {
         userDefaults.set(url.path, forKey: lastDestinationDefaultsKey)
     }
 
+    /// Deterministic per-destination archive path inside Application Support so re-downloading
+    /// into the same folder skips already-downloaded items without placing dotfiles on the NAS.
+    nonisolated static func archiveFileURL(for destination: URL, appSupportRoot: URL? = nil) -> URL {
+        let base = appSupportRoot
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+                .appendingPathComponent("AssetManager/archives", isDirectory: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        let normalized = destination.standardizedFileURL.path
+        var hash: UInt64 = 14695981039346656037 // FNV-1a 64-bit offset basis
+        for byte in normalized.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        let hex = String(format: "%016llx", hash)
+        return base.appendingPathComponent("\(hex).txt")
+    }
+
+    /// Returns true when a URL is a single-video link that happens to carry a `list=` query
+    /// parameter (e.g. a YouTube watch link copied from a Mix), so `--no-playlist` prevents
+    /// accidentally downloading dozens of unrelated videos. Explicit `/playlist` URLs return false.
+    nonisolated static func shouldDisablePlaylist(for urlString: String) -> Bool {
+        guard let comps = URLComponents(string: urlString),
+              let items = comps.queryItems,
+              items.contains(where: { $0.name.lowercased() == "list" && !($0.value ?? "").isEmpty }) else {
+            return false
+        }
+        let path = comps.path.lowercased()
+        if path == "/playlist" || path.hasPrefix("/playlist/") {
+            return false
+        }
+        return true
+    }
+
+    /// Pure CLI argument builder for `yt-dlp` and `gallery-dl` (unit-tested offline).
+    nonisolated static func buildArguments(
+        for job: DownloadJob,
+        safeURL: String,
+        workDir: URL,
+        ffmpegPath: String?,
+        cookieBrowser: BrowserCookieSource,
+        archiveFile: URL
+    ) -> [String] {
+        var args: [String] = []
+        if job.resolvedEngine == .ytDlp {
+            args.append(contentsOf: ["--newline", "--progress", "-P", workDir.path, "-o", "%(title)s.%(ext)s"])
+            args.append(contentsOf: job.videoFormat.ytDlpArgs(quality: job.videoQuality))
+            args.append(contentsOf: ["--download-archive", archiveFile.path])
+            if Self.shouldDisablePlaylist(for: safeURL) {
+                args.append("--no-playlist")
+            }
+            if let limit = job.itemLimit, limit > 0 {
+                args.append(contentsOf: ["--playlist-end", "\(limit)"])
+            }
+            if let cookieArg = cookieBrowser.cliArgument {
+                args.append(contentsOf: ["--cookies-from-browser", cookieArg])
+            }
+            if let ffmpeg = ffmpegPath {
+                args.append(contentsOf: ["--ffmpeg-location", URL(fileURLWithPath: ffmpeg).deletingLastPathComponent().path])
+            }
+            if job.politeRateLimit {
+                args.append(contentsOf: ["--retries", "5", "--sleep-requests", "1"])
+            }
+            if job.saveMetadata {
+                args.append("--write-info-json")
+            }
+            args.append("--")
+            args.append(safeURL)
+        } else {
+            args.append(contentsOf: ["-d", workDir.path])
+            args.append(contentsOf: ["--download-archive", archiveFile.path])
+            if let limit = job.itemLimit, limit > 0 {
+                args.append(contentsOf: ["--range", "1-\(limit)"])
+            }
+            if let cookieArg = cookieBrowser.cliArgument {
+                args.append(contentsOf: ["--cookies-from-browser", cookieArg])
+            }
+            if job.politeRateLimit {
+                args.append(contentsOf: [
+                    "--sleep", "1.0-2.5",
+                    "--sleep-request", "1.5-3.0",
+                    "--sleep-429", "60",
+                    "--retries", "8"
+                ])
+            }
+            if job.saveMetadata {
+                args.append("--write-metadata")
+            }
+            args.append("--")
+            args.append(safeURL)
+        }
+        return args
+    }
+
     func enqueue(
         rawURLs: String,
         engine: DownloadEngine,
@@ -263,7 +436,9 @@ final class DownloadManager {
         stageLocally: Bool,
         saveMetadata: Bool,
         politeRateLimit: Bool = true,
-        videoFormat: VideoFormat = .mp4
+        videoFormat: VideoFormat = .mp4,
+        videoQuality: VideoQuality = .best,
+        itemLimit: Int? = nil
     ) {
         let lines = rawURLs
             .components(separatedBy: .newlines)
@@ -279,7 +454,9 @@ final class DownloadManager {
                     stageLocally: stageLocally,
                     saveMetadata: saveMetadata,
                     politeRateLimit: politeRateLimit,
-                    videoFormat: videoFormat
+                    videoFormat: videoFormat,
+                    videoQuality: videoQuality,
+                    itemLimit: itemLimit
                 )
                 rejected.status = .failed
                 rejected.detailText = "Invalid URL (only http:// and https:// links are allowed)"
@@ -294,7 +471,9 @@ final class DownloadManager {
                 stageLocally: stageLocally,
                 saveMetadata: saveMetadata,
                 politeRateLimit: politeRateLimit,
-                videoFormat: videoFormat
+                videoFormat: videoFormat,
+                videoQuality: videoQuality,
+                itemLimit: itemLimit
             )
             jobs.insert(job, at: 0)
             startJob(job.id)
@@ -387,37 +566,16 @@ final class DownloadManager {
             workDir = job.destinationFolder
         }
 
-        var args: [String] = []
-        if job.resolvedEngine == .ytDlp {
-            args.append(contentsOf: ["--newline", "--progress", "-P", workDir.path, "-o", "%(title)s.%(ext)s"])
-            args.append(contentsOf: job.videoFormat.ytDlpArgs)
-            if let ffmpeg = ffmpegPath {
-                args.append(contentsOf: ["--ffmpeg-location", URL(fileURLWithPath: ffmpeg).deletingLastPathComponent().path])
-            }
-            if job.politeRateLimit {
-                args.append(contentsOf: ["--retries", "5", "--sleep-requests", "1"])
-            }
-            if job.saveMetadata {
-                args.append("--write-info-json")
-            }
-            args.append("--")
-            args.append(safeURL)
-        } else {
-            args.append(contentsOf: ["-d", workDir.path])
-            if job.politeRateLimit {
-                args.append(contentsOf: [
-                    "--sleep", "1.0-2.5",
-                    "--sleep-request", "1.5-3.0",
-                    "--sleep-429", "60",
-                    "--retries", "8"
-                ])
-            }
-            if job.saveMetadata {
-                args.append("--write-metadata")
-            }
-            args.append("--")
-            args.append(safeURL)
-        }
+        let archiveFile = Self.archiveFileURL(for: job.destinationFolder)
+        let activeCookieBrowser = cookieBrowser
+        let args = Self.buildArguments(
+            for: job,
+            safeURL: safeURL,
+            workDir: workDir,
+            ffmpegPath: ffmpegPath,
+            cookieBrowser: activeCookieBrowser,
+            archiveFile: archiveFile
+        )
 
         jobs[idx].status = .downloading
         jobs[idx].detailText = job.resolvedEngine == .galleryDl
@@ -427,16 +585,22 @@ final class DownloadManager {
         if job.resolvedEngine == .galleryDl {
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let meta = await Self.probeGalleryMetadata(executable: executable, url: job.sourceURL, binDir: self.managedBinDir.path)
+                let meta = await Self.probeGalleryMetadata(
+                    executable: executable,
+                    url: job.sourceURL,
+                    binDir: self.managedBinDir.path,
+                    cookieBrowser: activeCookieBrowser
+                )
                 if let currentIdx = self.jobs.firstIndex(where: { $0.id == id }),
                    self.jobs[currentIdx].status == .downloading {
                     if let total = meta.totalCount, total > 0 {
-                        self.jobs[currentIdx].totalFiles = total
+                        let effectiveTotal = job.itemLimit.map { min(total, $0) } ?? total
+                        self.jobs[currentIdx].totalFiles = effectiveTotal
                     }
                     if let title = meta.title, !title.isEmpty {
                         self.jobs[currentIdx].title = title
                     }
-                    self.jobs[currentIdx].detailText = meta.totalCount.map { "0 / \($0) · Starting..." } ?? "Starting gallery-dl..."
+                    self.jobs[currentIdx].detailText = self.jobs[currentIdx].totalFiles.map { "0 / \($0) · Starting..." } ?? "Starting gallery-dl..."
                     self.launchProcess(id: id, executable: executable, args: args, workDir: workDir)
                 }
             }
@@ -498,12 +662,22 @@ final class DownloadManager {
 
     /// Runs a single-item gallery-dl metadata probe (`--range 1 --dump-json`) to read album title
     /// and total photo count (e.g. Flickr `album.count` / `count`) for a real determinate progress bar.
-    private nonisolated static func probeGalleryMetadata(executable: String, url: String, binDir: String) async -> (totalCount: Int?, title: String?) {
+    private nonisolated static func probeGalleryMetadata(
+        executable: String,
+        url: String,
+        binDir: String,
+        cookieBrowser: BrowserCookieSource = .off
+    ) async -> (totalCount: Int?, title: String?) {
         guard let safeURL = validateDownloadURL(url) else { return (nil, nil) }
         return await Task.detached(priority: .userInitiated) {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: executable)
-            proc.arguments = ["--range", "1", "--dump-json", "--", safeURL]
+            var probeArgs = ["--range", "1", "--dump-json"]
+            if let cookieArg = cookieBrowser.cliArgument {
+                probeArgs.append(contentsOf: ["--cookies-from-browser", cookieArg])
+            }
+            probeArgs.append(contentsOf: ["--", safeURL])
+            proc.arguments = probeArgs
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = "\(binDir):/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
             proc.environment = env

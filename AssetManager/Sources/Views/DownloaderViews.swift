@@ -18,14 +18,28 @@ struct DownloadCenterView: View {
     @ViewState private var urlInput: String = ""
     @ViewState private var selectedEngine: DownloadEngine = .auto
     @ViewState private var videoFormat: VideoFormat = .mp4
+    @ViewState private var videoQuality: VideoQuality = .best
+    @ViewState private var itemLimitText: String = ""
     @ViewState private var politeRateLimit: Bool = true
     @ViewState private var showOptions: Bool = false
     @ViewState private var isFormatMenuOpen: Bool = false
+    @ViewState private var isQualityMenuOpen: Bool = false
     @ViewState private var isChoosingDestination: Bool = false
     @ViewState private var formatMenuFrame = StudioDropdownFrameBox()
+    @ViewState private var qualityMenuFrame = StudioDropdownFrameBox()
     @ViewState private var filter: DownloadFilter = .active
     @ViewState private var expandedLogJobID: UUID?
     @FocusState private var isURLFocused: Bool
+
+    private var parsedItemLimit: Int? {
+        let digits = itemLimitText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Int(digits), value > 0 else { return nil }
+        return value
+    }
+
+    private var isQualityDisabled: Bool {
+        selectedEngine == .galleryDl || videoFormat.isAudioOnly
+    }
 
     private static let cardFill = Color(hex: 0x101013)
     private static let cardBorder = Color(hex: 0x1F1F26)
@@ -102,6 +116,31 @@ struct DownloadCenterView: View {
                         withAnimation(StudioDropdownMotion.animation) {
                             videoFormat = fmt
                             isFormatMenuOpen = false
+                            if fmt.isAudioOnly {
+                                isQualityMenuOpen = false
+                            }
+                        }
+                    }
+                }
+            }
+            .zIndex(20)
+
+            StudioDropdownOverlay(
+                isOpen: isQualityMenuOpen,
+                alignment: .leading,
+                menuWidth: 184,
+                frameBox: qualityMenuFrame,
+                onDismiss: { isQualityMenuOpen = false }
+            ) {
+                ForEach(VideoQuality.allCases) { quality in
+                    StudioDropdownRow(
+                        title: quality.shortLabel,
+                        subtitle: quality.subtitle,
+                        isSelected: videoQuality == quality
+                    ) {
+                        withAnimation(StudioDropdownMotion.animation) {
+                            videoQuality = quality
+                            isQualityMenuOpen = false
                         }
                     }
                 }
@@ -115,9 +154,14 @@ struct DownloadCenterView: View {
                 filter = .active
             }
             library.dismissActiveDropdown = {
-                guard isFormatMenuOpen else { return false }
-                withAnimation(StudioDropdownMotion.animation) { isFormatMenuOpen = false }
-                return true
+                if isFormatMenuOpen || isQualityMenuOpen {
+                    withAnimation(StudioDropdownMotion.animation) {
+                        isFormatMenuOpen = false
+                        isQualityMenuOpen = false
+                    }
+                    return true
+                }
+                return false
             }
             isURLFocused = true
         }
@@ -253,16 +297,17 @@ struct DownloadCenterView: View {
                 .fill(Self.rowBorder)
                 .frame(height: 1)
 
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 // Optional manual engine override (neither selected = automatic detection)
                 HStack(spacing: 2) {
                     ForEach([DownloadEngine.ytDlp, DownloadEngine.galleryDl]) { eng in
                         let active = selectedEngine == eng
                         Button {
                             selectedEngine = active ? .auto : eng
-                            if selectedEngine == .galleryDl && isFormatMenuOpen {
+                            if selectedEngine == .galleryDl && (isFormatMenuOpen || isQualityMenuOpen) {
                                 withAnimation(StudioDropdownMotion.animation) {
                                     isFormatMenuOpen = false
+                                    isQualityMenuOpen = false
                                 }
                             }
                         } label: {
@@ -298,14 +343,57 @@ struct DownloadCenterView: View {
                 StudioDropdownTrigger(
                     label: videoFormat.shortLabel,
                     isOpen: isFormatMenuOpen,
+                    width: 68,
                     height: 27,
                     useMono: true,
                     isDisabled: selectedEngine == .galleryDl,
                     frameBox: formatMenuFrame
                 ) {
+                    isQualityMenuOpen = false
                     isFormatMenuOpen.toggle()
                 }
                 .help(selectedEngine == .galleryDl ? "Format applies to yt-dlp video/audio downloads only" : "Output format for yt-dlp downloads")
+
+                StudioDropdownTrigger(
+                    label: videoQuality.shortLabel,
+                    isOpen: isQualityMenuOpen,
+                    width: 72,
+                    height: 27,
+                    useMono: true,
+                    isDisabled: isQualityDisabled,
+                    frameBox: qualityMenuFrame
+                ) {
+                    isFormatMenuOpen = false
+                    isQualityMenuOpen.toggle()
+                }
+                .help(isQualityDisabled ? "Quality cap applies to yt-dlp video downloads only" : "Maximum video resolution for yt-dlp downloads")
+
+                HStack(spacing: 5) {
+                    Text("Limit")
+                        .font(StudioTheme.ui(11.5))
+                        .foregroundStyle(StudioTheme.textSecondary)
+                    TextField("All", text: $itemLimitText)
+                        .textFieldStyle(.plain)
+                        .font(StudioTheme.mono(11))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                        .multilineTextAlignment(.center)
+                        .frame(width: 44, height: 27)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(Color(hex: 0x141418))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7)
+                                        .stroke(Self.controlBorder, lineWidth: 1)
+                                )
+                        )
+                        .onChange(of: itemLimitText) { _, newValue in
+                            let filtered = newValue.filter(\.isNumber)
+                            if filtered != newValue {
+                                itemLimitText = filtered
+                            }
+                        }
+                }
+                .help("Optional max number of items to grab from a gallery or playlist (leave blank for all)")
 
                 Spacer(minLength: 8)
 
@@ -738,6 +826,8 @@ struct DownloadCenterView: View {
         let engine = selectedEngine
         let polite = politeRateLimit
         let format = videoFormat
+        let quality = videoQuality
+        let limit = parsedItemLimit
         let initialDirectory = DownloadManager.defaultDestination(fallback: library.defaultDownloadFolder)
         isChoosingDestination = true
 
@@ -763,7 +853,9 @@ struct DownloadCenterView: View {
                         stageLocally: true,
                         saveMetadata: true,
                         politeRateLimit: polite,
-                        videoFormat: format
+                        videoFormat: format,
+                        videoQuality: quality,
+                        itemLimit: limit
                     )
                     filter = .active
                     urlInput = ""

@@ -61,7 +61,6 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                         guard let self,
                               self.isMainWindowActive(for: event),
                               self.library.lightboxAssetID == nil,
-                              self.library.activeUtilityPane == nil,
                               !self.library.isSortMenuOpen,
                               !self.library.isLayoutMenuOpen,
                               self.library.selectedAssetID != nil else { return }
@@ -81,7 +80,6 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                         // Run right after SwiftUI processes any tile tap on this mouseUp
                         DispatchQueue.main.async {
                             guard self.library.lightboxAssetID == nil,
-                                  self.library.activeUtilityPane == nil,
                                   !self.library.isSortMenuOpen,
                                   !self.library.isLayoutMenuOpen,
                                   self.library.selectedAssetID != nil else { return }
@@ -112,13 +110,6 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
         }
 
         private func handleKeyDown(_ event: NSEvent) -> Bool {
-            if library.activeUtilityPane != nil {
-                if event.keyCode == 53 {
-                    library.returnFromUtilityView()
-                    return true
-                }
-                return false
-            }
             if library.isSortMenuOpen || library.isLayoutMenuOpen, event.keyCode == 53 {
                 withAnimation(MainWindowView.sortMenuAnimation) {
                     library.isSortMenuOpen = false

@@ -110,6 +110,10 @@ struct DownloadCenterView: View {
 
     private var headerBar: some View {
         HStack(spacing: 12) {
+            if !library.isSidebarVisible {
+                Spacer().frame(width: library.topBarLeadingClearance)
+            }
+
             Text("Downloads")
                 .font(StudioTheme.ui(13.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)

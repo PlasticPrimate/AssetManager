@@ -51,9 +51,15 @@ struct SettingsView: View {
 
     private var headerBar: some View {
         HStack(spacing: 12) {
-            Text("Settings")
-                .font(StudioTheme.ui(13.5, weight: .medium))
-                .foregroundStyle(StudioTheme.textPrimary)
+            if !library.isSidebarVisible {
+                Spacer().frame(width: library.topBarLeadingClearance)
+            }
+
+            HStack(spacing: 7) {
+                Text("Settings")
+                    .font(StudioTheme.ui(13.5, weight: .medium))
+                    .foregroundStyle(StudioTheme.textPrimary)
+            }
 
             Spacer()
 

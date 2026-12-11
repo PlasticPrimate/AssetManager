@@ -188,9 +188,9 @@ struct SidebarView: View {
             // Bottom-left icon bubbles (Downloads left, Settings right)
             HStack(spacing: 10) {
                 Button {
-                    library.openUtilityPane(.downloads)
+                    library.selection = .downloads
                 } label: {
-                    let isActive = library.activeUtilityPane == .downloads
+                    let isActive = library.selection == .downloads
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "arrow.down.circle")
                             .font(.system(size: 17.5, weight: .regular))
@@ -222,9 +222,9 @@ struct SidebarView: View {
                 .help(downloads.activeJobCount > 0 ? "Downloads (\(downloads.activeJobCount) active) · ⌘D" : "Downloads (⌘D)")
 
                 Button {
-                    library.openUtilityPane(.settings)
+                    library.selection = .settings
                 } label: {
-                    let isActive = library.activeUtilityPane == .settings
+                    let isActive = library.selection == .settings
                     Image(systemName: "gearshape")
                         .font(.system(size: 17.5, weight: .regular))
                         .foregroundStyle(isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)

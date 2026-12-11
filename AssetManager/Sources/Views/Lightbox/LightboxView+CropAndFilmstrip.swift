@@ -257,7 +257,7 @@ extension LightboxView {
         items: [AssetItem],
         activeID: String,
         cachedIndex: Int?,
-        radius: Int = 40
+        radius: Int = 24
     ) -> [AssetItem] {
         guard !items.isEmpty else { return [] }
         let activeIdx: Int
@@ -297,6 +297,7 @@ extension LightboxView {
                                 library.lightboxAssetID = item.id
                                 library.selectedAssetID = item.id
                             }
+                            .equatable()
                             .id(item.id)
                         }
                     }

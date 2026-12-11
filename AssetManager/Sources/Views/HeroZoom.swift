@@ -29,14 +29,15 @@ struct HeroZoom: Equatable {
     var isOpening = true
 
     /// Critically damped Apple Photos fluid spring run on Core Animation's GPU render server (120Hz off main thread).
-    /// Zero initial velocity (v₀ = 0) eliminates Frame-1 teleport whip, zero bounce (ζ = 1.0), and settles to
-    /// 99.92% (< 0.5pt) by `flightDuration = 0.42s`. Shared identically with SwiftUI's `.spring(response:dampingFraction:)`.
-    static let springResponse: Double = 0.28
+    /// Zero initial velocity (v₀ = 0) eliminates Frame-1 teleport whip, zero bounce (ζ = 1.0), and `response = 0.33s`
+    /// keeps peak 60Hz per-frame pixel steps inside Apple Photos's smooth visual-fusion range, settling to
+    /// 99.91% (< 0.5pt) by `flightDuration = 0.49s`. Shared identically with SwiftUI's `.spring(response:dampingFraction:)`.
+    static let springResponse: Double = 0.33
     static let springDampingFraction: Double = 1.0
     static let springMass: CGFloat = 1.0
     static let springStiffness: CGFloat = CGFloat(pow(2.0 * .pi / springResponse, 2.0))
     static let springDamping: CGFloat = CGFloat(2.0 * springDampingFraction * (2.0 * .pi / springResponse))
-    static let flightDuration: CFTimeInterval = 0.42
+    static let flightDuration: CFTimeInterval = 0.49
 
     static func makeSpringAnimation(keyPath: String, from: Any, to: Any) -> CASpringAnimation {
         let anim = CASpringAnimation(keyPath: keyPath)
@@ -62,22 +63,22 @@ struct HeroZoom: Equatable {
         static var openSpringAnimation: Animation {
             .spring(response: HeroZoom.springResponse, dampingFraction: HeroZoom.springDampingFraction)
         }
-        /// Close chrome finishes before the spring shrink settles into the grid (~250ms).
-        static let navChevronCloseDuration: Double = 0.12
-        static let filmstripCloseDuration: Double = 0.18
+        /// Close chrome finishes before the spring shrink settles into the grid (~300ms).
+        static let navChevronCloseDuration: Double = 0.13
+        static let filmstripCloseDuration: Double = 0.20
         static let filmstripCloseOffset: CGFloat = 40
         static let backdropOpenDuration: Double = 0.18
-        static let backdropCloseDuration: Double = 0.24
+        static let backdropCloseDuration: Double = 0.26
         static let backdropEaseControlPoints: (Double, Double, Double, Double) = (0.22, 1.0, 0.36, 1.0)
         /// Close selection border + bottom title scrim wait until the spring is ~98% settled (card has
         /// cleared neighboring cards and is home in its own slot) before fading softly into place.
-        static let closeScrimDelay: CFTimeInterval = 0.26
-        static let closeScrimDuration: CFTimeInterval = 0.13
-        /// Heavy `ZoomableImageScrollView` mounts only once the 0.42s spring is ~99.5% settled (`350ms`),
-        /// keeping `70ms` (~4 frames) ahead of handoff while never dropping a frame during visible glide.
-        static let stageMountDelayMs: Int = 350
-        /// Neighbor preloading waits until after the 0.42s flight has fully landed.
-        static let neighborPreloadDelayMs: Int = 460
+        static let closeScrimDelay: CFTimeInterval = 0.30
+        static let closeScrimDuration: CFTimeInterval = 0.14
+        /// Heavy `ZoomableImageScrollView` mounts only once the 0.49s spring is ~99.5% settled (`410ms`),
+        /// keeping `80ms` (~5 frames) ahead of handoff while never dropping a frame during visible glide.
+        static let stageMountDelayMs: Int = 410
+        /// Neighbor preloading waits until after the 0.49s flight has fully landed.
+        static let neighborPreloadDelayMs: Int = 530
 
         static func topBarDissolve(
             showing: Bool,

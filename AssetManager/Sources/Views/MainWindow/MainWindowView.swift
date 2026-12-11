@@ -190,11 +190,20 @@ struct MainWindowView: View {
             }
 
             // Full-Window Lightbox Darkroom Focus Mode
-            if let activeLightbox = library.lightboxAsset {
-                LightboxView(asset: activeLightbox, library: library)
-                    .transition(.opacity)
-                    .zIndex(20)
+            // Scoped animation keeps the entire grid & sidebar out of Lightbox open/close SwiftUI transactions.
+            ZStack {
+                if let activeLightbox = library.lightboxAsset {
+                    LightboxView(asset: activeLightbox, library: library)
+                        .transition(.opacity)
+                }
             }
+            .animation(
+                library.lightboxAssetID != nil
+                    ? (library.pendingHeroOpen != nil || library.heroZoom != nil ? HeroZoom.backdropFade : .easeOut(duration: 0.15))
+                    : (library.heroZoom != nil ? HeroZoom.backdropCloseFade : .easeOut(duration: 0.15)),
+                value: library.lightboxAssetID != nil
+            )
+            .zIndex(20)
 
             // The picture zooming between its card and the viewer (HeroZoom.swift)
             if let hero = library.heroZoom {
@@ -226,12 +235,6 @@ struct MainWindowView: View {
         }
         .animation(.easeOut(duration: 0.18), value: library.isSidebarVisible)
         .animation(.easeOut(duration: 0.16), value: library.isInspectorVisible)
-        .animation(
-            library.lightboxAssetID != nil
-                ? (library.pendingHeroOpen != nil || library.heroZoom != nil ? HeroZoom.backdropFade : .easeOut(duration: 0.15))
-                : (library.heroZoom != nil ? HeroZoom.backdropCloseFade : .easeOut(duration: 0.15)),
-            value: library.lightboxAssetID != nil
-        )
         .animation(.spring(response: 0.28, dampingFraction: 0.84), value: library.activeToast)
         .preferredColorScheme(.dark)
         .background(WindowChromeConfigurator(topBarHeight: 48))

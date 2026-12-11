@@ -338,7 +338,7 @@ struct StudioVideoPlayerView: NSViewRepresentable {
     }
 }
 
-struct FilmstripThumb: View {
+struct FilmstripThumb: View, Equatable {
     let item: AssetItem
     let isActive: Bool
     var deferDiskLoad: Bool = false
@@ -346,10 +346,24 @@ struct FilmstripThumb: View {
 
     @ViewState private var thumb: NSImage?
 
+    nonisolated static func == (lhs: FilmstripThumb, rhs: FilmstripThumb) -> Bool {
+        lhs.item.id == rhs.item.id
+            && lhs.isActive == rhs.isActive
+            && lhs.deferDiskLoad == rhs.deferDiskLoad
+    }
+
+    init(item: AssetItem, isActive: Bool, deferDiskLoad: Bool = false, action: @escaping () -> Void) {
+        self.item = item
+        self.isActive = isActive
+        self.deferDiskLoad = deferDiskLoad
+        self.action = action
+        // Synchronously adopt RAM-hot preview so Frame 1 of open never triggers 25–40 @MainActor
+        // `@State` mutations right during HeroZoom peak launch acceleration.
+        _thumb = SwiftUI.State(initialValue: ThumbnailCache.shared.syncPreviewImage(for: item))
+    }
+
     var body: some View {
-        let displayThumb = thumb
-            ?? ThumbnailCache.shared.syncPreviewImage(for: item)
-            ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item)
+        let displayThumb = thumb ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item)
 
         Button(action: action) {
             Color.clear
@@ -376,11 +390,11 @@ struct FilmstripThumb: View {
         }
         .buttonStyle(.plain)
         .task(id: "\(item.id)|\(deferDiskLoad)") {
+            guard thumb == nil, !deferDiskLoad else { return }
             if let hot = ThumbnailCache.shared.syncPreviewImage(for: item) {
                 thumb = hot
                 return
             }
-            guard !deferDiskLoad else { return }
             let smallSize = CGFloat(ThumbnailCache.smallTier)
             thumb = await ThumbnailCache.shared.thumbnail(
                 for: item, maxPixelSize: smallSize, lane: .grid, highPriority: isActive

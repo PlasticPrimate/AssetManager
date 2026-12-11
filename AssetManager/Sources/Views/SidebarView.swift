@@ -137,40 +137,35 @@ struct SidebarView: View {
 
             Spacer(minLength: 8)
 
-            // Bottom-left icon controls matching the top-right toolbar icon style
-            HStack(spacing: 8) {
-                Button {
-                    library.selection = .settings
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 15.5))
-                        .foregroundStyle(library.selection == .settings ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                        .frame(width: 34, height: 30)
-                        .background(ToolbarActiveBox(isActive: library.selection == .settings))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Settings (⌘,)")
-
+            // Bottom-left icon bubbles (Downloads left, Settings right)
+            HStack(spacing: 10) {
                 Button {
                     library.selection = .downloads
                 } label: {
+                    let isActive = library.selection == .downloads
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "arrow.down.circle")
-                            .font(.system(size: 15.5))
+                            .font(.system(size: 17.5, weight: .regular))
                             .foregroundStyle(
                                 downloads.activeJobCount > 0
                                     ? StudioTheme.accentDownload
-                                    : (library.selection == .downloads ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                                    : (isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                             )
-                            .frame(width: 34, height: 30)
-                            .background(ToolbarActiveBox(isActive: library.selection == .downloads))
-                            .contentShape(Rectangle())
+                            .frame(width: 38, height: 38)
+                            .background(
+                                Circle()
+                                    .fill(isActive ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
+                                    .overlay(
+                                        Circle()
+                                            .stroke(isActive ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
+                                    )
+                            )
+                            .contentShape(Circle())
 
                         if downloads.activeJobCount > 0 {
                             Circle()
                                 .fill(StudioTheme.accentDownload)
-                                .frame(width: 5, height: 5)
+                                .frame(width: 6, height: 6)
                                 .offset(x: -5, y: 5)
                         }
                     }
@@ -178,10 +173,31 @@ struct SidebarView: View {
                 .buttonStyle(.plain)
                 .help(downloads.activeJobCount > 0 ? "Downloads (\(downloads.activeJobCount) active) · ⌘D" : "Downloads (⌘D)")
 
+                Button {
+                    library.selection = .settings
+                } label: {
+                    let isActive = library.selection == .settings
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 17.5, weight: .regular))
+                        .foregroundStyle(isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                        .frame(width: 38, height: 38)
+                        .background(
+                            Circle()
+                                .fill(isActive ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
+                                .overlay(
+                                    Circle()
+                                        .stroke(isActive ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
+                                )
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Settings (⌘,)")
+
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 12)
-            .padding(.bottom, 10)
+            .padding(.bottom, 12)
         }
         .frame(width: library.sidebarWidth)
         .background(StudioTheme.bgSidebar)

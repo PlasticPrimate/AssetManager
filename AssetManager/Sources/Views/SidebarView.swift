@@ -137,23 +137,51 @@ struct SidebarView: View {
 
             Spacer(minLength: 8)
 
-            // Bottom-Pinned Download Status Pill & Settings Pill
-            VStack(spacing: 6) {
-                DownloadStatusPill(
-                    downloads: downloads,
-                    isActive: library.selection == .downloads
-                ) {
+            // Bottom-left icon controls matching the top-right toolbar icon style
+            HStack(spacing: 8) {
+                Button {
                     library.selection = .downloads
-                }
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(
+                                downloads.activeJobCount > 0
+                                    ? StudioTheme.accentDownload
+                                    : (library.selection == .downloads ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                            )
+                            .frame(width: 30, height: 26)
+                            .background(ToolbarActiveBox(isActive: library.selection == .downloads))
+                            .contentShape(Rectangle())
 
-                SettingsSidebarPill(
-                    isActive: library.selection == .settings
-                ) {
-                    library.selection = .settings
+                        if downloads.activeJobCount > 0 {
+                            Circle()
+                                .fill(StudioTheme.accentDownload)
+                                .frame(width: 5, height: 5)
+                                .offset(x: -4, y: 4)
+                        }
+                    }
                 }
+                .buttonStyle(.plain)
+                .help(downloads.activeJobCount > 0 ? "Downloads (\(downloads.activeJobCount) active) · ⌘D" : "Downloads (⌘D)")
+
+                Button {
+                    library.selection = .settings
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(library.selection == .settings ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                        .frame(width: 30, height: 26)
+                        .background(ToolbarActiveBox(isActive: library.selection == .settings))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Settings (⌘,)")
+
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 12)
-            .padding(.bottom, 12)
+            .padding(.bottom, 10)
         }
         .frame(width: library.sidebarWidth)
         .background(StudioTheme.bgSidebar)
@@ -1012,72 +1040,4 @@ struct OutsideClickMonitor: NSViewRepresentable {
     }
 }
 
-struct DownloadStatusPill: View {
-    @Bindable var downloads: DownloadManager
-    let isActive: Bool
-    let action: () -> Void
 
-    var body: some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 7) {
-                    Image(systemName: "arrow.down.circle")
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundStyle(downloads.activeJobCount > 0 ? StudioTheme.accentDownload : StudioTheme.textSecondary)
-
-                    Text(downloads.activeJobCount > 0
-                         ? "\(downloads.activeJobCount) Downloading"
-                         : "Downloads")
-                        .font(StudioTheme.ui(12, weight: .medium))
-                        .foregroundStyle(StudioTheme.textPrimary)
-
-                    Spacer()
-
-                    if downloads.activeJobCount > 0 {
-                        Text(downloads.overallProgress > 0
-                             ? "\(Int(downloads.overallProgress * 100))%"
-                             : "Active")
-                            .font(StudioTheme.mono(10.5))
-                            .foregroundStyle(StudioTheme.textSecondary)
-                    } else {
-                        Text("⌘D")
-                            .font(StudioTheme.mono(10))
-                            .foregroundStyle(StudioTheme.textMuted)
-                    }
-                }
-
-                if downloads.activeJobCount > 0 {
-                    if downloads.overallProgress > 0 {
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule()
-                                    .fill(StudioTheme.bgChip)
-                                    .frame(height: 3)
-                                Capsule()
-                                    .fill(StudioTheme.accentDownload)
-                                    .frame(width: max(10, geo.size.width * downloads.overallProgress), height: 3)
-                            }
-                        }
-                        .frame(height: 3)
-                    } else {
-                        ProgressView()
-                            .progressViewStyle(.linear)
-                            .controlSize(.mini)
-                            .tint(StudioTheme.accentDownload)
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(isActive ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(isActive ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
-                    )
-            )
-        }
-        .buttonStyle(.plain)
-    }
-}

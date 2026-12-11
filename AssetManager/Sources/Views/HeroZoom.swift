@@ -717,3 +717,78 @@ struct HeroCardGap: View {
         .allowsHitTesting(false)
     }
 }
+
+/// GPU-driven darkroom backdrop for opening zoom flights, synced to the exact same Core Animation
+/// commit and clock as `HeroLayerHostView`. Eliminates the 1–2 frame lag where SwiftUI's heavier
+/// `LightboxView` fade hasn't started yet while the zooming photo is already halfway across bright
+/// neighboring cards.
+struct HeroBackdropLayer: NSViewRepresentable {
+    let zoom: HeroZoom
+
+    func makeNSView(context: Context) -> HeroBackdropHostView {
+        let view = HeroBackdropHostView()
+        view.apply(zoom: zoom)
+        return view
+    }
+
+    func updateNSView(_ nsView: HeroBackdropHostView, context: Context) {
+        nsView.apply(zoom: zoom)
+    }
+}
+
+final class HeroBackdropHostView: NSView {
+    private let backdropLayer = CALayer()
+    private var lastAppliedToken: UUID?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setup()
+    }
+
+    private func setup() {
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        backdropLayer.backgroundColor = NSColor(srgbRed: 10.0 / 255.0, green: 10.0 / 255.0, blue: 12.0 / 255.0, alpha: 1).cgColor
+        backdropLayer.opacity = 0
+        backdropLayer.actions = ["opacity": NSNull(), "bounds": NSNull(), "position": NSNull(), "frame": NSNull()]
+        layer?.addSublayer(backdropLayer)
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backdropLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    func apply(zoom: HeroZoom) {
+        guard lastAppliedToken != zoom.token else { return }
+        lastAppliedToken = zoom.token
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backdropLayer.frame = bounds
+        backdropLayer.removeAnimation(forKey: "backdropFade")
+        guard zoom.isOpening, zoom.isAnimated else {
+            backdropLayer.opacity = 0
+            CATransaction.commit()
+            return
+        }
+        let currentOpacity = backdropLayer.presentation()?.opacity ?? backdropLayer.opacity
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = currentOpacity
+        fade.toValue = Float(1.0)
+        fade.duration = 0.22
+        fade.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1.0, 0.32, 1.0)
+        fade.isRemovedOnCompletion = true
+        backdropLayer.opacity = 1.0
+        backdropLayer.add(fade, forKey: "backdropFade")
+        CATransaction.commit()
+    }
+}

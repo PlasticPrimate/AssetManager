@@ -172,11 +172,17 @@ struct MainWindowView: View {
             }
             .zIndex(18)
 
-            // Covers the card whose picture is zooming (HeroZoom.swift)
+            // Covers the card whose picture is zooming + GPU-synced darkroom backdrop (HeroZoom.swift)
             if let hero = library.heroZoom {
                 HeroCardGap(rect: hero.cardRect, clipRect: hero.cardClipRect)
                     .transition(.identity)
                     .zIndex(19)
+                HeroBackdropLayer(zoom: hero)
+                    .id(hero.flightID)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .transition(.identity)
+                    .zIndex(19.5)
             }
 
             // Full-Window Lightbox Darkroom Focus Mode

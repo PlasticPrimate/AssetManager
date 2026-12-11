@@ -60,7 +60,7 @@ struct LightboxView: View {
     private static var topBarChromeTransition: AnyTransition {
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return .opacity }
         return .asymmetric(
-            insertion: .opacity.combined(with: .offset(y: -4)),
+            insertion: .opacity.combined(with: .offset(y: -16)),
             removal: .opacity
         )
     }
@@ -68,7 +68,7 @@ struct LightboxView: View {
     private static var filmstripChromeTransition: AnyTransition {
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return .opacity }
         return .asymmetric(
-            insertion: .opacity.combined(with: .offset(y: 8)),
+            insertion: .opacity.combined(with: .offset(y: 28)),
             removal: .opacity
         )
     }
@@ -200,7 +200,7 @@ struct LightboxView: View {
             withTransaction(t) {
                 isStageReady = true
             }
-            withAnimation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.18)) {
+            withAnimation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.24)) {
                 isOpeningChromeReady = true
             }
         }

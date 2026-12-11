@@ -31,6 +31,7 @@ struct CatalogSnapshot: Sendable {
     var assets: [AssetItem] = []
     var subfolders: [UUID: [FolderNode]] = [:]
     var favorites: Set<String> = []
+    var assetColors: [String: UInt32] = [:]
     var customOrderByView: [String: [String]] = [:]
     var columnMemory: [String: [String: Int]] = [:]
     var mosaicRoles: [String: [String: Int]] = [:]
@@ -164,6 +165,26 @@ final class CatalogStore: @unchecked Sendable {
         }
     }
 
+    func saveAssetColors(_ colors: [String: UInt32]) {
+        guard !colors.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                try self.upsertAssetColorsBatchLocked(colors)
+            }
+        }
+    }
+
+    func replaceAssetColors(_ colors: [String: UInt32]) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                try self.execute("DELETE FROM asset_colors;")
+                try self.upsertAssetColorsBatchLocked(colors)
+            }
+        }
+    }
+
     func saveLibrarySidebar(_ sidebar: PersistedLibrarySidebar) {
         queue.async { [weak self] in
             self?.writeKVLocked("library_sidebar", value: sidebar)
@@ -267,6 +288,10 @@ final class CatalogStore: @unchecked Sendable {
         CREATE INDEX IF NOT EXISTS idx_assets_root_id ON assets(root_id);
         CREATE TABLE IF NOT EXISTS favorites (
             path TEXT PRIMARY KEY
+        );
+        CREATE TABLE IF NOT EXISTS asset_colors (
+            path TEXT PRIMARY KEY,
+            color_key INTEGER NOT NULL
         );
         """
         if sqlite3_exec(handle, schema, nil, nil, nil) != SQLITE_OK {
@@ -523,6 +548,26 @@ final class CatalogStore: @unchecked Sendable {
         }
     }
 
+    private func upsertAssetColorsBatchLocked(_ colors: [String: UInt32]) throws {
+        guard !colors.isEmpty else { return }
+        guard let db else { throw SQLiteError(message: "Catalog database is closed") }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO asset_colors(path, color_key) VALUES (?, ?);", -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteError(message: lastErrorMessage())
+        }
+        for (path, colorKey) in colors {
+            sqlite3_bind_text(stmt, 1, path, -1, sqliteTransient)
+            sqlite3_bind_int64(stmt, 2, Int64(colorKey))
+            let stepResult = sqlite3_step(stmt)
+            guard stepResult == SQLITE_DONE else {
+                throw SQLiteError(message: lastErrorMessage())
+            }
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
+    }
+
     private func writeKVLocked<T: Encodable>(_ key: String, value: T) {
         inTransactionLocked {
             try setKVJSONLocked(key, value: value)
@@ -683,6 +728,22 @@ final class CatalogStore: @unchecked Sendable {
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     if let path = columnString(stmt, 0) {
                         snap.favorites.insert(path)
+                    }
+                }
+            }
+        }
+
+        // Perceptual OKLCH color sort keys
+        do {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            if sqlite3_prepare_v2(db, "SELECT path, color_key FROM asset_colors;", -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let path = columnString(stmt, 0) {
+                        let raw = sqlite3_column_int64(stmt, 1)
+                        if raw >= 0 && raw <= Int64(UInt32.max) {
+                            snap.assetColors[path] = UInt32(raw)
+                        }
                     }
                 }
             }

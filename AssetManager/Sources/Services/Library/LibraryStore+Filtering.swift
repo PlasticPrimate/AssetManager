@@ -316,6 +316,22 @@ extension LibraryStore {
                 let cmp = $0.name.localizedStandardCompare($1.name)
                 return cmp != .orderedSame ? cmp == .orderedDescending : $0.item.id < $1.item.id
             }.map(\.item)
+        case .colorAsc, .colorDesc:
+            let ascending = (sortOrder == .colorAsc)
+            let keyed = matched.map { (item: $0, color: colorKeyByPath[$0.id]) }
+            return keyed.sorted { a, b in
+                switch (a.color, b.color) {
+                case let (ca?, cb?):
+                    if ca != cb { return ascending ? (ca < cb) : (ca > cb) }
+                    return a.item.dateAdded != b.item.dateAdded ? a.item.dateAdded > b.item.dateAdded : a.item.id < b.item.id
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                case (nil, nil):
+                    return a.item.dateAdded != b.item.dateAdded ? a.item.dateAdded > b.item.dateAdded : a.item.id < b.item.id
+                }
+            }.map(\.item)
         case .custom:
             guard let order = customOrderByView[currentViewKey], !order.isEmpty else {
                 return matched.sorted { $0.dateModified != $1.dateModified ? $0.dateModified > $1.dateModified : $0.id < $1.id }

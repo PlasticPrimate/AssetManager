@@ -261,6 +261,8 @@ final class LibraryStore {
     var previewPrep: PreviewPrepProgress?
     @ObservationIgnored var previewPrepTask: Task<Void, Never>?
     @ObservationIgnored var microWarmTask: Task<Void, Never>?
+    @ObservationIgnored var colorKeyByPath: [String: UInt32] = [:]
+    @ObservationIgnored var colorWarmTask: Task<Void, Never>?
     @ObservationIgnored var scanToken = 0
     /// Per-root scan generation so an older slow scan can never replace a newer scan's results.
     @ObservationIgnored var scanGenerationByRoot: [UUID: Int] = [:]

@@ -261,7 +261,7 @@ struct ToolbarActiveBox: View {
     }
 }
 
-/// App-styled Sort menu: Alphabetical, Date, Custom. Choosing the active option again flips its direction.
+/// App-styled Sort menu: Alphabetical, Date, Color, Custom. Choosing the active option again flips its direction.
 struct SortMenuView: View {
     @Bindable var library: LibraryStore
 

@@ -761,6 +761,82 @@ actor ThumbnailCache {
         }
     }
 
+    /// Extracts perceptual OKLCH `ColorSortKey`s in parallel using **only local RAM and SSD caches**
+    /// (micro-thumbnails -> compressed micro blobs -> cached 560px RAM/SSD previews, zero NAS reads).
+    nonisolated func extractColorKeys(for items: [AssetItem]) async -> [String: UInt32] {
+        guard !items.isEmpty else { return [:] }
+        let smallTier = Self.smallTier
+        let existingFiles = savedDiskFilenames()
+        let diskDir = diskCacheDir
+        let prefix = Self.cacheFilePrefix
+
+        let work: [(id: String, key: String)] = items.map { ($0.id, cacheKey(for: $0, size: smallTier)) }
+
+        func localCGImage(for key: String) -> CGImage? {
+            if let micro = microMemoryCache.object(forKey: key),
+               let cg = micro.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                return cg
+            }
+            if let blob = microBlobs.data(forKey: key),
+               let micro = MicroThumbnailStore.decodeBlob(blob),
+               let cg = micro.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                return cg
+            }
+            if let small = smallMemoryCache.object(forKey: key),
+               let cg = small.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                return cg
+            }
+            let jpgName = "\(prefix)\(key).jpg"
+            let pngName = "\(prefix)\(key).png"
+            let url: URL?
+            if existingFiles.contains(jpgName) {
+                url = diskDir.appendingPathComponent(jpgName)
+            } else if existingFiles.contains(pngName) {
+                url = diskDir.appendingPathComponent(pngName)
+            } else {
+                url = nil
+            }
+            guard let url, let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 64,
+                kCGImageSourceCreateThumbnailWithTransform: true
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(src, 0, nil)
+        }
+
+        return await withTaskGroup(of: (String, UInt32)?.self, returning: [String: UInt32].self) { group in
+            var results: [String: UInt32] = [:]
+            results.reserveCapacity(work.count)
+            var next = 0
+            let concurrency = min(8, work.count)
+            for _ in 0..<concurrency {
+                let entry = work[next]; next += 1
+                group.addTask {
+                    guard let cg = localCGImage(for: entry.key),
+                          let key = ColorSortKey.extract(from: cg) else { return nil }
+                    return (entry.id, key.packed)
+                }
+            }
+            while let pair = await group.next() {
+                if let pair {
+                    results[pair.0] = pair.1
+                }
+                if Task.isCancelled { group.cancelAll(); break }
+                if next < work.count {
+                    let entry = work[next]; next += 1
+                    group.addTask {
+                        guard let cg = localCGImage(for: entry.key),
+                              let key = ColorSortKey.extract(from: cg) else { return nil }
+                        return (entry.id, key.packed)
+                    }
+                }
+            }
+            return results
+        }
+    }
+
     /// Snapshot of all filenames currently saved in the local disk cache (one directory read instead of
     /// thousands of per-file `stat()` calls when checking which assets need background preparation).
     nonisolated func savedDiskFilenames() -> Set<String> {

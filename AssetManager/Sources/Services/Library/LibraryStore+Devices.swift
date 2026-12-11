@@ -263,6 +263,13 @@ extension LibraryStore {
                 return
             }
             sortOrder = .dateNewest
+        case .color:
+            if sortOrder.kind == .color {
+                sortOrder = sortOrder == .colorAsc ? .colorDesc : .colorAsc
+                return
+            }
+            sortOrder = .colorAsc
+            warmColorSortKeys()
         case .custom:
             if sortOrder == .custom { return }
             // Never arranged here: start from the full view's current order, so nothing jumps and

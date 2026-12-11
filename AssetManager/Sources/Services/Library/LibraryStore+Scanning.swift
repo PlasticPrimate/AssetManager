@@ -205,8 +205,42 @@ extension LibraryStore {
         }
         let batch = ordered
         guard !batch.isEmpty else { return }
-        microWarmTask = Task.detached(priority: .userInitiated) {
+        microWarmTask = Task.detached(priority: .userInitiated) { [weak self] in
             await ThumbnailCache.shared.warmMicroThumbnails(for: batch)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                self?.warmColorSortKeys()
+            }
+        }
+    }
+
+    /// Computes missing perceptual OKLCH color sort keys from local micro-thumbnails/previews
+    /// (zero NAS reads) and persists them to `catalog.sqlite`.
+    func warmColorSortKeys() {
+        colorWarmTask?.cancel()
+        var seen = Set<String>()
+        seen.reserveCapacity(allAssets.count)
+        var missing: [AssetItem] = []
+        missing.reserveCapacity(allAssets.count)
+        for item in filteredAssets where colorKeyByPath[item.id] == nil && seen.insert(item.id).inserted {
+            missing.append(item)
+        }
+        for item in allAssets where colorKeyByPath[item.id] == nil && seen.insert(item.id).inserted {
+            missing.append(item)
+        }
+        guard !missing.isEmpty else { return }
+        let batch = missing
+        colorWarmTask = Task.detached(priority: .utility) { [weak self] in
+            let extracted = await ThumbnailCache.shared.extractColorKeys(for: batch)
+            guard !Task.isCancelled, !extracted.isEmpty else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.colorKeyByPath.merge(extracted) { _, new in new }
+                self.catalog.saveAssetColors(extracted)
+                if self.sortOrder.kind == .color {
+                    self.invalidateFilteredData()
+                }
+            }
         }
     }
 

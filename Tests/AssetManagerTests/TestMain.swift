@@ -1397,6 +1397,88 @@ struct AssetManagerTestMain {
                 "Legacy thumbnail sweep removes pre-v2 and leftover >560px files while preserving 560px grid thumbnails",
                 "removed=\(sweepCount) smallKept=\(smallKept) largeGone=\(largeGone) legacyGone=\(legacyGone)"
             )
+
+            // OKLCH perceptual color sort: spectrum order (Red -> Yellow -> Green -> Blue -> Purple -> White -> Gray -> Black),
+            // light -> dark inside a band, poster chromatic preference, SQLite persistence, and reversal keeping unanalyzed last.
+            func makeSolidCGImage(r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat = 1.0, accentR: CGFloat? = nil, accentG: CGFloat? = nil, accentB: CGFloat? = nil) -> CGImage {
+                let cs = CGColorSpaceCreateDeviceRGB()
+                let ctx = CGContext(data: nil, width: 24, height: 24, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+                ctx.setFillColor(CGColor(colorSpace: cs, components: [r, g, b, a])!)
+                ctx.fill(CGRect(x: 0, y: 0, width: 24, height: 24))
+                if let ar = accentR, let ag = accentG, let ab = accentB {
+                    // 25% focal color patch (6x24) over 75% background (e.g. poster on paper-white)
+                    ctx.setFillColor(CGColor(colorSpace: cs, components: [ar, ag, ab, 1.0])!)
+                    ctx.fill(CGRect(x: 0, y: 0, width: 6, height: 24))
+                }
+                return ctx.makeImage()!
+            }
+            let kLightRed = ColorSortKey.extract(from: makeSolidCGImage(r: 1.0, g: 0.45, b: 0.45))!
+            let kDarkRed = ColorSortKey.extract(from: makeSolidCGImage(r: 0.55, g: 0.05, b: 0.05))!
+            let kYellow = ColorSortKey.extract(from: makeSolidCGImage(r: 0.95, g: 0.9, b: 0.1))!
+            let kGreen = ColorSortKey.extract(from: makeSolidCGImage(r: 0.1, g: 0.75, b: 0.2))!
+            let kBlue = ColorSortKey.extract(from: makeSolidCGImage(r: 0.1, g: 0.25, b: 0.95))!
+            let kWhite = ColorSortKey.extract(from: makeSolidCGImage(r: 0.98, g: 0.98, b: 0.98))!
+            let kGray = ColorSortKey.extract(from: makeSolidCGImage(r: 0.5, g: 0.5, b: 0.5))!
+            let kBlack = ColorSortKey.extract(from: makeSolidCGImage(r: 0.04, g: 0.04, b: 0.04))!
+            let kPosterRed = ColorSortKey.extract(from: makeSolidCGImage(r: 0.98, g: 0.98, b: 0.98, accentR: 0.9, accentG: 0.1, accentB: 0.1))!
+            let kStickerBlue = ColorSortKey.extract(from: makeSolidCGImage(r: 0, g: 0, b: 0, a: 0, accentR: 0.1, accentG: 0.25, accentB: 0.95))!
+
+            let spectrumOK = kLightRed < kDarkRed
+                && kDarkRed < kYellow
+                && kYellow < kGreen
+                && kGreen < kBlue
+                && kBlue < kWhite
+                && kWhite < kGray
+                && kGray < kBlack
+                && !kLightRed.isNeutral && kWhite.isNeutral && kGray.isNeutral && kBlack.isNeutral
+            let posterAndStickerOK = !kPosterRed.isNeutral && kPosterRed.hueBand == kDarkRed.hueBand
+                && !kStickerBlue.isNeutral && kStickerBlue.hueBand == kBlue.hueBand
+
+            let colorDir = tempBase.appendingPathComponent("ColorSortCat", isDirectory: true)
+            let colorDefs = UserDefaults(suiteName: "com.test.am.colorsort.\(UUID().uuidString)")!
+            let colorCat = CatalogStore(directory: colorDir, userDefaults: colorDefs)
+            let cRootID = UUID()
+            let now = Date()
+            let mkItem: (String) -> AssetItem = { name in
+                AssetItem(
+                    url: colorDir.appendingPathComponent(name), rootID: cRootID,
+                    filename: name, fileExtension: "jpg", mediaType: .image,
+                    fileSize: 100, dateModified: now, dateAdded: now,
+                    pixelWidth: 100, pixelHeight: 100, durationSeconds: nil,
+                    sourceURL: nil, sourceTool: nil
+                )
+            }
+            let itemBlue = mkItem("blue.jpg")
+            let itemRed = mkItem("red.jpg")
+            let itemBlack = mkItem("black.jpg")
+            let itemUnanalyzed = mkItem("unanalyzed.jpg")
+            colorCat.saveAssetColors([
+                itemBlue.id: kBlue.packed,
+                itemRed.id: kLightRed.packed,
+                itemBlack.id: kBlack.packed
+            ])
+            colorCat.flush()
+            let reloadedColors = CatalogStore(directory: colorDir, userDefaults: colorDefs).loadSnapshot().assetColors
+            let persistedOK = reloadedColors[itemRed.id] == kLightRed.packed
+                && reloadedColors[itemBlue.id] == kBlue.packed
+                && reloadedColors[itemBlack.id] == kBlack.packed
+
+            let colorLib = LibraryStore(catalog: colorCat, startMonitoring: false)
+            colorLib.roots = [StorageRoot(storedID: cRootID, name: "C", path: colorDir.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)]
+            colorLib.allAssets = [itemUnanalyzed, itemBlack, itemBlue, itemRed]
+            colorLib.colorKeyByPath = reloadedColors
+            colorLib.chooseSort(.color)
+            let ascOrder = colorLib.filteredAssets.map(\.filename)
+            colorLib.chooseSort(.color)
+            let descOrder = colorLib.filteredAssets.map(\.filename)
+            let libSortOK = ascOrder == ["red.jpg", "blue.jpg", "black.jpg", "unanalyzed.jpg"]
+                && descOrder == ["black.jpg", "blue.jpg", "red.jpg", "unanalyzed.jpg"]
+
+            TestRunner.check(
+                spectrumOK && posterAndStickerOK && persistedOK && libSortOK,
+                "OKLCH Color sort orders spectrum light->dark + neutrals last, preserves poster/sticker hues, persists in SQLite, and keeps unanalyzed items last",
+                "spectrum=\(spectrumOK) posterSticker=\(posterAndStickerOK) persisted=\(persistedOK) libSort=\(libSortOK) asc=\(ascOrder) desc=\(descOrder)"
+            )
         }
     }
 }

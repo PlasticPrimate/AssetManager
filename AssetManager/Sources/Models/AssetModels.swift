@@ -500,14 +500,15 @@ enum GridViewMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// The three choices in the Sort menu. Alphabetical and Date flip direction when chosen again.
+/// The four choices in the Sort menu. Alphabetical, Date, and Color flip direction when chosen again.
 enum SortKind: CaseIterable, Sendable {
-    case alphabetical, date, custom
+    case alphabetical, date, color, custom
 
     var title: String {
         switch self {
         case .alphabetical: return "Alphabetical"
         case .date: return "Date"
+        case .color: return "Color"
         case .custom: return "Custom"
         }
     }
@@ -516,6 +517,7 @@ enum SortKind: CaseIterable, Sendable {
         switch self {
         case .alphabetical: return "textformat"
         case .date: return "calendar"
+        case .color: return "paintpalette"
         case .custom: return "hand.draw"
         }
     }
@@ -526,6 +528,8 @@ enum AssetSortOrder: String, CaseIterable, Identifiable, Sendable {
     case dateOldest
     case nameAsc
     case nameDesc
+    case colorAsc
+    case colorDesc
     case custom
 
     var id: String { rawValue }
@@ -534,12 +538,13 @@ enum AssetSortOrder: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .nameAsc, .nameDesc: return .alphabetical
         case .dateNewest, .dateOldest: return .date
+        case .colorAsc, .colorDesc: return .color
         case .custom: return .custom
         }
     }
 
-    /// Z→A or oldest first (the second click).
-    var isReversed: Bool { self == .nameDesc || self == .dateOldest }
+    /// Z→A, oldest first, or reversed color spectrum (the second click).
+    var isReversed: Bool { self == .nameDesc || self == .dateOldest || self == .colorDesc }
 }
 
 enum AssetMediaType: String, Codable, Sendable {

@@ -404,6 +404,48 @@ struct AssetManagerTestMain {
                 "down=\(downOK) noUp=\(noUpOK) wrong=\(ignoredWrongID) mid=\(upgradedMid) full=\(upgradedFull) noDown=\(resistedDowngrade) tok=\(tokenPreserved) noMidAir=\(blockedMidAirSwap)"
             )
 
+            // 6b. HeroBackdropHostView drives the sole GPU darkroom fade on open, stays 0 pre-lift/on normal close,
+            // and animates out smoothly if an open is reversed mid-flight.
+            let backdropHost = HeroBackdropHostView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+            let preLiftHero = HeroZoom(
+                flightID: UUID(), assetID: "/tmp/p.jpg", image: img560,
+                fromRect: CGRect(x: 10, y: 10, width: 100, height: 100), fromCornerRadius: 6,
+                rect: CGRect(x: 10, y: 10, width: 100, height: 100), cornerRadius: 6,
+                cardRect: CGRect(x: 10, y: 10, width: 100, height: 100),
+                isAnimated: false, isOpening: true
+            )
+            backdropHost.apply(zoom: preLiftHero)
+            let preLiftClear = backdropHost.backdropLayer.opacity == 0 && backdropHost.backdropLayer.animation(forKey: "backdropFade") == nil
+
+            var openHero = preLiftHero
+            openHero.token = UUID()
+            openHero.isAnimated = true
+            backdropHost.apply(zoom: openHero)
+            let openAnimatesToOpaque = backdropHost.backdropLayer.opacity == 1.0 && backdropHost.backdropLayer.animation(forKey: "backdropFade") != nil
+
+            var reverseHero = openHero
+            reverseHero.token = UUID()
+            reverseHero.isOpening = false
+            backdropHost.apply(zoom: reverseHero)
+            let reverseFadesOut = backdropHost.backdropLayer.opacity == 0 && backdropHost.backdropLayer.animation(forKey: "backdropFade") != nil
+
+            let freshCloseHost = HeroBackdropHostView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+            let normalCloseHero = HeroZoom(
+                flightID: UUID(), assetID: "/tmp/p.jpg", image: img560,
+                fromRect: CGRect(x: 100, y: 100, width: 400, height: 400), fromCornerRadius: 0,
+                rect: CGRect(x: 10, y: 10, width: 100, height: 100), cornerRadius: 6,
+                cardRect: CGRect(x: 10, y: 10, width: 100, height: 100),
+                isAnimated: true, isOpening: false
+            )
+            freshCloseHost.apply(zoom: normalCloseHero)
+            let normalCloseStaysClear = freshCloseHost.backdropLayer.opacity == 0 && freshCloseHost.backdropLayer.animation(forKey: "backdropFade") == nil
+
+            TestRunner.check(
+                preLiftClear && openAnimatesToOpaque && reverseFadesOut && normalCloseStaysClear,
+                "HeroBackdropHostView syncs GPU darkroom fade on open, handles mid-flight reversal, and stays idle on normal close",
+                "pre=\(preLiftClear) open=\(openAnimatesToOpaque) rev=\(reverseFadesOut) close=\(normalCloseStaysClear)"
+            )
+
             // 7. HeroZoom.awaitWithBudget returns fast decodes immediately and caps slow decodes cleanly
             let fastVal = await HeroZoom.awaitWithBudget(milliseconds: 150) {
                 try? await Task.sleep(for: .milliseconds(15))

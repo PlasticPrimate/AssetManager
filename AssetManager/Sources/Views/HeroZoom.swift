@@ -737,7 +737,7 @@ struct HeroBackdropLayer: NSViewRepresentable {
 }
 
 final class HeroBackdropHostView: NSView {
-    private let backdropLayer = CALayer()
+    let backdropLayer = CALayer()
     private var lastAppliedToken: UUID?
 
     override init(frame frameRect: NSRect) {

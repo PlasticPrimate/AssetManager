@@ -519,7 +519,7 @@ enum SortKind: CaseIterable, Sendable {
         case .alphabetical: return "textformat"
         case .date: return "calendar"
         case .color: return "paintpalette"
-        case .fileSize: return "scalemass"
+        case .fileSize: return "internaldrive"
         case .custom: return "hand.draw"
         }
     }

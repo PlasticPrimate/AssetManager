@@ -72,6 +72,11 @@ struct HeroZoom: Equatable {
         /// Close selection border + bottom title scrim fade softly into place during the second half of the shrink.
         static let closeScrimDelay: CFTimeInterval = 0.14
         static let closeScrimDuration: CFTimeInterval = 0.16
+        /// Heavy `ZoomableImageScrollView` mounts only once the 0.42s spring is ~99.5% settled (`350ms`),
+        /// keeping `70ms` (~4 frames) ahead of handoff while never dropping a frame during visible glide.
+        static let stageMountDelayMs: Int = 350
+        /// Neighbor preloading waits until after the 0.42s flight has fully landed.
+        static let neighborPreloadDelayMs: Int = 460
 
         static func topBarDissolve(
             showing: Bool,
@@ -608,6 +613,7 @@ final class HeroLayerHostView: NSView {
         imageLayer.contentsScale = scale
         imageLayer.masksToBounds = true
         imageLayer.cornerCurve = .continuous
+        imageLayer.allowsEdgeAntialiasing = true
 
         titleScrimLayer.backgroundColor = NSColor.black.withAlphaComponent(0.74).cgColor
         titleScrimLayer.contentsScale = scale
@@ -631,6 +637,7 @@ final class HeroLayerHostView: NSView {
         borderLayer.borderWidth = Self.selectionStrokeWidth
         borderLayer.borderColor = Self.accentFocusCGColor
         borderLayer.cornerCurve = .continuous
+        borderLayer.allowsEdgeAntialiasing = true
         borderLayer.opacity = 0
         borderLayer.contentsScale = scale
         borderLayer.actions = [
@@ -687,13 +694,15 @@ final class HeroLayerHostView: NSView {
         let endPos = endGeom.position
         let endRadius = max(0, zoom.cornerRadius)
 
-        // Texture upgrade mid-flight: swap CGImage silently without disturbing the running GPU animation.
-        if currentImage !== image || imageLayer.contentsScale != scale {
+        // Hold one steady GPU texture during an active flight so nothing can re-upload or flash mid-glide.
+        let isFlying = imageLayer.animation(forKey: "heroFlight") != nil
+        let needsTextureSwap = currentImage !== image && (!isFlying || currentImage == nil)
+        if needsTextureSwap || imageLayer.contentsScale != scale {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             ZoomableImageScrollView.configureLayerFiltering(imageLayer, gravity: .resizeAspectFill)
             imageLayer.contentsScale = scale
-            if currentImage !== image {
+            if needsTextureSwap {
                 currentImage = image
                 imageLayer.contents = image.cgImage(forProposedRect: nil, context: nil, hints: nil) ?? image
             }
@@ -825,32 +834,44 @@ final class HeroLayerHostView: NSView {
         // (fades out on open lift-off, and fades smoothly back in during the second half of close landing).
         if let title = zoom.titleText, !title.isEmpty {
             let barH: CGFloat = 27
+            let scrimStartBounds: CGRect
+            let scrimStartPos: CGPoint
+            let scrimStartOpacity: Float
+            if isReversal, let sp = titleScrimLayer.presentation() {
+                scrimStartBounds = sp.bounds
+                scrimStartPos = sp.position
+                scrimStartOpacity = sp.opacity
+            } else {
+                scrimStartBounds = CGRect(x: 0, y: 0, width: startBounds.width, height: barH)
+                scrimStartPos = CGPoint(x: startBounds.width / 2, y: barH / 2)
+                scrimStartOpacity = zoom.isOpening ? 1.0 : 0.0
+            }
             layoutTitleScrim(forWidth: endBounds.width, text: title)
             titleScrimLayer.removeAnimation(forKey: "titleFade")
 
             let scrimBounds = HeroZoom.makeSpringAnimation(
                 keyPath: "bounds",
-                from: NSValue(rect: CGRect(x: 0, y: 0, width: startBounds.width, height: barH)),
+                from: NSValue(rect: scrimStartBounds),
                 to: NSValue(rect: CGRect(x: 0, y: 0, width: endBounds.width, height: barH))
             )
             let scrimPos = HeroZoom.makeSpringAnimation(
                 keyPath: "position",
-                from: NSValue(point: CGPoint(x: startBounds.width / 2, y: barH / 2)),
+                from: NSValue(point: scrimStartPos),
                 to: NSValue(point: CGPoint(x: endBounds.width / 2, y: barH / 2))
             )
 
             let fade = CABasicAnimation(keyPath: "opacity")
             if zoom.isOpening {
-                fade.fromValue = Float(1.0)
+                fade.fromValue = scrimStartOpacity
                 fade.toValue = Float(0.0)
                 fade.beginTime = 0
                 fade.duration = 0.14
                 fade.fillMode = .forwards
                 titleScrimLayer.opacity = 0
             } else {
-                fade.fromValue = Float(0.0)
+                fade.fromValue = scrimStartOpacity
                 fade.toValue = Float(1.0)
-                fade.beginTime = HeroZoom.ChromeTiming.closeScrimDelay
+                fade.beginTime = (isReversal && scrimStartOpacity > 0.01) ? 0 : HeroZoom.ChromeTiming.closeScrimDelay
                 fade.duration = HeroZoom.ChromeTiming.closeScrimDuration
                 fade.fillMode = .both
                 titleScrimLayer.opacity = 1

@@ -508,10 +508,27 @@ struct AssetManagerTestMain {
                 && abs(oddMaxX - 509.0) < 0.001
                 && abs(oddMinY - (800 - 401.5)) < 0.001
                 && abs(oddMaxY - (800 - 160.0)) < 0.001
+            // Mid-flight texture lock & smooth glide stability: HeroLayerHostView must refuse texture
+            // replacement while heroFlight is active, enable edge antialiasing, and defer heavy stage mount past 320ms.
+            let contentsBefore = heroHost.imageLayer.contents as AnyObject?
+            heroHost.apply(
+                zoom: normalCloseHero,
+                image: img3200,
+                containerSize: CGSize(width: 800, height: 600),
+                origin: .zero,
+                onComplete: { _ in }
+            )
+            let contentsAfter = heroHost.imageLayer.contents as AnyObject?
+            let glideStableOK = (contentsBefore === contentsAfter)
+                && heroHost.imageLayer.allowsEdgeAntialiasing
+                && heroHost.borderLayer.allowsEdgeAntialiasing
+                && HeroZoom.ChromeTiming.stageMountDelayMs >= 320
+                && HeroZoom.ChromeTiming.stageMountDelayMs <= Int(HeroZoom.flightDuration * 1000) - 50
+                && HeroZoom.ChromeTiming.neighborPreloadDelayMs > Int(HeroZoom.flightDuration * 1000)
             TestRunner.check(
-                timingOK && singleDarkroomOK && borderAlignedOK && oddEdgesOK,
-                "Viewer transition contract prevents top-bar overlap, lingering close chrome, duplicate darkroom bands, and border/edge catch",
-                "timingOK=\(timingOK) revDur=\(revAnimDuration) bgDarkroomCount=\(bgDarkroomCount) borderAligned=\(borderAlignedOK) oddEdges=\(oddEdgesOK)"
+                timingOK && singleDarkroomOK && borderAlignedOK && oddEdgesOK && glideStableOK,
+                "Viewer transition contract prevents top-bar overlap, lingering close chrome, duplicate darkroom bands, border/edge catch, and mid-glide instability",
+                "timingOK=\(timingOK) revDur=\(revAnimDuration) bgDarkroomCount=\(bgDarkroomCount) borderAligned=\(borderAlignedOK) oddEdges=\(oddEdgesOK) glideStable=\(glideStableOK)"
             )
 
             // 7. HeroZoom.awaitWithBudget returns fast decodes immediately and caps slow decodes cleanly

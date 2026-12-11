@@ -211,10 +211,10 @@ struct LightboxView: View {
                 isOpeningChromeReady = true
                 return
             }
-            // Wait until the spring flight is ~97% settled (~240ms) before mounting heavy
+            // Wait until the 0.42s spring flight is ~99.5% settled (350ms) before mounting heavy
             // ZoomableImageScrollView alone (with animations disabled so handoff never dips dark
-            // and never shares a frame with filmstrip launch).
-            try? await Task.sleep(for: .milliseconds(240))
+            // and never drops a frame while the image is still visibly gliding).
+            try? await Task.sleep(for: .milliseconds(HeroZoom.ChromeTiming.stageMountDelayMs))
             guard !Task.isCancelled else { return }
             var t = Transaction()
             t.disablesAnimations = true
@@ -379,7 +379,7 @@ struct LightboxView: View {
             // Never compete with the 0.42s spring open flight on either local or NAS folders:
             // wait until the flight has landed before warming neighbors.
             if library.heroZoom != nil || library.pendingHeroOpen != nil {
-                try? await Task.sleep(for: .milliseconds(460))
+                try? await Task.sleep(for: .milliseconds(HeroZoom.ChromeTiming.neighborPreloadDelayMs))
                 guard !Task.isCancelled else { return }
             }
             preloadNeighbors()

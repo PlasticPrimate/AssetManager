@@ -57,14 +57,6 @@ struct LightboxView: View {
         return (parent, library.displayName(for: asset))
     }
 
-    private static var topBarChromeTransition: AnyTransition {
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return .opacity }
-        return .asymmetric(
-            insertion: .opacity.combined(with: .offset(y: -16)),
-            removal: .opacity
-        )
-    }
-
     private static var filmstripChromeTransition: AnyTransition {
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return .opacity }
         return .asymmetric(
@@ -77,15 +69,8 @@ struct LightboxView: View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
                 if !isChromeless {
-                    ZStack {
-                        Color.clear
-                        if !deferHeavyOpenChrome {
-                            topBar
-                                .transition(Self.topBarChromeTransition)
-                        }
-                    }
-                    .frame(height: 48)
-                    .clipped()
+                    topBar
+                        .transition(.opacity)
                 }
 
                 if !isChromeless && isEditBarVisible && asset.mediaType == .image {

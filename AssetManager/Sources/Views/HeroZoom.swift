@@ -253,10 +253,13 @@ extension LibraryStore {
         lightboxAssetID = itemID
     }
 
-    /// Monotonically upgrades the flying hero texture (e.g. 560px -> 1,600px -> 3,200px) without
-    /// touching `heroZoom`'s animated geometry or token.
+    /// Monotonically upgrades the pre-flight hero texture (e.g. 560px -> 1,600px -> 3,200px) before
+    /// lift-off without touching `heroZoom`'s geometry or token. Once the GPU flight is in the air
+    /// (`isAnimated == true`), holds one steady texture so mid-air swaps never cause a flash; the
+    /// background decode still warms `ThumbnailCache` so `LightboxView` shows full-res on landing.
     func upgradeHeroZoomImage(for assetID: String, image: NSImage) {
         guard heroZoom?.assetID == assetID || pendingHeroOpen?.assetID == assetID else { return }
+        if heroZoom?.isAnimated == true { return }
         let current = heroZoomImage ?? heroZoom?.image ?? pendingHeroOpen?.image
         if let current, ThumbnailCache.cost(of: image) <= ThumbnailCache.cost(of: current) {
             return

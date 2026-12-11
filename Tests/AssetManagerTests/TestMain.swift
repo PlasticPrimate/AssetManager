@@ -393,11 +393,15 @@ struct AssetManagerTestMain {
             lib.upgradeHeroZoomImage(for: "/tmp/p.jpg", image: down1600!)
             let resistedDowngrade = lib.heroZoomImage === img3200
             let tokenPreserved = lib.heroZoom?.token == origToken
+            lib.heroZoomImage = nil
+            lib.heroZoom?.isAnimated = true
+            lib.upgradeHeroZoomImage(for: "/tmp/p.jpg", image: img3200)
+            let blockedMidAirSwap = lib.heroZoomImage == nil
 
             TestRunner.check(
-                downOK && noUpOK && ignoredWrongID && upgradedMid && upgradedFull && resistedDowngrade && tokenPreserved,
-                "HeroZoom mid-flight texture upgrades monotonically without disturbing flight token and downsample preserves aspect without upscaling",
-                "down=\(downOK) noUp=\(noUpOK) wrong=\(ignoredWrongID) mid=\(upgradedMid) full=\(upgradedFull) noDown=\(resistedDowngrade) tok=\(tokenPreserved)"
+                downOK && noUpOK && ignoredWrongID && upgradedMid && upgradedFull && resistedDowngrade && tokenPreserved && blockedMidAirSwap,
+                "HeroZoom upgrades pre-flight texture monotonically, blocks mid-air swaps (no flash), and downsample preserves aspect",
+                "down=\(downOK) noUp=\(noUpOK) wrong=\(ignoredWrongID) mid=\(upgradedMid) full=\(upgradedFull) noDown=\(resistedDowngrade) tok=\(tokenPreserved) noMidAir=\(blockedMidAirSwap)"
             )
 
             // 7. HeroZoom.awaitWithBudget returns fast decodes immediately and caps slow decodes cleanly

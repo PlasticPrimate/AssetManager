@@ -299,6 +299,7 @@ struct GridContent: View, Equatable {
                 )
                 .equatable()
                 .id(item.id)
+                .zIndex(item.id == selectedID ? 2 : (cardHovered ? 1 : 0))
             }
         }
         .animation(nil, value: library.currentViewKey)

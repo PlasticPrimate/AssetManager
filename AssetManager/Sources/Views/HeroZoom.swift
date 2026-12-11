@@ -67,7 +67,7 @@ struct HeroZoom: Equatable {
         static let navChevronCloseDuration: Double = 0.13
         static let filmstripCloseDuration: Double = 0.20
         static let filmstripCloseOffset: CGFloat = 40
-        static let backdropOpenDuration: Double = 0.18
+        static let backdropOpenDuration: Double = 0.26
         static let backdropCloseDuration: Double = 0.26
         static let backdropEaseControlPoints: (Double, Double, Double, Double) = (0.22, 1.0, 0.36, 1.0)
         /// Close selection border + bottom title scrim wait until the spring is ~98% settled (card has

@@ -462,7 +462,7 @@ struct AssetManagerTestMain {
                 && settleRemaining < 0.001
                 && abs(openAnimDuration - HeroZoom.ChromeTiming.backdropOpenDuration) < 0.001
                 && HeroZoom.ChromeTiming.backdropOpenDuration >= 0.14
-                && HeroZoom.ChromeTiming.backdropOpenDuration <= 0.20
+                && HeroZoom.ChromeTiming.backdropOpenDuration <= 0.28
                 && HeroZoom.ChromeTiming.topBarOutDuration <= HeroZoom.ChromeTiming.topBarInDelay + 0.02
                 && HeroZoom.ChromeTiming.topBarInDelay > 0
                 && HeroZoom.ChromeTiming.topBarInDelay + HeroZoom.ChromeTiming.topBarInDuration <= 0.22

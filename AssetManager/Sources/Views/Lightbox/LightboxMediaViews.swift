@@ -125,7 +125,9 @@ struct ZoomableImageScrollView: NSViewRepresentable {
                 "contents": NSNull(),
                 "cornerRadius": NSNull(),
                 "bounds": NSNull(),
-                "position": NSNull()
+                "position": NSNull(),
+                "borderWidth": NSNull(),
+                "borderColor": NSNull()
             ]
         }
     }
@@ -339,6 +341,7 @@ struct StudioVideoPlayerView: NSViewRepresentable {
 struct FilmstripThumb: View {
     let item: AssetItem
     let isActive: Bool
+    var deferDiskLoad: Bool = false
     let action: () -> Void
 
     @ViewState private var thumb: NSImage?
@@ -372,11 +375,12 @@ struct FilmstripThumb: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .task(id: item.id) {
+        .task(id: "\(item.id)|\(deferDiskLoad)") {
             if let hot = ThumbnailCache.shared.syncPreviewImage(for: item) {
                 thumb = hot
                 return
             }
+            guard !deferDiskLoad else { return }
             let smallSize = CGFloat(ThumbnailCache.smallTier)
             thumb = await ThumbnailCache.shared.thumbnail(
                 for: item, maxPixelSize: smallSize, lane: .grid, highPriority: isActive

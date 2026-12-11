@@ -28,23 +28,50 @@ struct HeroZoom: Equatable {
     var isAnimated = false
     var isOpening = true
 
-    /// Smooth Apple-standard ease-out curve run on Core Animation's GPU render server (120Hz off main thread).
-    /// Gentler initial slope than quint (~16.7% on frame 1 vs 22.8%) avoids sudden sideways whip on outer cards.
-    static let flightDuration: CFTimeInterval = 0.32
-    static let timingControlPoints: (Float, Float, Float, Float) = (0.25, 0.85, 0.35, 1.0)
+    /// Critically damped Apple Photos fluid spring run on Core Animation's GPU render server (120Hz off main thread).
+    /// Zero initial velocity (v₀ = 0) eliminates Frame-1 teleport whip, zero bounce (ζ = 1.0), and settles to
+    /// 99.81% (< 1px) by `flightDuration = 0.38s`. Shared identically with SwiftUI's `.spring(response:dampingFraction:)`.
+    static let springResponse: Double = 0.28
+    static let springDampingFraction: Double = 1.0
+    static let springMass: CGFloat = 1.0
+    static let springStiffness: CGFloat = CGFloat(pow(2.0 * .pi / springResponse, 2.0))
+    static let springDamping: CGFloat = CGFloat(2.0 * springDampingFraction * (2.0 * .pi / springResponse))
+    static let flightDuration: CFTimeInterval = 0.38
+
+    static func makeSpringAnimation(keyPath: String, from: Any, to: Any) -> CASpringAnimation {
+        let anim = CASpringAnimation(keyPath: keyPath)
+        anim.mass = springMass
+        anim.stiffness = springStiffness
+        anim.damping = springDamping
+        anim.initialVelocity = 0
+        anim.fromValue = from
+        anim.toValue = to
+        anim.duration = anim.settlingDuration
+        return anim
+    }
+
     /// Single source of truth for viewer chrome & backdrop transition timings shared by
-    /// `MainWindowView`, `LightboxView`, and `HeroBackdropHostView` (locked in v0.5.233).
+    /// `MainWindowView`, `LightboxView`, and `HeroBackdropHostView` (locked in v0.5.233–234).
     enum ChromeTiming {
         /// Outgoing top-bar content clears fast before incoming top-bar content fades in.
         static let topBarOutDuration: Double = 0.07
         static let topBarInDelay: Double = 0.06
         static let topBarInDuration: Double = 0.13
-        /// Close chrome finishes before the steep ease-out shrink visually lands (~180ms).
-        static let navChevronCloseDuration: Double = 0.11
-        static let filmstripCloseDuration: Double = 0.16
+        /// Opening filmstrip + chevrons ride the exact same critically damped spring as HeroZoom so they land together.
+        static let filmstripOpenOffset: CGFloat = 28
+        static var openSpringAnimation: Animation {
+            .spring(response: HeroZoom.springResponse, dampingFraction: HeroZoom.springDampingFraction)
+        }
+        /// Close chrome finishes before the spring shrink settles into the grid (~250ms).
+        static let navChevronCloseDuration: Double = 0.12
+        static let filmstripCloseDuration: Double = 0.18
         static let filmstripCloseOffset: CGFloat = 40
-        static let backdropCloseDuration: Double = 0.19
-        static let backdropCloseControlPoints: (Double, Double, Double, Double) = (0.22, 1.0, 0.36, 1.0)
+        static let backdropOpenDuration: Double = 0.26
+        static let backdropCloseDuration: Double = 0.24
+        static let backdropEaseControlPoints: (Double, Double, Double, Double) = (0.22, 1.0, 0.36, 1.0)
+        /// Close selection border + bottom title scrim fade softly into place during the second half of the shrink.
+        static let closeScrimDelay: CFTimeInterval = 0.14
+        static let closeScrimDuration: CFTimeInterval = 0.16
 
         static func topBarDissolve(
             showing: Bool,
@@ -57,23 +84,29 @@ struct HeroZoom: Equatable {
 
         static var filmstripCloseAnimation: Animation {
             .timingCurve(
-                backdropCloseControlPoints.0,
-                backdropCloseControlPoints.1,
-                backdropCloseControlPoints.2,
-                backdropCloseControlPoints.3,
+                backdropEaseControlPoints.0,
+                backdropEaseControlPoints.1,
+                backdropEaseControlPoints.2,
+                backdropEaseControlPoints.3,
                 duration: filmstripCloseDuration
             )
         }
     }
 
-    /// Opening backdrop fades in with a strong ease-out so the darkroom is mostly there by mid-flight.
-    static let backdropFade = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.25)
-    /// Closing backdrop eases out smoothly over 0.19s so darkroom finishes unveiling right as the photo lands.
+    /// Opening backdrop fades in smoothly alongside the spring's gentle launch.
+    static let backdropFade = Animation.timingCurve(
+        ChromeTiming.backdropEaseControlPoints.0,
+        ChromeTiming.backdropEaseControlPoints.1,
+        ChromeTiming.backdropEaseControlPoints.2,
+        ChromeTiming.backdropEaseControlPoints.3,
+        duration: ChromeTiming.backdropOpenDuration
+    )
+    /// Closing backdrop eases out smoothly in lockstep with the spring shrink (97.6% settled at 250ms).
     static let backdropCloseFade = Animation.timingCurve(
-        ChromeTiming.backdropCloseControlPoints.0,
-        ChromeTiming.backdropCloseControlPoints.1,
-        ChromeTiming.backdropCloseControlPoints.2,
-        ChromeTiming.backdropCloseControlPoints.3,
+        ChromeTiming.backdropEaseControlPoints.0,
+        ChromeTiming.backdropEaseControlPoints.1,
+        ChromeTiming.backdropEaseControlPoints.2,
+        ChromeTiming.backdropEaseControlPoints.3,
         duration: ChromeTiming.backdropCloseDuration
     )
 
@@ -338,17 +371,18 @@ extension LibraryStore {
         if HeroZoom.isAllowed, !lightboxBlocksZoomBack,
            let asset = lightboxAsset, asset.mediaType != .video {
             if let to = TileFrames.visibleFrame(for: id) {
+                let closeTitle = displayName(for: asset)
                 if heroZoom?.assetID == id {
                     let zoom = heroZoom!
                     flyHero(assetID: id, image: zoom.image, from: .zero, to: to, corner: StudioTheme.radiusCard,
-                            cardRect: to, isOpening: false)
+                            cardRect: to, titleText: closeTitle, isOpening: false)
                     launchedCloseFlight = true
                 } else if let stage = lightboxStageFrame,
                           let image = resolvedCloseImage(for: asset) {
                     let aspect = HeroZoom.aspectRatio(for: asset, fallbackImage: image)
                     let from = HeroZoom.fittedRect(in: stage, aspect: aspect, chromeless: lightboxIsChromeless)
                     flyHero(assetID: id, image: image, from: from, to: to, corner: StudioTheme.radiusCard,
-                            cardRect: to, isOpening: false)
+                            cardRect: to, titleText: closeTitle, isOpening: false)
                     launchedCloseFlight = true
                 }
             } else {
@@ -394,13 +428,14 @@ extension LibraryStore {
     }
 
     /// Start a GPU Core Animation flight immediately (no 2-step mount flush needed because
-    /// `CABasicAnimation` takes explicit `fromValue`/`toValue`, or reads `presentation()` on mid-air reversals).
+    /// `CASpringAnimation` takes explicit `fromValue`/`toValue`, or reads `presentation()` on mid-air reversals).
     private func flyHero(assetID: String, image: NSImage, from: CGRect, to: CGRect, corner: CGFloat,
-                         cardRect: CGRect, isOpening: Bool) {
+                         cardRect: CGRect, titleText: String? = nil, isOpening: Bool) {
         if let existing = heroZoom, existing.assetID == assetID {
             pendingHeroFlight = nil
             animateHeroTo(assetID: assetID, from: existing.rect, fromCorner: existing.cornerRadius,
-                          to: to, corner: corner, cardRect: cardRect, isOpening: isOpening)
+                          to: to, corner: corner, cardRect: cardRect, titleText: titleText ?? existing.titleText,
+                          isOpening: isOpening)
             return
         }
         let startCorner: CGFloat = corner == 0 ? StudioTheme.radiusCard : 0
@@ -416,7 +451,7 @@ extension LibraryStore {
                 fromRect: from, fromCornerRadius: startCorner,
                 rect: to, cornerRadius: corner,
                 cardRect: cardRect, cardClipRect: TileFrames.gridClipArea,
-                token: token, isAnimated: true, isOpening: isOpening
+                titleText: titleText, token: token, isAnimated: true, isOpening: isOpening
             )
             heroHiddenID = assetID
         }
@@ -426,7 +461,8 @@ extension LibraryStore {
     }
 
     private func animateHeroTo(assetID: String, from: CGRect, fromCorner: CGFloat,
-                               to: CGRect, corner: CGFloat, cardRect: CGRect, isOpening: Bool) {
+                               to: CGRect, corner: CGFloat, cardRect: CGRect, titleText: String? = nil,
+                               isOpening: Bool) {
         guard var zoom = self.heroZoom, zoom.assetID == assetID else { return }
         let token = UUID()
         zoom.fromRect = from
@@ -434,6 +470,7 @@ extension LibraryStore {
         zoom.rect = to
         zoom.cornerRadius = corner
         zoom.cardRect = cardRect
+        if let titleText { zoom.titleText = titleText }
         zoom.token = token
         zoom.isAnimated = true
         zoom.isOpening = isOpening
@@ -509,6 +546,9 @@ private struct HeroOverlayRepresentable: NSViewRepresentable {
 /// Core Animation GPU render server, sharing `ZoomableImageScrollView.configureLayerFiltering`
 /// so the flying zoom image and settled viewer image render through the exact same trilinear filter.
 final class HeroLayerHostView: NSView {
+    private static let accentFocusCGColor = NSColor(srgbRed: 232.0 / 255.0, green: 232.0 / 255.0, blue: 238.0 / 255.0, alpha: 1.0).cgColor
+    private static let accentClearCGColor = NSColor(srgbRed: 232.0 / 255.0, green: 232.0 / 255.0, blue: 238.0 / 255.0, alpha: 0.0).cgColor
+
     let imageLayer = CALayer()
     private let titleScrimLayer = CALayer()
     private let titleTextLayer = CATextLayer()
@@ -624,11 +664,18 @@ final class HeroLayerHostView: NSView {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             imageLayer.removeAnimation(forKey: "heroFlight")
+            imageLayer.removeAnimation(forKey: "borderFade")
             titleScrimLayer.removeAnimation(forKey: "titleFade")
             imageLayer.bounds = endBounds
             imageLayer.position = endPos
             imageLayer.cornerRadius = endRadius
-            imageLayer.borderWidth = 0
+            if zoom.isOpening {
+                imageLayer.borderWidth = 1.5
+                imageLayer.borderColor = Self.accentFocusCGColor
+            } else {
+                imageLayer.borderWidth = 0
+                imageLayer.borderColor = Self.accentClearCGColor
+            }
             if zoom.isOpening, let title = zoom.titleText {
                 layoutTitleScrim(forWidth: endBounds.width, text: title)
                 titleScrimLayer.opacity = 1
@@ -658,24 +705,13 @@ final class HeroLayerHostView: NSView {
             startRadius = max(0, zoom.fromCornerRadius)
         }
 
-        let posAnim = CABasicAnimation(keyPath: "position")
-        posAnim.fromValue = NSValue(point: startPos)
-        posAnim.toValue = NSValue(point: endPos)
+        let posAnim = HeroZoom.makeSpringAnimation(keyPath: "position", from: NSValue(point: startPos), to: NSValue(point: endPos))
+        let boundsAnim = HeroZoom.makeSpringAnimation(keyPath: "bounds", from: NSValue(rect: startBounds), to: NSValue(rect: endBounds))
+        let radiusAnim = HeroZoom.makeSpringAnimation(keyPath: "cornerRadius", from: startRadius, to: endRadius)
 
-        let boundsAnim = CABasicAnimation(keyPath: "bounds")
-        boundsAnim.fromValue = NSValue(rect: startBounds)
-        boundsAnim.toValue = NSValue(rect: endBounds)
-
-        let radiusAnim = CABasicAnimation(keyPath: "cornerRadius")
-        radiusAnim.fromValue = startRadius
-        radiusAnim.toValue = endRadius
-
-        let cp = HeroZoom.timingControlPoints
-        let timing = CAMediaTimingFunction(controlPoints: cp.0, cp.1, cp.2, cp.3)
         let group = CAAnimationGroup()
         group.animations = [posAnim, boundsAnim, radiusAnim]
         group.duration = HeroZoom.flightDuration
-        group.timingFunction = timing
         group.isRemovedOnCompletion = true
 
         let flightToken = zoom.token
@@ -687,44 +723,77 @@ final class HeroLayerHostView: NSView {
             }
         }
         imageLayer.removeAnimation(forKey: "heroFlight")
+        imageLayer.removeAnimation(forKey: "borderFade")
         imageLayer.bounds = endBounds
         imageLayer.position = endPos
         imageLayer.cornerRadius = endRadius
-        imageLayer.borderWidth = 0
+        imageLayer.borderWidth = 1.5
+        imageLayer.borderColor = zoom.isOpening ? Self.accentClearCGColor : Self.accentFocusCGColor
         imageLayer.add(group, forKey: "heroFlight")
 
-        // Smoothly dissolve the card's bottom title bar while stretching its width in lockstep with
-        // `imageLayer` so the bar stays glued edge-to-edge with zero right-edge tear while expanding.
-        if zoom.isOpening, let title = zoom.titleText {
+        // Smoothly dissolve the card's selection border on lift-off and back in on close landing (no 1-frame pop).
+        let borderAnim = CABasicAnimation(keyPath: "borderColor")
+        if zoom.isOpening {
+            borderAnim.fromValue = Self.accentFocusCGColor
+            borderAnim.toValue = Self.accentClearCGColor
+            borderAnim.beginTime = 0
+            borderAnim.duration = 0.12
+            borderAnim.fillMode = .forwards
+        } else {
+            borderAnim.fromValue = Self.accentClearCGColor
+            borderAnim.toValue = Self.accentFocusCGColor
+            borderAnim.beginTime = HeroZoom.ChromeTiming.closeScrimDelay
+            borderAnim.duration = HeroZoom.ChromeTiming.closeScrimDuration
+            borderAnim.fillMode = .both
+        }
+        borderAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        let borderGroup = CAAnimationGroup()
+        borderGroup.animations = [borderAnim]
+        borderGroup.duration = HeroZoom.flightDuration
+        borderGroup.isRemovedOnCompletion = true
+        imageLayer.add(borderGroup, forKey: "borderFade")
+
+        // Smoothly dissolve the card's bottom title bar while tracking card width on the exact same spring
+        // (fades out on open lift-off, and fades smoothly back in during the second half of close landing).
+        if let title = zoom.titleText, !title.isEmpty {
             let barH: CGFloat = 27
             layoutTitleScrim(forWidth: endBounds.width, text: title)
             titleScrimLayer.removeAnimation(forKey: "titleFade")
 
-            let scrimBounds = CABasicAnimation(keyPath: "bounds")
-            scrimBounds.fromValue = NSValue(rect: CGRect(x: 0, y: 0, width: startBounds.width, height: barH))
-            scrimBounds.toValue = NSValue(rect: CGRect(x: 0, y: 0, width: endBounds.width, height: barH))
-            scrimBounds.duration = HeroZoom.flightDuration
-            scrimBounds.timingFunction = timing
-
-            let scrimPos = CABasicAnimation(keyPath: "position")
-            scrimPos.fromValue = NSValue(point: CGPoint(x: startBounds.width / 2, y: barH / 2))
-            scrimPos.toValue = NSValue(point: CGPoint(x: endBounds.width / 2, y: barH / 2))
-            scrimPos.duration = HeroZoom.flightDuration
-            scrimPos.timingFunction = timing
+            let scrimBounds = HeroZoom.makeSpringAnimation(
+                keyPath: "bounds",
+                from: NSValue(rect: CGRect(x: 0, y: 0, width: startBounds.width, height: barH)),
+                to: NSValue(rect: CGRect(x: 0, y: 0, width: endBounds.width, height: barH))
+            )
+            let scrimPos = HeroZoom.makeSpringAnimation(
+                keyPath: "position",
+                from: NSValue(point: CGPoint(x: startBounds.width / 2, y: barH / 2)),
+                to: NSValue(point: CGPoint(x: endBounds.width / 2, y: barH / 2))
+            )
 
             let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = Float(1.0)
-            fade.toValue = Float(0.0)
-            fade.duration = 0.14
+            if zoom.isOpening {
+                fade.fromValue = Float(1.0)
+                fade.toValue = Float(0.0)
+                fade.beginTime = 0
+                fade.duration = 0.14
+                fade.fillMode = .forwards
+                titleScrimLayer.opacity = 0
+            } else {
+                fade.fromValue = Float(0.0)
+                fade.toValue = Float(1.0)
+                fade.beginTime = HeroZoom.ChromeTiming.closeScrimDelay
+                fade.duration = HeroZoom.ChromeTiming.closeScrimDuration
+                fade.fillMode = .both
+                titleScrimLayer.opacity = 1
+            }
             fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            fade.fillMode = .forwards
 
             let scrimGroup = CAAnimationGroup()
             scrimGroup.animations = [scrimBounds, scrimPos, fade]
             scrimGroup.duration = HeroZoom.flightDuration
             scrimGroup.isRemovedOnCompletion = true
 
-            titleScrimLayer.opacity = 0
             titleScrimLayer.add(scrimGroup, forKey: "titleFade")
         } else {
             titleScrimLayer.removeAnimation(forKey: "titleFade")
@@ -829,7 +898,7 @@ final class HeroBackdropHostView: NSView {
                 fadeOut.fromValue = currentOpacity
                 fadeOut.toValue = Float(0.0)
                 fadeOut.duration = HeroZoom.ChromeTiming.backdropCloseDuration
-                let cp = HeroZoom.ChromeTiming.backdropCloseControlPoints
+                let cp = HeroZoom.ChromeTiming.backdropEaseControlPoints
                 fadeOut.timingFunction = CAMediaTimingFunction(
                     controlPoints: Float(cp.0), Float(cp.1), Float(cp.2), Float(cp.3)
                 )
@@ -845,8 +914,11 @@ final class HeroBackdropHostView: NSView {
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = currentOpacity
         fade.toValue = Float(1.0)
-        fade.duration = 0.22
-        fade.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1.0, 0.32, 1.0)
+        fade.duration = HeroZoom.ChromeTiming.backdropOpenDuration
+        let cp = HeroZoom.ChromeTiming.backdropEaseControlPoints
+        fade.timingFunction = CAMediaTimingFunction(
+            controlPoints: Float(cp.0), Float(cp.1), Float(cp.2), Float(cp.3)
+        )
         fade.isRemovedOnCompletion = true
         backdropLayer.opacity = 1.0
         backdropLayer.add(fade, forKey: "backdropFade")

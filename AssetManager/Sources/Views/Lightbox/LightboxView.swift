@@ -100,7 +100,8 @@ struct LightboxView: View {
                                 }
 
                                 // Subtle Left / Right Navigation Chevrons
-                                if !isChromeless && !isCropping && !deferHeavyOpenChrome {
+                                if !isChromeless && !isCropping {
+                                    let hideChevrons = isClosingViewer || deferHeavyOpenChrome
                                     HStack {
                                         navButton("chevron.left") {
                                             library.endHeroZoomNow()
@@ -113,8 +114,13 @@ struct LightboxView: View {
                                         }
                                     }
                                     .padding(.horizontal, 18)
-                                    .opacity(isClosingViewer ? 0 : 1)
-                                    .animation(.easeOut(duration: HeroZoom.ChromeTiming.navChevronCloseDuration), value: isClosingViewer)
+                                    .opacity(hideChevrons ? 0 : 1)
+                                    .animation(
+                                        isClosingViewer
+                                            ? .easeOut(duration: HeroZoom.ChromeTiming.navChevronCloseDuration)
+                                            : HeroZoom.ChromeTiming.openSpringAnimation,
+                                        value: hideChevrons
+                                    )
                                     .transition(.opacity)
                                 }
                             }
@@ -143,17 +149,27 @@ struct LightboxView: View {
                     }
 
                     // Centered, Preloaded Bottom Filmstrip
+                    // Mounted invisibly at Frame 0 so ScrollViewReader pre-centers cleanly, then glides up
+                    // on the exact same critically damped spring as HeroZoom so image and filmstrip land together.
                     if !isChromeless {
-                        let slideDown = isClosingViewer && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                        let hideFilmstrip = isClosingViewer || deferHeavyOpenChrome
+                        let filmstripOffsetY: CGFloat = reduceMotion
+                            ? 0
+                            : (isClosingViewer
+                                ? HeroZoom.ChromeTiming.filmstripCloseOffset
+                                : (deferHeavyOpenChrome ? HeroZoom.ChromeTiming.filmstripOpenOffset : 0))
                         ZStack {
                             Color.clear
-                            if !deferHeavyOpenChrome {
-                                filmstripView
-                                    .offset(y: slideDown ? HeroZoom.ChromeTiming.filmstripCloseOffset : 0)
-                                    .opacity(isClosingViewer ? 0 : 1)
-                                    .animation(HeroZoom.ChromeTiming.filmstripCloseAnimation, value: isClosingViewer)
-                                    .transition(Self.filmstripChromeTransition)
-                            }
+                            filmstripView
+                                .offset(y: filmstripOffsetY)
+                                .opacity(hideFilmstrip ? 0 : 1)
+                                .animation(
+                                    isClosingViewer
+                                        ? HeroZoom.ChromeTiming.filmstripCloseAnimation
+                                        : HeroZoom.ChromeTiming.openSpringAnimation,
+                                    value: hideFilmstrip
+                                )
                         }
                         .frame(height: 68)
                         .clipped()
@@ -195,17 +211,24 @@ struct LightboxView: View {
                 isOpeningChromeReady = true
                 return
             }
-            // Wait past the fast opening phase of the 0.32s GPU flight (~160ms) before mounting
-            // ZoomableImageScrollView (with animations disabled so it never fades up behind handoff)
-            // and the 81-item filmstrip + top bar (which fade in smoothly on their own).
-            try? await Task.sleep(for: .milliseconds(160))
+            // Wait until the spring flight is ~97% settled (~240ms) before mounting heavy
+            // ZoomableImageScrollView alone (with animations disabled so handoff never dips dark
+            // and never shares a frame with filmstrip launch).
+            try? await Task.sleep(for: .milliseconds(240))
             guard !Task.isCancelled else { return }
             var t = Transaction()
             t.disablesAnimations = true
             withTransaction(t) {
                 isStageReady = true
             }
-            withAnimation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.24)) {
+            if !isOpeningChromeReady {
+                isOpeningChromeReady = true
+            }
+        }
+        .onChange(of: library.heroZoom?.isAnimated == true, initial: true) { _, isAnimated in
+            // Launch filmstrip & nav chevrons on the exact same commit as HeroZoom's GPU spring lift-off
+            // so the expanding image and rising filmstrip move on identical physics and land together.
+            if isAnimated && !isOpeningChromeReady {
                 isOpeningChromeReady = true
             }
         }
@@ -353,10 +376,10 @@ struct LightboxView: View {
                 }
             }
 
-            // Never compete with the 0.32s open zoom flight on either local or NAS folders:
+            // Never compete with the 0.38s spring open flight on either local or NAS folders:
             // wait until the flight has landed before warming neighbors.
             if library.heroZoom != nil || library.pendingHeroOpen != nil {
-                try? await Task.sleep(for: .milliseconds(350))
+                try? await Task.sleep(for: .milliseconds(420))
                 guard !Task.isCancelled else { return }
             }
             preloadNeighbors()

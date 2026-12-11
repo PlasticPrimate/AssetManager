@@ -289,7 +289,8 @@ extension LightboxView {
                         ForEach(visibleSlice) { item in
                             FilmstripThumb(
                                 item: item,
-                                isActive: item.id == asset.id
+                                isActive: item.id == asset.id,
+                                deferDiskLoad: isHeroOpening
                             ) {
                                 guard !isSavingCrop else { return }
                                 library.endHeroZoomNow()

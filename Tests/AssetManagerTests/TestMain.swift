@@ -446,16 +446,20 @@ struct AssetManagerTestMain {
                 "pre=\(preLiftClear) open=\(openAnimatesToOpaque) rev=\(reverseFadesOut) close=\(normalCloseStaysClear)"
             )
 
-            // 6c. Viewer chrome transition contract (v0.5.233): staggered top-bar dissolve prevents text/icon overlap,
-            // close chrome finishes before the steep shrink settles (~190ms), and LightboxView paints a single bgDarkroom.
+            // 6c. Viewer chrome transition contract (v0.5.233–234): critically damped GPU spring physics,
+            // staggered top-bar dissolve, close chrome clearing ahead of spring settle, and single bgDarkroom.
             let revAnimDuration = (backdropHost.backdropLayer.animation(forKey: "backdropFade") as? CABasicAnimation)?.duration ?? -1
-            let timingOK = HeroZoom.ChromeTiming.topBarOutDuration <= HeroZoom.ChromeTiming.topBarInDelay + 0.02
+            let criticalDamping = 2.0 * sqrt(Double(HeroZoom.springStiffness) * Double(HeroZoom.springMass))
+            let springCriticallyDamped = HeroZoom.springDampingFraction == 1.0
+                && abs(Double(HeroZoom.springDamping) - criticalDamping) < 0.05
+            let timingOK = springCriticallyDamped
+                && HeroZoom.ChromeTiming.topBarOutDuration <= HeroZoom.ChromeTiming.topBarInDelay + 0.02
                 && HeroZoom.ChromeTiming.topBarInDelay > 0
                 && HeroZoom.ChromeTiming.topBarInDelay + HeroZoom.ChromeTiming.topBarInDuration <= 0.22
                 && HeroZoom.ChromeTiming.navChevronCloseDuration <= HeroZoom.ChromeTiming.filmstripCloseDuration
                 && HeroZoom.ChromeTiming.filmstripCloseDuration < HeroZoom.ChromeTiming.backdropCloseDuration
-                && HeroZoom.ChromeTiming.backdropCloseDuration <= 0.19
                 && HeroZoom.ChromeTiming.backdropCloseDuration < HeroZoom.flightDuration
+                && HeroZoom.ChromeTiming.closeScrimDelay + HeroZoom.ChromeTiming.closeScrimDuration <= HeroZoom.flightDuration
                 && HeroZoom.ChromeTiming.filmstripCloseOffset >= 40
                 && abs(revAnimDuration - HeroZoom.ChromeTiming.backdropCloseDuration) < 0.001
             let lightboxPath = URL(fileURLWithPath: #filePath)
@@ -979,7 +983,10 @@ struct AssetManagerTestMain {
             endZoom.token = UUID()
             endZoom.isAnimated = true
             heroHost.apply(zoom: endZoom, image: sample, containerSize: CGSize(width: 1200, height: 800), origin: .zero) { _ in }
-            let hasCAFlight = (heroLayer.animation(forKey: "heroFlight") as? CAAnimationGroup)?.animations?.count == 3
+            let flightGroup = heroLayer.animation(forKey: "heroFlight") as? CAAnimationGroup
+            let hasCAFlight = flightGroup?.animations?.count == 3
+                && (flightGroup?.animations?.allSatisfy { $0 is CASpringAnimation } == true)
+                && heroLayer.animation(forKey: "borderFade") != nil
             let endPosOK = abs(heroLayer.position.x - 600) < 0.01 && abs(heroLayer.position.y - 400) < 0.01
             let expectedScale = NSScreen.main?.backingScaleFactor ?? 2.0
             let retinaScaleOK = abs(heroLayer.contentsScale - expectedScale) < 0.01

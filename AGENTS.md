@@ -10,7 +10,7 @@
 ## Working rules
 - `git pull` first, because the other agent may have shipped.
 - **No backtracking, no guesses:** prove the exact cause before changing code, and audit working behavior in the touched area before shipping so nothing regresses (v0.5.166–173 backtracked on zoom and full-res loading via unverified patches).
-- Ship one change per release, with a short "what to check" list.
+- Group related fixes or features into one coherent release (keep unrelated risky changes separate so regressions stay easy to isolate), with a short "what to check" list.
 - Ask before changing anything the owner has signed off: sliders, traffic lights, the loading screen.
 - When asked to change one visual property (like font size), change only that property — never alter font family, capitalization or color unasked.
 - Record failed attempts under their HANDOFF item while the work is open, then move them to ARCHITECTURE.md once it ships.

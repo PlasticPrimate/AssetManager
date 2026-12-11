@@ -27,9 +27,14 @@ struct DownloadCenterView: View {
     @ViewState private var isChoosingDestination: Bool = false
     @ViewState private var formatMenuFrame = StudioDropdownFrameBox()
     @ViewState private var qualityMenuFrame = StudioDropdownFrameBox()
+    private enum FocusField: Hashable {
+        case url
+        case limit
+    }
+
     @ViewState private var filter: DownloadFilter = .active
     @ViewState private var expandedLogJobID: UUID?
-    @FocusState private var isURLFocused: Bool
+    @FocusState private var focusedField: FocusField?
 
     private var parsedItemLimit: Int? {
         let digits = itemLimitText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -97,6 +102,11 @@ struct DownloadCenterView: View {
                     .frame(maxWidth: 780, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
+                .background {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { unfocusInputs() }
+                }
             }
             .background(StudioTheme.bgDarkroom)
 
@@ -161,15 +171,19 @@ struct DownloadCenterView: View {
                     }
                     return true
                 }
+                if focusedField != nil {
+                    unfocusInputs()
+                    return true
+                }
                 return false
             }
-            isURLFocused = true
+            focusedField = .url
         }
         .onDisappear {
             library.dismissActiveDropdown = nil
         }
         .onChange(of: downloads.focusURLInputTrigger) { _, _ in
-            isURLFocused = true
+            focusedField = .url
         }
     }
 
@@ -222,7 +236,7 @@ struct DownloadCenterView: View {
                         .textFieldStyle(.plain)
                         .font(StudioTheme.mono(12))
                         .foregroundStyle(StudioTheme.textPrimary)
-                        .focused($isURLFocused)
+                        .focused($focusedField, equals: .url)
                         .onSubmit { submitDownload() }
 
                     // Condensed Download button
@@ -258,6 +272,7 @@ struct DownloadCenterView: View {
                 // Quiet Options disclosure footer (technical controls stay hidden until clicked)
                 VStack(alignment: .leading, spacing: 0) {
                     Button {
+                        unfocusInputs()
                         withAnimation(.easeOut(duration: 0.16)) {
                             showOptions.toggle()
                         }
@@ -286,7 +301,7 @@ struct DownloadCenterView: View {
             .background(Self.cardFill, in: RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
             .overlay(
                 RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
-                    .stroke(isURLFocused ? StudioTheme.borderStrong : Self.cardBorder, lineWidth: 1)
+                    .stroke(focusedField == .url ? StudioTheme.borderStrong : Self.cardBorder, lineWidth: 1)
             )
         }
     }
@@ -303,6 +318,7 @@ struct DownloadCenterView: View {
                     ForEach([DownloadEngine.ytDlp, DownloadEngine.galleryDl]) { eng in
                         let active = selectedEngine == eng
                         Button {
+                            unfocusInputs()
                             selectedEngine = active ? .auto : eng
                             if selectedEngine == .galleryDl && (isFormatMenuOpen || isQualityMenuOpen) {
                                 withAnimation(StudioDropdownMotion.animation) {
@@ -349,6 +365,7 @@ struct DownloadCenterView: View {
                     isDisabled: selectedEngine == .galleryDl,
                     frameBox: formatMenuFrame
                 ) {
+                    unfocusInputs()
                     isQualityMenuOpen = false
                     isFormatMenuOpen.toggle()
                 }
@@ -363,6 +380,7 @@ struct DownloadCenterView: View {
                     isDisabled: isQualityDisabled,
                     frameBox: qualityMenuFrame
                 ) {
+                    unfocusInputs()
                     isFormatMenuOpen = false
                     isQualityMenuOpen.toggle()
                 }
@@ -382,13 +400,15 @@ struct DownloadCenterView: View {
                         .font(StudioTheme.mono(11))
                         .foregroundStyle(StudioTheme.textPrimary)
                         .multilineTextAlignment(.center)
+                        .focused($focusedField, equals: .limit)
+                        .onSubmit { unfocusInputs() }
                         .frame(width: 50, height: 27)
                         .background(
                             RoundedRectangle(cornerRadius: 7)
                                 .fill(Color(hex: 0x141418))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 7)
-                                        .stroke(Self.controlBorder, lineWidth: 1)
+                                        .stroke(focusedField == .limit ? StudioTheme.borderStrong : Self.controlBorder, lineWidth: 1)
                                 )
                         )
                         .onChange(of: itemLimitText) { _, newValue in
@@ -410,6 +430,11 @@ struct DownloadCenterView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 11)
+            .background {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { unfocusInputs() }
+            }
         }
     }
 
@@ -764,6 +789,7 @@ struct DownloadCenterView: View {
 
     private func optionToggle(_ label: String, help: String, isOn: Binding<Bool>) -> some View {
         Button {
+            unfocusInputs()
             isOn.wrappedValue.toggle()
         } label: {
             HStack(spacing: 6) {
@@ -822,6 +848,11 @@ struct DownloadCenterView: View {
         case .cancelled: return StudioTheme.textMuted
         default: return StudioTheme.accentDownload
         }
+    }
+
+    private func unfocusInputs() {
+        focusedField = nil
+        NSApp.keyWindow?.makeFirstResponder(nil)
     }
 
     private func submitDownload() {

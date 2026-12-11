@@ -301,6 +301,7 @@ struct GridContent: View, Equatable {
                 .id(item.id)
             }
         }
+        .animation(nil, value: library.currentViewKey)
         .modifier(GridRevealModifier(token: library.gridRevealToken))
         .overlay {
             GridInteractionOverlay(library: library)
@@ -330,7 +331,6 @@ struct GridContent: View, Equatable {
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
-        .animation(Self.modeSpring, value: mode)
     }
 
     /// How cards glide to a new layout (the grid scrolls with the same curve, see keepTopCard(fromMode:)).

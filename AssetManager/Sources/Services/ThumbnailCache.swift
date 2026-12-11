@@ -484,13 +484,13 @@ actor ThumbnailCache {
             let sendable = SendableImage(nsImage: decoded)
             if lane == .viewer {
                 let largeKey = cacheKey(for: item, size: Self.largeTier)
-                if existingDiskURL(forKey: largeKey) == nil {
+                if existingDiskURL(forKey: largeKey, tier: Self.largeTier) == nil {
                     Task.detached(priority: .utility) { [self] in
-                        guard self.existingDiskURL(forKey: largeKey) == nil,
+                        guard self.existingDiskURL(forKey: largeKey, tier: Self.largeTier) == nil,
                               let large = Self.downsample(sendable.nsImage, maxPixelSize: Self.largeTier)
                         else { return }
                         self.largeMemoryCache.setObject(large, forKey: largeKey, cost: Self.cost(of: large))
-                        self.saveToDisk(image: large, key: largeKey, saveMicro: false)
+                        self.saveToDisk(image: large, key: largeKey, tier: Self.largeTier, saveMicro: false)
                     }
                 }
             }
@@ -521,12 +521,12 @@ actor ThumbnailCache {
 
         let loaded = await PreviewLoader.shared.load(key: key, lane: lane) { [self] in
             if let mem = cache.object(forKey: key) { return SendableImage(nsImage: mem) }
-            if let diskImage = loadFromDisk(key: key) { return SendableImage(nsImage: diskImage) }
+            if let diskImage = loadFromDisk(key: key, tier: tier) { return SendableImage(nsImage: diskImage) }
             guard let generated = await Self.generate(for: item, maxPixelSize: CGFloat(tier)) else {
                 if !Task.isCancelled { markFailed(key) }
                 return nil
             }
-            saveToDisk(image: generated, key: key, saveMicro: tier == Self.smallTier)
+            saveToDisk(image: generated, key: key, tier: tier, saveMicro: tier == Self.smallTier)
             return SendableImage(nsImage: generated)
         }
         if let loaded {
@@ -714,7 +714,7 @@ actor ThumbnailCache {
     /// True if a copy of this tier is already saved on the Mac (PNG or JPEG).
     nonisolated func hasSavedCopy(for item: AssetItem, size: Int) -> Bool {
         let tier = size <= Self.smallTier ? Self.smallTier : Self.largeTier
-        return existingDiskURL(forKey: cacheKey(for: item, size: tier)) != nil
+        return existingDiskURL(forKey: cacheKey(for: item, size: tier), tier: tier) != nil
     }
 
     /// Makes and saves a copy ahead of time in the background lane without filling RAM.
@@ -723,11 +723,11 @@ actor ThumbnailCache {
     nonisolated func prepareSavedCopy(for item: AssetItem, size: Int, lane: PreviewLoader.Lane = .background) async {
         let tier = size <= Self.smallTier ? Self.smallTier : Self.largeTier
         let key = cacheKey(for: item, size: tier)
-        guard existingDiskURL(forKey: key) == nil else { return }
+        guard existingDiskURL(forKey: key, tier: tier) == nil else { return }
         _ = await PreviewLoader.shared.load(key: key, lane: lane) { [self] in
-            if let existing = loadFromDisk(key: key) { return SendableImage(nsImage: existing) }
+            if let existing = loadFromDisk(key: key, tier: tier) { return SendableImage(nsImage: existing) }
             guard let generated = await Self.generate(for: item, maxPixelSize: CGFloat(tier)) else { return nil }
-            saveToDisk(image: generated, key: key, saveMicro: tier == Self.smallTier)
+            saveToDisk(image: generated, key: key, tier: tier, saveMicro: tier == Self.smallTier)
             return SendableImage(nsImage: generated)
         }
     }
@@ -762,22 +762,38 @@ actor ThumbnailCache {
         return String(decoding: out, as: UTF8.self)
     }
 
-    private nonisolated func diskURL(forKey key: String, ext: String) -> URL {
-        diskCacheDir.appendingPathComponent("\(Self.cacheFilePrefix)\(key).\(ext)")
+    private nonisolated func cacheDirectory(for tier: Int) -> URL {
+        tier > Self.smallTier ? CacheRuntimeConfig.shared.activeViewerCacheDir() : diskCacheDir
     }
 
-    private nonisolated func existingDiskURL(forKey key: String) -> URL? {
+    private nonisolated func diskURL(forKey key: String, ext: String, in dir: URL) -> URL {
+        dir.appendingPathComponent("\(Self.cacheFilePrefix)\(key).\(ext)")
+    }
+
+    private nonisolated func existingDiskURL(forKey key: String, tier: Int = smallTier) -> URL? {
         let fm = FileManager.default
+        let primaryDir = cacheDirectory(for: tier)
         // Most assets are opaque JPEGs; checking .jpg first cuts failed stat() syscalls nearly in half.
-        let jpg = diskURL(forKey: key, ext: "jpg")
+        let jpg = diskURL(forKey: key, ext: "jpg", in: primaryDir)
         if fm.fileExists(atPath: jpg.path) { return jpg }
-        let png = diskURL(forKey: key, ext: "png")
+        let png = diskURL(forKey: key, ext: "png", in: primaryDir)
         if fm.fileExists(atPath: png.path) { return png }
+        // Backward compatibility: check legacy Thumbnails dir for pre-v0.5.182 1,600px files.
+        if tier > Self.smallTier, primaryDir != diskCacheDir {
+            let legacyJpg = diskURL(forKey: key, ext: "jpg", in: diskCacheDir)
+            if fm.fileExists(atPath: legacyJpg.path) { return legacyJpg }
+            let legacyPng = diskURL(forKey: key, ext: "png", in: diskCacheDir)
+            if fm.fileExists(atPath: legacyPng.path) { return legacyPng }
+        }
         return nil
     }
 
-    private nonisolated func loadFromDisk(key: String) -> NSImage? {
-        guard let url = existingDiskURL(forKey: key) else { return nil }
+    private nonisolated func loadFromDisk(key: String, tier: Int = smallTier) -> NSImage? {
+        guard let url = existingDiskURL(forKey: key, tier: tier) else { return nil }
+        if tier > Self.smallTier {
+            // Touch mtime so LRU pruning always keeps recently viewed photos.
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        }
         return Self.decodedImage(at: url)
     }
 
@@ -794,7 +810,7 @@ actor ThumbnailCache {
             if let mem = cache.object(forKey: key) {
                 return SendableImage(nsImage: mem)
             }
-            guard let img = loadFromDisk(key: key) else { return nil }
+            guard let img = loadFromDisk(key: key, tier: tier) else { return nil }
             cache.setObject(img, forKey: key, cost: Self.cost(of: img))
             return SendableImage(nsImage: img)
         }
@@ -802,12 +818,14 @@ actor ThumbnailCache {
 
     /// Saves transparent images as PNG (preserving see-through areas on PNGs/stickers/WebPs) and opaque
     /// images as compact 90% JPEG. For 560px previews, also saves a ~112px micro-thumbnail locally.
-    private nonisolated func saveToDisk(image: NSImage, key: String, saveMicro: Bool = false) {
+    private nonisolated func saveToDisk(image: NSImage, key: String, tier: Int = smallTier, saveMicro: Bool = false) {
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
         let keepAlpha = Self.hasMeaningfulAlpha(cg)
         let ext = keepAlpha ? "png" : "jpg"
         let uti = keepAlpha ? UTType.png.identifier : UTType.jpeg.identifier
-        let url = diskURL(forKey: key, ext: ext)
+        let dir = cacheDirectory(for: tier)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = diskURL(forKey: key, ext: ext, in: dir)
 
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, uti as CFString, 1, nil) else { return }
@@ -815,6 +833,10 @@ actor ThumbnailCache {
         CGImageDestinationAddImage(dest, cg, props)
         guard CGImageDestinationFinalize(dest) else { return }
         try? (data as Data).write(to: url, options: .atomic)
+
+        if tier > Self.smallTier {
+            CacheRuntimeConfig.shared.noteViewerCacheWrite()
+        }
 
         if saveMicro, let micro = MicroThumbnailStore.encodeMicro(from: cg, preserveAlpha: keepAlpha) {
             microMemoryCache.setObject(micro.image, forKey: key)

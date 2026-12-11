@@ -125,7 +125,43 @@ final class LibraryStore {
     var searchQuery: String = "" {
         didSet { listVersion &+= 1 }
     }
-    var selectedAssetID: String?
+    @ObservationIgnored var selectionPreloadTask: Task<Void, Never>?
+    var selectedAssetID: String? {
+        didSet {
+            guard selectedAssetID != oldValue else { return }
+            preloadSelectedAssetIfLocal()
+        }
+    }
+
+    /// Quietly warms the selected card into RAM so click 2 of a double-click (or Space) opens at 0 ms.
+    /// Reads full-res only for local-drive images; for NAS items, only warms an already-saved local SSD copy.
+    func preloadSelectedAssetIfLocal() {
+        selectionPreloadTask?.cancel()
+        selectionPreloadTask = nil
+        guard lightboxAssetID == nil,
+              let item = selectedAsset,
+              item.mediaType == .image,
+              ThumbnailCache.shared.syncFullImage(for: item) == nil else { return }
+        let isLocalFile = Self.isLocalFastPath(item: item, roots: roots)
+        selectionPreloadTask = Task(priority: .userInitiated) {
+            if isLocalFile {
+                _ = await ThumbnailCache.shared.fullImage(for: item, lane: .viewer)
+            } else if ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: ThumbnailCache.largeTier) == nil {
+                _ = await ThumbnailCache.shared.thumbnail(
+                    for: item, maxPixelSize: CGFloat(ThumbnailCache.largeTier),
+                    lane: .viewer, generate: false, highPriority: true
+                )
+            }
+        }
+    }
+
+    nonisolated static func isLocalFastPath(item: AssetItem, roots: [StorageRoot]) -> Bool {
+        if item.url.path.hasPrefix("/Volumes/") { return false }
+        if let root = roots.first(where: { $0.id == item.rootID }) {
+            return root.kind == .local
+        }
+        return true
+    }
     var lightboxAssetID: String? {
         didSet {
             if lightboxAssetID != nil {
@@ -352,7 +388,7 @@ final class LibraryStore {
             endHeroZoomNow()
             lightboxAssetID = nil
         }
-        if selection == .downloads {
+        if selection == .downloads || selection == .settings {
             selection = .allAssets
         }
         isSidebarVisible = true
@@ -412,6 +448,7 @@ final class LibraryStore {
         case .recent: return "recent"
         case .favorites: return "favorites"
         case .downloads: return "downloads"
+        case .settings: return "settings"
         case .libraryFolder(let id): return "libfolder:\(id.uuidString)"
         case .device(let id): return "device:\(id)"
         case .root(let id): return "root:\(id.uuidString)"

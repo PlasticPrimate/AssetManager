@@ -50,6 +50,15 @@ struct AssetManagerApp: App {
                 CheckForUpdatesMenuItem(updater: updaterController.updater)
             }
 
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") {
+                    library.endHeroZoomNow()
+                    library.lightboxAssetID = nil
+                    library.selection = .settings
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+
             CommandGroup(after: .newItem) {
                 Button("Download from URL...") {
                     library.endHeroZoomNow()

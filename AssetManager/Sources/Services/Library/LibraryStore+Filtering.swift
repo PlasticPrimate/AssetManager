@@ -220,7 +220,7 @@ extension LibraryStore {
             base = source.filter { $0.dateModified >= cutoff }
         case .favorites:
             base = source.filter { favoritePaths.contains($0.id) }
-        case .downloads:
+        case .downloads, .settings:
             base = []
         case .libraryFolder(let folderID):
             let paths = recursiveAssetPaths(forLibraryFolder: folderID)
@@ -309,6 +309,7 @@ extension LibraryStore {
         case .recent: return builtInTitle(for: .recent)
         case .favorites: return builtInTitle(for: .favorites)
         case .downloads: return "Download Center"
+        case .settings: return "Settings"
         case .libraryFolder(let folderID):
             return libraryFolder(withID: folderID)?.name ?? "Folder"
         case .device(let deviceID):
@@ -333,6 +334,8 @@ extension LibraryStore {
             return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: builtInTitle(for: .favorites), selection: nil)]
         case .downloads:
             return [BreadcrumbSegment(title: "Downloads", selection: nil), BreadcrumbSegment(title: "Download Center", selection: nil)]
+        case .settings:
+            return [BreadcrumbSegment(title: "Settings", selection: nil)]
         case .libraryFolder(let folderID):
             var chain: [LibraryFolder] = []
             var cursor: UUID? = folderID

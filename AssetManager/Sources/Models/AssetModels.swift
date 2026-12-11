@@ -464,6 +464,7 @@ enum SidebarSelection: Hashable, Sendable {
     case recent
     case favorites
     case downloads
+    case settings
     case libraryFolder(UUID)
     case device(String)
     case root(UUID)

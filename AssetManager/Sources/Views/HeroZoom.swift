@@ -302,8 +302,7 @@ extension LibraryStore {
         // so full-res swaps and neighbor preloading start immediately at 0.34s (no ~1s spring tail).
         // On close: critically damped spring keeps reversals velocity-preserving and snappy.
         let animation = isOpening ? HeroZoom.openCurve : HeroZoom.spring
-        let criteria: AnimationCompletionCriteria = isOpening ? .removed : .logicallyComplete
-        withAnimation(animation, completionCriteria: criteria) {
+        withAnimation(animation, completionCriteria: .logicallyComplete) {
             self.heroZoom = zoom
         } completion: { [weak self] in
             guard let self, self.heroZoom?.token == token else { return }

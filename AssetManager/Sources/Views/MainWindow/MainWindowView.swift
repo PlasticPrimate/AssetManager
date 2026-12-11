@@ -65,6 +65,9 @@ struct MainWindowView: View {
                 if library.selection == .downloads {
                     DownloadCenterView(downloads: downloads, library: library)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if library.selection == .settings {
+                    SettingsView(cacheSettings: CacheSettingsStore.shared, library: library)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     // The top bar spans the grid AND the Inspector, so opening the Inspector never
                     // moves the top bar's controls (the Inspector button stays under the cursor).

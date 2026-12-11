@@ -141,6 +141,46 @@ struct AssetManagerTestMain {
         } catch {
             TestRunner.check(false, "BoardSync test setup", "\(error)")
         }
+
+        // 6. Viewer cache LRU pruning removes oldest unused files first, respects unlimited (0), and rejects unmounted /Volumes
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-lru-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let now = Date()
+            let fOld = tmp.appendingPathComponent("old.jpg")
+            let fMid = tmp.appendingPathComponent("mid.jpg")
+            let fNew = tmp.appendingPathComponent("new.jpg")
+            try Data(repeating: 1, count: 1000).write(to: fOld)
+            try Data(repeating: 2, count: 1000).write(to: fMid)
+            try Data(repeating: 3, count: 1000).write(to: fNew)
+            try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-300)], ofItemAtPath: fOld.path)
+            try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-150)], ofItemAtPath: fMid.path)
+            try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: fNew.path)
+
+            let unlim = CacheSettingsStore.pruneDirectory(tmp, limitBytes: 0)
+            let pruned = CacheSettingsStore.pruneDirectory(tmp, limitBytes: 2000)
+            let fm = FileManager.default
+            let oldGone = !fm.fileExists(atPath: fOld.path)
+            let midKept = fm.fileExists(atPath: fMid.path)
+            let newKept = fm.fileExists(atPath: fNew.path)
+            let rejectsUnmounted = !CacheSettingsStore.isUsableCacheBase(URL(fileURLWithPath: "/Volumes/DefinitelyUnmountedCache_\(UUID().uuidString)"))
+
+            let localRoot = StorageRoot(name: "Local", path: "/Users/test/Pictures", kind: .local)
+            let smbRoot = StorageRoot(name: "NAS", path: "/Volumes/Media", kind: .smb)
+            let localItem = AssetItem(url: URL(fileURLWithPath: "/Users/test/Pictures/a.jpg"), rootID: localRoot.id, filename: "a.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 10, dateModified: now, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            let smbItem = AssetItem(url: URL(fileURLWithPath: "/Volumes/Media/b.jpg"), rootID: smbRoot.id, filename: "b.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 10, dateModified: now, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            let fastPathOK = LibraryStore.isLocalFastPath(item: localItem, roots: [localRoot, smbRoot])
+                && !LibraryStore.isLocalFastPath(item: smbItem, roots: [localRoot, smbRoot])
+
+            TestRunner.check(
+                unlim.removedCount == 0 && pruned.removedCount == 1 && oldGone && midKept && newKept && rejectsUnmounted && fastPathOK,
+                "Viewer cache LRU prunes oldest unused files, blocks unmounted /Volumes, and local selection preload skips NAS",
+                "unlim=\(unlim.removedCount) pruned=\(pruned.removedCount) oldGone=\(oldGone) mid=\(midKept) new=\(newKept) unmounted=\(rejectsUnmounted) fast=\(fastPathOK)"
+            )
+        } catch {
+            TestRunner.check(false, "Viewer cache LRU test setup", "\(error)")
+        }
     }
 
     // MARK: - Viewer (Lightbox), Crop, Rotation & HeroZoom Tests (v0.5.178)

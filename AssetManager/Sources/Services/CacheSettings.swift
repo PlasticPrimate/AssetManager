@@ -1,0 +1,334 @@
+import Foundation
+import Observation
+
+/// Configurable disk budget for on-demand 1,600 px viewer previews (oldest unused copies are pruned first).
+enum ViewerCacheLimit: Int, CaseIterable, Identifiable, Sendable {
+    case mb500 = 500
+    case gb1 = 1024
+    case gb2 = 2048
+    case gb5 = 5120
+    case gb10 = 10240
+    case unlimited = 0
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .mb500: return "500 MB"
+        case .gb1: return "1 GB"
+        case .gb2: return "2 GB"
+        case .gb5: return "5 GB"
+        case .gb10: return "10 GB"
+        case .unlimited: return "Unlimited"
+        }
+    }
+
+    var byteLimit: Int64 {
+        rawValue == 0 ? 0 : Int64(rawValue) * 1024 * 1024
+    }
+}
+
+struct CacheStorageStats: Equatable, Sendable {
+    var viewerBytes: Int64 = 0
+    var viewerCount: Int = 0
+    var gridBytes: Int64 = 0
+    var gridCount: Int = 0
+}
+
+/// Thread-safe runtime mirror read by `ThumbnailCache` from background decode threads with zero actor hops.
+final class CacheRuntimeConfig: @unchecked Sendable {
+    static let shared = CacheRuntimeConfig()
+
+    private let lock = NSLock()
+    private var viewerCacheDir: URL
+    private var viewerLimitBytes: Int64
+    private var lastPruneAt: TimeInterval = 0
+    private var writesSincePrune: Int = 0
+
+    private init() {
+        let savedMB = UserDefaults.standard.object(forKey: CacheSettingsStore.limitDefaultsKey) as? Int
+        let initialLimit = savedMB.flatMap(ViewerCacheLimit.init(rawValue:)) ?? .gb1
+        let savedPath = UserDefaults.standard.string(forKey: CacheSettingsStore.customPathDefaultsKey)
+        let baseURL: URL
+        if let savedPath, !savedPath.isEmpty, CacheSettingsStore.isUsableCacheBase(URL(fileURLWithPath: savedPath, isDirectory: true)) {
+            baseURL = URL(fileURLWithPath: savedPath, isDirectory: true)
+        } else {
+            baseURL = CacheSettingsStore.defaultAppCacheDir
+        }
+        let viewerDir = baseURL.appendingPathComponent("ViewerPreviews", isDirectory: true)
+        try? FileManager.default.createDirectory(at: viewerDir, withIntermediateDirectories: true)
+        self.viewerCacheDir = viewerDir
+        self.viewerLimitBytes = initialLimit.byteLimit
+    }
+
+    func activeViewerCacheDir() -> URL {
+        lock.lock(); defer { lock.unlock() }
+        return viewerCacheDir
+    }
+
+    func update(viewerCacheDir dir: URL? = nil, limitBytes: Int64? = nil, resetPruneThrottle: Bool = false) {
+        lock.lock()
+        if let dir { viewerCacheDir = dir }
+        if let limitBytes { viewerLimitBytes = limitBytes }
+        if resetPruneThrottle {
+            lastPruneAt = ProcessInfo.processInfo.systemUptime
+            writesSincePrune = 0
+        }
+        lock.unlock()
+    }
+
+    /// Called by `ThumbnailCache` after writing a 1,600 px viewer preview. Prunes at most once per
+    /// 20 writes or 30 seconds so normal browsing never pays directory-scan overhead.
+    func noteViewerCacheWrite() {
+        let shouldPrune: (URL, Int64)? = {
+            lock.lock(); defer { lock.unlock() }
+            guard viewerLimitBytes > 0 else { return nil }
+            writesSincePrune += 1
+            let now = ProcessInfo.processInfo.systemUptime
+            if writesSincePrune >= 20 || (now - lastPruneAt) >= 30 {
+                writesSincePrune = 0
+                lastPruneAt = now
+                return (viewerCacheDir, viewerLimitBytes)
+            }
+            return nil
+        }()
+        guard let (dir, cap) = shouldPrune else { return }
+        Task.detached(priority: .utility) {
+            _ = CacheSettingsStore.pruneDirectory(dir, limitBytes: cap)
+        }
+    }
+}
+
+/// Persists and coordinates the NAS/viewer preview cache limit and storage folder.
+@MainActor
+@Observable
+final class CacheSettingsStore {
+    static let shared = CacheSettingsStore()
+
+    nonisolated static let limitDefaultsKey = "AssetManager.ViewerCacheLimitMB.v1"
+    nonisolated static let customPathDefaultsKey = "AssetManager.ViewerCacheBasePath.v1"
+
+    nonisolated static var defaultAppCacheDir: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        return caches.appendingPathComponent("com.atelier.AssetManager", isDirectory: true)
+    }
+
+    nonisolated static var defaultGridCacheDir: URL {
+        defaultAppCacheDir.appendingPathComponent("Thumbnails", isDirectory: true)
+    }
+
+    var limit: ViewerCacheLimit {
+        didSet {
+            guard limit != oldValue else { return }
+            UserDefaults.standard.set(limit.rawValue, forKey: Self.limitDefaultsKey)
+            CacheRuntimeConfig.shared.update(limitBytes: limit.byteLimit, resetPruneThrottle: true)
+            schedulePrune(force: true)
+        }
+    }
+
+    /// Custom base folder chosen by the user (`nil` = default `~/Library/Caches/com.atelier.AssetManager`).
+    var customBasePath: String?
+    var stats = CacheStorageStats()
+    var isRefreshingStats = false
+    var statusMessage: String?
+
+    var effectiveBaseDirectory: URL {
+        if let customBasePath, !customBasePath.isEmpty {
+            return URL(fileURLWithPath: customBasePath, isDirectory: true)
+        }
+        return Self.defaultAppCacheDir
+    }
+
+    var viewerCacheDirectory: URL {
+        effectiveBaseDirectory.appendingPathComponent("ViewerPreviews", isDirectory: true)
+    }
+
+    init() {
+        let savedMB = UserDefaults.standard.object(forKey: Self.limitDefaultsKey) as? Int
+        let initialLimit = savedMB.flatMap(ViewerCacheLimit.init(rawValue:)) ?? .gb1
+        let savedPath = UserDefaults.standard.string(forKey: Self.customPathDefaultsKey)
+        let baseURL: URL
+        if let savedPath, !savedPath.isEmpty, Self.isUsableCacheBase(URL(fileURLWithPath: savedPath, isDirectory: true)) {
+            baseURL = URL(fileURLWithPath: savedPath, isDirectory: true)
+            self.customBasePath = savedPath
+        } else {
+            baseURL = Self.defaultAppCacheDir
+            self.customBasePath = nil
+        }
+        let viewerDir = baseURL.appendingPathComponent("ViewerPreviews", isDirectory: true)
+        try? FileManager.default.createDirectory(at: viewerDir, withIntermediateDirectories: true)
+
+        self.limit = initialLimit
+        CacheRuntimeConfig.shared.update(viewerCacheDir: viewerDir, limitBytes: initialLimit.byteLimit)
+    }
+
+    func schedulePrune(force: Bool = false) {
+        let dir = viewerCacheDirectory
+        let cap = limit.byteLimit
+        guard cap > 0 else { return }
+        if force {
+            CacheRuntimeConfig.shared.update(resetPruneThrottle: true)
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            let removed = Self.pruneDirectory(dir, limitBytes: cap)
+            if removed.removedCount > 0 {
+                await self?.refreshStats()
+            }
+        }
+    }
+
+    func refreshStats() async {
+        isRefreshingStats = true
+        let vDir = viewerCacheDirectory
+        let gDir = Self.defaultGridCacheDir
+        let computed = await Task.detached(priority: .utility) { () -> CacheStorageStats in
+            let v = Self.directoryUsage(vDir)
+            let g = Self.directoryUsage(gDir)
+            return CacheStorageStats(viewerBytes: v.bytes, viewerCount: v.count, gridBytes: g.bytes, gridCount: g.count)
+        }.value
+        stats = computed
+        isRefreshingStats = false
+    }
+
+    /// Switches the viewer cache base folder, moving existing cached 1,600 px previews cleanly.
+    func setCustomDirectory(_ url: URL) async -> String? {
+        let standardized = url.standardizedFileURL
+        guard Self.isUsableCacheBase(standardized) else {
+            return "Choose a mounted, writable folder (unmounted /Volumes paths aren't allowed)."
+        }
+        let oldDir = viewerCacheDirectory
+        let newDir = standardized.appendingPathComponent("ViewerPreviews", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: newDir, withIntermediateDirectories: true)
+        } catch {
+            return "Couldn't create cache folder: \(error.localizedDescription)"
+        }
+
+        if oldDir.standardizedFileURL != newDir.standardizedFileURL {
+            await Task.detached(priority: .utility) {
+                Self.moveContents(from: oldDir, to: newDir)
+            }.value
+        }
+
+        customBasePath = standardized.path
+        UserDefaults.standard.set(standardized.path, forKey: Self.customPathDefaultsKey)
+        CacheRuntimeConfig.shared.update(viewerCacheDir: newDir)
+        schedulePrune(force: true)
+        await refreshStats()
+        return nil
+    }
+
+    func resetToDefaultDirectory() async {
+        let oldDir = viewerCacheDirectory
+        let newDir = Self.defaultAppCacheDir.appendingPathComponent("ViewerPreviews", isDirectory: true)
+        try? FileManager.default.createDirectory(at: newDir, withIntermediateDirectories: true)
+        if oldDir.standardizedFileURL != newDir.standardizedFileURL {
+            await Task.detached(priority: .utility) {
+                Self.moveContents(from: oldDir, to: newDir)
+            }.value
+        }
+        customBasePath = nil
+        UserDefaults.standard.removeObject(forKey: Self.customPathDefaultsKey)
+        CacheRuntimeConfig.shared.update(viewerCacheDir: newDir)
+        schedulePrune(force: true)
+        await refreshStats()
+    }
+
+    func clearViewerCache() async {
+        let dir = viewerCacheDirectory
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+            for url in urls {
+                try? fm.removeItem(at: url)
+            }
+        }.value
+        await refreshStats()
+    }
+
+    // MARK: - Pure File Helpers (Testable Offline)
+
+    nonisolated static func isUsableCacheBase(_ url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        if path.hasPrefix("/Volumes/") && !StorageDeviceResolver.isMountedVolumePath(path) {
+            return false
+        }
+        return true
+    }
+
+    nonisolated static func directoryUsage(_ dir: URL) -> (bytes: Int64, count: Int) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return (0, 0) }
+        var total: Int64 = 0
+        var count = 0
+        for url in urls {
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true else { continue }
+            total += Int64(vals.fileSize ?? 0)
+            count += 1
+        }
+        return (total, count)
+    }
+
+    /// Removes oldest-modified files in `dir` until total size is at or below `limitBytes` (0 = unlimited).
+    @discardableResult
+    nonisolated static func pruneDirectory(_ dir: URL, limitBytes: Int64) -> (removedCount: Int, removedBytes: Int64) {
+        guard limitBytes > 0 else { return (0, 0) }
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return (0, 0) }
+
+        struct Entry {
+            let url: URL
+            let size: Int64
+            let mtime: Date
+        }
+        var entries: [Entry] = []
+        var totalBytes: Int64 = 0
+        for url in urls {
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                  vals.isRegularFile == true else { continue }
+            let sz = Int64(vals.fileSize ?? 0)
+            totalBytes += sz
+            entries.append(Entry(url: url, size: sz, mtime: vals.contentModificationDate ?? .distantPast))
+        }
+        guard totalBytes > limitBytes else { return (0, 0) }
+
+        entries.sort { $0.mtime < $1.mtime }
+        var removedCount = 0
+        var removedBytes: Int64 = 0
+        for entry in entries {
+            guard totalBytes > limitBytes else { break }
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                totalBytes -= entry.size
+                removedCount += 1
+                removedBytes += entry.size
+            }
+        }
+        return (removedCount, removedBytes)
+    }
+
+    private nonisolated static func moveContents(from oldDir: URL, to newDir: URL) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(at: oldDir, includingPropertiesForKeys: nil) else { return }
+        for src in urls {
+            let dst = newDir.appendingPathComponent(src.lastPathComponent)
+            if fm.fileExists(atPath: dst.path) {
+                try? fm.removeItem(at: src)
+                continue
+            }
+            if (try? fm.moveItem(at: src, to: dst)) == nil {
+                if (try? fm.copyItem(at: src, to: dst)) != nil {
+                    try? fm.removeItem(at: src)
+                }
+            }
+        }
+    }
+}

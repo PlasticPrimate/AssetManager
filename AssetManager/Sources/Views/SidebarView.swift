@@ -137,12 +137,20 @@ struct SidebarView: View {
 
             Spacer(minLength: 8)
 
-            // Bottom-Pinned Download Status Pill (opens Full-Page Download Center)
-            DownloadStatusPill(
-                downloads: downloads,
-                isActive: library.selection == .downloads
-            ) {
-                library.selection = .downloads
+            // Bottom-Pinned Download Status Pill & Settings Pill
+            VStack(spacing: 6) {
+                DownloadStatusPill(
+                    downloads: downloads,
+                    isActive: library.selection == .downloads
+                ) {
+                    library.selection = .downloads
+                }
+
+                SettingsSidebarPill(
+                    isActive: library.selection == .settings
+                ) {
+                    library.selection = .settings
+                }
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 12)
@@ -169,7 +177,7 @@ struct SidebarView: View {
     }
 
     private func activateSearch() {
-        if library.selection == .downloads {
+        if library.selection == .downloads || library.selection == .settings {
             library.selection = .allAssets
         }
         isSearchActive = true
@@ -200,7 +208,7 @@ struct SidebarView: View {
                     .foregroundStyle(StudioTheme.textPrimary)
                     .focused($isSearchFocused)
                     .onChange(of: library.searchQuery) { _, newValue in
-                        if !newValue.isEmpty && library.selection == .downloads {
+                        if !newValue.isEmpty && (library.selection == .downloads || library.selection == .settings) {
                             library.selection = .allAssets
                         }
                     }

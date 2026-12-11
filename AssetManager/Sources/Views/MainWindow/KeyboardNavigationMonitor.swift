@@ -117,7 +117,7 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
             if NSApp.keyWindow?.firstResponder is NSTextView {
                 return false
             }
-            guard library.selection != .downloads else { return false }
+            guard library.selection != .downloads && library.selection != .settings else { return false }
 
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let isInLightbox = library.lightboxAsset != nil

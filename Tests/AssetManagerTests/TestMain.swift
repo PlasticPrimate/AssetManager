@@ -526,10 +526,19 @@ struct AssetManagerTestMain {
                 && HeroZoom.ChromeTiming.stageMountDelayMs >= 320
                 && HeroZoom.ChromeTiming.stageMountDelayMs <= Int(HeroZoom.flightDuration * 1000) - 50
                 && HeroZoom.ChromeTiming.neighborPreloadDelayMs > Int(HeroZoom.flightDuration * 1000)
+            // Persistent GPU overlay views must cleanly reset to idle (releasing contents + hiding layers)
+            // and accept a brand-new flightID without leaking stale animations.
+            heroHost.resetToIdle()
+            backdropHost.resetToIdle()
+            let persistentIdleOK = heroHost.imageLayer.isHidden
+                && heroHost.imageLayer.contents == nil
+                && heroHost.borderLayer.isHidden
+                && backdropHost.backdropLayer.isHidden
+                && backdropHost.backdropLayer.opacity == 0
             TestRunner.check(
-                timingOK && singleDarkroomOK && borderAlignedOK && oddEdgesOK && glideStableOK,
+                timingOK && singleDarkroomOK && borderAlignedOK && oddEdgesOK && glideStableOK && persistentIdleOK,
                 "Viewer transition contract prevents top-bar overlap, lingering close chrome, duplicate darkroom bands, border/edge catch, and mid-glide instability",
-                "timingOK=\(timingOK) revDur=\(revAnimDuration) bgDarkroomCount=\(bgDarkroomCount) borderAligned=\(borderAlignedOK) oddEdges=\(oddEdgesOK) glideStable=\(glideStableOK)"
+                "timingOK=\(timingOK) revDur=\(revAnimDuration) bgDarkroomCount=\(bgDarkroomCount) borderAligned=\(borderAlignedOK) oddEdges=\(oddEdgesOK) glideStable=\(glideStableOK) idle=\(persistentIdleOK)"
             )
 
             // 7. HeroZoom.awaitWithBudget returns fast decodes immediately and caps slow decodes cleanly

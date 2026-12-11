@@ -176,46 +176,17 @@ struct MainWindowView: View {
             }
             .zIndex(18)
 
-            // Covers the card whose picture is zooming + GPU-synced darkroom backdrop (HeroZoom.swift)
-            if let hero = library.heroZoom {
-                HeroCardGap(rect: hero.cardRect, clipRect: hero.cardClipRect)
-                    .transition(.identity)
-                    .zIndex(19)
-                HeroBackdropLayer(zoom: hero)
-                    .id(hero.flightID)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-                    .transition(.identity)
-                    .zIndex(19.5)
-            }
+            // Pre-warmed, observation-isolated GPU backdrop, Lightbox, and flying HeroZoom overlays.
+            // Keeping these in dedicated containers prevents MainWindowView.body from re-evaluating on
+            // heroZoom transitions and eliminates AppKit NSView allocation/teardown on open & close.
+            HeroBackdropOverlay(library: library)
+                .zIndex(19.5)
 
-            // Full-Window Lightbox Darkroom Focus Mode
-            // Scoped animation keeps the entire grid & sidebar out of Lightbox open/close SwiftUI transactions.
-            ZStack {
-                if let activeLightbox = library.lightboxAsset {
-                    LightboxView(asset: activeLightbox, library: library)
-                        .transition(.opacity)
-                }
-            }
-            .animation(
-                library.lightboxAssetID != nil
-                    ? (library.pendingHeroOpen != nil || library.heroZoom != nil ? HeroZoom.backdropFade : .easeOut(duration: 0.15))
-                    : (library.heroZoom != nil ? HeroZoom.backdropCloseFade : .easeOut(duration: 0.15)),
-                value: library.lightboxAssetID != nil
-            )
-            .zIndex(20)
+            LightboxOverlayContainer(library: library)
+                .zIndex(20)
 
-            // The picture zooming between its card and the viewer (HeroZoom.swift)
-            if let hero = library.heroZoom {
-                HeroZoomLayer(
-                    zoom: hero,
-                    upgradedImage: library.heroZoomImage,
-                    onComplete: { library.completeHeroFlight(token: $0) }
-                )
-                .id(hero.flightID)
-                .transition(.identity)
+            HeroFlightOverlay(library: library)
                 .zIndex(25)
-            }
 
             // Quiet Bottom-Center Studio Dark Confirmation / Undo Toast
             if let toast = library.activeToast {

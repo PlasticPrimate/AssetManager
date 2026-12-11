@@ -211,6 +211,17 @@ enum TileFrames {
             ?? CGRect(x: 0, y: 48, width: content.bounds.width, height: content.bounds.height - 48)
     }
 
+    /// Exact predicted `LightboxView` stage rect in window coordinates (`48pt` top bar, `68pt` filmstrip,
+    /// optional right Inspector) so opening flights can launch immediately on Tick 0 without waiting for
+    /// a second `LightboxView.onGeometryChange` layout pass.
+    static func predictedStageFrame(inspectorVisible: Bool, inspectorWidth: CGFloat) -> CGRect? {
+        guard let content = gridView?.window?.contentView else { return nil }
+        let w = content.bounds.width - (inspectorVisible ? inspectorWidth : 0)
+        let h = content.bounds.height - 48 - 68
+        guard w >= 100, h >= 100 else { return nil }
+        return CGRect(x: 0, y: 48, width: w, height: h)
+    }
+
     /// The card's frame in window coordinates, if at least `share` of it is visible in the grid.
     static func visibleFrame(for id: String, share: CGFloat = 0.05) -> CGRect? {
         guard let view = gridView,
@@ -283,32 +294,42 @@ extension LibraryStore {
                ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item),
            let from = TileFrames.visibleFrame(for: itemID) {
             let aspect = HeroZoom.aspectRatio(for: item, fallbackImage: image)
-            let pending = PendingHeroOpen(assetID: itemID, aspect: aspect, image: image, from: from)
-            pendingHeroOpen = pending
-            // Mount `heroZoom` immediately at `from` in the same frame as `lightboxAssetID` so
-            // `HeroZoomLayer` covers the card before the darkroom backdrop begins fading in (zero dim/pop gap).
-            let mountToken = UUID()
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) {
-                heroZoom = HeroZoom(
-                    flightID: UUID(), assetID: itemID, image: image,
-                    fromRect: from, fromCornerRadius: StudioTheme.radiusCard,
-                    rect: from, cornerRadius: StudioTheme.radiusCard,
-                    cardRect: from, cardClipRect: TileFrames.gridClipArea,
-                    titleText: displayName(for: item), token: mountToken,
-                    isAnimated: false, isOpening: true
-                )
-                heroHiddenID = itemID
-            }
-            // Safety net: if the viewer never launches the flight within 250ms, release the hero state
-            // so a stuck Frame 0 thumbnail can never cover the darkroom viewer.
-            let pendingID = pending.id
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                guard let self else { return }
-                if self.pendingHeroOpen?.id == pendingID
-                    || (self.heroZoom?.token == mountToken && self.heroZoom?.isAnimated == false) {
-                    self.endHeroZoomNow()
+            // Single-tick launch: when the window size is known, compute the exact stage rect immediately
+            // and launch the GPU spring on Tick 0 without waiting for LightboxView's layout round trip.
+            if let stage = TileFrames.predictedStageFrame(
+                inspectorVisible: isInspectorVisible,
+                inspectorWidth: inspectorWidth
+            ) {
+                pendingHeroOpen = nil
+                lightboxStageFrame = stage
+                let to = HeroZoom.fittedRect(in: stage, aspect: aspect, chromeless: false)
+                flyHero(assetID: itemID, image: image, from: from, to: to, corner: 0,
+                        cardRect: from, titleText: displayName(for: item), isOpening: true)
+            } else {
+                let pending = PendingHeroOpen(assetID: itemID, aspect: aspect, image: image, from: from)
+                pendingHeroOpen = pending
+                // Fallback path (e.g. headless tests without a window): mount at `from` and wait for `beginHeroOpen`.
+                let mountToken = UUID()
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) {
+                    heroZoom = HeroZoom(
+                        flightID: UUID(), assetID: itemID, image: image,
+                        fromRect: from, fromCornerRadius: StudioTheme.radiusCard,
+                        rect: from, cornerRadius: StudioTheme.radiusCard,
+                        cardRect: from, cardClipRect: TileFrames.gridClipArea,
+                        titleText: displayName(for: item), token: mountToken,
+                        isAnimated: false, isOpening: true
+                    )
+                    heroHiddenID = itemID
+                }
+                let pendingID = pending.id
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    guard let self else { return }
+                    if self.pendingHeroOpen?.id == pendingID
+                        || (self.heroZoom?.token == mountToken && self.heroZoom?.isAnimated == false) {
+                        self.endHeroZoomNow()
+                    }
                 }
             }
         }
@@ -508,11 +529,11 @@ extension LibraryStore {
     }
 }
 
-/// Draws the flying picture above the whole window using a single GPU `CALayer` animated by
-/// Core Animation (`CAAnimationGroup` on `position`, `bounds`, and `cornerRadius`) completely off
-/// the main thread at locked 120Hz ProMotion — zero SwiftUI per-frame ticks or NSView re-layout.
+/// Draws the flying picture above the whole window using a single **persistent** GPU `CALayer`
+/// animated by Core Animation (`CAAnimationGroup` on `position`, `bounds`, and `cornerRadius`)
+/// completely off the main thread — zero AppKit view allocation/teardown on open or close.
 struct HeroZoomLayer: View {
-    let zoom: HeroZoom
+    let zoom: HeroZoom?
     var upgradedImage: NSImage? = nil
     let onComplete: (UUID) -> Void
 
@@ -520,7 +541,7 @@ struct HeroZoomLayer: View {
         GeometryReader { geo in
             HeroOverlayRepresentable(
                 zoom: zoom,
-                image: upgradedImage ?? zoom.image,
+                image: upgradedImage ?? zoom?.image,
                 containerSize: geo.size,
                 origin: geo.frame(in: .global).origin,
                 onComplete: onComplete
@@ -532,20 +553,78 @@ struct HeroZoomLayer: View {
 }
 
 private struct HeroOverlayRepresentable: NSViewRepresentable {
-    let zoom: HeroZoom
-    let image: NSImage
+    let zoom: HeroZoom?
+    let image: NSImage?
     let containerSize: CGSize
     let origin: CGPoint
     let onComplete: (UUID) -> Void
 
     func makeNSView(context: Context) -> HeroLayerHostView {
         let view = HeroLayerHostView()
-        view.apply(zoom: zoom, image: image, containerSize: containerSize, origin: origin, onComplete: onComplete)
+        if let zoom, let image {
+            view.apply(zoom: zoom, image: image, containerSize: containerSize, origin: origin, onComplete: onComplete)
+        } else {
+            view.resetToIdle()
+        }
         return view
     }
 
     func updateNSView(_ nsView: HeroLayerHostView, context: Context) {
-        nsView.apply(zoom: zoom, image: image, containerSize: containerSize, origin: origin, onComplete: onComplete)
+        if let zoom, let image {
+            nsView.apply(zoom: zoom, image: image, containerSize: containerSize, origin: origin, onComplete: onComplete)
+        } else {
+            nsView.resetToIdle()
+        }
+    }
+}
+
+/// Isolated observer containers so `MainWindowView.body` never re-evaluates on `heroZoom` changes
+/// and the GPU backdrop + flight host views stay pre-warmed across the lifetime of the window.
+struct HeroBackdropOverlay: View {
+    let library: LibraryStore
+
+    var body: some View {
+        ZStack {
+            if let hero = library.heroZoom {
+                HeroCardGap(rect: hero.cardRect, clipRect: hero.cardClipRect)
+                    .transition(.identity)
+            }
+            HeroBackdropLayer(zoom: library.heroZoom)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+struct HeroFlightOverlay: View {
+    let library: LibraryStore
+
+    var body: some View {
+        HeroZoomLayer(
+            zoom: library.heroZoom,
+            upgradedImage: library.heroZoomImage,
+            onComplete: { library.completeHeroFlight(token: $0) }
+        )
+    }
+}
+
+struct LightboxOverlayContainer: View {
+    let library: LibraryStore
+
+    var body: some View {
+        ZStack {
+            if let activeLightbox = library.lightboxAsset {
+                LightboxView(asset: activeLightbox, library: library)
+                    .transition(.opacity)
+            }
+        }
+        .animation(
+            library.lightboxAssetID != nil
+                ? (library.pendingHeroOpen != nil || library.heroZoom != nil ? HeroZoom.backdropFade : .easeOut(duration: 0.15))
+                : (library.heroZoom != nil ? HeroZoom.backdropCloseFade : .easeOut(duration: 0.15)),
+            value: library.lightboxAssetID != nil
+        )
     }
 }
 
@@ -564,6 +643,7 @@ final class HeroLayerHostView: NSView {
     private let titleScrimLayer = CALayer()
     private let titleTextLayer = CATextLayer()
     private var currentImage: NSImage?
+    private var lastFlightID: UUID?
     private var lastAppliedToken: UUID?
 
     static func borderBounds(for imageBounds: CGRect) -> CGRect {
@@ -616,11 +696,13 @@ final class HeroLayerHostView: NSView {
         imageLayer.masksToBounds = true
         imageLayer.cornerCurve = .continuous
         imageLayer.allowsEdgeAntialiasing = true
+        imageLayer.isHidden = true
 
         titleScrimLayer.backgroundColor = NSColor.black.withAlphaComponent(0.74).cgColor
         titleScrimLayer.contentsScale = scale
         titleScrimLayer.opacity = 0
-        titleScrimLayer.actions = ["opacity": NSNull(), "bounds": NSNull(), "position": NSNull(), "frame": NSNull()]
+        titleScrimLayer.isHidden = true
+        titleScrimLayer.actions = ["opacity": NSNull(), "bounds": NSNull(), "position": NSNull(), "frame": NSNull(), "hidden": NSNull()]
 
         titleTextLayer.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         titleTextLayer.fontSize = 11
@@ -641,12 +723,34 @@ final class HeroLayerHostView: NSView {
         borderLayer.cornerCurve = .continuous
         borderLayer.allowsEdgeAntialiasing = true
         borderLayer.opacity = 0
+        borderLayer.isHidden = true
         borderLayer.contentsScale = scale
         borderLayer.actions = [
             "opacity": NSNull(), "bounds": NSNull(), "position": NSNull(),
-            "frame": NSNull(), "cornerRadius": NSNull(), "borderColor": NSNull(), "borderWidth": NSNull()
+            "frame": NSNull(), "cornerRadius": NSNull(), "borderColor": NSNull(),
+            "borderWidth": NSNull(), "hidden": NSNull()
         ]
         layer?.addSublayer(borderLayer)
+    }
+
+    /// Hides the persistent GPU layers and releases the full-res image reference between flights.
+    func resetToIdle() {
+        guard lastFlightID != nil || lastAppliedToken != nil || currentImage != nil || !imageLayer.isHidden else { return }
+        lastFlightID = nil
+        lastAppliedToken = nil
+        currentImage = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.removeAllAnimations()
+        borderLayer.removeAllAnimations()
+        titleScrimLayer.removeAllAnimations()
+        imageLayer.isHidden = true
+        borderLayer.isHidden = true
+        titleScrimLayer.isHidden = true
+        borderLayer.opacity = 0
+        titleScrimLayer.opacity = 0
+        imageLayer.contents = nil
+        CATransaction.commit()
     }
 
     override func viewDidMoveToWindow() {
@@ -696,9 +800,23 @@ final class HeroLayerHostView: NSView {
         let endPos = endGeom.position
         let endRadius = max(0, zoom.cornerRadius)
 
+        let isNewFlight = lastFlightID != zoom.flightID
+        if isNewFlight {
+            lastFlightID = zoom.flightID
+            lastAppliedToken = nil
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            imageLayer.removeAllAnimations()
+            borderLayer.removeAllAnimations()
+            titleScrimLayer.removeAllAnimations()
+            imageLayer.isHidden = false
+            borderLayer.isHidden = false
+            CATransaction.commit()
+        }
+
         // Hold one steady GPU texture during an active flight so nothing can re-upload or flash mid-glide.
-        let isFlying = imageLayer.animation(forKey: "heroFlight") != nil
-        let needsTextureSwap = currentImage !== image && (!isFlying || currentImage == nil)
+        let isFlying = !isNewFlight && imageLayer.animation(forKey: "heroFlight") != nil
+        let needsTextureSwap = (currentImage !== image && (!isFlying || currentImage == nil)) || imageLayer.contents == nil
         if needsTextureSwap || imageLayer.contentsScale != scale {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -920,21 +1038,30 @@ struct HeroCardGap: View {
 /// `LightboxView` fade hasn't started yet while the zooming photo is already halfway across bright
 /// neighboring cards.
 struct HeroBackdropLayer: NSViewRepresentable {
-    let zoom: HeroZoom
+    let zoom: HeroZoom?
 
     func makeNSView(context: Context) -> HeroBackdropHostView {
         let view = HeroBackdropHostView()
-        view.apply(zoom: zoom)
+        if let zoom {
+            view.apply(zoom: zoom)
+        } else {
+            view.resetToIdle()
+        }
         return view
     }
 
     func updateNSView(_ nsView: HeroBackdropHostView, context: Context) {
-        nsView.apply(zoom: zoom)
+        if let zoom {
+            nsView.apply(zoom: zoom)
+        } else {
+            nsView.resetToIdle()
+        }
     }
 }
 
 final class HeroBackdropHostView: NSView {
     let backdropLayer = CALayer()
+    private var lastFlightID: UUID?
     private var lastAppliedToken: UUID?
 
     override init(frame frameRect: NSRect) {
@@ -952,8 +1079,21 @@ final class HeroBackdropHostView: NSView {
         layerContentsRedrawPolicy = .never
         backdropLayer.backgroundColor = NSColor(srgbRed: 10.0 / 255.0, green: 10.0 / 255.0, blue: 12.0 / 255.0, alpha: 1).cgColor
         backdropLayer.opacity = 0
-        backdropLayer.actions = ["opacity": NSNull(), "bounds": NSNull(), "position": NSNull(), "frame": NSNull()]
+        backdropLayer.isHidden = true
+        backdropLayer.actions = ["opacity": NSNull(), "bounds": NSNull(), "position": NSNull(), "frame": NSNull(), "hidden": NSNull()]
         layer?.addSublayer(backdropLayer)
+    }
+
+    func resetToIdle() {
+        guard lastFlightID != nil || lastAppliedToken != nil || !backdropLayer.isHidden || backdropLayer.opacity != 0 else { return }
+        lastFlightID = nil
+        lastAppliedToken = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backdropLayer.removeAnimation(forKey: "backdropFade")
+        backdropLayer.opacity = 0
+        backdropLayer.isHidden = true
+        CATransaction.commit()
     }
 
     override func layout() {
@@ -965,19 +1105,25 @@ final class HeroBackdropHostView: NSView {
     }
 
     func apply(zoom: HeroZoom) {
+        let isNewFlight = lastFlightID != zoom.flightID
+        if isNewFlight {
+            lastFlightID = zoom.flightID
+            lastAppliedToken = nil
+        }
         guard lastAppliedToken != zoom.token else { return }
         lastAppliedToken = zoom.token
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         backdropLayer.frame = bounds
+        backdropLayer.isHidden = false
+        let currentOpacity: Float = isNewFlight ? 0 : (backdropLayer.presentation()?.opacity ?? backdropLayer.opacity)
         backdropLayer.removeAnimation(forKey: "backdropFade")
         guard zoom.isAnimated else {
             backdropLayer.opacity = 0
             CATransaction.commit()
             return
         }
-        let currentOpacity = backdropLayer.presentation()?.opacity ?? backdropLayer.opacity
         if !zoom.isOpening {
             // Normal close uses LightboxView's .transition(.opacity); only animate out here if
             // reversing an open mid-flight while this GPU backdrop was already visible.

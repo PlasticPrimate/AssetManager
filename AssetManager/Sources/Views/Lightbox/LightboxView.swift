@@ -33,6 +33,22 @@ struct LightboxView: View {
     @ViewState var isTopBarContentVisible: Bool = false
     @ViewState var preloadTask: Task<Void, Never>?
 
+    init(asset: AssetItem, library: LibraryStore) {
+        self.asset = asset
+        self.library = library
+        // Synchronously adopt RAM-hot viewer image so Frame 1 of open never triggers redundant
+        // `@ViewState` invalidations while HeroZoom is launching.
+        if asset.mediaType == .image {
+            if let hot = ThumbnailCache.shared.syncFullImage(for: asset) {
+                _fullImage = SwiftUI.State(initialValue: hot)
+                _loadedAssetID = SwiftUI.State(initialValue: asset.id)
+            } else if let ramThumb = ThumbnailCache.shared.syncPreviewImage(for: asset) {
+                _previewImage = SwiftUI.State(initialValue: ramThumb)
+                _loadedAssetID = SwiftUI.State(initialValue: asset.id)
+            }
+        }
+    }
+
     var isHeroFlying: Bool {
         library.heroHiddenID == asset.id || library.pendingHeroOpen?.assetID == asset.id
     }
@@ -211,7 +227,12 @@ struct LightboxView: View {
                 isOpeningChromeReady = true
                 return
             }
-            // Wait until the 0.42s spring flight is ~99.5% settled (350ms) before mounting heavy
+            // When HeroZoom launched immediately on Tick 0 (`isAnimated == true`), start the filmstrip &
+            // nav-chevron spring right here after Frame 0 renders at `offset(y: 28), opacity(0)`.
+            if library.heroZoom?.isAnimated == true && !isOpeningChromeReady {
+                isOpeningChromeReady = true
+            }
+            // Wait until the spring flight is ~99.5% settled before mounting heavy
             // ZoomableImageScrollView alone (with animations disabled so handoff never dips dark
             // and never drops a frame while the image is still visibly gliding).
             try? await Task.sleep(for: .milliseconds(HeroZoom.ChromeTiming.stageMountDelayMs))
@@ -225,9 +246,8 @@ struct LightboxView: View {
                 isOpeningChromeReady = true
             }
         }
-        .onChange(of: library.heroZoom?.isAnimated == true, initial: true) { _, isAnimated in
-            // Launch filmstrip & nav chevrons on the exact same commit as HeroZoom's GPU spring lift-off
-            // so the expanding image and rising filmstrip move on identical physics and land together.
+        .onChange(of: library.heroZoom?.isAnimated == true) { _, isAnimated in
+            // Fallback path when waiting for `beginHeroOpen`: launch filmstrip on lift-off commit.
             if isAnimated && !isOpeningChromeReady {
                 isOpeningChromeReady = true
             }
@@ -246,17 +266,19 @@ struct LightboxView: View {
             preloadTask?.cancel()
             preloadTask = nil
             let targetID = asset.id
-            zoomScale = 1.0
-            isCropping = false
-            isSavingCrop = false
-            dragStartCropInsets = nil
-            brightness = 0.0
-            contrast = 1.0
-            saturation = 1.0
-            rotationDegrees = 0.0
-            showDelayedSpinner = false
-            player?.pause()
-            player = nil
+            if zoomScale != 1.0 { zoomScale = 1.0 }
+            if isCropping { isCropping = false }
+            if isSavingCrop { isSavingCrop = false }
+            if dragStartCropInsets != nil { dragStartCropInsets = nil }
+            if brightness != 0.0 { brightness = 0.0 }
+            if contrast != 1.0 { contrast = 1.0 }
+            if saturation != 1.0 { saturation = 1.0 }
+            if rotationDegrees != 0.0 { rotationDegrees = 0.0 }
+            if showDelayedSpinner { showDelayedSpinner = false }
+            if player != nil {
+                player?.pause()
+                player = nil
+            }
 
             // Only show a spinner if we truly have no image after 300ms (Doherty Threshold)
             let spinnerTask = Task {
@@ -289,19 +311,19 @@ struct LightboxView: View {
                     }
                 }
             } else if asset.mediaType == .image {
-                // 1. Synchronous 0ms hit if already preloaded in RAM
+                // 1. Synchronous 0ms hit if already preloaded in RAM (avoid redundant @ViewState writes if init adopted it)
                 if let hot = ThumbnailCache.shared.syncFullImage(for: asset) {
-                    previewImage = nil
-                    fullImage = hot
-                    loadedAssetID = targetID
+                    if previewImage != nil { previewImage = nil }
+                    if fullImage !== hot { fullImage = hot }
+                    if loadedAssetID != targetID { loadedAssetID = targetID }
                     library.activeLightboxImage = (assetID: targetID, image: hot)
                 } else {
                     // 2. Synchronous RAM preview first, then local disk cache fallback
                     let ramThumb = ThumbnailCache.shared.syncPreviewImage(for: asset)
                     if let ramThumb {
-                        fullImage = nil
-                        previewImage = ramThumb
-                        loadedAssetID = targetID
+                        if fullImage != nil { fullImage = nil }
+                        if previewImage !== ramThumb { previewImage = ramThumb }
+                        if loadedAssetID != targetID { loadedAssetID = targetID }
                         library.activeLightboxImage = (assetID: targetID, image: ramThumb)
                     } else {
                         let diskThumb = await ThumbnailCache.shared.cachedPreview(for: asset)?.nsImage

@@ -195,7 +195,13 @@ extension GridDragController {
         }
         let result = (newOrder, columns, snapshotColumns)
         didCommit = true
-        settle(into: landing, clip: .grid)
+        let landingInWindow = CGRect(
+            x: layoutOrigin.x + landing.minX,
+            y: layoutOrigin.y + landing.minY,
+            width: landing.width,
+            height: landing.height
+        )
+        settle(into: landing, clip: Self.settleClip(for: landingInWindow, viewport: gridViewport))
         return result
     }
 
@@ -224,11 +230,15 @@ extension GridDragController {
             width: src.width,
             height: src.height
         )
-        // Home in view: fly back whole (never cut off over the sidebar/top bar).
+        // Home in view: fly back whole (never cut off at the top bar or over the sidebar).
         // Home scrolled out of view: fly toward it and slide under the top/bottom edge of the grid,
         // like a picture being scrolled away, instead of drawing across the top bar.
-        let homeVisible = gridViewport == .zero || gridViewport.contains(home)
-        settle(into: src, clip: homeVisible ? .none : .gridTopAndBottom)
+        settle(into: src, clip: Self.settleClip(for: home, viewport: gridViewport))
+    }
+
+    static func settleClip(for targetInWindow: CGRect, viewport: CGRect) -> SettleClip {
+        guard viewport != .zero else { return .none }
+        return viewport.insetBy(dx: -2, dy: -2).contains(targetInWindow) ? .none : .gridTopAndBottom
     }
 
     /// The grid moved on screen (scrolling, resizing). If the carried copy is still gliding into place, it

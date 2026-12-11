@@ -1090,6 +1090,18 @@ struct AssetManagerTestMain {
                 "Dragging carries the card's exact displayed image (no drop desharpen) and zoom picks sharpest available",
                 "drag=\(pickedExactDrag) zoom=\(pickedSharpZoom) cleared=\(clearedAfterDisappear)"
             )
+
+            // Dropping a dragged card into a visible top-row slot never clips its lifted tilt/shadow at the top bar
+            let vp = CGRect(x: 240, y: 48, width: 1000, height: 800)
+            let topRowLanding = CGRect(x: 264, y: 68, width: 220, height: 180)
+            let scrolledAbove = CGRect(x: 264, y: 10, width: 220, height: 180)
+            let clipTop = GridDragController.settleClip(for: topRowLanding, viewport: vp)
+            let clipOff = GridDragController.settleClip(for: scrolledAbove, viewport: vp)
+            TestRunner.check(
+                clipTop == .none && clipOff == .gridTopAndBottom,
+                "Dropping into a visible top-row slot uses .none clip (no top-bar slice); off-screen slots still clip",
+                "top=\(clipTop) off=\(clipOff)"
+            )
         }
     }
 }

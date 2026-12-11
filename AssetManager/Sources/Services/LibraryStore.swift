@@ -183,19 +183,32 @@ final class LibraryStore {
     }
     /// The grid width once it has stopped changing; cards pick their preview size from this.
     var previewLayoutWidth: CGFloat = 1000
+    /// True while the user is actively dragging a window edge so settled preview width waits for release.
+    @ObservationIgnored var isWindowLiveResizing = false
     @ObservationIgnored private var previewWidthTask: Task<Void, Never>?
     @ObservationIgnored private var hasMeasuredGridWidth = false
 
-    private func schedulePreviewWidthUpdate() {
+    func beginWindowLiveResize() {
+        isWindowLiveResizing = true
+        previewWidthTask?.cancel()
+    }
+
+    func endWindowLiveResize() {
+        isWindowLiveResizing = false
+        schedulePreviewWidthUpdate(delayMs: 60)
+    }
+
+    private func schedulePreviewWidthUpdate(delayMs: Int = 250) {
         previewWidthTask?.cancel()
         guard hasMeasuredGridWidth else {
             hasMeasuredGridWidth = true
             previewLayoutWidth = gridLayoutWidth
             return
         }
+        guard !isWindowLiveResizing else { return }
         previewWidthTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
-            guard let self, !Task.isCancelled else { return }
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard let self, !Task.isCancelled, !self.isWindowLiveResizing else { return }
             if abs(self.previewLayoutWidth - self.gridLayoutWidth) > 0.5 {
                 self.previewLayoutWidth = self.gridLayoutWidth
             }

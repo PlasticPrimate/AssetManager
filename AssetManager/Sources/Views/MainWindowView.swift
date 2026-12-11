@@ -198,6 +198,16 @@ struct MainWindowView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { _ in
             library.isWindowFullScreen = false
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willStartLiveResizeNotification)) { note in
+            if let win = note.object as? NSWindow, !(win is NSPanel), win.sheetParent == nil {
+                library.beginWindowLiveResize()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndLiveResizeNotification)) { _ in
+            if library.isWindowLiveResizing {
+                library.endWindowLiveResize()
+            }
+        }
         .background(KeyboardNavigationMonitor(library: library))
         .background {
             Group {

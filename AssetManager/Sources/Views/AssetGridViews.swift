@@ -83,6 +83,10 @@ final class GridDragController {
     @ObservationIgnored var maxScrollOffsetY: CGFloat = 0
     /// Scrolls the grid to a y offset (set by the grid).
     @ObservationIgnored var scrollToY: ((CGFloat) -> Void)?
+    /// Direct AppKit NSScrollView scroll used during smooth window/panel drags (zero SwiftUI state churn).
+    @ObservationIgnored var liveScrollToY: ((CGFloat) -> Bool)?
+    /// Last built settled-coordinate window, used by hysteresis so window resizes never thrash `GridContent`.
+    @ObservationIgnored var builtWindow: GridWindow?
     /// Runs a change that re-cuts the grid (Mosaic − and +) and scrolls along with the picture, so it
     /// keeps its height on screen and you never lose sight of it (set by the grid).
     @ObservationIgnored var followPicture: ((String, () -> Void) -> Void)?
@@ -987,7 +991,7 @@ private struct GridScroller: View {
     let library: LibraryStore
     let columns: Int
     @ViewState private var scrollPosition = ScrollPosition()
-    @ViewState private var window = GridWindow(top: 0, height: 1200, basis: 0)
+    @ViewState private var window = GridWindow(low: 0, high: 1800, basis: 0)
     /// A rearrange's glide home (see glideScroll): `glidePhase` animates up to `glideTarget`, and the
     /// cards are drawn `glideDelta` × (target − phase) below their place.
     @ViewState private var glidePhase: Double = 0
@@ -1006,6 +1010,7 @@ private struct GridScroller: View {
     var body: some View {
         ScrollView(.vertical) {
                 GridContent(library: library, columns: columns, window: window, isCrossfading: crossfade != nil)
+                    .equatable()
                     .modifier(GlideShift(phase: glidePhase, target: glideTarget, delta: glideDelta))
                     .modifier(GridFadeIn(phase: fadePhase, target: fadeTarget,
                                          scale: crossfade?.scale ?? 1, pivot: crossfade?.contentPivot ?? .zero,
@@ -1050,28 +1055,52 @@ private struct GridScroller: View {
                     t.disablesAnimations = true
                     withTransaction(t) { crossfade = nil }
                 }
-                if Date() >= dragController.resizeKeepUntil,
+                if !library.isWindowLiveResizing,
+                   Date() >= dragController.resizeKeepUntil,
                    abs(value.x - dragController.lastScrollYForPreheat) >= 180 {
                     dragController.lastScrollYForPreheat = value.x
                     scheduleThrottledPreheat(offsetY: value.x)
                 }
             }
-            // Coarse version of the scroll position: changes every half screen, not every frame.
-            // It's given in terms of the settled-width layout that `GridContent` picks cards from. While the
-            // window or a sidebar is resizing, the live cards are bigger or smaller than that layout, so the
-            // live position is scaled by the ratio of the two heights (cards scale with the width). Without
-            // this, cards far down the page were built for the wrong spot and showed as black gaps.
+            // Hysteresis scroll window in settled-layout coordinates: holds completely steady during
+            // window expansion and rebuilds at most 1–2× across a full shrink, with capped offscreen
+            // margins so high column counts (6–8 cols) never accumulate 400+ offscreen SwiftUI views.
             .onScrollGeometryChange(for: GridWindow.self) { geo in
                 let liveHeight = max(1, geo.contentSize.height)
                 let settled = dragController.settledContentHeight
                 let scale = settled > 0 ? settled / liveHeight : 1
-                let h = (max(300, geo.containerSize.height * max(1, scale)) / 200).rounded(.up) * 200
-                let step = h / 2
-                let top = max(0, geo.contentOffset.y) * scale
-                return GridWindow(top: (top / step).rounded(.down) * step, height: h, basis: settled)
+                let viewH = max(300, geo.containerSize.height)
+                let visTop = max(0, geo.contentOffset.y) * scale
+                let visH = viewH * scale
+                let visBot = visTop + visH
+                let isResizing = library.isWindowLiveResizing || abs(scale - 1) >= 0.02
+                let trigger: CGFloat = isResizing ? 60 : min(visH * 0.15, 160)
+                if let cur = dragController.builtWindow,
+                   settled > 0,
+                   abs(cur.basis - settled) < 1,
+                   (cur.low <= 0 || visTop >= cur.low + trigger),
+                   (cur.high >= settled || visBot <= cur.high - trigger),
+                   (isResizing || (cur.high - cur.low) <= visH * 2.8 + 400) {
+                    return cur
+                }
+                let padAbove: CGFloat = isResizing
+                    ? min(visH * 0.35, 450)
+                    : (dragController.scrollDirection < 0 ? min(visH * 0.85, 900) : min(visH * 0.45, 500))
+                let padBelow: CGFloat = isResizing
+                    ? min(visH * 0.65, 800)
+                    : (dragController.scrollDirection < 0 ? min(visH * 0.45, 500) : min(visH * 0.85, 900))
+                let next = GridWindow(
+                    low: max(0, visTop - padAbove),
+                    high: visBot + padBelow,
+                    basis: settled
+                )
+                dragController.builtWindow = next
+                return next
             } action: { _, newWindow in
                 window = newWindow
-                scheduleThrottledPreheat(offsetY: dragController.scrollOffsetY)
+                if !library.isWindowLiveResizing {
+                    scheduleThrottledPreheat(offsetY: dragController.scrollOffsetY)
+                }
             }
             .onAppear {
                 dragController.scrollToY = { y in scrollPosition.scrollTo(y: y) }
@@ -1097,6 +1126,8 @@ private struct GridScroller: View {
                 dragController.preheatTrailingTask?.cancel()
                 dragController.preheatTrailingTask = nil
                 dragController.scrollToY = nil
+                dragController.liveScrollToY = nil
+                dragController.builtWindow = nil
                 dragController.revealPicture = nil
                 dragController.keepTopCard = nil
                 dragController.keepTopCardAcrossMode = nil
@@ -1104,6 +1135,7 @@ private struct GridScroller: View {
                 dragController.followPicture = nil
             }
             .onChange(of: library.currentViewKey) { _, _ in
+                dragController.builtWindow = nil
                 dragController.lastScrollYForPreheat = -.infinity
                 dragController.hoveredID = nil
                 dragController.hoveredStep = nil
@@ -1153,7 +1185,7 @@ private struct GridScroller: View {
         let frames = cached.result.frames
         guard frames.count == items.count, !items.isEmpty else { return }
 
-        let h = max(600, dragController.gridViewport.height > 50 ? dragController.gridViewport.height : window.height)
+        let h = max(600, dragController.gridViewport.height > 50 ? dragController.gridViewport.height : 900)
         let top = max(0, offsetY - 20)
         let dir = dragController.scrollDirection
 
@@ -1303,14 +1335,15 @@ private struct GridScroller: View {
         let rawTarget = anchorFrame.minY + anchor.ratio * anchorFrame.height + pad
         let target = min(max(0, rawTarget), newMaxScroll)
 
-        // Pin the visible cards around `target` on resize start or big jumps (maximize/full screen)
-        // without rebuilding a Set<Int> across 10,000 items on every 1px drag tick.
+        // Pin only visible cards around `target` on sudden jumps (maximize / full screen) so separate
+        // contentSize / contentOffset passes can never black out the grid; smooth drags stay covered by
+        // hysteresis `GridWindow` without scanning all N items or pinning stale offscreen views.
         let isJump = abs(toWidth - fromWidth) > 80
-        if dragController.resizeKeepIndices.isEmpty || abs(toWidth - dragController.resizeKeepWidth) > 80 {
+        if isJump {
             var keepIndices = Set<Int>()
             keepIndices.reserveCapacity(96)
-            let keepLow = target - viewH * 0.5
-            let keepHigh = target + viewH * 1.5
+            let keepLow = target - 150
+            let keepHigh = target + viewH + 150
             if mode == .uniform {
                 let cw = max(40, (toWidth - 14 * CGFloat(colCount - 1)) / CGFloat(colCount))
                 let stepY = cw + 14
@@ -1332,21 +1365,26 @@ private struct GridScroller: View {
             }
             dragController.resizeKeepIndices = keepIndices
             dragController.resizeKeepWidth = toWidth
+            dragController.resizeKeepUntil = Date().addingTimeInterval(0.6)
         }
-        dragController.resizeKeepUntil = Date().addingTimeInterval(0.6)
 
         guard abs(target - dragController.scrollOffsetY) > 0.5 else { return }
+        if !isJump, dragController.liveScrollToY?(target) == true {
+            dragController.scrollOffsetY = target
+            return
+        }
         let needsRetry = isJump || target > dragController.maxScrollOffsetY - 1
         if needsRetry {
             let settled = dragController.settledContentHeight
             let scale = (settled > 0 && newContentHeight > 1) ? settled / newContentHeight : 1
-            let winH = (max(300, viewH * max(1, scale)) / 200).rounded(.up) * 200
-            let winStep = winH / 2
+            let visTop = max(0, target) * scale
+            let visH = viewH * scale
             let nextWindow = GridWindow(
-                top: (max(0, target) * scale / winStep).rounded(.down) * winStep,
-                height: winH,
+                low: max(0, visTop - min(visH * 0.35, 450)),
+                high: visTop + visH + min(visH * 0.65, 800),
                 basis: settled > 0 ? settled : newContentHeight
             )
+            dragController.builtWindow = nextWindow
             dragController.glideFromY = dragController.scrollOffsetY
             dragController.glideToY = target
             dragController.glideExpectedMaxY = newMaxScroll
@@ -1527,13 +1565,14 @@ private struct GridScroller: View {
         let o = old[i].offsetBy(dx: padX, dy: padY - scroll)
         let n = new[i].offsetBy(dx: padX, dy: padY - landed)
         let k = n.width / max(o.width, 1)
-        let winH = (max(300, view.height) / 200).rounded(.up) * 200
-        let winStep = winH / 2
+        let padAbove = min(view.height * 0.45, 500)
+        let padBelow = min(view.height * 0.85, 900)
         let nextWindow = GridWindow(
-            top: (max(0, landed) / winStep).rounded(.down) * winStep,
-            height: winH,
+            low: max(0, landed - padAbove),
+            high: landed + view.height + padBelow,
             basis: contentHeight
         )
+        dragController.builtWindow = nextWindow
         guard abs(1 - k) > 0.01 else {
             dragController.settledContentHeight = contentHeight
             dragController.glideFromY = scroll
@@ -1747,12 +1786,12 @@ private struct GridScroller: View {
     }
 }
 
-/// The part of the grid in and near view, in steps of half a screen (see `GridContent`).
+/// The settled-coordinate vertical band of cards currently mounted by `GridContent`.
 struct GridWindow: Equatable {
-    var top: CGFloat
-    var height: CGFloat
-    /// The settled layout height `top` was measured against (0 = unknown). If the settled layout has
-    /// changed since, `GridContent` rescales `top` to match.
+    var low: CGFloat
+    var high: CGFloat
+    /// The settled layout height `low`/`high` were measured against (0 = unknown). If the settled layout
+    /// has changed since, `GridContent` rescales `low`/`high` to match.
     var basis: CGFloat
 }
 
@@ -1767,13 +1806,20 @@ private struct BuiltTile: Identifiable {
 /// The cards. Every card's position is worked out (cheap maths), but only cards within about one and a
 /// half screens of the view are built, so a folder of thousands scrolls as smoothly as a small one.
 /// Rebuilt when the library or column count changes, or every half screen of scrolling, never every frame.
-private struct GridContent: View {
+private struct GridContent: View, Equatable {
     let library: LibraryStore
     let columns: Int
     let window: GridWindow
     let isCrossfading: Bool
     @Environment(\.displayScale) private var displayScale
     private var dragController: GridDragController { library.drag }
+
+    nonisolated static func == (lhs: GridContent, rhs: GridContent) -> Bool {
+        lhs.library === rhs.library
+            && lhs.columns == rhs.columns
+            && lhs.window == rhs.window
+            && lhs.isCrossfading == rhs.isCrossfading
+    }
 
     var body: some View {
         let items = library.filteredAssets
@@ -1797,12 +1843,12 @@ private struct GridContent: View {
         let screenScale = displayScale > 0 ? displayScale : 2
         let revealDate = library.gridRevealDate
 
-        // Which cards to build: 1 screen behind, 1.5–2 screens ahead, plus the dragged/gliding cards.
+        // Which cards to build: the hysteresis band around the viewport plus any dragged/gliding cards.
         let settledHeight = cached.result.totalHeight + 40 // plus the grid's top and bottom padding
         let _ = recordSettledHeight(settledHeight)
-        let top = window.basis > 0 ? window.top * settledHeight / window.basis : window.top
-        let low = top - window.height * 1.0
-        let high = top + window.height * 2.5
+        let basisScale: CGFloat = window.basis > 0 ? settledHeight / window.basis : 1
+        let low = window.low * basisScale
+        let high = window.high * basisScale
         let pinned: Set<String> = (dragController.draggingID != nil || dragController.hiddenID != nil)
             ? Set([dragController.draggingID, dragController.hiddenID].compactMap { $0 })
             : []
@@ -1814,9 +1860,10 @@ private struct GridContent: View {
                 items: items, frames: frames, low: low, high: high, pinned: pinned, keep: keep, resizeKeep: resizeKeep
             )
 
+        let viewH = max(400, dragController.gridViewport.height > 50 ? dragController.gridViewport.height : 900)
         let liveTop = max(0, (window.basis > 0 ? dragController.scrollOffsetY * settledHeight / window.basis : dragController.scrollOffsetY) - 20)
-        let visLow = liveTop - 120
-        let visHigh = liveTop + window.height + 120
+        let visLow = liveTop - 220
+        let visHigh = liveTop + viewH + 220
         let scrollDir = dragController.scrollDirection
 
         AssetGalleryLayout(
@@ -2761,12 +2808,14 @@ private struct GridInteractionOverlay: NSViewRepresentable {
     func makeNSView(context: Context) -> GridInteractionNSView {
         let view = GridInteractionNSView()
         view.library = library
+        view.bindLiveScroll()
         TileFrames.registerGrid(view)
         return view
     }
 
     func updateNSView(_ nsView: GridInteractionNSView, context: Context) {
         nsView.library = library
+        nsView.bindLiveScroll()
         TileFrames.registerGrid(nsView)
     }
 
@@ -2789,9 +2838,35 @@ private struct GridInteractionOverlay: NSViewRepresentable {
         override var isFlipped: Bool { true }
         override var mouseDownCanMoveWindow: Bool { false }
 
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            bindLiveScroll()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            bindLiveScroll()
+        }
+
+        func bindLiveScroll() {
+            guard let library else { return }
+            library.drag.liveScrollToY = { [weak self] y in
+                guard let self, let sv = self.enclosingScrollView else { return false }
+                let clip = sv.contentView
+                guard let doc = sv.documentView else { return false }
+                let maxY = max(0, doc.frame.height - clip.bounds.height)
+                guard y <= maxY + 0.5 else { return false }
+                let clamped = min(max(0, y), maxY)
+                let targetY = clip.isFlipped ? clamped : max(0, maxY - clamped)
+                clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: targetY))
+                sv.reflectScrolledClipView(clip)
+                return true
+            }
+        }
+
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
-            if let trackingArea { removeTrackingArea(trackingArea) }
+            guard trackingArea == nil else { return }
             let area = NSTrackingArea(
                 rect: .zero,
                 options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],

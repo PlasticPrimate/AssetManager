@@ -161,7 +161,8 @@ Cards rebuild whenever something they watch changes. Scroll position (while edge
 2. **Cost grows with what's on screen, not folder size.** Never make every picture load, track or rebuild at once. Cache the settled layout (`CachedGridLayout`) and pass precomputed frames into `AssetGalleryLayout` so scrolling half a screen does zero full-folder layout math. Keep `AssetTileView` featherweight and `Equatable`—**zero per-card `NSViewRepresentable`, `.onHover`, `.contextMenu`, or `.onScrollVisibilityChange`**; one single `GridInteractionOverlay` `NSView` handles all clicks, hover, dragging, right-click menus, and HeroZoom frames for the whole grid via the cached frames array.
 3. **Don't redo work on every read.** `filteredAssets`, `devices`, and `AssetItem.id` (stored path, avoiding repeated `URL.path` bridging) are cached; never check NAS reachability (`FileManager.fileExists`) on the main thread during rendering or startup, and skip `allAssets`/SQLite rewrites when a refresh finds zero changes.
 4. **"Slightly less smooth" is an early warning.** Fix it while it's small.
-5. **Every "what to check" for a grid change covers motion:**
+5. **Folder switches are instant.** An animation tied to "is this view empty" also fires when the folder changes (the Restore All fade leaked into leaving an empty Trash, v0.5.289). Animate only when the same view stays on screen.
+6. **Every "what to check" for a grid change covers motion:**
    - edge scrolling with a picture in hand
    - sliding both panels
    - the size slider

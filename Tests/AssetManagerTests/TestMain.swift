@@ -2727,6 +2727,16 @@ struct AssetManagerTestMain {
                 "Animated Restore All lifts Trash cleanly, restores all items, and resets animation state",
                 "started=\(startedAnimating) finished=\(finishedAnimatedRestore)"
             )
+
+            // (15) The Trash fade stays in Trash (folder switches are instant), and Reduce Motion drops the lift.
+            let fades = AssetGridContainer.fadesTrashEmptyState
+            let moving = AssetGridContainer.trashLift(liftingOut: true, reduceMotion: false)
+            let still = AssetGridContainer.trashLift(liftingOut: true, reduceMotion: true)
+            TestRunner.check(
+                fades(.trash, .trash) && !fades(.trash, .allAssets) && !fades(.allAssets, .trash) && !fades(nil, .trash)
+                    && moving.scale < 1 && moving.offsetY < 0 && still == (1, 0),
+                "Trash fade never leaks into folder switches, and Reduce Motion removes the Restore All lift"
+            )
         } catch {
             TestRunner.check(false, "Audit regression test setup", "\(error)")
         }

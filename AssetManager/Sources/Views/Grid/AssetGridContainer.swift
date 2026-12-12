@@ -4,27 +4,31 @@ struct AssetGridContainer: View {
     @Bindable var library: LibraryStore
     @ViewState private var renderedColumns: Int = 4
     @ViewState private var columnCommitTask: Task<Void, Never>?
+    /// The view shown before this update; it still holds the old value while a folder switch is drawn.
+    @ViewState private var shownSelection: SidebarSelection?
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
-        let isTrashEmpty = library.selection == .trash && library.filteredAssets.isEmpty
+        let isTrashEmpty = library.selection == .trash && library.trashedCount == 0
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         ZStack {
             if library.filteredAssets.isEmpty {
                 if library.isScanning {
                     ScanLoadingView(library: library)
                 } else {
                     emptyStateView
-                        .transition(.opacity.combined(with: .scale(scale: 0.985)))
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.985)))
                 }
             } else {
                 let liftingOut = library.selection == .trash && library.isRestoringAllTrash
+                let lift = Self.trashLift(liftingOut: liftingOut, reduceMotion: reduceMotion)
                 GridScroller(library: library, columns: renderedColumns)
                 .background(StudioTheme.bgCanvas)
                 .overlay(alignment: .top) {
                     PreviewPrepBar(library: library)
                 }
-                .scaleEffect(liftingOut ? 0.97 : 1.0)
-                .offset(y: liftingOut ? -14 : 0)
+                .scaleEffect(lift.scale)
+                .offset(y: lift.offsetY)
                 .opacity(liftingOut ? 0 : 1)
                 .allowsHitTesting(!liftingOut)
                 .animation(.easeOut(duration: 0.22), value: liftingOut)
@@ -55,7 +59,21 @@ struct AssetGridContainer: View {
             }
         }
         .background(StudioTheme.bgCanvas)
-        .animation(.easeOut(duration: 0.2), value: isTrashEmpty)
+        .animation(
+            Self.fadesTrashEmptyState(from: shownSelection, to: library.selection) ? .easeOut(duration: 0.2) : nil,
+            value: isTrashEmpty
+        )
+        .onChange(of: library.selection, initial: true) { _, selection in shownSelection = selection }
+    }
+
+    /// Restore All's lift. Reduce Motion keeps the fade and drops the movement.
+    nonisolated static func trashLift(liftingOut: Bool, reduceMotion: Bool) -> (scale: CGFloat, offsetY: CGFloat) {
+        liftingOut && !reduceMotion ? (0.97, -14) : (1, 0)
+    }
+
+    /// "Trash is empty" fades only while Trash stays on screen. Switching folders is always instant.
+    nonisolated static func fadesTrashEmptyState(from shown: SidebarSelection?, to selection: SidebarSelection) -> Bool {
+        shown == .trash && selection == .trash
     }
 
     /// Moves to a new column count; the grid scrolls with the cards' own spring so the top card holds

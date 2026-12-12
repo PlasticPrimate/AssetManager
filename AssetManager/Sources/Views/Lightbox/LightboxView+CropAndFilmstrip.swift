@@ -6,103 +6,175 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 extension LightboxView {
-    // MARK: - Interactive Crop Overlay
+    // MARK: - Interactive Crop Stage & Toolbar
 
-    func cropOverlay(imageWidth: CGFloat, imageHeight: CGFloat) -> some View {
-        let cropW = imageWidth * (1.0 - cropInsetX * 2)
-        let cropH = imageHeight * (1.0 - cropInsetY * 2)
+    func cropStageView(
+        displayImage: NSImage,
+        stageSize: CGSize,
+        availWidth: CGFloat,
+        availHeight: CGFloat,
+        baseAspect: CGFloat
+    ) -> some View {
+        let quarterTurn = Int(rotationDegrees.rounded()) % 180 != 0
+        let visualAspect = quarterTurn ? (1.0 / max(0.1, baseAspect)) : max(0.1, baseAspect)
+        let barReserve: CGFloat = 68
+        let usableH = max(120, availHeight - barReserve)
+        let usableW = max(120, availWidth)
+        let cropStageH = min(usableH, usableW / visualAspect)
+        let cropStageW = cropStageH * visualAspect
+        let drawW = quarterTurn ? cropStageH : cropStageW
+        let drawH = quarterTurn ? cropStageW : cropStageH
 
-        return ZStack {
-            // Dimmed outside mask
-            Color.black.opacity(0.45)
-                .frame(width: imageWidth, height: imageHeight)
-                .mask {
-                    ZStack {
-                        Rectangle()
-                        Rectangle()
-                            .frame(width: max(40, cropW), height: max(40, cropH))
-                            .blendMode(.destinationOut)
-                    }
-                    .compositingGroup()
-                }
+        // Canvas area above the floating crop bar, where the image and AppKit crop overlay sit.
+        let canvasH = max(cropStageH + 24, stageSize.height - barReserve)
+        let imageOriginX = ((stageSize.width - cropStageW) * 0.5).rounded()
+        let imageOriginY = ((canvasH - cropStageH) * 0.5).rounded()
+        let imageFrame = CGRect(x: imageOriginX, y: imageOriginY, width: cropStageW, height: cropStageH)
+        let lockedRatio = cropAspectPreset.ratio(forImageAspect: visualAspect, portrait: cropAspectPortrait)
 
-            // Crisp Crop Frame
-            Rectangle()
-                .stroke(Color.white, lineWidth: 1.5)
-                .frame(width: max(40, cropW), height: max(40, cropH))
-                .overlay {
-                    // Rule of thirds hairlines
-                    ZStack {
-                        HStack {
-                            Spacer()
-                            Rectangle().fill(Color.white.opacity(0.28)).frame(width: 1)
-                            Spacer()
-                            Rectangle().fill(Color.white.opacity(0.28)).frame(width: 1)
-                            Spacer()
-                        }
-                        VStack {
-                            Spacer()
-                            Rectangle().fill(Color.white.opacity(0.28)).frame(height: 1)
-                            Spacer()
-                            Rectangle().fill(Color.white.opacity(0.28)).frame(height: 1)
-                            Spacer()
-                        }
-                    }
-                }
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(coordinateSpace: .named("cropStage"))
-                        .onChanged { value in
-                            let start = dragStartCropInsets ?? (cropInsetX, cropInsetY)
-                            if dragStartCropInsets == nil { dragStartCropInsets = start }
-                            let dx = value.translation.width / max(1, imageWidth)
-                            let dy = value.translation.height / max(1, imageHeight)
-                            cropInsetX = min(max(0.02, start.x - dx * 0.5), 0.42)
-                            cropInsetY = min(max(0.02, start.y - dy * 0.5), 0.42)
-                        }
-                        .onEnded { _ in
-                            dragStartCropInsets = nil
-                        }
+        // Live output pixel dimensions based on real image pixel size (accounting for rotation).
+        let rawPxW = CGFloat(asset.pixelWidth ?? Int(displayImage.size.width))
+        let rawPxH = CGFloat(asset.pixelHeight ?? Int(displayImage.size.height))
+        let basePxW = quarterTurn ? rawPxH : rawPxW
+        let basePxH = quarterTurn ? rawPxW : rawPxH
+        let outPxW = max(1, Int((basePxW * cropRect.width).rounded()))
+        let outPxH = max(1, Int((basePxH * cropRect.height).rounded()))
+        let isModified = abs(cropRect.minX) > 0.002 || abs(cropRect.minY) > 0.002
+            || abs(cropRect.width - 1.0) > 0.002 || abs(cropRect.height - 1.0) > 0.002
+
+        return VStack(spacing: 0) {
+            ZStack(alignment: .topLeading) {
+                imageContent(displayImage, width: drawW, height: drawH)
+                    .frame(width: cropStageW, height: cropStageH)
+                    .offset(x: imageFrame.minX, y: imageFrame.minY)
+
+                CropOverlayRepresentable(
+                    imageFrame: imageFrame,
+                    cropRect: $cropRect,
+                    lockedRatio: lockedRatio,
+                    imageAspect: visualAspect
                 )
+                .frame(width: stageSize.width, height: canvasH)
+            }
+            .frame(width: stageSize.width, height: canvasH)
 
-            // Minimal Crop Actions (Cancel / Save)
-            VStack {
-                Spacer()
-                HStack(spacing: 10) {
-                    Button("Cancel") {
-                        isCropping = false
-                        dragStartCropInsets = nil
+            // Floating Crop Control Bar (below the photo — never blocks the bottom crop handle)
+            HStack(spacing: 10) {
+                // Aspect ratio presets
+                HStack(spacing: 3) {
+                    ForEach(CropAspectPreset.allCases) { preset in
+                        let selected = cropAspectPreset == preset
+                        Button(preset.rawValue) {
+                            cropAspectPreset = preset
+                            if preset == .free || preset == .original || preset == .square {
+                                cropAspectPortrait = false
+                            }
+                            if let ratio = preset.ratio(forImageAspect: visualAspect, portrait: cropAspectPortrait) {
+                                cropRect = CropGeometry.fittedRect(
+                                    targetRatio: ratio,
+                                    around: cropRect,
+                                    imageAspect: visualAspect
+                                )
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(StudioTheme.ui(11, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill(selected ? Color.white.opacity(0.16) : Color.clear)
+                        )
+                    }
+
+                    if cropAspectPreset == .fourThree || cropAspectPreset == .threeTwo || cropAspectPreset == .sixteenNine {
+                        Button {
+                            cropAspectPortrait.toggle()
+                            if let ratio = cropAspectPreset.ratio(forImageAspect: visualAspect, portrait: cropAspectPortrait) {
+                                cropRect = CropGeometry.fittedRect(
+                                    targetRatio: ratio,
+                                    around: cropRect,
+                                    imageAspect: visualAspect
+                                )
+                            }
+                        } label: {
+                            Image(systemName: "rectangle.portrait.rotate")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(cropAspectPortrait ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                                .frame(width: 24, height: 22)
+                                .background(
+                                    Circle().fill(cropAspectPortrait ? Color.white.opacity(0.16) : Color.clear)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Flip Portrait / Landscape")
+                    }
+                }
+
+                Rectangle()
+                    .fill(StudioTheme.borderHairline)
+                    .frame(width: 1, height: 16)
+
+                // Live pixel size readout
+                Text("\(outPxW) × \(outPxH)")
+                    .font(StudioTheme.mono(11))
+                    .foregroundStyle(StudioTheme.textMuted)
+                    .monospacedDigit()
+
+                if isModified || cropAspectPreset != .free {
+                    Button("Reset") {
+                        cropAspectPreset = .free
+                        cropAspectPortrait = false
+                        cropRect = CropGeometry.full
                     }
                     .buttonStyle(.plain)
-                    .font(StudioTheme.ui(12, weight: .medium))
+                    .font(StudioTheme.ui(11.5, weight: .medium))
                     .foregroundStyle(StudioTheme.textSecondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .disabled(isSavingCrop)
-
-                    Button(isSavingCrop ? "Saving…" : "Save") {
-                        saveCroppedCopy()
-                    }
-                    .buttonStyle(.plain)
-                    .font(StudioTheme.ui(12, weight: .medium))
-                    .foregroundStyle(StudioTheme.bgCanvas)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(StudioTheme.textPrimary, in: Capsule())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
                     .disabled(isSavingCrop)
                 }
+
+                Rectangle()
+                    .fill(StudioTheme.borderHairline)
+                    .frame(width: 1, height: 16)
+
+                Button("Cancel") {
+                    isCropping = false
+                    cropRect = CropGeometry.full
+                    cropAspectPreset = .free
+                    cropAspectPortrait = false
+                }
+                .buttonStyle(.plain)
+                .font(StudioTheme.ui(12, weight: .medium))
+                .foregroundStyle(StudioTheme.textSecondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .background(
-                    Capsule()
-                        .fill(StudioTheme.bgSurface.opacity(0.95))
-                        .overlay(Capsule().stroke(StudioTheme.borderStrong, lineWidth: 1))
-                )
-                .padding(.bottom, 14)
+                .disabled(isSavingCrop)
+
+                Button(isSavingCrop ? "Saving…" : "Save Copy") {
+                    saveCroppedCopy()
+                }
+                .buttonStyle(.plain)
+                .font(StudioTheme.ui(12, weight: .semibold))
+                .foregroundStyle(StudioTheme.bgCanvas)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(StudioTheme.textPrimary, in: Capsule())
+                .disabled(isSavingCrop)
             }
-            .frame(width: imageWidth, height: imageHeight)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                Capsule()
+                    .fill(StudioTheme.bgSurface.opacity(0.96))
+                    .overlay(Capsule().stroke(StudioTheme.borderStrong, lineWidth: 1))
+                    .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
+            )
+            .frame(height: barReserve)
         }
-        .coordinateSpace(name: "cropStage")
+        .frame(width: stageSize.width, height: stageSize.height)
     }
 
     /// Exports a full-resolution cropped copy off the main thread, preserving rotation, Quick Edit
@@ -112,8 +184,7 @@ extension LightboxView {
         isSavingCrop = true
         let savedAssetID = asset.id
         let sourceURL = asset.url
-        let insetX = cropInsetX
-        let insetY = cropInsetY
+        let rect = CropGeometry.clamped(cropRect)
         let rot = rotationDegrees
         let bright = brightness
         let contr = contrast
@@ -123,8 +194,7 @@ extension LightboxView {
             let outcome: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
                 Self.exportCroppedOriginal(
                     from: sourceURL,
-                    insetX: insetX,
-                    insetY: insetY,
+                    cropRect: rect,
                     rotationDegrees: rot,
                     brightness: bright,
                     contrast: contr,
@@ -139,7 +209,9 @@ extension LightboxView {
             case .success(let outURL):
                 if asset.id == savedAssetID {
                     isCropping = false
-                    dragStartCropInsets = nil
+                    cropRect = CropGeometry.full
+                    cropAspectPreset = .free
+                    cropAspectPortrait = false
                 }
                 library.showToast("Saved \(outURL.lastPathComponent)", icon: "crop")
                 await library.refresh(containing: outURL)
@@ -149,10 +221,35 @@ extension LightboxView {
         }
     }
 
+    /// Backwards-compatible inset wrapper forwarding to the normalized `cropRect` exporter.
     nonisolated static func exportCroppedOriginal(
         from sourceURL: URL,
         insetX: CGFloat,
         insetY: CGFloat,
+        rotationDegrees: Double,
+        brightness: Double,
+        contrast: Double,
+        saturation: Double
+    ) -> Result<URL, Error> {
+        let rect = CGRect(
+            x: insetX,
+            y: insetY,
+            width: max(0.02, 1.0 - insetX * 2),
+            height: max(0.02, 1.0 - insetY * 2)
+        )
+        return exportCroppedOriginal(
+            from: sourceURL,
+            cropRect: rect,
+            rotationDegrees: rotationDegrees,
+            brightness: brightness,
+            contrast: contrast,
+            saturation: saturation
+        )
+    }
+
+    nonisolated static func exportCroppedOriginal(
+        from sourceURL: URL,
+        cropRect normalizedCropRect: CGRect,
         rotationDegrees: Double,
         brightness: Double,
         contrast: Double,
@@ -163,6 +260,7 @@ extension LightboxView {
                 NSLocalizedDescriptionKey: "Couldn't read original image"
             ]))
         }
+        let sourceColorSpace = ciImage.colorSpace
 
         // Apply clockwise rotation matching SwiftUI's .rotationEffect(.degrees(rotationDegrees)).
         let turns = ((Int(rotationDegrees.rounded()) % 360) + 360) % 360
@@ -189,16 +287,11 @@ extension LightboxView {
         }
 
         let extent = ciImage.extent
-        let w = extent.width
-        let h = extent.height
-        let cropRect = CGRect(
-            x: extent.minX + w * insetX,
-            y: extent.minY + h * insetY,
-            width: max(10, w * (1 - insetX * 2)),
-            height: max(10, h * (1 - insetY * 2))
-        ).integral.intersection(extent)
+        let cropRect = CropGeometry.ciCropRect(from: normalizedCropRect, extent: extent)
+        let outColorSpace = sourceColorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
-        guard !cropRect.isEmpty, let cg = Self.cropCIContext.createCGImage(ciImage, from: cropRect) else {
+        guard !cropRect.isEmpty,
+              let cg = Self.cropCIContext.createCGImage(ciImage, from: cropRect, format: .RGBA8, colorSpace: outColorSpace) else {
             return .failure(NSError(domain: "AssetManager.Crop", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: "Couldn't render cropped image"
             ]))

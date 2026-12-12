@@ -89,7 +89,7 @@ struct AssetManagerTestMain {
         // 3. ThumbnailCache.cost(of:) measures real backing CGImage pixels (not DPI-scaled points)
         //    and extractPaletteColors un-premultiplies semi-transparent pixels
         do {
-            let cs = CGColorSpaceCreateDeviceRGB()
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
             let ctx = CGContext(data: nil, width: 200, height: 200, bitsPerComponent: 8, bytesPerRow: 0, space: cs,
                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
             ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 0.5)
@@ -229,7 +229,7 @@ struct AssetManagerTestMain {
             try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: tmp) }
             let srcPNG = tmp.appendingPathComponent("sticker.png")
-            let cs = CGColorSpaceCreateDeviceRGB()
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
             let ctx = CGContext(data: nil, width: 200, height: 100, bitsPerComponent: 8, bytesPerRow: 0, space: cs,
                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
             ctx.clear(CGRect(x: 0, y: 0, width: 200, height: 100))
@@ -255,6 +255,91 @@ struct AssetManagerTestMain {
             }
         } catch {
             TestRunner.check(false, "exportCroppedOriginal setup", "\(error)")
+        }
+
+        // 3b. Interactive crop geometry (4 corners, 4 edges, move, aspect lock, no window drag) + 4-quadrant pixel verification
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-crop-quad-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+
+            let overlayView = CropOverlayRepresentable.CropOverlayNSView(frame: CGRect(x: 0, y: 0, width: 400, height: 200))
+            let blocksWindowDrag = !overlayView.mouseDownCanMoveWindow
+
+            let imgFrame = CGRect(x: 0, y: 0, width: 400, height: 200) // aspect 2:1
+            let startBox = CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
+            let hitTL = CropGeometry.hitTest(point: CGPoint(x: 100, y: 50), imageFrame: imgFrame, cropRect: startBox) == .topLeft
+            let hitBR = CropGeometry.hitTest(point: CGPoint(x: 300, y: 150), imageFrame: imgFrame, cropRect: startBox) == .bottomRight
+            let hitTop = CropGeometry.hitTest(point: CGPoint(x: 200, y: 50), imageFrame: imgFrame, cropRect: startBox) == .top
+            let hitIn = CropGeometry.hitTest(point: CGPoint(x: 200, y: 100), imageFrame: imgFrame, cropRect: startBox) == .inside
+            let hitOut = CropGeometry.hitTest(point: CGPoint(x: 20, y: 20), imageFrame: imgFrame, cropRect: startBox) == .outside
+
+            // Moving inside clamps cleanly inside [0, 1] without shrinking.
+            let moved = CropGeometry.applyDrag(handle: .inside, startRect: startBox, deltaNormalized: CGSize(width: 0.9, height: -0.9), lockedRatio: nil, imageAspect: 2.0)
+            let moveOK = abs(moved.minX - 0.5) < 0.001 && abs(moved.minY - 0.0) < 0.001
+                && abs(moved.width - 0.5) < 0.001 && abs(moved.height - 0.5) < 0.001
+
+            // Free corner resize anchors opposite corner (bottomRight stays fixed when dragging topLeft).
+            let resizedTL = CropGeometry.applyDrag(handle: .topLeft, startRect: startBox, deltaNormalized: CGSize(width: -0.1, height: 0.1), lockedRatio: nil, imageAspect: 2.0)
+            let anchorOK = abs(resizedTL.maxX - startBox.maxX) < 0.001 && abs(resizedTL.maxY - startBox.maxY) < 0.001
+                && abs(resizedTL.minX - 0.15) < 0.001 && abs(resizedTL.minY - 0.35) < 0.001
+
+            // Aspect-locked 1:1 on a 2:1 image preserves exact visual 1:1 square (`width * 2 == height`).
+            let squareFit = CropGeometry.fittedRect(targetRatio: 1.0, around: CropGeometry.full, imageAspect: 2.0)
+            let squareDrag = CropGeometry.applyDrag(handle: .bottomRight, startRect: squareFit, deltaNormalized: CGSize(width: -0.1, height: -0.2), lockedRatio: 1.0, imageAspect: 2.0)
+            let visualRatio = (squareDrag.width * 2.0) / max(0.0001, squareDrag.height)
+            let aspectOK = abs(squareFit.width - 0.5) < 0.001 && abs(squareFit.height - 1.0) < 0.001
+                && abs(visualRatio - 1.0) < 0.01
+
+            // 4-quadrant pixel export test (verifies UI top-left Y -> CoreImage bottom-left Y + 90° clockwise rotation).
+            let quadURL = tmp.appendingPathComponent("quad.png")
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(data: nil, width: 200, height: 200, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            // CoreGraphics origin is bottom-left: y=100..200 is visual TOP, y=0..100 is visual BOTTOM.
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [1, 0, 0, 1])!); ctx.fill(CGRect(x: 0, y: 100, width: 100, height: 100))     // Visual Top-Left: Red
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [0, 1, 0, 1])!); ctx.fill(CGRect(x: 100, y: 100, width: 100, height: 100))   // Visual Top-Right: Green
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [0, 0, 1, 1])!); ctx.fill(CGRect(x: 0, y: 0, width: 100, height: 100))       // Visual Bottom-Left: Blue
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [1, 1, 0, 1])!); ctx.fill(CGRect(x: 100, y: 0, width: 100, height: 100))     // Visual Bottom-Right: Yellow
+            let quadDest = CGImageDestinationCreateWithURL(quadURL as CFURL, "public.png" as CFString, 1, nil)!
+            CGImageDestinationAddImage(quadDest, ctx.makeImage()!, nil)
+            CGImageDestinationFinalize(quadDest)
+
+            func sampleCenterRGB(_ url: URL) -> (r: CGFloat, g: CGFloat, b: CGFloat)? {
+                guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                      let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+                var pixel: [UInt8] = [0, 0, 0, 0]
+                guard let sCtx = CGContext(
+                    data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                    space: cg.colorSpace ?? cs,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { return nil }
+                sCtx.draw(cg, in: CGRect(x: -cg.width / 2, y: -cg.height / 2, width: cg.width, height: cg.height))
+                return (CGFloat(pixel[0]) / 255.0, CGFloat(pixel[1]) / 255.0, CGFloat(pixel[2]) / 255.0)
+            }
+
+            let tlRes = LightboxView.exportCroppedOriginal(from: quadURL, cropRect: CGRect(x: 0, y: 0, width: 0.5, height: 0.5), rotationDegrees: 0, brightness: 0, contrast: 1, saturation: 1)
+            let brRes = LightboxView.exportCroppedOriginal(from: quadURL, cropRect: CGRect(x: 0.5, y: 0.5, width: 0.5, height: 0.5), rotationDegrees: 0, brightness: 0, contrast: 1, saturation: 1)
+            // Rotating 90° clockwise moves visual Bottom-Left (Blue) into visual Top-Left!
+            let rotRes = LightboxView.exportCroppedOriginal(from: quadURL, cropRect: CGRect(x: 0, y: 0, width: 0.5, height: 0.5), rotationDegrees: 90, brightness: 0, contrast: 1, saturation: 1)
+
+            var pixelsOK = false
+            var pixDebug = ""
+            if case .success(let uTL) = tlRes, case .success(let uBR) = brRes, case .success(let uRot) = rotRes,
+               let cTL = sampleCenterRGB(uTL), let cBR = sampleCenterRGB(uBR), let cRot = sampleCenterRGB(uRot) {
+                let tlRed = cTL.r > 0.85 && cTL.g < 0.15 && cTL.b < 0.15
+                let brYellow = cBR.r > 0.85 && cBR.g > 0.85 && cBR.b < 0.15
+                let rotBlue = cRot.r < 0.15 && cRot.g < 0.15 && cRot.b > 0.85
+                pixelsOK = tlRed && brYellow && rotBlue
+                pixDebug = "TL=(\(cTL.r),\(cTL.g),\(cTL.b)) BR=(\(cBR.r),\(cBR.g),\(cBR.b)) ROT=(\(cRot.r),\(cRot.g),\(cRot.b))"
+            }
+
+            TestRunner.check(
+                blocksWindowDrag && hitTL && hitBR && hitTop && hitIn && hitOut && moveOK && anchorOK && aspectOK && pixelsOK,
+                "Interactive crop blocks window drag, handles corners/edges/move/aspect-lock, and exports exact off-center & rotated pixels",
+                "noWinDrag=\(blocksWindowDrag) hits=\(hitTL && hitBR && hitTop && hitIn && hitOut) move=\(moveOK) anchor=\(anchorOK) aspect=\(aspectOK) pixels=\(pixelsOK) \(pixDebug)"
+            )
+        } catch {
+            TestRunner.check(false, "Interactive crop 4-quadrant test setup", "\(error)")
         }
 
         // 4. HeroZoom mid-open reversal uses closing semantics (heroScrollStart set) & lightboxBlocksZoomBack clears hero
@@ -352,7 +437,7 @@ struct AssetManagerTestMain {
         // 6. Mid-flight HeroZoom texture upgrade & in-memory 1,600px downsample (never upscales, never downgrades)
         do {
             func makeBitmap(_ w: Int, _ h: Int) -> NSImage {
-                let cs = CGColorSpaceCreateDeviceRGB()
+                let cs = CGColorSpace(name: CGColorSpace.sRGB)!
                 let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: cs,
                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
                 ctx.setFillColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1)
@@ -1024,7 +1109,7 @@ struct AssetManagerTestMain {
         // 11. HeroZoom & Lightbox unified GPU layer handoff regression: both views must render
         //     the exact same CGImage with identical trilinear minification & linear magnification filters.
         do {
-            let cs = CGColorSpaceCreateDeviceRGB()
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
             guard let ctx = CGContext(
                 data: nil, width: 120, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
                 space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
@@ -1407,7 +1492,7 @@ struct AssetManagerTestMain {
             // OKLCH perceptual color sort: spectrum order (Red -> Yellow -> Green -> Blue -> Purple -> White -> Gray -> Black),
             // light -> dark inside a band, poster chromatic preference, SQLite persistence, and reversal keeping unanalyzed last.
             func makeSolidCGImage(r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat = 1.0, accentR: CGFloat? = nil, accentG: CGFloat? = nil, accentB: CGFloat? = nil) -> CGImage {
-                let cs = CGColorSpaceCreateDeviceRGB()
+                let cs = CGColorSpace(name: CGColorSpace.sRGB)!
                 let ctx = CGContext(data: nil, width: 24, height: 24, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
                 ctx.setFillColor(CGColor(colorSpace: cs, components: [r, g, b, a])!)
                 ctx.fill(CGRect(x: 0, y: 0, width: 24, height: 24))
@@ -2196,7 +2281,7 @@ struct AssetManagerTestMain {
 
         // 32. ThumbnailCache.downsample preserves opaque alphaInfo so hasMeaningfulAlpha takes its O(1) fast path
         do {
-            let cs = CGColorSpaceCreateDeviceRGB()
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
             let ctx = CGContext(
                 data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
                 space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
@@ -2362,7 +2447,7 @@ struct AssetManagerTestMain {
             defer { defs.removePersistentDomain(forName: suiteName) }
 
             let root = StorageRoot(storedID: UUID(), name: "Share", path: rootDir.path, kind: .smb, deviceID: nil, deviceName: nil, volumeUUID: nil)
-            let cs = CGColorSpaceCreateDeviceRGB()
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
             for i in 0..<3 {
                 let u = rootDir.appendingPathComponent("reconn-\(i).png")
                 let ctx = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -2421,7 +2506,7 @@ struct AssetManagerTestMain {
             try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: tmp) }
 
-            let cs = CGColorSpaceCreateDeviceRGB()
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
             let ctx = CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
             let cg = ctx.makeImage()!
             let pngBuf = NSMutableData()

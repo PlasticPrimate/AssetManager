@@ -24,9 +24,9 @@ struct LightboxView: View {
     @ViewState var contrast: Double = 1.0
     @ViewState var saturation: Double = 1.0
     @ViewState var rotationDegrees: Double = 0.0
-    @ViewState var cropInsetX: CGFloat = 0.1
-    @ViewState var cropInsetY: CGFloat = 0.1
-    @ViewState var dragStartCropInsets: (x: CGFloat, y: CGFloat)? = nil
+    @ViewState var cropRect: CGRect = CropGeometry.full
+    @ViewState var cropAspectPreset: CropAspectPreset = .free
+    @ViewState var cropAspectPortrait: Bool = false
     @ViewState var isSavingCrop: Bool = false
     @ViewState var isStageReady: Bool = false
     @ViewState var isOpeningChromeReady: Bool = false
@@ -272,7 +272,9 @@ struct LightboxView: View {
             if zoomScale != 1.0 { zoomScale = 1.0 }
             if isCropping { isCropping = false }
             if isSavingCrop { isSavingCrop = false }
-            if dragStartCropInsets != nil { dragStartCropInsets = nil }
+            if cropRect != CropGeometry.full { cropRect = CropGeometry.full }
+            if cropAspectPreset != .free { cropAspectPreset = .free }
+            if cropAspectPortrait { cropAspectPortrait = false }
             if brightness != 0.0 { brightness = 0.0 }
             if contrast != 1.0 { contrast = 1.0 }
             if saturation != 1.0 { saturation = 1.0 }
@@ -436,7 +438,9 @@ struct LightboxView: View {
                     if isCropping {
                         guard !isSavingCrop else { return }
                         isCropping = false
-                        dragStartCropInsets = nil
+                        cropRect = CropGeometry.full
+                        cropAspectPreset = .free
+                        cropAspectPortrait = false
                     } else if isChromeless {
                         setChromeless(false)
                     } else {
@@ -444,6 +448,12 @@ struct LightboxView: View {
                     }
                 }
                 .keyboardShortcut(.escape, modifiers: [])
+
+                Button("") {
+                    guard isCropping, !isSavingCrop else { return }
+                    saveCroppedCopy()
+                }
+                .keyboardShortcut(.return, modifiers: [])
 
                 Button("") {
                     guard !isCropping else { return }
@@ -620,8 +630,9 @@ struct LightboxView: View {
                             isCropping.toggle()
                             if isCropping {
                                 zoomScale = 1.0
-                                cropInsetX = 0.1
-                                cropInsetY = 0.1
+                                cropRect = CropGeometry.full
+                                cropAspectPreset = .free
+                                cropAspectPortrait = false
                             }
                         }
                     }
@@ -796,17 +807,13 @@ struct LightboxView: View {
                 let fitHeight = fitted.height
 
                 if !isChromeless, isCropping {
-                    let quarterTurn = Int(rotationDegrees.rounded()) % 180 != 0
-                    let visualAspect = quarterTurn ? (1.0 / max(0.1, aspect)) : max(0.1, aspect)
-                    let cropStageH = min(availH, availW / visualAspect)
-                    let cropStageW = cropStageH * visualAspect
-                    let drawW = quarterTurn ? cropStageH : cropStageW
-                    let drawH = quarterTurn ? cropStageW : cropStageH
-                    ZStack {
-                        imageContent(displayImage, width: drawW, height: drawH)
-                        cropOverlay(imageWidth: cropStageW, imageHeight: cropStageH)
-                    }
-                    .frame(width: size.width, height: size.height)
+                    cropStageView(
+                        displayImage: displayImage,
+                        stageSize: size,
+                        availWidth: availW,
+                        availHeight: availH,
+                        baseAspect: aspect
+                    )
                 } else {
                     ZoomableImageScrollView(
                         image: displayImage,

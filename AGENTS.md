@@ -15,6 +15,7 @@
 ## Working rules
 - `git pull` first (Claude, Codex, and Antigravity share this repo).
 - **No backtracking, no guesses:** prove the exact cause before changing code, add one small permanent regression test in `./scripts/test.sh` when fixing a real bug, and cap retries at 2–3 attempts per hypothesis (no doom loops).
+- **Review cap (2–3 rounds max):** cap code reviews on a feature at 2–3 rounds, ideally using different agents (Claude, Codex, Antigravity). Only block on real data-loss or broken core behavior; if a feature hits round 3 or shifts to rare edge cases, remind the owner to stop and ship.
 - Group related fixes/features into one coherent release (keep unrelated risky changes separate), with a short "what to check" list. "Commit it so I can test" means release it via Sparkle.
 - Ask before changing owner-signed-off areas: sliders, traffic lights, loading screen.
 - When asked to change one visual property (e.g., font size), change only that property.

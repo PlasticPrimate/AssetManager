@@ -607,3 +607,71 @@ struct CropOverlayRepresentable: NSViewRepresentable {
         }
     }
 }
+
+/// Quiet Studio Dark option button for the docked crop bar (`6pt` radius, `bgChip` + hairline border
+/// when active, `bgSurfaceHover` on hover, zero shadows or nested pills).
+struct CropBarOptionButton: View {
+    let title: String
+    let isActive: Bool
+    let isDisabled: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(StudioTheme.ui(11.5, weight: isActive ? .medium : .regular))
+                .foregroundStyle(isActive ? StudioTheme.textPrimary : (isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background {
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(isActive ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
+                        .overlay {
+                            if isActive {
+                                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                    .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                            }
+                        }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .onHover { isHovered = $0 }
+    }
+}
+
+/// Quiet Studio Dark icon toggle for the docked crop bar (matches top-bar icon buttons in `DESIGN.md`).
+struct CropBarIconButton: View {
+    let systemName: String
+    let isActive: Bool
+    let isDisabled: Bool
+    let help: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 11.5))
+                .foregroundStyle(isActive ? StudioTheme.textPrimary : (isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary))
+                .frame(width: 26, height: 24)
+                .background {
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(isActive ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
+                        .overlay {
+                            if isActive {
+                                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                    .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                            }
+                        }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .help(help)
+        .onHover { isHovered = $0 }
+    }
+}

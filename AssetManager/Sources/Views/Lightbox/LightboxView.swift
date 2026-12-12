@@ -99,6 +99,11 @@ struct LightboxView: View {
                             .transition(.opacity)
                     }
 
+                    if !isChromeless && isCropping && asset.mediaType == .image {
+                        cropBar
+                            .transition(.opacity)
+                    }
+
                     // Main Stage + Optional Inspector
                     HStack(spacing: 0) {
                         GeometryReader { stageGeo in

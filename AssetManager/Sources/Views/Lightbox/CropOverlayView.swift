@@ -741,5 +741,6 @@ struct LightboxToolBarContainerModifier: ViewModifier {
                             .stroke(StudioTheme.borderStrong, lineWidth: 1)
                     )
             )
+            .padding(.bottom, 12)
     }
 }

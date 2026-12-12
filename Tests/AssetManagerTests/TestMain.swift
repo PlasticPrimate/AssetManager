@@ -2692,6 +2692,26 @@ struct AssetManagerTestMain {
                 "Online scan prunes Trash entries for deleted files while preserving offline drive entries",
                 "keptOffline=\(keptWhileOffline) prunedOnline=\(prunedWhenOnline) newVisible=\(newFileVisible)"
             )
+
+            // (13) `filteredAssets` must subscribe SwiftUI @Observable views to `trashedPaths` even on a cache hit,
+            //      so clicking Restore All immediately switches Trash to the empty state.
+            trashLib.selection = .trash
+            trashLib.moveToTrash([brandNewItem])
+            await trashLib.trashFingerprintTask?.value
+            _ = trashLib.filteredAssets // prime cachedList so the next read hits the fast path
+            nonisolated(unsafe) var trashViewNotified = false
+            withObservationTracking {
+                _ = trashLib.filteredAssets
+            } onChange: {
+                trashViewNotified = true
+            }
+            trashLib.restoreAllTrash()
+            let trashEmptiedImmediately = trashViewNotified && trashLib.filteredAssets.isEmpty
+            TestRunner.check(
+                trashEmptiedImmediately,
+                "Restoring Trash notifies SwiftUI observers reading cached filteredAssets so Trash clears immediately",
+                "notified=\(trashViewNotified) empty=\(trashLib.filteredAssets.isEmpty)"
+            )
         } catch {
             TestRunner.check(false, "Audit regression test setup", "\(error)")
         }

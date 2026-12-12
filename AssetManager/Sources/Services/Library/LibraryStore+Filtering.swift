@@ -285,7 +285,7 @@ extension LibraryStore {
     var filteredAssets: [AssetItem] {
         // Subscribe only to inputs that can actually affect the active view/sort, so starring a photo
         // or editing a virtual folder while viewing another folder triggers zero grid rebuilds.
-        _ = (allAssets, roots, selection, searchQuery, sortOrder)
+        _ = (allAssets, roots, selection, searchQuery, sortOrder, trashedPaths)
         if selection == .favorites { _ = favoritePaths }
         if case .libraryFolder = selection { _ = libraryFolders }
         if sortOrder == .custom { _ = customOrderByView }

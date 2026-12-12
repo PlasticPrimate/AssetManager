@@ -689,7 +689,11 @@ struct CropBarTextButton: View {
         Button(action: action) {
             Text(title)
                 .font(StudioTheme.ui(11.5))
-                .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .foregroundStyle(
+                    isDisabled
+                        ? StudioTheme.textMuted.opacity(0.45)
+                        : (isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                )
                 .padding(.horizontal, 6)
                 .padding(.vertical, 4)
                 .contentShape(Rectangle())

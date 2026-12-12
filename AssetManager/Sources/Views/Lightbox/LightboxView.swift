@@ -708,14 +708,12 @@ struct LightboxView: View {
                 .frame(width: 1, height: 14)
 
             HStack(spacing: 8) {
-                if isModified {
-                    CropBarTextButton(title: "Reset", isDisabled: false) {
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            brightness = 0.0
-                            contrast = 1.0
-                            saturation = 1.0
-                            rotationDegrees = 0.0
-                        }
+                CropBarTextButton(title: "Reset", isDisabled: !isModified) {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        brightness = 0.0
+                        contrast = 1.0
+                        saturation = 1.0
+                        rotationDegrees = 0.0
                     }
                 }
 

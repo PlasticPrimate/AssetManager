@@ -76,12 +76,10 @@ extension LightboxView {
                 .frame(width: 1, height: 14)
 
             HStack(spacing: 8) {
-                if isModified || cropAspectPreset != .free {
-                    CropBarTextButton(title: "Reset", isDisabled: isSavingCrop) {
-                        cropAspectPreset = .free
-                        cropAspectPortrait = false
-                        cropRect = CropGeometry.full
-                    }
+                CropBarTextButton(title: "Reset", isDisabled: isSavingCrop || (!isModified && cropAspectPreset == .free)) {
+                    cropAspectPreset = .free
+                    cropAspectPortrait = false
+                    cropRect = CropGeometry.full
                 }
 
                 CropBarTextButton(title: "Cancel", isDisabled: isSavingCrop) {

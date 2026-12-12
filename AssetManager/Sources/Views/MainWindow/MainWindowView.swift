@@ -242,6 +242,10 @@ private struct MainTopToolbarView: View {
 
             Spacer(minLength: 12)
 
+            if library.selection == .trash && !library.trashedAssets.isEmpty {
+                TrashTopBarActions(library: library)
+            }
+
             HStack(spacing: 8) {
                 Slider(value: $library.gridSizeStep, in: 1...7, step: 1) { editing in
                     library.isSizeSliderDragging = editing
@@ -433,5 +437,126 @@ private struct MainToastOverlay: View {
             }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.84), value: library.activeToast)
+    }
+}
+
+/// Quiet Studio Dark Trash controls shown in the top bar only when viewing non-empty Trash.
+private struct TrashTopBarActions: View {
+    let library: LibraryStore
+    @ViewState private var isEmptying = false
+
+    var body: some View {
+        let selected = library.selectedAssets.filter { library.isTrashed($0) }
+        let allTrashed = library.trashedAssets
+        let restoreLabel = selected.isEmpty ? "Restore All" : "Restore (\(selected.count))"
+
+        HStack(spacing: 6) {
+            TrashToolbarButton(title: restoreLabel, isDestructive: false, isDisabled: isEmptying) {
+                if selected.isEmpty {
+                    library.restoreAllTrash()
+                } else {
+                    library.restoreFromTrash(selected)
+                }
+            }
+
+            TrashToolbarButton(title: isEmptying ? "Emptying…" : "Empty Trash…", isDestructive: true, isDisabled: isEmptying) {
+                confirmAndEmptyTrash(allTrashed)
+            }
+        }
+        .padding(.trailing, 6)
+    }
+
+    private func confirmAndEmptyTrash(_ items: [AssetItem]) {
+        guard !items.isEmpty else { return }
+        let breakdown = library.trashBreakdown(for: items)
+        let localCount = breakdown.local.count
+        let nasCount = breakdown.nas.count
+        let nasReadOnly = library.nasReadOnly
+
+        let alert = NSAlert()
+        if nasReadOnly && localCount == 0 && nasCount > 0 {
+            alert.messageText = "NAS read-only is on"
+            alert.informativeText = "\(nasCount) \(nasCount == 1 ? "file is" : "files are") on your NAS. AssetManager won't delete NAS originals while NAS read-only is enabled in Settings."
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: "Reveal in Finder")
+            alert.addButton(withTitle: "Open Settings")
+            alert.addButton(withTitle: "Cancel")
+            let response = alert.runModal()
+            if response == .alertFirstButtonReturn {
+                library.revealInFinder(breakdown.nas)
+            } else if response == .alertSecondButtonReturn {
+                library.selection = .settings
+            }
+            return
+        }
+
+        alert.messageText = "Empty Trash?"
+        if localCount > 0 && nasCount == 0 {
+            alert.informativeText = "\(localCount) local \(localCount == 1 ? "file" : "files") will be moved to your Mac's Trash."
+            alert.alertStyle = .warning
+        } else if localCount > 0 && nasCount > 0 && nasReadOnly {
+            alert.informativeText = "\(localCount) local \(localCount == 1 ? "file" : "files") will be moved to your Mac's Trash. \(nasCount) NAS \(nasCount == 1 ? "file" : "files") will stay untouched because NAS read-only is on."
+            alert.alertStyle = .warning
+        } else if localCount == 0 && nasCount > 0 {
+            alert.informativeText = "\(nasCount) \(nasCount == 1 ? "file" : "files") on your NAS will be permanently deleted. This cannot be undone."
+            alert.alertStyle = .critical
+        } else {
+            alert.informativeText = "\(localCount) local \(localCount == 1 ? "file" : "files") will be moved to your Mac's Trash, and \(nasCount) \(nasCount == 1 ? "file" : "files") on your NAS will be permanently deleted. This cannot be undone."
+            alert.alertStyle = .critical
+        }
+
+        let confirmButton = alert.addButton(withTitle: "Empty Trash")
+        if !nasReadOnly && nasCount > 0 {
+            confirmButton.hasDestructiveAction = true
+        }
+        alert.addButton(withTitle: "Cancel")
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        isEmptying = true
+        Task {
+            _ = await library.emptyTrash(items: items)
+            isEmptying = false
+        }
+    }
+}
+
+private struct TrashToolbarButton: View {
+    let title: String
+    let isDestructive: Bool
+    let isDisabled: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(StudioTheme.ui(11.5, weight: .medium))
+                .foregroundStyle(
+                    isDisabled
+                        ? StudioTheme.textMuted
+                        : (isDestructive
+                            ? (isHovered ? StudioTheme.accentError : StudioTheme.accentError.opacity(0.9))
+                            : (isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary))
+                )
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(isHovered && !isDisabled ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                .stroke(
+                                    isHovered && !isDisabled
+                                        ? (isDestructive ? StudioTheme.accentError.opacity(0.5) : StudioTheme.borderStrong)
+                                        : StudioTheme.borderHairline,
+                                    lineWidth: 1
+                                )
+                        )
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .onHover { isHovered = $0 }
     }
 }

@@ -571,6 +571,19 @@ struct GridInteractionOverlay: NSViewRepresentable {
                 let paths = items.map(\.id)
                 let count = items.count
                 let menu = NSMenu()
+                if library.selection == .trash {
+                    menu.addItem(GridActionMenuItem(title: "Restore \(count) Items") {
+                        library.restoreFromTrash(items)
+                    })
+                    menu.addItem(.separator())
+                    menu.addItem(GridActionMenuItem(title: "Reveal \(count) Items in Finder") {
+                        library.revealInFinder(items)
+                    })
+                    menu.addItem(GridActionMenuItem(title: "Copy \(count) File Paths") {
+                        library.copyPaths(items)
+                    })
+                    return menu
+                }
                 let allFav = items.allSatisfy { library.isFavorite($0) }
                 menu.addItem(GridActionMenuItem(title: allFav ? "Remove \(count) Items from Favorites" : "Add \(count) Items to Favorites") {
                     library.toggleFavorites(items)
@@ -610,8 +623,8 @@ struct GridInteractionOverlay: NSViewRepresentable {
                     library.copyPaths(items)
                 })
                 menu.addItem(.separator())
-                menu.addItem(GridActionMenuItem(title: "Move \(count) Items to Trash…") {
-                    library.trashItems(items)
+                menu.addItem(GridActionMenuItem(title: "Move \(count) Items to Trash") {
+                    library.moveToTrash(items)
                 })
                 return menu
             }
@@ -625,6 +638,23 @@ struct GridInteractionOverlay: NSViewRepresentable {
             }
 
             let menu = NSMenu()
+            if library.selection == .trash {
+                menu.addItem(GridActionMenuItem(title: "Open Lightbox") {
+                    let cardImage = library.drag.bestZoomImage(for: item)
+                    library.openLightboxZooming(item, cardImage: cardImage)
+                })
+                menu.addItem(GridActionMenuItem(title: "Restore from Trash") {
+                    library.restoreFromTrash([item])
+                })
+                menu.addItem(.separator())
+                menu.addItem(GridActionMenuItem(title: "Reveal in Finder") {
+                    library.revealInFinder(item)
+                })
+                menu.addItem(GridActionMenuItem(title: "Copy File Path") {
+                    library.copyPath(item)
+                })
+                return menu
+            }
             menu.addItem(GridActionMenuItem(title: "Open Lightbox") {
                 let cardImage = library.drag.bestZoomImage(for: item)
                 library.openLightboxZooming(item, cardImage: cardImage)
@@ -682,7 +712,7 @@ struct GridInteractionOverlay: NSViewRepresentable {
             })
             menu.addItem(.separator())
             menu.addItem(GridActionMenuItem(title: "Move to Trash") {
-                library.trashItem(item)
+                library.moveToTrash([item])
             })
             return menu
         }

@@ -316,27 +316,30 @@ extension LibraryStore {
 
     func filterAndSort(_ source: [AssetItem], ignoreSearch: Bool = false) -> [AssetItem] {
         let base: [AssetItem]
+        let hasTrash = !trashedPaths.isEmpty
         switch selection {
         case .allAssets:
-            base = source
+            base = hasTrash ? source.filter { !trashedPaths.contains($0.id) } : source
         case .recent:
             let cutoff = Date().addingTimeInterval(-7 * 24 * 3600)
-            base = source.filter { $0.dateModified >= cutoff }
+            base = source.filter { $0.dateModified >= cutoff && (!hasTrash || !trashedPaths.contains($0.id)) }
         case .favorites:
-            base = source.filter { favoritePaths.contains($0.id) }
+            base = source.filter { favoritePaths.contains($0.id) && (!hasTrash || !trashedPaths.contains($0.id)) }
+        case .trash:
+            base = hasTrash ? source.filter { trashedPaths.contains($0.id) } : []
         case .downloads, .settings:
             base = []
         case .libraryFolder(let folderID):
             let paths = recursiveAssetPaths(forLibraryFolder: folderID)
-            base = source.filter { paths.contains($0.id) }
+            base = source.filter { paths.contains($0.id) && (!hasTrash || !trashedPaths.contains($0.id)) }
         case .device(let deviceID):
             let rootIDs = Set(roots(forDevice: deviceID).map(\.id))
-            base = source.filter { rootIDs.contains($0.rootID) }
+            base = source.filter { rootIDs.contains($0.rootID) && (!hasTrash || !trashedPaths.contains($0.id)) }
         case .root(let rootID):
-            base = source.filter { $0.rootID == rootID }
+            base = source.filter { $0.rootID == rootID && (!hasTrash || !trashedPaths.contains($0.id)) }
         case .folder(let folderURL, _):
             let prefix = folderURL.path.hasSuffix("/") ? folderURL.path : folderURL.path + "/"
-            base = source.filter { $0.id.hasPrefix(prefix) }
+            base = source.filter { $0.id.hasPrefix(prefix) && (!hasTrash || !trashedPaths.contains($0.id)) }
         }
 
         let q = ignoreSearch ? "" : searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -443,6 +446,7 @@ extension LibraryStore {
         case .allAssets: return builtInTitle(for: .allAssets)
         case .recent: return builtInTitle(for: .recent)
         case .favorites: return builtInTitle(for: .favorites)
+        case .trash: return "Trash"
         case .downloads: return "Download Center"
         case .settings: return "Settings"
         case .libraryFolder(let folderID):
@@ -467,6 +471,8 @@ extension LibraryStore {
             return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: builtInTitle(for: .recent), selection: nil)]
         case .favorites:
             return [BreadcrumbSegment(title: "Library", selection: nil), BreadcrumbSegment(title: builtInTitle(for: .favorites), selection: nil)]
+        case .trash:
+            return [BreadcrumbSegment(title: "Trash", selection: nil)]
         case .downloads:
             return [BreadcrumbSegment(title: "Downloads", selection: nil), BreadcrumbSegment(title: "Download Center", selection: nil)]
         case .settings:

@@ -139,6 +139,16 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                 return true
             }
 
+            // ⌘⌫ — Move selected asset(s) to AssetManager's in-app Soft Trash
+            if !isInLightbox, library.selection != .trash, mods == .command, event.keyCode == 51 {
+                let selected = library.selectedAssets
+                if !selected.isEmpty {
+                    library.moveToTrash(selected)
+                    return true
+                }
+                return false
+            }
+
             // ⌘C — Copy selected asset path(s)
             if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "c" {
                 if let lb = library.lightboxAsset {

@@ -69,6 +69,7 @@ struct AssetGridContainer: View {
         case offlineDevice(name: String, roots: [StorageRoot])
         case emptyFavorites
         case emptyRecent
+        case emptyTrash
         case emptyLibraryFolder
         case emptySourceFolder(name: String, roots: [StorageRoot])
         case emptyLibrary
@@ -90,6 +91,8 @@ struct AssetGridContainer: View {
             return .emptyFavorites
         case .recent:
             return .emptyRecent
+        case .trash:
+            return .emptyTrash
         case .libraryFolder:
             return .emptyLibraryFolder
         case .root(let rootID):
@@ -161,6 +164,11 @@ struct AssetGridContainer: View {
             iconColor = StudioTheme.textMuted
             title = "No recent assets"
             subtitle = "Photos and videos modified in the last 7 days will appear here automatically."
+        case .emptyTrash:
+            iconName = "trash"
+            iconColor = StudioTheme.textMuted
+            title = "Trash is empty"
+            subtitle = "Items moved to Trash stay here until you restore them or empty Trash"
         case .emptyLibraryFolder:
             iconName = "folder"
             iconColor = StudioTheme.textMuted
@@ -227,7 +235,7 @@ struct AssetGridContainer: View {
                     EmptyStatePrimaryButton(title: "Add Storage Folder") {
                         library.addStorageRootViaPanel()
                     }
-                case .searchNoMatches, .emptyFavorites, .emptyRecent, .emptyLibraryFolder:
+                case .searchNoMatches, .emptyFavorites, .emptyRecent, .emptyTrash, .emptyLibraryFolder:
                     EmptyView()
                 }
             }

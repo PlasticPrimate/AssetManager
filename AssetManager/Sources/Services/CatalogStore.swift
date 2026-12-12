@@ -31,6 +31,7 @@ struct CatalogSnapshot: Sendable {
     var assets: [AssetItem] = []
     var subfolders: [UUID: [FolderNode]] = [:]
     var favorites: Set<String> = []
+    var trashedPaths: Set<String> = []
     var assetColors: [String: UInt32] = [:]
     var customOrderByView: [String: [String]] = [:]
     var columnMemory: [String: [String: Int]] = [:]
@@ -211,6 +212,17 @@ final class CatalogStore: @unchecked Sendable {
         }
     }
 
+    func saveTrashedPaths(_ trashedPaths: Set<String>) {
+        let list = Array(trashedPaths)
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                try self.execute("DELETE FROM trashed_paths;")
+                try self.insertTrashedPathsBatchLocked(list)
+            }
+        }
+    }
+
     func saveAssetColors(_ colors: [String: UInt32]) {
         guard !colors.isEmpty else { return }
         queue.async { [weak self] in
@@ -334,6 +346,9 @@ final class CatalogStore: @unchecked Sendable {
         );
         CREATE INDEX IF NOT EXISTS idx_assets_root_id ON assets(root_id);
         CREATE TABLE IF NOT EXISTS favorites (
+            path TEXT PRIMARY KEY
+        );
+        CREATE TABLE IF NOT EXISTS trashed_paths (
             path TEXT PRIMARY KEY
         );
         CREATE TABLE IF NOT EXISTS asset_colors (
@@ -599,6 +614,25 @@ final class CatalogStore: @unchecked Sendable {
         }
     }
 
+    private func insertTrashedPathsBatchLocked(_ paths: [String]) throws {
+        guard !paths.isEmpty else { return }
+        guard let db else { throw SQLiteError(message: "Catalog database is closed") }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO trashed_paths(path) VALUES (?);", -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteError(message: lastErrorMessage())
+        }
+        for path in paths {
+            sqlite3_bind_text(stmt, 1, path, -1, sqliteTransient)
+            let stepResult = sqlite3_step(stmt)
+            guard stepResult == SQLITE_DONE else {
+                throw SQLiteError(message: lastErrorMessage())
+            }
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
+    }
+
     private func upsertAssetColorsBatchLocked(_ colors: [String: UInt32]) throws {
         guard !colors.isEmpty else { return }
         guard let db else { throw SQLiteError(message: "Catalog database is closed") }
@@ -781,6 +815,19 @@ final class CatalogStore: @unchecked Sendable {
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     if let path = columnString(stmt, 0) {
                         snap.favorites.insert(path)
+                    }
+                }
+            }
+        }
+
+        // Trashed paths (in-app soft trash)
+        do {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            if sqlite3_prepare_v2(db, "SELECT path FROM trashed_paths;", -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let path = columnString(stmt, 0) {
+                        snap.trashedPaths.insert(path)
                     }
                 }
             }

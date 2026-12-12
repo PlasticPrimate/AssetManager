@@ -25,6 +25,7 @@ struct SettingsView: View {
         cacheSettings.limit != .gb1
             || cacheSettings.customBasePath != nil
             || downloads.cookieBrowser != .off
+            || !library.nasReadOnly
     }
 
     var body: some View {
@@ -37,6 +38,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 28) {
                         previewCacheSection
                         downloadsSection
+                        trashSection
 
                         if let errorMessage {
                             Text(errorMessage)
@@ -395,6 +397,44 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: - Trash
+
+    private var trashSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Trash")
+                .font(StudioTheme.ui(14, weight: .medium))
+                .foregroundStyle(StudioTheme.textPrimary)
+
+            VStack(spacing: 0) {
+                HStack(alignment: .center, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("NAS read-only")
+                            .font(StudioTheme.ui(13, weight: .medium))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                        Text("Prevents Empty Trash from deleting original files on your NAS.")
+                            .font(StudioTheme.ui(12))
+                            .foregroundStyle(StudioTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 16)
+
+                    Toggle("", isOn: $library.nasReadOnly)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 15)
+            }
+            .background(Self.cardFill, in: RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
+            .overlay(
+                RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
+                    .stroke(Self.cardBorder, lineWidth: 1)
+            )
+        }
+    }
+
     private var toolsStatusLine: String {
         if let err = downloads.toolInstallError {
             return err
@@ -420,6 +460,7 @@ struct SettingsView: View {
         errorMessage = nil
         cacheSettings.limit = .gb1
         downloads.cookieBrowser = .off
+        library.nasReadOnly = true
         Task {
             if cacheSettings.customBasePath != nil {
                 await cacheSettings.resetToDefaultDirectory()

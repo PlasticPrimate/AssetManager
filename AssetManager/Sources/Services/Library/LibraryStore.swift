@@ -58,6 +58,21 @@ final class LibraryStore {
             invalidateFilteredFavorites()
         }
     }
+    /// In-app soft trash paths persisted in `catalog.sqlite`. Hidden from normal views until restored
+    /// or explicitly emptied. Never touches disk until the user clicks Empty Trash.
+    var trashedPaths: Set<String> = [] {
+        didSet {
+            invalidateFilteredData()
+            assetsVersion &+= 1
+        }
+    }
+    nonisolated static let nasReadOnlyDefaultsKey = "AssetManager.NASReadOnly.v1"
+    /// ON by default: prevents Empty Trash from deleting original files on SMB/NAS shares.
+    var nasReadOnly: Bool = (UserDefaults.standard.object(forKey: LibraryStore.nasReadOnlyDefaultsKey) as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(nasReadOnly, forKey: Self.nasReadOnlyDefaultsKey)
+        }
+    }
     /// Remembers the last non-utility folder/view so closing Settings or Downloads (`×`) returns right back to it.
     @ObservationIgnored var lastLibrarySelection: SidebarSelection = .allAssets
 
@@ -439,6 +454,7 @@ final class LibraryStore {
         for item in allAssets {
             let path = item.id
             byID[path] = item
+            if trashedPaths.contains(path) { continue }
             counts[item.rootID, default: 0] += 1
             if let slash = path.lastIndex(of: "/"), slash > path.startIndex {
                 let parent = String(path[..<slash])
@@ -586,6 +602,7 @@ final class LibraryStore {
         case .allAssets: return "all"
         case .recent: return "recent"
         case .favorites: return "favorites"
+        case .trash: return "trash"
         case .downloads: return "downloads"
         case .settings: return "settings"
         case .libraryFolder(let id): return Self.libraryFolderViewPrefix + id.uuidString

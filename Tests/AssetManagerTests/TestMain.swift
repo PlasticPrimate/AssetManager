@@ -2354,6 +2354,68 @@ struct AssetManagerTestMain {
                 "External /Volumes drives report disk rename (not virtual NAS rename), and missing local folders become offline for relocation",
                 "extVirtual=\(renameLib.usesVirtualRename(for: extItem)) smbVirtual=\(renameLib.usesVirtualRename(for: smbItem)) localOffline=\(missingLocalOffline)"
             )
+
+            // (7) In-app Soft Trash hides items from library, restores cleanly, persists in SQLite,
+            //     and NAS read-only strictly blocks deleting simulated SMB files on Empty Trash.
+            let savedNASReadOnly = UserDefaults.standard.object(forKey: LibraryStore.nasReadOnlyDefaultsKey)
+            defer {
+                if let savedNASReadOnly {
+                    UserDefaults.standard.set(savedNASReadOnly, forKey: LibraryStore.nasReadOnlyDefaultsKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: LibraryStore.nasReadOnlyDefaultsKey)
+                }
+            }
+            let trashSuite = "am.test.trash.\(UUID().uuidString)"
+            let trashDefs = UserDefaults(suiteName: trashSuite)!
+            defer { trashDefs.removePersistentDomain(forName: trashSuite) }
+            let trashCatDir = tmp.appendingPathComponent("TrashCat", isDirectory: true)
+            let trashCat = CatalogStore(directory: trashCatDir, userDefaults: trashDefs)
+            let trashLib = LibraryStore(catalog: trashCat, startMonitoring: false)
+            let simNASDir = tmp.appendingPathComponent("SimNAS", isDirectory: true)
+            try fm.createDirectory(at: simNASDir, withIntermediateDirectories: true)
+            let simNASFile = simNASDir.appendingPathComponent("original.jpg")
+            try Data("precious".utf8).write(to: simNASFile)
+            let simNASRoot = StorageRoot(name: "SimNAS", path: simNASDir.path, kind: .smb)
+            let simNASItem = AssetItem(url: simNASFile, rootID: simNASRoot.id, filename: "original.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 8, dateModified: now, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            trashLib.roots = [simNASRoot]
+            trashLib.allAssets = [simNASItem]
+            trashLib.favoritePaths = [simNASItem.id]
+            trashLib.nasReadOnly = true
+
+            trashLib.moveToTrash([simNASItem])
+            let hiddenEverywhere = trashLib.activeAssetsCount == 0
+                && trashLib.trashedCount == 1
+                && trashLib.liveFavoriteCount == 0
+                && trashLib.filteredAssets.isEmpty
+                && fm.fileExists(atPath: simNASFile.path)
+            trashLib.selection = .trash
+            let visibleInTrash = trashLib.filteredAssets.count == 1
+            // Empty Trash while NAS read-only is ON -> file MUST survive on disk!
+            let readOnlyRes = await trashLib.emptyTrash()
+            let readOnlyProtected = readOnlyRes.nasSkippedReadOnly == 1
+                && readOnlyRes.nasRemoved == 0
+                && fm.fileExists(atPath: simNASFile.path)
+                && trashLib.trashedCount == 1
+            // Persistence check across catalog reload
+            trashCat.flush()
+            let reloadedSnap = CatalogStore(directory: trashCatDir, userDefaults: trashDefs).loadSnapshot()
+            let persistedTrashOK = reloadedSnap.trashedPaths.contains(simNASItem.id)
+            // Restore puts it right back
+            trashLib.restoreFromTrash([simNASItem])
+            let restoredOK = trashLib.trashedCount == 0 && trashLib.activeAssetsCount == 1 && trashLib.liveFavoriteCount == 1
+            // Opt-out (NAS read-only OFF) allows Empty Trash to remove the disposable test file
+            trashLib.moveToTrash([simNASItem])
+            trashLib.nasReadOnly = false
+            let optOutRes = await trashLib.emptyTrash()
+            let optOutDeleted = optOutRes.nasRemoved == 1
+                && !fm.fileExists(atPath: simNASFile.path)
+                && trashLib.trashedCount == 0
+                && trashLib.allAssets.isEmpty
+            TestRunner.check(
+                hiddenEverywhere && visibleInTrash && readOnlyProtected && persistedTrashOK && restoredOK && optOutDeleted,
+                "Soft Trash hides/restores/persists items cleanly and NAS read-only strictly protects NAS originals on Empty Trash",
+                "hidden=\(hiddenEverywhere) inTrash=\(visibleInTrash) protected=\(readOnlyProtected) persisted=\(persistedTrashOK) restored=\(restoredOK) optOut=\(optOutDeleted)"
+            )
         } catch {
             TestRunner.check(false, "Audit regression test setup", "\(error)")
         }

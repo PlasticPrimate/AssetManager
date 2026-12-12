@@ -183,8 +183,10 @@ struct SidebarView: View {
 
             Spacer(minLength: 8)
 
-            // Bottom-left icon bubbles (Downloads left, Settings right)
+            // Bottom-left icon bubbles (Trash far left, Downloads middle, Settings right)
             HStack(spacing: 10) {
+                SidebarTrashButton(library: library)
+
                 SidebarDownloadsButton(library: library, downloads: downloads)
 
                 Button {
@@ -552,7 +554,7 @@ private struct LibrarySidebarRowView: View {
 
     private var count: Int? {
         switch row.kind {
-        case .builtIn(.allAssets): return library.allAssets.count
+        case .builtIn(.allAssets): return library.activeAssetsCount
         case .builtIn(.recent): return nil
         case .builtIn(.favorites): return library.liveFavoriteCount
         case .folder(let folder): return library.assetCount(forLibraryFolder: folder.id)
@@ -1167,6 +1169,86 @@ private struct SidebarDownloadsButton: View {
         }
         .buttonStyle(.plain)
         .help(activeCount > 0 ? "Downloads (\(activeCount) active) · ⌘D" : "Downloads (⌘D)")
+    }
+}
+
+/// Observation-isolated Trash bubble (far left of bottom sidebar) that also accepts drag-and-drop
+/// of single or multi-selected grid cards into AssetManager's safe in-app Soft Trash.
+private struct SidebarTrashButton: View {
+    let library: LibraryStore
+    @ViewState private var isDropTargeted = false
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        let count = library.trashedCount
+        let isActive = library.selection == .trash
+        Button {
+            library.selection = .trash
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: count > 0 ? "trash.fill" : "trash")
+                    .font(.system(size: 16.5, weight: .regular))
+                    .foregroundStyle(
+                        isDropTargeted
+                            ? StudioTheme.accentError
+                            : (isActive || isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                    )
+                    .frame(width: 38, height: 38)
+                    .background(
+                        Circle()
+                            .fill(
+                                isDropTargeted
+                                    ? StudioTheme.accentError.opacity(0.16)
+                                    : ((isActive || isHovered) ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
+                            )
+                            .overlay(
+                                Circle()
+                                    .stroke(
+                                        isDropTargeted
+                                            ? StudioTheme.accentError
+                                            : (isActive ? StudioTheme.borderStrong : StudioTheme.borderHairline),
+                                        lineWidth: isDropTargeted ? 1.5 : 1
+                                    )
+                            )
+                    )
+                    .scaleEffect(isDropTargeted ? 1.06 : 1.0)
+                    .animation(.easeOut(duration: 0.14), value: isDropTargeted)
+                    .contentShape(Circle())
+
+                if count > 0 {
+                    Circle()
+                        .fill(StudioTheme.textSecondary)
+                        .frame(width: 6, height: 6)
+                        .offset(x: -5, y: 5)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(count > 0 ? "Trash (\(count) \(count == 1 ? "item" : "items"))" : "Trash")
+        .onDrop(of: [.assetManagerID], isTargeted: $isDropTargeted) { providers in
+            guard library.selection != .trash else { return false }
+            // Prefer the live multi-drag selection set if dragging from the grid.
+            if let dragged = library.drag.draggingID {
+                let ids: [String]
+                if library.selectedAssetIDs.count > 1 && library.selectedAssetIDs.contains(dragged) {
+                    ids = Array(library.selectedAssetIDs)
+                } else {
+                    ids = [dragged]
+                }
+                library.drag.endDrag()
+                library.moveToTrash(assetIDs: ids)
+                return true
+            }
+            guard let provider = providers.first else { return false }
+            provider.loadObject(ofClass: NSString.self) { obj, _ in
+                guard let id = obj as? String else { return }
+                Task { @MainActor in
+                    library.moveToTrash(assetIDs: [id])
+                }
+            }
+            return true
+        }
     }
 }
 

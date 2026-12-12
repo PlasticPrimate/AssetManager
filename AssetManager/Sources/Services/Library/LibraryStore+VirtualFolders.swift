@@ -171,7 +171,7 @@ extension LibraryStore {
         }
         let paths = recursiveAssetPaths(forLibraryFolder: folderID)
         var count = 0
-        for path in paths where cachedByID[path] != nil {
+        for path in paths where cachedByID[path] != nil && !trashedPaths.contains(path) {
             count += 1
         }
         cachedLibraryFolderCounts[folderID] = count
@@ -416,7 +416,7 @@ extension LibraryStore {
             return cachedFavoriteCount
         }
         var count = 0
-        for path in favoritePaths where cachedByID[path] != nil {
+        for path in favoritePaths where cachedByID[path] != nil && !trashedPaths.contains(path) {
             count += 1
         }
         cachedFavoriteCount = count

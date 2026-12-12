@@ -24,6 +24,7 @@ struct GridInteractionOverlay: NSViewRepresentable {
 
         private var trackingArea: NSTrackingArea?
         private var pressedCard: (item: AssetItem, frame: CGRect)?
+        private var deferredCollapseToCardID: String?
         private var mouseDownPoint: NSPoint?
         private var startScreenPoint: NSPoint = .zero
         private var didStartDrag = false
@@ -31,6 +32,155 @@ struct GridInteractionOverlay: NSViewRepresentable {
         private var compactSnapshot: NSImage?
         private var compactSize: NSSize = NSSize(width: 112, height: 112)
         private var liveWidthCache: (width: CGFloat, listVersion: Int, mode: GridViewMode, cols: Int, colMemVer: Int, rolesVer: Int, frames: [CGRect])?
+
+        // Marquee (rubber-band) selection rendered directly on a GPU CALayer (zero SwiftUI rebuilds per pixel).
+        private let marqueeLayer: CALayer = {
+            let layer = CALayer()
+            layer.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+            layer.borderColor = NSColor.white.withAlphaComponent(0.48).cgColor
+            layer.borderWidth = 1.0
+            layer.cornerRadius = 3
+            layer.isHidden = true
+            layer.zPosition = 500
+            layer.actions = [
+                "bounds": NSNull(), "position": NSNull(), "frame": NSNull(),
+                "hidden": NSNull(), "opacity": NSNull()
+            ]
+            return layer
+        }()
+        private var marqueeStartPoint: CGPoint?
+        private var marqueeCurrentPoint: CGPoint?
+        private var marqueeBaseSelection: Set<String> = []
+        private var marqueeMode: MarqueeSelectionMode = .replace
+        private var marqueeActive = false
+        private var marqueeScrollTimer: Timer?
+        private var marqueeLastWindowPoint: NSPoint = .zero
+
+        private func ensureMarqueeLayer() {
+            if !wantsLayer { wantsLayer = true }
+            if marqueeLayer.superlayer !== layer {
+                layer?.addSublayer(marqueeLayer)
+            }
+        }
+
+        private func updateMarquee(to localPoint: CGPoint) {
+            guard let library, let start = marqueeStartPoint else { return }
+            let clamped = CGPoint(
+                x: min(max(0, localPoint.x), bounds.width),
+                y: min(max(0, localPoint.y), bounds.height)
+            )
+            marqueeCurrentPoint = clamped
+            let rect = CGRect(
+                x: min(start.x, clamped.x),
+                y: min(start.y, clamped.y),
+                width: abs(clamped.x - start.x),
+                height: abs(clamped.y - start.y)
+            )
+            ensureMarqueeLayer()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            marqueeLayer.isHidden = false
+            marqueeLayer.frame = rect
+            CATransaction.commit()
+
+            let items = library.filteredAssets
+            let frames = currentFrames()
+            let count = min(items.count, frames.count)
+            guard count > 0 else { return }
+            let mode = library.viewMode
+            let cols = library.renderedGridColumns
+            let cached = library.drag.cachedLayout
+            let masonryPlan: AssetGalleryLayout.MasonryResizePlan? = (mode == .masonry
+                && cached?.key.listVersion == library.listVersion
+                && cached?.key.mode == .masonry
+                && cached?.key.columns == cols
+                && cached?.key.columnMemoryVersion == library.columnMemoryVersion)
+                ? cached?.masonryPlan
+                : nil
+            let candidates = AssetGalleryLayout.indicesInBand(
+                frames: frames,
+                mode: mode,
+                columns: cols,
+                spacing: 14,
+                masonryPlan: masonryPlan,
+                low: rect.minY,
+                high: rect.maxY
+            )
+            var intersected = Set<String>()
+            intersected.reserveCapacity(candidates.count)
+            var leadID: String?
+            for i in candidates where i < count {
+                if frames[i].intersects(rect) {
+                    let id = items[i].id
+                    intersected.insert(id)
+                    leadID = id
+                }
+            }
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
+                library.applyMarqueeSelection(
+                    intersectedIDs: intersected,
+                    baseIDs: marqueeBaseSelection,
+                    mode: marqueeMode,
+                    leadID: leadID
+                )
+            }
+        }
+
+        private func startMarqueeAutoScrollIfNeeded() {
+            guard marqueeScrollTimer == nil else { return }
+            marqueeScrollTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.tickMarqueeAutoScroll()
+                }
+            }
+        }
+
+        private func stopMarqueeAutoScroll() {
+            marqueeScrollTimer?.invalidate()
+            marqueeScrollTimer = nil
+        }
+
+        private func tickMarqueeAutoScroll() {
+            guard marqueeActive, let library, let window else {
+                stopMarqueeAutoScroll()
+                return
+            }
+            let vp = library.drag.gridViewport
+            guard vp.height > 80 else { return }
+            let winH = window.contentView?.bounds.height ?? window.frame.height
+            let globalY = winH - marqueeLastWindowPoint.y
+            let zone: CGFloat = 52
+            var delta: CGFloat = 0
+            if globalY < vp.minY + zone {
+                let ratio = min(1, max(0, (vp.minY + zone - globalY) / zone))
+                delta = -(6 + 18 * ratio * ratio)
+            } else if globalY > vp.maxY - zone {
+                let ratio = min(1, max(0, (globalY - (vp.maxY - zone)) / zone))
+                delta = 6 + 18 * ratio * ratio
+            }
+            guard abs(delta) > 0.1 else { return }
+            let targetY = min(max(0, library.drag.scrollOffsetY + delta), library.drag.maxScrollOffsetY)
+            if abs(targetY - library.drag.scrollOffsetY) > 0.25 {
+                library.drag.scrollToY?(targetY)
+                let pt = convert(marqueeLastWindowPoint, from: nil)
+                updateMarquee(to: pt)
+            }
+        }
+
+        private func finishMarquee() {
+            stopMarqueeAutoScroll()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            marqueeLayer.isHidden = true
+            marqueeLayer.frame = .zero
+            CATransaction.commit()
+            marqueeStartPoint = nil
+            marqueeCurrentPoint = nil
+            marqueeBaseSelection = []
+            marqueeActive = false
+        }
 
         /// Inside the window the system drag image is invisible: the app draws the lifted tile itself.
         private static let clearImage = NSImage(size: NSSize(width: 1, height: 1), flipped: false) { _ in true }
@@ -233,8 +383,27 @@ struct GridInteractionOverlay: NSViewRepresentable {
             let pt = convert(event.locationInWindow, from: nil)
             guard let hit = hitTestCard(at: pt) else {
                 pressedCard = nil
+                deferredCollapseToCardID = nil
                 mouseDownPoint = nil
-                super.mouseDown(with: event)
+                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                marqueeStartPoint = pt
+                marqueeCurrentPoint = pt
+                marqueeLastWindowPoint = event.locationInWindow
+                marqueeBaseSelection = library.selectedAssetIDs
+                if mods.contains(.shift) {
+                    marqueeMode = .add
+                } else if mods.contains(.command) {
+                    marqueeMode = .toggle
+                } else {
+                    marqueeMode = .replace
+                    var t = Transaction()
+                    t.disablesAnimations = true
+                    withTransaction(t) {
+                        library.clearSelection()
+                    }
+                }
+                marqueeActive = false
+                library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
                 return
             }
 
@@ -252,40 +421,78 @@ struct GridInteractionOverlay: NSViewRepresentable {
                         }
                     }
                     pressedCard = nil
+                    deferredCollapseToCardID = nil
                     mouseDownPoint = nil
                     return
                 }
             }
 
+            finishMarquee()
             pressedCard = (hit.item, hit.frame)
             mouseDownPoint = event.locationInWindow
             didStartDrag = false
+            deferredCollapseToCardID = nil
 
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
             var t = Transaction()
             t.disablesAnimations = true
             withTransaction(t) {
-                library.selectedAssetID = hit.item.id
+                if mods.contains(.shift) {
+                    library.selectAssetRange(to: hit.item.id)
+                } else if mods.contains(.command) {
+                    library.toggleAssetSelection(hit.item.id)
+                } else if library.selectedAssetIDs.count > 1 && library.selectedAssetIDs.contains(hit.item.id) {
+                    // Finder/Eagle rule: keep multi-selection intact on mouseDown so the user can drag
+                    // the whole group; collapse to single-select on mouseUp if no drag occurred.
+                    deferredCollapseToCardID = hit.item.id
+                } else {
+                    library.selectSingleAsset(hit.item.id)
+                }
             }
-            if event.clickCount >= 2, library.lightboxAssetID == nil, library.pendingOpenWaitTask == nil {
+            if event.clickCount >= 2, !mods.contains(.shift), !mods.contains(.command),
+               library.lightboxAssetID == nil, library.pendingOpenWaitTask == nil {
+                deferredCollapseToCardID = nil
+                library.selectSingleAsset(hit.item.id)
                 let cardImage = library.drag.bestZoomImage(for: hit.item)
                 library.openLightboxZooming(hit.item, cardImage: cardImage)
             }
         }
 
         override func mouseDragged(with event: NSEvent) {
-            guard !didStartDrag, let library, !library.isGridInteractionBlocked, let startPt = mouseDownPoint,
+            guard let library, !library.isGridInteractionBlocked else { return }
+
+            // Marquee (rubber-band) drag started on empty canvas
+            if let start = marqueeStartPoint {
+                marqueeLastWindowPoint = event.locationInWindow
+                let pt = convert(event.locationInWindow, from: nil)
+                if !marqueeActive {
+                    guard hypot(pt.x - start.x, pt.y - start.y) >= 4 else { return }
+                    marqueeActive = true
+                    library.drag.hoveredID = nil
+                    library.drag.hoveredStep = nil
+                    startMarqueeAutoScrollIfNeeded()
+                }
+                updateMarquee(to: pt)
+                return
+            }
+
+            guard !didStartDrag, let startPt = mouseDownPoint,
                   let pressed = pressedCard, let window else { return }
             let dx = event.locationInWindow.x - startPt.x
             let dy = event.locationInWindow.y - startPt.y
             guard hypot(dx, dy) >= 5 else { return }
 
             didStartDrag = true
+            deferredCollapseToCardID = nil
             showingExternalPreview = false
             startScreenPoint = window.convertPoint(toScreen: startPt)
 
             let item = pressed.item
             let frame = pressed.frame
+            let carriedItems: [AssetItem] = (library.selectedAssetIDs.count > 1 && library.selectedAssetIDs.contains(item.id))
+                ? library.selectedAssets
+                : [item]
             let rawThumb = library.drag.dragImage(for: item)
             compactSize = GridDragController.compactPreviewSize(tileWidth: frame.width, aspectRatio: item.aspectRatio)
             compactSnapshot = Self.renderTileSnapshot(
@@ -296,28 +503,51 @@ struct GridInteractionOverlay: NSViewRepresentable {
 
             let localStart = convert(startPt, from: nil)
             let grab = CGPoint(x: localStart.x - frame.minX, y: localStart.y - frame.minY)
-            library.drag.beginDrag(itemID: item.id, library: library, image: rawThumb, grab: grab)
+            library.drag.beginDrag(
+                itemID: item.id,
+                draggedIDs: carriedItems.map(\.id),
+                library: library,
+                image: rawThumb,
+                grab: grab
+            )
             library.drag.dragDelta = CGSize(width: dx, height: -dy)
             if library.drag.isOutsideWindow { library.drag.isOutsideWindow = false }
 
-            let pbItem = NSPasteboardItem()
-            pbItem.setString(item.url.absoluteString, forType: .fileURL)
-            pbItem.setString(item.id, forType: .assetManagerID)
-
-            let draggingItem = NSDraggingItem(pasteboardWriter: pbItem)
             let local = convert(event.locationInWindow, from: nil)
-            draggingItem.setDraggingFrame(NSRect(x: local.x, y: local.y, width: 1, height: 1), contents: Self.clearImage)
+            let draggingItems: [NSDraggingItem] = carriedItems.map { carried in
+                let pbItem = NSPasteboardItem()
+                pbItem.setString(carried.url.absoluteString, forType: .fileURL)
+                pbItem.setString(carried.id, forType: .assetManagerID)
+                let di = NSDraggingItem(pasteboardWriter: pbItem)
+                di.setDraggingFrame(NSRect(x: local.x, y: local.y, width: 1, height: 1), contents: Self.clearImage)
+                return di
+            }
 
-            let session = beginDraggingSession(with: [draggingItem], event: event, source: self)
+            let session = beginDraggingSession(with: draggingItems, event: event, source: self)
             session.draggingFormation = .none
             session.animatesToStartingPositionsOnCancelOrFail = false
         }
 
         override func mouseUp(with event: NSEvent) {
+            if marqueeStartPoint != nil {
+                if marqueeActive, let library {
+                    library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+                }
+                finishMarquee()
+                return
+            }
+            if let collapseID = deferredCollapseToCardID, !didStartDrag, let library {
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) {
+                    library.selectSingleAsset(collapseID)
+                }
+            }
             if pressedCard != nil, let library {
                 library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
             }
             pressedCard = nil
+            deferredCollapseToCardID = nil
             mouseDownPoint = nil
             didStartDrag = false
         }
@@ -327,6 +557,66 @@ struct GridInteractionOverlay: NSViewRepresentable {
             let pt = convert(event.locationInWindow, from: nil)
             guard let hit = hitTestCard(at: pt) else { return nil }
             let item = hit.item
+
+            // Batch context menu when right-clicking any item inside a multi-selection.
+            if library.selectedAssetIDs.count > 1 && library.selectedAssetIDs.contains(item.id) {
+                let items = library.selectedAssets
+                guard items.count > 1 else { return nil }
+                let paths = items.map(\.id)
+                let count = items.count
+                let menu = NSMenu()
+                let allFav = items.allSatisfy { library.isFavorite($0) }
+                menu.addItem(GridActionMenuItem(title: allFav ? "Remove \(count) Items from Favorites" : "Add \(count) Items to Favorites") {
+                    library.toggleFavorites(items)
+                })
+
+                let folderMenu = NSMenu()
+                let folders = library.flattenedLibraryFolders()
+                if !folders.isEmpty {
+                    for entry in folders {
+                        let prefix = entry.depth > 0 ? String(repeating: "  ", count: entry.depth) + "↳ " : ""
+                        let subItem = GridActionMenuItem(title: prefix + entry.folder.name) {
+                            library.addAssets(paths, toLibraryFolder: entry.folder.id)
+                        }
+                        folderMenu.addItem(subItem)
+                    }
+                } else {
+                    let empty = NSMenuItem(title: "No Folders Yet", action: nil, keyEquivalent: "")
+                    empty.isEnabled = false
+                    folderMenu.addItem(empty)
+                }
+                let addToFolderItem = NSMenuItem(title: "Add \(count) Items to Folder", action: nil, keyEquivalent: "")
+                addToFolderItem.submenu = folderMenu
+                menu.addItem(addToFolderItem)
+
+                if case .libraryFolder(let activeFolderID) = library.selection,
+                   let activeFolder = library.libraryFolder(withID: activeFolderID) {
+                    menu.addItem(GridActionMenuItem(title: "Remove \(count) Items from \(activeFolder.name)") {
+                        library.removeAssets(paths, fromLibraryFolder: activeFolderID)
+                    })
+                }
+
+                menu.addItem(.separator())
+                menu.addItem(GridActionMenuItem(title: "Reveal \(count) Items in Finder") {
+                    library.revealInFinder(items)
+                })
+                menu.addItem(GridActionMenuItem(title: "Copy \(count) File Paths") {
+                    library.copyPaths(items)
+                })
+                menu.addItem(.separator())
+                menu.addItem(GridActionMenuItem(title: "Move \(count) Items to Trash…") {
+                    library.trashItems(items)
+                })
+                return menu
+            }
+
+            if library.selectedAssetID != item.id || library.selectedAssetIDs.count > 1 {
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) {
+                    library.selectSingleAsset(item.id)
+                }
+            }
 
             let menu = NSMenu()
             menu.addItem(GridActionMenuItem(title: "Open Lightbox") {
@@ -602,6 +892,18 @@ private struct LiftedTile: View {
             RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
                 .stroke(Color.white.opacity(0.10 + 0.25 * p), lineWidth: 1 + p)
         )
+        .overlay(alignment: .topTrailing) {
+            if controller.draggedAssetIDs.count > 1 && !settling {
+                Text("\(controller.draggedAssetIDs.count)")
+                    .font(StudioTheme.ui(11, weight: .semibold))
+                    .foregroundStyle(Color.black)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(StudioTheme.accentFocus, in: Capsule())
+                    .shadow(color: .black.opacity(0.45), radius: 4, y: 2)
+                    .padding(8)
+            }
+        }
         .shadow(color: .black.opacity(lifted ? 0.45 * (1 - p) : 0.0), radius: lifted ? 22 : 4, y: lifted ? 14 : 2)
         .rotationEffect(.degrees(lifted ? 1.5 * (1 - p) : 0))
         .scaleEffect(lifted ? 1 + 0.04 * (1 - p) : 1, anchor: anchor)

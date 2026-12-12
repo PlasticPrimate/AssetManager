@@ -23,7 +23,100 @@ struct InspectorView: View {
             .padding(.top, 18)
             .padding(.bottom, 14)
 
-            if let asset = library.selectedAsset {
+            if library.selectedAssetIDs.count > 1 {
+                let items = library.selectedAssets
+                let totalBytes = items.reduce(Int64(0)) { $0 + $1.fileSize }
+                let allFav = !items.isEmpty && items.allSatisfy { library.isFavorite($0) }
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        VStack(spacing: 8) {
+                            Image(systemName: "square.stack.3d.up")
+                                .font(.system(size: 26, weight: .light))
+                                .foregroundStyle(StudioTheme.textSecondary)
+                            Text("\(items.count) items selected")
+                                .font(StudioTheme.ui(14, weight: .medium))
+                                .foregroundStyle(StudioTheme.textPrimary)
+                            Text(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))
+                                .font(StudioTheme.mono(11))
+                                .foregroundStyle(StudioTheme.textSecondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 28)
+                        .background(StudioTheme.bgDarkroom, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                        )
+
+                        VStack(spacing: 8) {
+                            Button {
+                                library.toggleFavorites(items)
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: allFav ? "star.slash" : "star.fill")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                    Text(allFav ? "Remove All from Favorites" : "Add All to Favorites")
+                                        .font(StudioTheme.ui(12, weight: .medium))
+                                    Spacer()
+                                }
+                                .foregroundStyle(StudioTheme.textPrimary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 8)
+                                .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                        .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                library.revealInFinder(items)
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: "folder")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                    Text("Reveal in Finder")
+                                        .font(StudioTheme.ui(12, weight: .medium))
+                                    Spacer()
+                                }
+                                .foregroundStyle(StudioTheme.textPrimary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 8)
+                                .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                        .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                library.copyPaths(items)
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: "doc.on.doc")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                    Text("Copy File Paths")
+                                        .font(StudioTheme.ui(12, weight: .medium))
+                                    Spacer()
+                                }
+                                .foregroundStyle(StudioTheme.textPrimary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 8)
+                                .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                        .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 24)
+                }
+            } else if let asset = library.selectedAsset {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 18) {
                         // Preview Thumbnail

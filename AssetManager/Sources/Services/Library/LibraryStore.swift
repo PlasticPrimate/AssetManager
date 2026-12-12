@@ -71,6 +71,9 @@ final class LibraryStore {
                 pendingOpenWaitTask = nil
                 isSortMenuOpen = false
                 isLayoutMenuOpen = false
+                if selection != .downloads && selection != .settings {
+                    clearSelection()
+                }
                 drag.scrollOffsetY = 0
                 drag.builtWindow = nil
                 applyViewSettings()
@@ -178,8 +181,24 @@ final class LibraryStore {
         didSet { resolveFilteredListVersion() }
     }
     @ObservationIgnored var selectionPreloadTask: Task<Void, Never>?
+    @ObservationIgnored var selectionAnchorID: String?
+    @ObservationIgnored var isUpdatingSelectionSet = false
+    var selectedAssetIDs: Set<String> = []
     var selectedAssetID: String? {
         didSet {
+            if !isUpdatingSelectionSet {
+                isUpdatingSelectionSet = true
+                if let id = selectedAssetID {
+                    if selectedAssetIDs.count != 1 || !selectedAssetIDs.contains(id) {
+                        selectedAssetIDs = [id]
+                    }
+                    selectionAnchorID = id
+                } else {
+                    if !selectedAssetIDs.isEmpty { selectedAssetIDs = [] }
+                    selectionAnchorID = nil
+                }
+                isUpdatingSelectionSet = false
+            }
             guard selectedAssetID != oldValue else { return }
             preloadSelectedAssetIfLocal()
         }

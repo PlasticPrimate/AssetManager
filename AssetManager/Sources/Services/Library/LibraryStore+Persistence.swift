@@ -258,13 +258,20 @@ extension LibraryStore {
             uniquingKeysWith: { a, b in a.merging(b) { $0.at >= $1.at ? $0 : $1 } }
         )
         expandedFolderPaths = Set(expandedFolderPaths.map(rebase))
+        let prevSelectedID = selectedAssetID
+        let prevSelectedIDs = selectedAssetIDs
+        let prevAnchorID = selectionAnchorID
         if case .folder(let url, let rootID) = selection {
             let np = rebase(url.path)
             if np != url.path {
                 selection = .folder(URL(fileURLWithPath: np, isDirectory: true), rootID: rootID)
             }
         }
-        if let sel = selectedAssetID { selectedAssetID = rebase(sel) }
+        isUpdatingSelectionSet = true
+        selectedAssetID = prevSelectedID.map(rebase)
+        selectedAssetIDs = Set(prevSelectedIDs.map(rebase))
+        selectionAnchorID = prevAnchorID.map(rebase)
+        isUpdatingSelectionSet = false
         if let lb = lightboxAssetID { lightboxAssetID = rebase(lb) }
 
         persistRoots()

@@ -63,7 +63,7 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                               self.library.lightboxAssetID == nil,
                               !self.library.isSortMenuOpen,
                               !self.library.isLayoutMenuOpen,
-                              self.library.selectedAssetID != nil else { return }
+                              !self.library.selectedAssetIDs.isEmpty else { return }
 
                         // Preserve selection when clicking upper-right controls (slider, grid mode, inspector)
                         // or anywhere inside the open Inspector panel
@@ -82,13 +82,13 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                             guard self.library.lightboxAssetID == nil,
                                   !self.library.isSortMenuOpen,
                                   !self.library.isLayoutMenuOpen,
-                                  self.library.selectedAssetID != nil else { return }
+                                  !self.library.selectedAssetIDs.isEmpty else { return }
                             let elapsed = ProcessInfo.processInfo.systemUptime - self.library.lastSelectionPreservingTap
                             if elapsed > 0.08 {
                                 var t = Transaction()
                                 t.disablesAnimations = true
                                 withTransaction(t) {
-                                    self.library.selectedAssetID = nil
+                                    self.library.clearSelection()
                                 }
                             }
                         }
@@ -129,13 +129,40 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let isInLightbox = library.lightboxAsset != nil
 
-            // ⌘C — Copy selected asset's path
+            // ⌘A — Select all items in current grid view
+            if !isInLightbox, mods == .command, event.charactersIgnoringModifiers?.lowercased() == "a" {
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) {
+                    library.selectAllFilteredAssets()
+                }
+                return true
+            }
+
+            // ⌘C — Copy selected asset path(s)
             if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "c" {
-                if let asset = library.lightboxAsset ?? library.selectedAsset {
-                    library.copyPath(asset)
+                if let lb = library.lightboxAsset {
+                    library.copyPath(lb)
+                    return true
+                }
+                let selected = library.selectedAssets
+                if !selected.isEmpty {
+                    library.copyPaths(selected)
                     return true
                 }
                 return false
+            }
+
+            // Shift + Arrow keys — Extend grid selection range from anchor
+            let strippedShift = mods.subtracting([.shift, .numericPad, .function])
+            if !isInLightbox, mods.contains(.shift), strippedShift.isEmpty {
+                switch event.keyCode {
+                case 123: library.stepGridSelection(.left, extending: true); return true
+                case 124: library.stepGridSelection(.right, extending: true); return true
+                case 126: library.stepGridSelection(.up, extending: true); return true
+                case 125: library.stepGridSelection(.down, extending: true); return true
+                default: break
+                }
             }
 
             // Remaining shortcuts are unmodified keys only
@@ -143,10 +170,15 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                 return false
             }
 
-            // F — Toggle Favorite on active asset
+            // F — Toggle Favorite on active asset(s)
             if mods.isEmpty, event.charactersIgnoringModifiers?.lowercased() == "f" {
-                if let asset = library.lightboxAsset ?? library.selectedAsset {
-                    library.toggleFavorite(asset)
+                if let lb = library.lightboxAsset {
+                    library.toggleFavorite(lb)
+                    return true
+                }
+                let selected = library.selectedAssets
+                if !selected.isEmpty {
+                    library.toggleFavorites(selected)
                     return true
                 }
                 return false
@@ -200,11 +232,11 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                     library.pendingOpenWaitTask = nil
                     return true
                 }
-                if library.selectedAssetID != nil {
+                if !library.selectedAssetIDs.isEmpty {
                     var t = Transaction()
                     t.disablesAnimations = true
                     withTransaction(t) {
-                        library.selectedAssetID = nil
+                        library.clearSelection()
                     }
                     return true
                 }

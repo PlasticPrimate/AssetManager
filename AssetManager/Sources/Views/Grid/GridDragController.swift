@@ -16,6 +16,8 @@ extension NSPasteboard.PasteboardType {
 @Observable
 final class GridDragController {
     var draggingID: String?
+    /// All asset IDs carried by the active drag (1 for single drag, >1 when dragging a multi-selection).
+    var draggedAssetIDs: [String] = []
     var sourceFrame: CGRect?
     var targetIndex: Int?
     var targetColumn: Int?

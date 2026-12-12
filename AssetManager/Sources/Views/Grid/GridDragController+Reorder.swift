@@ -82,10 +82,12 @@ extension GridDragController {
 
     func beginDrag(
         itemID: String,
+        draggedIDs: [String] = [],
         library: LibraryStore,
         image: NSImage?,
         grab: CGPoint
     ) {
+        draggedAssetIDs = draggedIDs.isEmpty ? [itemID] : draggedIDs
         let items = library.filteredAssets
         let columns = library.renderedGridColumns
         let mode = library.viewMode
@@ -460,6 +462,7 @@ extension GridDragController {
         isOutsideWindow = false
         dragDelta = .zero
         draggingID = nil
+        draggedAssetIDs = []
         sourceFrame = nil
         targetIndex = nil
         targetColumn = nil

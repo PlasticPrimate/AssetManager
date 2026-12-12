@@ -275,7 +275,7 @@ extension LibraryStore {
         }
     }
 
-    func stepGridSelection(_ direction: GridNavDirection) {
+    func stepGridSelection(_ direction: GridNavDirection, extending: Bool = false) {
         let list = filteredAssets
         guard !list.isEmpty else { return }
 
@@ -353,7 +353,11 @@ extension LibraryStore {
             }
             if target != idx {
                 hoverFrozenAt = NSEvent.mouseLocation
-                selectedAssetID = list[target].id
+                if extending {
+                    selectAssetRange(to: list[target].id)
+                } else {
+                    selectSingleAsset(list[target].id)
+                }
                 keyboardNavTrigger += 1
             }
             return
@@ -457,7 +461,11 @@ extension LibraryStore {
 
         if target != idx {
             hoverFrozenAt = NSEvent.mouseLocation
-            selectedAssetID = list[target].id
+            if extending {
+                selectAssetRange(to: list[target].id)
+            } else {
+                selectSingleAsset(list[target].id)
+            }
             keyboardNavTrigger += 1
         }
     }

@@ -847,12 +847,13 @@ private struct LibraryRowDropDelegate: DropDelegate {
         if info.hasItemsConforming(to: [.assetManagerID]),
            let assetID = library.drag.draggingID,
            acceptsAssetDrop {
+            let carriedIDs = library.drag.draggedAssetIDs.isEmpty ? [assetID] : library.drag.draggedAssetIDs
             library.drag.completeSidebarDrop()
             switch targetKind {
             case .folder(let folder):
-                library.addAsset(assetID, toLibraryFolder: folder.id)
+                library.addAssets(carriedIDs, toLibraryFolder: folder.id)
             case .builtIn(.favorites):
-                library.addFavoriteByPath(assetID)
+                library.addFavoritesByPaths(carriedIDs)
             case .builtIn:
                 return false
             }

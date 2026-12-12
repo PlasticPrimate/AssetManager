@@ -1528,6 +1528,55 @@ struct AssetManagerTestMain {
                 "Switching from a deep-scrolled folder into a short folder (e.g. Favorites) clamps build range and never renders blank",
                 "range=\(favRange) built=\(favBuilt)"
             )
+
+            // Multi-selection: Shift-click range pivoting around anchor, Cmd-click toggle, Cmd+A,
+            // marquee replace/add/toggle, Shift+Arrow extension, and batch Favorite + Folder actions.
+            let msLib = LibraryStore(catalog: colorCat, startMonitoring: false)
+            msLib.roots = [StorageRoot(storedID: cRootID, name: "M", path: colorDir.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)]
+            let msItems = (0..<6).map { i in mkItem("m\(i).jpg", Int64(100 + i * 10)) }
+            msLib.allAssets = msItems
+            msLib.sortOrder = .nameAsc
+            msLib.viewMode = .uniform
+            msLib.renderedGridColumns = 3
+            msLib.gridLayoutWidth = 600
+
+            msLib.selectSingleAsset(msItems[1].id)
+            msLib.selectAssetRange(to: msItems[4].id)
+            let rangeFwdOK = msLib.selectedAssetIDs == Set(msItems[1...4].map(\.id)) && msLib.selectionAnchorID == msItems[1].id
+            // Pivoting Shift-click backward across the anchor shrinks/reverses from the original anchor.
+            msLib.selectAssetRange(to: msItems[0].id)
+            let rangePivotOK = msLib.selectedAssetIDs == Set([msItems[0].id, msItems[1].id]) && msLib.selectionAnchorID == msItems[1].id
+            msLib.toggleAssetSelection(msItems[5].id)
+            let cmdAddOK = msLib.selectedAssetIDs == Set([msItems[0].id, msItems[1].id, msItems[5].id])
+            msLib.toggleAssetSelection(msItems[1].id)
+            let cmdRemOK = msLib.selectedAssetIDs == Set([msItems[0].id, msItems[5].id])
+
+            msLib.applyMarqueeSelection(intersectedIDs: Set([msItems[2].id, msItems[3].id]), baseIDs: msLib.selectedAssetIDs, mode: .replace, leadID: msItems[3].id)
+            let marqReplaceOK = msLib.selectedAssetIDs == Set([msItems[2].id, msItems[3].id])
+            let baseBeforeAdd = msLib.selectedAssetIDs
+            msLib.applyMarqueeSelection(intersectedIDs: Set([msItems[4].id]), baseIDs: baseBeforeAdd, mode: .add, leadID: msItems[4].id)
+            let marqAddOK = msLib.selectedAssetIDs == Set([msItems[2].id, msItems[3].id, msItems[4].id])
+            let baseBeforeToggle = msLib.selectedAssetIDs
+            msLib.applyMarqueeSelection(intersectedIDs: Set([msItems[3].id, msItems[5].id]), baseIDs: baseBeforeToggle, mode: .toggle, leadID: msItems[5].id)
+            let marqToggleOK = msLib.selectedAssetIDs == Set([msItems[2].id, msItems[4].id, msItems[5].id])
+
+            msLib.selectSingleAsset(msItems[1].id)
+            msLib.stepGridSelection(.right, extending: true)
+            let shiftArrowOK = msLib.selectedAssetIDs == Set([msItems[1].id, msItems[2].id]) && msLib.selectedAssetID == msItems[2].id
+            msLib.selectAllFilteredAssets()
+            let selectAllOK = msLib.selectedAssetIDs.count == 6
+            msLib.toggleFavorites(msLib.selectedAssets)
+            let batchFavAddOK = msItems.allSatisfy { msLib.isFavorite($0) }
+            msLib.toggleFavorites(msLib.selectedAssets)
+            let batchFavRemOK = msItems.allSatisfy { !msLib.isFavorite($0) }
+            msLib.clearSelection()
+            let clearOK = msLib.selectedAssetIDs.isEmpty && msLib.selectedAssetID == nil
+
+            TestRunner.check(
+                rangeFwdOK && rangePivotOK && cmdAddOK && cmdRemOK && marqReplaceOK && marqAddOK && marqToggleOK && shiftArrowOK && selectAllOK && batchFavAddOK && batchFavRemOK && clearOK,
+                "Multi-selection handles Shift-range pivot, Cmd-toggle, marquee replace/add/toggle, Shift+Arrow, Cmd+A, and batch favorites",
+                "fwd=\(rangeFwdOK) pivot=\(rangePivotOK) cmd=\(cmdAddOK && cmdRemOK) marq=\(marqReplaceOK && marqAddOK && marqToggleOK) shiftArr=\(shiftArrowOK) all=\(selectAllOK) fav=\(batchFavAddOK && batchFavRemOK) clear=\(clearOK)"
+            )
         }
 
         // 25. O(1)/O(log N) indicesInBand & hitTestFrame match brute-force exactly across all 4 layout modes

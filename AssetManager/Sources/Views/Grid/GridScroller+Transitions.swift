@@ -341,7 +341,7 @@ extension GridScroller {
         var copies: [GhostCard] = []
         var missing: [(copy: String, item: AssetItem)] = []
         var visibleLarge: [AssetItem] = []
-        let selected = library.selectedAssetID
+        let selectedIDs = library.selectedAssetIDs
         for k in items.indices {
             let id = items[k].id
             let oldFrame = old[k]
@@ -364,8 +364,8 @@ extension GridScroller {
             }
             guard before || after else { continue }
             let image = ThumbnailCache.shared.cachedBestGridThumbnail(for: items[k], upTo: 4096)?.image
-            if before { copies.append(GhostCard(id: id + "<", rect: a, image: image, fadesIn: false, selected: id == selected)) }
-            if after { copies.append(GhostCard(id: id + ">", rect: b, image: image, fadesIn: true, selected: id == selected)) }
+            if before { copies.append(GhostCard(id: id + "<", rect: a, image: image, fadesIn: false, selected: selectedIDs.contains(id))) }
+            if after { copies.append(GhostCard(id: id + ">", rect: b, image: image, fadesIn: true, selected: selectedIDs.contains(id))) }
             if image == nil, after { missing.append((id + ">", items[k])) }
         }
         dragController.glideKeepBuilt = keep
@@ -516,7 +516,7 @@ extension GridScroller {
             copies.append(GhostCard(
                 id: item.id, rect: r,
                 image: ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: 4096)?.image,
-                fadesIn: false, selected: library.selectedAssetID == item.id
+                fadesIn: false, selected: library.selectedAssetIDs.contains(item.id)
             ))
         }
         let fade = GridCrossfade(cards: copies, scale: k, pivot: pivot,

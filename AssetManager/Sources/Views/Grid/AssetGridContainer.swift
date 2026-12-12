@@ -156,7 +156,7 @@ struct GridContent: View, Equatable {
         // resolveCachedLayout hits the LRU cache (whose keys use @ObservationIgnored counters).
         let _ = mode == .mosaic ? library.mosaicRoles.count : (mode == .masonry ? library.columnMemory.count : 0)
         let settledWidth = library.previewLayoutWidth
-        let selectedID = library.selectedAssetID
+        let selectedIDs = library.selectedAssetIDs
         let hoveredID = dragController.hoveredID
         let hoveredStep = dragController.hoveredStep
         let isDragging = dragController.draggingID != nil
@@ -293,7 +293,7 @@ struct GridContent: View, Equatable {
                         aspectRatio: item.aspectRatio,
                         scale: screenScale
                     ),
-                    isSelected: item.id == selectedID,
+                    isSelected: selectedIDs.contains(item.id),
                     isHovered: cardHovered,
                     hoveredStep: cardHovered ? hoveredStep : nil,
                     isHidden: item.id == hiddenID || (!glideHidden.isEmpty && glideHidden.contains(item.id)),
@@ -302,7 +302,7 @@ struct GridContent: View, Equatable {
                 )
                 .equatable()
                 .id(item.id)
-                .zIndex(item.id == selectedID ? 2 : (cardHovered ? 1 : 0))
+                .zIndex(selectedIDs.contains(item.id) ? 2 : (cardHovered ? 1 : 0))
             }
         }
         .animation(nil, value: library.currentViewKey)

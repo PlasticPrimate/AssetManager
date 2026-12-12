@@ -2302,6 +2302,42 @@ struct AssetManagerTestMain {
                 "Context-aware empty states distinguish search, offline drives, favorites, recent, and folders, and Inspector swatches format exact #RRGGBB hex",
                 "ok=\(emptyAndSwatchOK) hex=\(hexMint)/\(hexWhite)/\(hexBlack)"
             )
+
+            // (6) External drives under /Volumes use disk rename (not virtual NAS rename), and missing local roots report offline
+            let renameSuite = "am.test.rename-reach.\(UUID().uuidString)"
+            let renameDefs = UserDefaults(suiteName: renameSuite)!
+            defer { renameDefs.removePersistentDomain(forName: renameSuite) }
+            let renameCat = CatalogStore(directory: tmp.appendingPathComponent("RenameCat", isDirectory: true), userDefaults: renameDefs)
+            let renameLib = LibraryStore(catalog: renameCat, startMonitoring: false)
+            let extRoot = StorageRoot(name: "MySSD", path: "/Volumes/MySSD/Photos", kind: .external)
+            let smbRoot = StorageRoot(name: "NAS", path: "/Volumes/NAS/Photos", kind: .smb)
+            let missingLocalDir = tmp.appendingPathComponent("GoneLocalFolder", isDirectory: true)
+            let missingLocalRoot = StorageRoot(name: "GoneLocal", path: missingLocalDir.path, kind: .local)
+            renameLib.roots = [extRoot, smbRoot, missingLocalRoot]
+            let now = Date()
+            let extItem = AssetItem(url: URL(fileURLWithPath: "/Volumes/MySSD/Photos/a.jpg"), rootID: extRoot.id, filename: "a.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 10, dateModified: now, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            let smbItem = AssetItem(url: URL(fileURLWithPath: "/Volumes/NAS/Photos/b.jpg"), rootID: smbRoot.id, filename: "b.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 10, dateModified: now, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            let localItem = AssetItem(url: missingLocalDir.appendingPathComponent("c.jpg"), rootID: missingLocalRoot.id, filename: "c.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 10, dateModified: now, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+
+            await renameLib.remapRemountedVolumesAsync()
+            let missingLocalOffline = !renameLib.isRootAccessible(missingLocalRoot)
+            let missingLocalEmptyState = AssetGridContainer.resolveEmptyState(
+                selection: .root(missingLocalRoot.id),
+                searchQuery: "",
+                roots: renameLib.roots,
+                devices: renameLib.devices,
+                isRootAccessible: { renameLib.isRootAccessible($0) }
+            )
+            let renameAndLocalOfflineOK = !renameLib.usesVirtualRename(for: extItem)
+                && renameLib.usesVirtualRename(for: smbItem)
+                && !renameLib.usesVirtualRename(for: localItem)
+                && missingLocalOffline
+                && missingLocalEmptyState == .offlineRoot(missingLocalRoot)
+            TestRunner.check(
+                renameAndLocalOfflineOK,
+                "External /Volumes drives report disk rename (not virtual NAS rename), and missing local folders become offline for relocation",
+                "extVirtual=\(renameLib.usesVirtualRename(for: extItem)) smbVirtual=\(renameLib.usesVirtualRename(for: smbItem)) localOffline=\(missingLocalOffline)"
+            )
         } catch {
             TestRunner.check(false, "Audit regression test setup", "\(error)")
         }

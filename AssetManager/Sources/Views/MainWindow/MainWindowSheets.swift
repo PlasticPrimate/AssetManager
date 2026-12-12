@@ -7,8 +7,8 @@ struct RenameAssetSheet: View {
     @ViewState private var draftName: String = ""
     @FocusState private var isFocused: Bool
 
-    private var isSMB: Bool {
-        asset.url.path.hasPrefix("/Volumes/")
+    private var isVirtualRename: Bool {
+        library.usesVirtualRename(for: asset)
     }
 
     var body: some View {
@@ -17,8 +17,8 @@ struct RenameAssetSheet: View {
                 .font(StudioTheme.ui(13.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
 
-            Text(isSMB
-                 ? "Saved locally in AssetManager — your ZimaOS file stays untouched."
+            Text(isVirtualRename
+                 ? "Saved locally in AssetManager — your NAS file stays untouched."
                  : "Renames the file directly on disk (extension preserved).")
                 .font(StudioTheme.ui(11.5))
                 .foregroundStyle(StudioTheme.textSecondary)

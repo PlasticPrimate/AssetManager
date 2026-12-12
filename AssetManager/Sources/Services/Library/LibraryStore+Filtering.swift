@@ -45,6 +45,13 @@ extension LibraryStore {
         catalog.saveColumnMemory(columnMemory)
     }
 
+    /// True when renaming this asset is stored virtually in AssetManager rather than renaming on disk.
+    /// Only SMB/NAS roots use virtual renames; local folders and external drives rename directly on disk.
+    func usesVirtualRename(for item: AssetItem) -> Bool {
+        let rootKind = roots.first(where: { $0.id == item.rootID })?.kind
+        return rootKind == .smb || (rootKind == nil && item.url.path.hasPrefix("/Volumes/"))
+    }
+
     func renameAsset(_ item: AssetItem, to rawInput: String) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -64,9 +71,7 @@ extension LibraryStore {
         let oldDisplay = displayName(for: item)
         guard finalName != oldDisplay else { return }
 
-        let rootKind = roots.first(where: { $0.id == item.rootID })?.kind
-        let isSMB = rootKind == .smb || (rootKind == nil && item.url.path.hasPrefix("/Volumes/"))
-        if isSMB {
+        if usesVirtualRename(for: item) {
             let previousVirtual = customNamesByPath[item.url.path]
             if finalName == item.filename {
                 customNamesByPath.removeValue(forKey: item.url.path)

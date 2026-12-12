@@ -138,7 +138,7 @@ struct AssetGridContainer: View {
             iconName = "magnifyingglass"
             iconColor = StudioTheme.textMuted
             title = "No matches for \"\(query)\""
-            subtitle = "Try a different filename, folder, or extension, or clear the search filter."
+            subtitle = "Try a different filename, file extension, or source URL, or clear the search filter."
         case .offlineRoot(let root):
             iconName = "externaldrive.badge.xmark"
             iconColor = StudioTheme.accentOffline
@@ -160,7 +160,7 @@ struct AssetGridContainer: View {
             iconName = "clock"
             iconColor = StudioTheme.textMuted
             title = "No recent assets"
-            subtitle = "Photos and videos added or downloaded recently will appear here automatically."
+            subtitle = "Photos and videos modified in the last 7 days will appear here automatically."
         case .emptyLibraryFolder:
             iconName = "folder"
             iconColor = StudioTheme.textMuted
@@ -205,7 +205,12 @@ struct AssetGridContainer: View {
                     }
                 case .offlineRoot(let root):
                     EmptyStatePrimaryButton(title: "Refresh") {
-                        Task { await library.refresh(roots: [root]) }
+                        Task {
+                            await library.remapRemountedVolumesAsync()
+                            if let updated = library.roots.first(where: { $0.id == root.id }) {
+                                await library.refresh(roots: [updated])
+                            }
+                        }
                     }
                     EmptyStateSecondaryButton(title: "Relocate Folder…") {
                         library.relocateStorageRootViaPanel(root)

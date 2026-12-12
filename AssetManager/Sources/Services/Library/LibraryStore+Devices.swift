@@ -69,8 +69,7 @@ extension LibraryStore {
     }
 
     func isRootAccessible(_ root: StorageRoot) -> Bool {
-        if root.kind == .local { return true }
-        return rootReachability[root.id] ?? true
+        rootReachability[root.id] ?? true
     }
 
     var devices: [StorageDevice] {
@@ -96,7 +95,7 @@ extension LibraryStore {
             }
             let name = deviceDisplayName(for: devID, roots: sortedRoots, kind: kind)
             let accessibleCount = sortedRoots.filter { isRootAccessible($0) }.count
-            let allOnline = kind == .local || accessibleCount == sortedRoots.count
+            let allOnline = accessibleCount == sortedRoots.count
             return StorageDevice(
                 id: devID,
                 name: name,

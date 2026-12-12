@@ -114,7 +114,7 @@ struct InspectorView: View {
 
                                 InspectorIconButton(
                                     symbol: "pencil",
-                                    help: asset.url.path.hasPrefix("/Volumes/")
+                                    help: library.usesVirtualRename(for: asset)
                                         ? "Rename in AssetManager (keeps NAS file unchanged)"
                                         : "Rename File on Disk"
                                 ) {
@@ -133,8 +133,9 @@ struct InspectorView: View {
                             HStack(spacing: 6) {
                                 let root = library.roots.first(where: { $0.id == asset.rootID })
                                 let dotColor: Color = {
-                                    guard let root, root.kind != .local else { return StudioTheme.textSecondary }
-                                    return library.isRootAccessible(root) ? StudioTheme.accentOnline : StudioTheme.accentOffline
+                                    guard let root else { return StudioTheme.textSecondary }
+                                    if !library.isRootAccessible(root) { return StudioTheme.accentOffline }
+                                    return root.kind == .local ? StudioTheme.textSecondary : StudioTheme.accentOnline
                                 }()
                                 Circle()
                                     .fill(dotColor)

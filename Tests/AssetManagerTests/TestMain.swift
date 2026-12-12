@@ -1593,8 +1593,9 @@ struct AssetManagerTestMain {
                 "canMove=\(interactionView.mouseDownCanMoveWindow) firstFrame=\(String(describing: firstFrame))"
             )
 
-            // Multi-drag builds up to 4 fanned companions, hides all lifted cards, never reorders a single
-            // item when dropped back on the grid, and triggers the release settle animation on cancel.
+            // Multi-drag animates all visible selected cards (top 4 fanned, remaining tucked cleanly under
+            // the deck), hides all lifted cards, never reorders a single item when dropped back on the grid,
+            // and triggers the release settle animation on cancel.
             msLib.drag.beginDrag(
                 itemID: msItems[0].id,
                 draggedIDs: msItems.map(\.id),
@@ -1602,10 +1603,14 @@ struct AssetManagerTestMain {
                 image: nil,
                 grab: CGPoint(x: 40, y: 40)
             )
+            let fannedCount = msLib.drag.liftedCompanions.filter { !$0.tucksUnderDeck }.count
+            let tuckedCount = msLib.drag.liftedCompanions.filter { $0.tucksUnderDeck }.count
             let companionsBuilt = msLib.drag.isMultiDrag
-                && msLib.drag.liftedCompanions.count == 4
-                && msLib.drag.hiddenIDs.count == 5
-                && msLib.drag.companionSourceFrames.count == 4
+                && msLib.drag.liftedCompanions.count == 5
+                && fannedCount == 4
+                && tuckedCount == 1
+                && msLib.drag.hiddenIDs.count == 6
+                && msLib.drag.companionSourceFrames.count == 5
             msLib.drag.dragDelta = CGSize(width: 120, height: 80)
             msLib.drag.updateDrop(at: CGPoint(x: 450, y: 200))
             let noReorderTarget = msLib.drag.targetIndex == nil && msLib.drag.commitDrop() == nil

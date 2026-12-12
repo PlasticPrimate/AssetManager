@@ -25,6 +25,9 @@ final class GridDragController {
         let stackOffset: CGSize
         /// Fanned deck rotation in degrees when gathered.
         let stackRotation: Double
+        /// True for cards beyond the top 4 fanned deck cards: they fly into the stack center and tuck
+        /// invisibly under the deck, then emerge and fly back home on release.
+        let tucksUnderDeck: Bool
     }
 
     var draggingID: String?

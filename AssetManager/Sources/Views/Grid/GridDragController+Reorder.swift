@@ -98,8 +98,9 @@ extension GridDragController {
         let inputs = layoutInputs(for: items, listVersion: library.listVersion)
         guard let idx = resolved.indexByID[itemID], idx < resolved.result.frames.count else { return }
 
-        // Build up to 4 visual companion cards for multi-drag so selected cards visibly flock from
-        // their grid slots into a fanned deck behind the lead card (prioritizing visible, nearby cards).
+        // Animate ALL visible selected cards (capped at 48 for ⌘A on huge folders) lifting out of
+        // their grid slots into the stack: the closest 4 fan out visibly behind the lead card, and
+        // any additional visible selected cards fly straight under the deck and emerge again on release.
         var companions: [LiftedCompanion] = []
         if draggedAssetIDs.count > 1 {
             let leadFrame = resolved.result.frames[idx]
@@ -129,14 +130,18 @@ extension GridDragController {
                 (CGSize(width: -6, height: 13), -2.5),
                 (CGSize(width: 7, height: 15), 3.0)
             ]
-            for (slotIdx, cand) in candidates.prefix(fanSlots.count).enumerated() {
-                let (offset, angle) = fanSlots[slotIdx]
+            let visibleCount = candidates.filter(\.isVisible).count
+            let maxCompanions = min(48, max(fanSlots.count, visibleCount))
+            for (slotIdx, cand) in candidates.prefix(maxCompanions).enumerated() {
+                let isFanned = slotIdx < fanSlots.count
+                let (offset, angle) = isFanned ? fanSlots[slotIdx] : (CGSize.zero, 0.0)
                 companions.append(LiftedCompanion(
                     id: cand.id,
                     image: dragImage(for: items[cand.idx]),
                     homeLayoutFrame: cand.frame,
                     stackOffset: offset,
-                    stackRotation: angle
+                    stackRotation: angle,
+                    tucksUnderDeck: !isFanned
                 ))
             }
         }

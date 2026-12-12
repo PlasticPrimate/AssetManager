@@ -846,6 +846,7 @@ private struct LiftedCompanionCard: View, Animatable {
     let targetRect: CGRect
     let targetRotation: Double
     let stackDepth: Int
+    let tucksUnderDeck: Bool
     var gatherProgress: CGFloat
     let fileProgress: CGFloat
 
@@ -857,6 +858,9 @@ private struct LiftedCompanionCard: View, Animatable {
     var body: some View {
         let t = gatherProgress
         let clamped = min(1, max(0, t))
+        let tuckOpacity: Double = tucksUnderDeck
+            ? Double(min(1, max(0, (0.95 - clamped) / 0.30)))
+            : 1.0
         let x = homeRect.minX + (targetRect.minX - homeRect.minX) * t
         let y = homeRect.minY + (targetRect.minY - homeRect.minY) * t
         let w = max(1, homeRect.width + (targetRect.width - homeRect.width) * t)
@@ -873,18 +877,19 @@ private struct LiftedCompanionCard: View, Animatable {
             }
         }
         .frame(width: w, height: h)
-        .overlay(Color.black.opacity(0.08 * Double(stackDepth + 1) * Double(clamped)))
+        .overlay(Color.black.opacity(0.08 * Double(min(stackDepth, 3) + 1) * Double(clamped)))
         .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
         .overlay(
             RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
                 .stroke(Color.white.opacity(0.10 * Double(clamped)), lineWidth: 1)
         )
         .shadow(
-            color: .black.opacity(0.32 * Double(clamped) * Double(1 - fileProgress)),
-            radius: 14 * clamped,
-            y: 8 * clamped
+            color: .black.opacity(tucksUnderDeck ? 0 : 0.32 * Double(clamped) * Double(1 - fileProgress)),
+            radius: tucksUnderDeck ? 0 : 14 * clamped,
+            y: tucksUnderDeck ? 0 : 8 * clamped
         )
         .rotationEffect(.degrees(rot))
+        .opacity(tuckOpacity)
         .offset(x: x, y: y)
     }
 }
@@ -967,6 +972,7 @@ private struct LiftedTile: View {
                     targetRect: targetRect,
                     targetRotation: comp.stackRotation,
                     stackDepth: idx,
+                    tucksUnderDeck: comp.tucksUnderDeck,
                     gatherProgress: gatherProgress,
                     fileProgress: p
                 )

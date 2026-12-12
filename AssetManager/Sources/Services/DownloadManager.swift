@@ -491,13 +491,19 @@ final class DownloadManager {
         }
     }
 
+    /// Serializes reads/merges/writes to permanent download archive files so concurrent downloads
+    /// targeting the same destination folder never overwrite each other's history entries.
+    private nonisolated static let archiveLock = NSLock()
+
     /// Copies the destination's permanent archive to a per-attempt temporary archive so failed or
     /// cancelled staged downloads never pollute the permanent archive and cause retries to skip files.
     nonisolated static func prepareStagingArchive(permanentArchive: URL, stagingArchive: URL) {
-        let fm = FileManager.default
-        try? fm.removeItem(at: stagingArchive)
-        if fm.fileExists(atPath: permanentArchive.path) {
-            try? fm.copyItem(at: permanentArchive, to: stagingArchive)
+        archiveLock.withLock {
+            let fm = FileManager.default
+            try? fm.removeItem(at: stagingArchive)
+            if fm.fileExists(atPath: permanentArchive.path) {
+                try? fm.copyItem(at: permanentArchive, to: stagingArchive)
+            }
         }
     }
 
@@ -507,27 +513,29 @@ final class DownloadManager {
         let fm = FileManager.default
         defer { try? fm.removeItem(at: stagingArchive) }
         guard let stagedText = try? String(contentsOf: stagingArchive, encoding: .utf8) else { return }
-        let existingText = (try? String(contentsOf: permanentArchive, encoding: .utf8)) ?? ""
-        var seen = Set<String>()
-        var merged: [String] = []
-        for line in existingText.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
-                merged.append(trimmed)
+        archiveLock.withLock {
+            let existingText = (try? String(contentsOf: permanentArchive, encoding: .utf8)) ?? ""
+            var seen = Set<String>()
+            var merged: [String] = []
+            for line in existingText.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                    merged.append(trimmed)
+                }
             }
-        }
-        var addedAny = false
-        for line in stagedText.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
-                merged.append(trimmed)
-                addedAny = true
+            var addedAny = false
+            for line in stagedText.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                    merged.append(trimmed)
+                    addedAny = true
+                }
             }
+            guard addedAny else { return }
+            let payload = merged.joined(separator: "\n") + "\n"
+            try? fm.createDirectory(at: permanentArchive.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? payload.write(to: permanentArchive, atomically: true, encoding: .utf8)
         }
-        guard addedAny else { return }
-        let payload = merged.joined(separator: "\n") + "\n"
-        try? fm.createDirectory(at: permanentArchive.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? payload.write(to: permanentArchive, atomically: true, encoding: .utf8)
     }
 
     /// Unique staging directory and sibling temporary archive path for a single download attempt.

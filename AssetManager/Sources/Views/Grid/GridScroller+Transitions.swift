@@ -83,20 +83,6 @@ extension GridScroller {
         ThumbnailCache.shared.updateRollingSmallPreheat(visible: visibleItems, ahead: aheadItems)
     }
 
-    /// Every card's place at a given width and column count, using cached per-list inputs & LRU layouts.
-    func layoutFrames(width: CGFloat, columns: Int, items: [AssetItem],
-                              mode: GridViewMode? = nil) -> [CGRect] {
-        let resolvedMode = mode ?? library.viewMode
-        return dragController.resolveLayout(
-            items: items,
-            mode: resolvedMode,
-            columns: columns,
-            width: width,
-            library: library,
-            makeActive: false
-        ).result.frames
-    }
-
     /// Window or side panel resize: the cards reflow, and the grid scrolls so the top card (the
     /// first in order showing at the top edge) stays where it was, cut off by the same share if it was.
     /// Uses O(1) closed-form math for Uniform & Masonry and shares `liveResizeBox` with `AssetGalleryLayout`

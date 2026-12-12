@@ -334,7 +334,34 @@ actor ThumbnailCache {
     nonisolated static let largeTier = 1600
     nonisolated static let gridTiers = [smallTier, largeTier]
     nonisolated static let cacheFilePrefix = "v2_"
+    nonisolated static let cacheKeyHexLength = 32
     private nonisolated static let hexTable: [UInt8] = Array("0123456789abcdef".utf8)
+
+    /// Exact filename ownership check matching `diskURL(forKey:ext:in:)`:
+    /// `v2_` + 32 lowercase hex characters + `.jpg` or `.png` (39 ASCII bytes total).
+    /// Prevents cache clearing/pruning from ever matching unrelated user files like `v2_portrait.png`.
+    nonisolated static func isManagedCacheFilename(_ name: String) -> Bool {
+        let bytes = Array(name.utf8)
+        let prefixBytes = Array(cacheFilePrefix.utf8)
+        let expectedLen = prefixBytes.count + cacheKeyHexLength + 4 // ".jpg" or ".png"
+        guard bytes.count == expectedLen else { return false }
+        for i in 0..<prefixBytes.count where bytes[i] != prefixBytes[i] {
+            return false
+        }
+        let hexStart = prefixBytes.count
+        let hexEnd = hexStart + cacheKeyHexLength
+        for i in hexStart..<hexEnd {
+            let b = bytes[i]
+            let isDigit = b >= 0x30 && b <= 0x39 // '0'...'9'
+            let isLowerHex = b >= 0x61 && b <= 0x66 // 'a'...'f'
+            if !isDigit && !isLowerHex { return false }
+        }
+        guard bytes[hexEnd] == 0x2E else { return false } // '.'
+        let e1 = bytes[hexEnd + 1], e2 = bytes[hexEnd + 2], e3 = bytes[hexEnd + 3]
+        let isJpg = (e1 == 0x6A && e2 == 0x70 && e3 == 0x67) // "jpg"
+        let isPng = (e1 == 0x70 && e2 == 0x6E && e3 == 0x67) // "png"
+        return isJpg || isPng
+    }
 
     private nonisolated let microMemoryCache = MicroImageMap(maxCount: 25_000)
     private nonisolated let microBlobs = MicroBlobIndex()

@@ -148,9 +148,9 @@ struct AssetManagerTestMain {
             try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: tmp) }
             let now = Date()
-            let fOld = tmp.appendingPathComponent("v2_old.jpg")
-            let fMid = tmp.appendingPathComponent("v2_mid.jpg")
-            let fNew = tmp.appendingPathComponent("v2_new.jpg")
+            let fOld = tmp.appendingPathComponent("v2_00000000000000000000000000000001.jpg")
+            let fMid = tmp.appendingPathComponent("v2_00000000000000000000000000000002.jpg")
+            let fNew = tmp.appendingPathComponent("v2_00000000000000000000000000000003.jpg")
             try Data(repeating: 1, count: 1000).write(to: fOld)
             try Data(repeating: 2, count: 1000).write(to: fMid)
             try Data(repeating: 3, count: 1000).write(to: fNew)
@@ -2052,7 +2052,7 @@ struct AssetManagerTestMain {
             defer { try? FileManager.default.removeItem(at: tmp) }
             let now = Date()
             for i in 0..<10 {
-                let u = tmp.appendingPathComponent("v2_f\(i).jpg")
+                let u = tmp.appendingPathComponent(String(format: "v2_%032x.jpg", i))
                 try Data(repeating: UInt8(i), count: 1000).write(to: u)
                 try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(Double(-1000 + i * 50))], ofItemAtPath: u.path)
             }
@@ -2075,33 +2075,40 @@ struct AssetManagerTestMain {
             defer { try? FileManager.default.removeItem(at: tmp) }
             let fm = FileManager.default
 
-            // (1) Clearing / pruning ViewerPreviews deletes ONLY managed `v2_*.jpg`/`v2_*.png` files,
-            //     never unrelated user files or nested subfolders.
+            // (1) Clearing / pruning ViewerPreviews deletes ONLY exact generated `v2_<32 lowercase hex>.jpg/.png`
+            //     preview files—never unrelated files (even `v2_portrait.png` / `v2_final.jpg`) or nested subfolders.
             let vpDir = tmp.appendingPathComponent("ViewerPreviews", isDirectory: true)
             let nestedDir = vpDir.appendingPathComponent("UserSubfolder", isDirectory: true)
             try fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
-            let managedJpg = vpDir.appendingPathComponent("v2_abc123.jpg")
-            let managedPng = vpDir.appendingPathComponent("v2_def456.png")
+            let managedJpg = vpDir.appendingPathComponent("v2_0123456789abcdef0123456789abcdef.jpg")
+            let managedPng = vpDir.appendingPathComponent("v2_fedcba9876543210fedcba9876543210.png")
+            let userV2Portrait = vpDir.appendingPathComponent("v2_portrait.png")
+            let userV2Final = vpDir.appendingPathComponent("v2_final.jpg")
+            let userUpperHex = vpDir.appendingPathComponent("v2_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.jpg")
             let unrelatedTxt = vpDir.appendingPathComponent("notes.txt")
             let unrelatedJpg = vpDir.appendingPathComponent("my_photo.jpg")
             let nestedFile = nestedDir.appendingPathComponent("keep.txt")
-            try Data(repeating: 1, count: 500).write(to: managedJpg)
-            try Data(repeating: 2, count: 500).write(to: managedPng)
+            for u in [managedJpg, managedPng, userV2Portrait, userV2Final, userUpperHex, unrelatedJpg] {
+                try Data(repeating: 1, count: 500).write(to: u)
+            }
             try Data("user".utf8).write(to: unrelatedTxt)
-            try Data(repeating: 3, count: 500).write(to: unrelatedJpg)
             try Data("nested".utf8).write(to: nestedFile)
 
             let cleared = CacheSettingsStore.clearManagedFiles(in: vpDir)
-            let cacheSafeOK = cleared == 2
-                && !fm.fileExists(atPath: managedJpg.path)
-                && !fm.fileExists(atPath: managedPng.path)
+            let preservedAllUnrelated = fm.fileExists(atPath: userV2Portrait.path)
+                && fm.fileExists(atPath: userV2Final.path)
+                && fm.fileExists(atPath: userUpperHex.path)
                 && fm.fileExists(atPath: unrelatedTxt.path)
                 && fm.fileExists(atPath: unrelatedJpg.path)
                 && fm.fileExists(atPath: nestedFile.path)
+            let cacheSafeOK = cleared == 2
+                && !fm.fileExists(atPath: managedJpg.path)
+                && !fm.fileExists(atPath: managedPng.path)
+                && preservedAllUnrelated
             TestRunner.check(
                 cacheSafeOK,
-                "Clearing ViewerPreviews deletes only managed v2_ preview files and preserves unrelated files and subfolders",
-                "cleared=\(cleared) txt=\(fm.fileExists(atPath: unrelatedTxt.path)) photo=\(fm.fileExists(atPath: unrelatedJpg.path)) nested=\(fm.fileExists(atPath: nestedFile.path))"
+                "Clearing ViewerPreviews deletes only exact v2_<32-hex> previews and preserves v2_portrait.png, v2_final.jpg, other files, and subfolders",
+                "cleared=\(cleared) preservedAll=\(preservedAllUnrelated)"
             )
 
             // (2) Staged download failure leaves permanent archive untouched; move failure keeps staged files
@@ -2156,6 +2163,34 @@ struct AssetManagerTestMain {
                 permUntouchedOnFail && preservedAfterMoveFail && deliveredOnRetry,
                 "Failed downloads never pollute permanent archive, and retrying a failed move delivers staged files safely",
                 "untouched=\(permUntouchedOnFail) preserved=\(preservedAfterMoveFail) delivered=\(deliveredOnRetry)"
+            )
+
+            // (2c) Simultaneous archive commits from concurrent downloads never lose history entries.
+            let concurrentArchive = tmp.appendingPathComponent("concurrent_archive.txt")
+            let workerCount = 16
+            var stagedArchives: [URL] = []
+            for i in 0..<workerCount {
+                let sa = dlStaging.appendingPathComponent("concurrent_\(i)_archive.txt")
+                try "youtube item_\(i)\n".write(to: sa, atomically: true, encoding: .utf8)
+                stagedArchives.append(sa)
+            }
+            await withTaskGroup(of: Void.self) { group in
+                for sa in stagedArchives {
+                    group.addTask {
+                        DownloadManager.commitStagingArchive(from: sa, into: concurrentArchive)
+                    }
+                }
+            }
+            let mergedLines = Set(
+                ((try? String(contentsOf: concurrentArchive, encoding: .utf8)) ?? "")
+                    .components(separatedBy: .newlines)
+                    .filter { !$0.isEmpty }
+            )
+            let expectedLines = Set((0..<workerCount).map { "youtube item_\($0)" })
+            TestRunner.check(
+                mergedLines == expectedLines,
+                "Simultaneous download archive commits preserve all \(workerCount)/\(workerCount) entries without lost updates",
+                "survived=\(mergedLines.count)/\(workerCount)"
             )
 
             // (3) Cancelling attempt 1 and immediately retrying attempt 2 isolates temp directories and ignores stale callbacks.

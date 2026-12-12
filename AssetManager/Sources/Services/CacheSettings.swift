@@ -258,15 +258,13 @@ final class CacheSettingsStore {
     // MARK: - Pure File Helpers (Testable Offline)
 
     /// Strict ownership check so cache clearing, pruning, stats, and moves ONLY ever touch
-    /// AssetManager's own `v2_*.jpg` / `v2_*.png` preview files—never unrelated user files or subfolders.
+    /// AssetManager's exact generated preview filenames (`v2_<32 lowercase hex>.jpg/.png`)—
+    /// never unrelated user files (even `v2_portrait.png` or `v2_final.jpg`) or subfolders.
     nonisolated static func isManagedPreviewFile(_ url: URL) -> Bool {
         guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
               vals.isRegularFile == true,
               vals.isSymbolicLink != true else { return false }
-        let name = url.lastPathComponent
-        guard name.hasPrefix(ThumbnailCache.cacheFilePrefix) else { return false }
-        let ext = url.pathExtension.lowercased()
-        return ext == "jpg" || ext == "png"
+        return ThumbnailCache.isManagedCacheFilename(url.lastPathComponent)
     }
 
     @discardableResult

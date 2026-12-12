@@ -193,6 +193,11 @@ extension LibraryStore {
             } else if subfoldersChanged {
                 catalog.saveSubfolders(subfoldersByRoot)
             }
+            let onlineAcceptedRootIDs = Set(result.acceptedRootIDs.filter { scanned.reachability[$0] == true })
+            if !onlineAcceptedRootIDs.isEmpty {
+                let presentPaths = Set(result.freshAssets.map(\.id))
+                pruneMissingTrashedPaths(onlineRootIDs: onlineAcceptedRootIDs, presentPaths: presentPaths)
+            }
         }
         if scanToken == token { scanProgress = nil }
         if wasEmpty, !filteredAssets.isEmpty { gridRevealToken += 1 }

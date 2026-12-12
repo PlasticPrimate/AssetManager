@@ -69,6 +69,7 @@ final class LibraryStore {
     /// Frozen disk-identity snapshots captured when each path entered Trash (never overwritten by scans).
     @ObservationIgnored var trashedSnapshotsByPath: [String: TrashFileSnapshot] = [:]
     @ObservationIgnored var trashFingerprintTask: Task<Void, Never>?
+    @ObservationIgnored var onTrashSnapshotPersisted: ((String) -> Void)?
     nonisolated static let nasReadOnlyDefaultsKey = "AssetManager.NASReadOnly.v1"
     /// ON by default: prevents Empty Trash from deleting original files on SMB/NAS shares.
     var nasReadOnly: Bool = (UserDefaults.standard.object(forKey: LibraryStore.nasReadOnlyDefaultsKey) as? Bool) ?? true {

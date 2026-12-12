@@ -2398,17 +2398,22 @@ struct AssetManagerTestMain {
                 && readOnlyRes.nasRemoved == 0
                 && fm.fileExists(atPath: simNASFile.path)
                 && trashLib.trashedCount == 1
-            // Persistence check across catalog reload
+            // Persistence check across catalog reload: while NAS read-only is ON, no full-file
+            // snapshot is hashed over SMB, and turning read-only off later still fails closed.
             trashCat.flush()
             let reloadedSnap = CatalogStore(directory: trashCatDir, userDefaults: trashDefs).loadSnapshot()
             let persistedTrashOK = reloadedSnap.trashedPaths.contains(simNASItem.id)
-                && reloadedSnap.trashedSnapshots[simNASItem.id]?.contentHash.hasPrefix("full-sha256:") == true
+                && reloadedSnap.trashedSnapshots[simNASItem.id] == nil
+            trashLib.nasReadOnly = false
+            let unhashedPlan = await trashLib.preflightEmptyTrash()
+            let failClosedAfterReadOnly = unhashedPlan.nasItems.isEmpty
+                && unhashedPlan.refusedCount == 1
+                && fm.fileExists(atPath: simNASFile.path)
             // Restore puts it right back
             trashLib.restoreFromTrash([simNASItem])
             let restoredOK = trashLib.trashedCount == 0 && trashLib.activeAssetsCount == 1 && trashLib.liveFavoriteCount == 1
-            // Opt-out (NAS read-only OFF + explicit permanent-NAS confirmation) removes the disposable test file
+            // Opt-out (NAS read-only OFF before trashing + explicit permanent-NAS confirmation) removes the disposable test file
             trashLib.moveToTrash([simNASItem])
-            trashLib.nasReadOnly = false
             let optOutPlan = await trashLib.preflightEmptyTrash()
             let optOutRes = await trashLib.emptyTrash(confirmed: optOutPlan)
             let optOutDeleted = optOutRes.nasRemoved == 1
@@ -2416,9 +2421,9 @@ struct AssetManagerTestMain {
                 && trashLib.trashedCount == 0
                 && trashLib.allAssets.isEmpty
             TestRunner.check(
-                hiddenEverywhere && visibleInTrash && readOnlyProtected && persistedTrashOK && restoredOK && optOutDeleted,
+                hiddenEverywhere && visibleInTrash && readOnlyProtected && persistedTrashOK && failClosedAfterReadOnly && restoredOK && optOutDeleted,
                 "Soft Trash hides/restores/persists items cleanly and NAS read-only strictly protects NAS originals on Empty Trash",
-                "hidden=\(hiddenEverywhere) inTrash=\(visibleInTrash) protected=\(readOnlyProtected) persisted=\(persistedTrashOK) restored=\(restoredOK) optOut=\(optOutDeleted)"
+                "hidden=\(hiddenEverywhere) inTrash=\(visibleInTrash) protected=\(readOnlyProtected) persisted=\(persistedTrashOK) failClosed=\(failClosedAfterReadOnly) restored=\(restoredOK) optOut=\(optOutDeleted)"
             )
 
             // (8) Fail-closed Trash deletion guard blocks ALL Codex edge cases:
@@ -2574,6 +2579,118 @@ struct AssetManagerTestMain {
                 allGuardsOK,
                 "Fail-closed Trash guard blocks same-size/post-refresh replacements, linked parent escapes, symlinks/dirs, unverified volumes, and unconfirmed network deletes",
                 "sameSize=\(sameSizeBlocked) linkedParent=\(vLinkedParent) sym=\(vSymlink) dir=\(vDir) noSnap=\(vMissingSnap) unverified=\(vUnverifiedVol) confirmMismatch=\(confirmMismatchProtected)"
+            )
+
+            // (9) Drive reconnect (`deviceID` / `st_dev` reassigned on remount) still accepts untouched files,
+            //     while a changed inode is still refused.
+            if let snap = validSnap {
+                let remountedSnap = TrashFileSnapshot(
+                    fileSize: snap.fileSize,
+                    mtimeSec: snap.mtimeSec,
+                    mtimeNsec: snap.mtimeNsec,
+                    deviceID: snap.deviceID &+ 99,
+                    inode: snap.inode,
+                    contentHash: snap.contentHash
+                )
+                let changedInodeSnap = TrashFileSnapshot(
+                    fileSize: snap.fileSize,
+                    mtimeSec: snap.mtimeSec,
+                    mtimeNsec: snap.mtimeNsec,
+                    deviceID: snap.deviceID,
+                    inode: snap.inode &+ 1,
+                    contentHash: snap.contentHash
+                )
+                let vRemounted = LibraryStore.evaluateTrashDeletionGuard(
+                    item: validItem, root: guardLocalRoot, expectedSnapshot: remountedSnap, nasReadOnly: false
+                )
+                let vChangedInode = LibraryStore.evaluateTrashDeletionGuard(
+                    item: validItem, root: guardLocalRoot, expectedSnapshot: changedInodeSnap, nasReadOnly: false
+                )
+                TestRunner.check(
+                    vRemounted == .allowLocalTrash && isRefused(vChangedInode),
+                    "Trash accepts an untouched file after a drive reconnect reassigns deviceID, while refusing inode changes",
+                    "remounted=\(vRemounted) changedInode=\(vChangedInode)"
+                )
+            } else {
+                TestRunner.check(false, "Trash drive reconnect snapshot setup", "validSnap was nil")
+            }
+
+            // (10) NAS read-only skips full-file reads in evaluateTrashDeletionGuard (verified with an unreadable chmod 000 file).
+            let unreadableNASFile = simNASDir.appendingPathComponent("no_read.jpg")
+            try Data("donotread".utf8).write(to: unreadableNASFile)
+            try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadableNASFile.path)
+            defer { try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: unreadableNASFile.path) }
+            let unreadableNASItem = AssetItem(
+                url: unreadableNASFile, rootID: simNASRoot.id, filename: "no_read.jpg",
+                fileExtension: "jpg", mediaType: .image, fileSize: 9, dateModified: now,
+                dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil,
+                sourceURL: nil, sourceTool: nil
+            )
+            let vSkipBeforeRead = LibraryStore.evaluateTrashDeletionGuard(
+                item: unreadableNASItem, root: simNASRoot, expectedSnapshot: nil,
+                nasReadOnly: true, liveVolumeIsLocalOverride: .some(false)
+            )
+            TestRunner.check(
+                vSkipBeforeRead == .skipNASReadOnly,
+                "NAS read-only skips full-file hashing before opening the file",
+                "verdict=\(vSkipBeforeRead)"
+            )
+
+            // (11) Per-file incremental persistence during batch Trash hashing survives mid-batch cancellation.
+            let batchAURL = guardDir.appendingPathComponent("batch_a.jpg")
+            let batchBURL = guardDir.appendingPathComponent("batch_b.jpg")
+            try Data("AAAA1111".utf8).write(to: batchAURL)
+            try Data("BBBB2222".utf8).write(to: batchBURL)
+            let batchA = AssetItem(url: batchAURL, rootID: guardLocalRoot.id, filename: "batch_a.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 8, dateModified: now, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            let batchB = AssetItem(url: batchBURL, rootID: guardLocalRoot.id, filename: "batch_b.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 8, dateModified: now, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            trashLib.roots = [guardLocalRoot]
+            trashLib.allAssets = [batchA, batchB]
+            trashLib.nasReadOnly = false
+            trashLib.onTrashSnapshotPersisted = { [weak trashLib] id in
+                if id == batchA.id {
+                    trashLib?.trashFingerprintTask?.cancel()
+                }
+            }
+            trashLib.moveToTrash([batchA, batchB])
+            await trashLib.trashFingerprintTask?.value
+            trashLib.onTrashSnapshotPersisted = nil
+            trashCat.flush()
+            let midBatchSnap = CatalogStore(directory: trashCatDir, userDefaults: trashDefs).loadSnapshot()
+            let batchASaved = midBatchSnap.trashedSnapshots[batchA.id]?.contentHash.hasPrefix("full-sha256:") == true
+            let batchBNotFinished = midBatchSnap.trashedSnapshots[batchB.id]?.contentHash.hasPrefix("full-sha256:") != true
+            TestRunner.check(
+                batchASaved && batchBNotFinished,
+                "Batch Trash hashing persists completed file snapshots incrementally before the whole batch finishes",
+                "batchASaved=\(batchASaved) batchBNotFinished=\(batchBNotFinished)"
+            )
+            trashLib.restoreAllTrash()
+
+            // (12) Stale Trash records are pruned only when the drive is confirmed online and the file is gone,
+            //      preventing a later new file with the same name from landing straight in Trash.
+            let pruneURL = guardDir.appendingPathComponent("reused_name.jpg")
+            try Data("old_file".utf8).write(to: pruneURL)
+            let pruneItem = AssetItem(url: pruneURL, rootID: guardLocalRoot.id, filename: "reused_name.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 8, dateModified: now, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            trashLib.roots = [guardLocalRoot, simNASRoot]
+            trashLib.allAssets = [pruneItem]
+            trashLib.moveToTrash([pruneItem])
+            await trashLib.trashFingerprintTask?.value
+            try fm.removeItem(at: pruneURL)
+            // Offline scan (root NOT in onlineRootIDs) MUST keep the Trash record.
+            trashLib.pruneMissingTrashedPaths(onlineRootIDs: [simNASRoot.id], presentPaths: [])
+            let keptWhileOffline = trashLib.trashedPaths.contains(pruneItem.id)
+            // Online scan (root in onlineRootIDs, file absent on disk) prunes the stale Trash record.
+            trashLib.pruneMissingTrashedPaths(onlineRootIDs: [guardLocalRoot.id], presentPaths: [])
+            let prunedWhenOnline = !trashLib.trashedPaths.contains(pruneItem.id)
+                && trashLib.trashedSnapshotsByPath[pruneItem.id] == nil
+            // Adding a brand-new file with the same filename now appears normally (not hidden in Trash).
+            try Data("brand_new".utf8).write(to: pruneURL)
+            let brandNewItem = AssetItem(url: pruneURL, rootID: guardLocalRoot.id, filename: "reused_name.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 9, dateModified: now, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            trashLib.allAssets = [brandNewItem]
+            let newFileVisible = !trashLib.isTrashed(brandNewItem) && trashLib.activeAssetsCount == 1
+            TestRunner.check(
+                keptWhileOffline && prunedWhenOnline && newFileVisible,
+                "Online scan prunes Trash entries for deleted files while preserving offline drive entries",
+                "keptOffline=\(keptWhileOffline) prunedOnline=\(prunedWhenOnline) newVisible=\(newFileVisible)"
             )
         } catch {
             TestRunner.check(false, "Audit regression test setup", "\(error)")

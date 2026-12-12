@@ -518,6 +518,16 @@ struct TrashFileSnapshot: Codable, Equatable, Sendable {
     let deviceID: Int64
     let inode: UInt64
     let contentHash: String
+
+    /// Compares persistent file identity without `deviceID` (`st_dev`), because macOS assigns
+    /// `st_dev` dynamically on every mount (external drives, disk images, SMB reconnects, reboots).
+    func matchesPersistedIdentity(_ other: TrashFileSnapshot) -> Bool {
+        fileSize == other.fileSize
+            && mtimeSec == other.mtimeSec
+            && mtimeNsec == other.mtimeNsec
+            && inode == other.inode
+            && contentHash == other.contentHash
+    }
 }
 
 enum SidebarSelection: Hashable, Sendable {

@@ -120,13 +120,20 @@ extension LibraryStore {
 
     /// Hide immediately, then stream the full files off the main thread. A pending entry
     /// cannot authorize removal, including after a quit, restore, or second trip to Trash.
+    /// When `nasReadOnly` is enabled, network files skip full-file hashing (avoiding multi-GB
+    /// SMB reads) and remain fail-closed until restored and re-trashed with read-only off.
     func moveToTrash(_ items: [AssetItem]) {
         let fresh = items.filter { !trashedPaths.contains($0.id) }
         guard !fresh.isEmpty else { return }
         let addedIDs = Set(fresh.map(\.id))
+        let rootsByID = Dictionary(uniqueKeysWithValues: roots.map { ($0.id, $0) })
+        let skipNetworkReadOnly = nasReadOnly
         let pending = "pending:" + UUID().uuidString
         let inputs = fresh.compactMap { item -> (String, URL, stat)? in
             trashedSnapshotsByPath.removeValue(forKey: item.id)
+            if skipNetworkReadOnly && rootsByID[item.rootID]?.kind == .smb {
+                return nil
+            }
             guard let st = TrashFileSnapshot.identity(at: item.url) else { return nil }
             trashedSnapshotsByPath[item.id] = TrashFileSnapshot(
                 fileSize: st.st_size, mtimeSec: Int64(st.st_mtimespec.tv_sec),
@@ -136,18 +143,27 @@ extension LibraryStore {
         }
         trashedPaths.formUnion(addedIDs)
         persistTrashedPaths()
-        let previous = trashFingerprintTask
-        trashFingerprintTask = Task { @MainActor [weak self] in
-            await previous?.value
-            for (id, url, st) in inputs {
-                guard self?.trashedSnapshotsByPath[id]?.contentHash == pending else { continue }
-                let snapshot = await Task.detached(priority: .utility) {
-                    TrashFileSnapshot.capture(at: url, initial: st)
-                }.value
-                guard self?.trashedSnapshotsByPath[id]?.contentHash == pending else { continue }
-                self?.trashedSnapshotsByPath[id] = snapshot
+        if !inputs.isEmpty {
+            let previous = trashFingerprintTask
+            trashFingerprintTask = Task { @MainActor [weak self] in
+                await previous?.value
+                for (id, url, st) in inputs {
+                    guard !Task.isCancelled else { break }
+                    guard self?.trashedSnapshotsByPath[id]?.contentHash == pending else { continue }
+                    let snapshot = await Task.detached(priority: .utility) { () -> TrashFileSnapshot? in
+                        if skipNetworkReadOnly,
+                           (try? url.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) == false {
+                            return nil
+                        }
+                        return TrashFileSnapshot.capture(at: url, initial: st)
+                    }.value
+                    guard !Task.isCancelled else { break }
+                    guard self?.trashedSnapshotsByPath[id]?.contentHash == pending else { continue }
+                    self?.trashedSnapshotsByPath[id] = snapshot
+                    self?.persistTrashedPaths()
+                    self?.onTrashSnapshotPersisted?(id)
+                }
             }
-            self?.persistTrashedPaths()
         }
 
         // Clear trashed items from active selection / Lightbox.
@@ -212,6 +228,39 @@ extension LibraryStore {
             return
         }
         restoreFromTrash(items)
+    }
+
+    /// Forgets a Soft Trash entry only when its storage root is confirmed online in a completed
+    /// scan and the file is definitely absent from both the scan results and disk (`ENOENT`).
+    /// Offline or unmounted drives never lose their Trash records.
+    func pruneMissingTrashedPaths(
+        onlineRootIDs: Set<UUID>,
+        presentPaths: Set<String>
+    ) {
+        guard !trashedPaths.isEmpty, !onlineRootIDs.isEmpty else { return }
+        let onlineRootPaths = roots
+            .filter { onlineRootIDs.contains($0.id) }
+            .map { StorageDeviceResolver.normalizePath($0.path) }
+        guard !onlineRootPaths.isEmpty else { return }
+
+        var stale: [String] = []
+        for path in trashedPaths {
+            guard !presentPaths.contains(path) else { continue }
+            let normPath = StorageDeviceResolver.normalizePath(path)
+            guard onlineRootPaths.contains(where: { StorageDeviceResolver.isPath(normPath, inside: $0) }) else {
+                continue
+            }
+            var st = stat()
+            if lstat(normPath, &st) != 0 && errno == ENOENT {
+                stale.append(path)
+            }
+        }
+        guard !stale.isEmpty else { return }
+        trashedPaths.subtract(stale)
+        for path in stale {
+            trashedSnapshotsByPath.removeValue(forKey: path)
+        }
+        persistTrashedPaths()
     }
 
     /// Resolves a filesystem path via POSIX `realpath`, returning `nil` if any component cannot be resolved.
@@ -303,18 +352,9 @@ extension LibraryStore {
             return .refuse(reason: "canonical path escapes storage root")
         }
 
-        // 3. Frozen trash-time file identity verification (fail-closed if snapshot is missing or mismatched).
-        guard let expectedSnapshot, expectedSnapshot.contentHash.hasPrefix("full-sha256:") else {
-            return .refuse(reason: "missing trash identity snapshot")
-        }
-        guard let liveSnapshot = TrashFileSnapshot.capture(at: URL(fileURLWithPath: canonicalFile)) else {
-            return .refuse(reason: "unreadable live file snapshot")
-        }
-        guard liveSnapshot == expectedSnapshot else {
-            return .refuse(reason: "file identity changed on disk")
-        }
-
-        // 4. Independent live OS volume locality check on the canonical path (fail-closed if nil).
+        // 3. Independent live OS volume locality check on the canonical path (fail-closed if nil).
+        //    Checked BEFORE full-file SHA-256 hashing so NAS read-only (and unconfirmed permanent
+        //    NAS deletes) never read gigabytes over SMB just to skip or refuse the file.
         let liveVolumeIsLocal: Bool? = liveVolumeIsLocalOverride ?? (
             try? URL(fileURLWithPath: canonicalFile).resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal
         )
@@ -330,15 +370,23 @@ extension LibraryStore {
             guard confirmedAllowPermanentNASDelete else {
                 return .refuse(reason: "permanent NAS deletion not confirmed")
             }
-            return .allowNASDelete
-        }
-
-        // Suspicious mismatch: path under /Volumes/ claiming to be a local root.
-        if canonicalFile.hasPrefix("/Volumes/") && root.kind == .local {
+        } else if canonicalFile.hasPrefix("/Volumes/") && root.kind == .local {
+            // Suspicious mismatch: path under /Volumes/ claiming to be a local root.
             return .refuse(reason: "ambiguous /Volumes/ root classification")
         }
 
-        return .allowLocalTrash
+        // 4. Frozen trash-time file identity verification (fail-closed if snapshot is missing or mismatched).
+        guard let expectedSnapshot, expectedSnapshot.contentHash.hasPrefix("full-sha256:") else {
+            return .refuse(reason: "missing trash identity snapshot")
+        }
+        guard let liveSnapshot = TrashFileSnapshot.capture(at: URL(fileURLWithPath: canonicalFile)) else {
+            return .refuse(reason: "unreadable live file snapshot")
+        }
+        guard liveSnapshot.matchesPersistedIdentity(expectedSnapshot) else {
+            return .refuse(reason: "file identity changed on disk")
+        }
+
+        return isNetworkTarget ? .allowNASDelete : .allowLocalTrash
     }
 
     /// Runs the exact same live fail-closed deletion guard off the main thread BEFORE showing the

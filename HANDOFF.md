@@ -2,8 +2,6 @@
 
 Open work only; maintenance rules are in AGENTS.md. The owner picks the order.
 
-**Reviewed:** 2026-12-10 at v0.5.179 (open items below not re-audited since; viewer zoom, OKLCH color/file-size/per-folder sort, and perf passes 1–2 shipped through v0.5.255 with 50 offline tests in `./scripts/test.sh`).
-
 1. **Cards near the top or bottom edge flash while the window resizes** (owner, v0.5.123). Suspects: the window picks cards from the settled-width layout, or SwiftUI applies the per-frame scroll a pass after the content. Not yet tested.
 2. **Folder-only scans** *(found by Antigravity)*. After a crop or download, scan just that folder, not the whole drive. Then recount the top-level folders from the merged list.
 3. **Custom sort fallback:** pictures without a custom position should follow `dateAdded`.
@@ -12,3 +10,4 @@ Open work only; maintenance rules are in AGENTS.md. The owner picks the order.
 6. **Show the app as "Asset Manager"** (two words) in the Dock, menus and installer; keep the internal name so updates and saved data keep working.
 7. **Remove display-only names:** renames should be real renames (owner).
 8. **Test folder sharing between two Macs (v0.5.155), not yet done.** The Studio needs Asset Manager installed, the NAS connected and the library added (owner's steps: login and clicks). Then arrange a folder on the Air and check it matches on the Studio within ~4 seconds.
+9. **Group drag pickup:** the four-card minimum pulls in off-screen pictures and the 150-companion limit skips visible ones. Check the exact visible selection including partial rows (2 visible gave 5 animated, 160 gave 151), while hiding the full selection.

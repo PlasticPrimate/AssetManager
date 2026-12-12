@@ -112,7 +112,7 @@ struct AssetTileView: View, Equatable {
                     .padding(8)
             }
 
-            // Quiet Hover / Selection Bottom Scrim
+            // Soft Bottom Gradient Hover / Selection Scrim
             if isHovered || isSelected {
                 VStack {
                     Spacer()
@@ -120,14 +120,26 @@ struct AssetTileView: View, Equatable {
                         Text(library.displayName(for: item))
                             .font(StudioTheme.ui(11, weight: .medium))
                             .foregroundStyle(StudioTheme.textPrimary)
+                            .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 10)
                     .padding(.trailing, showsSizeButtons ? SizeStepMetrics.totalWidth : 0)
-                    .padding(.vertical, 7)
-                    .background(Color.black.opacity(0.74))
+                    .padding(.top, 18)
+                    .padding(.bottom, 7)
+                    .background(
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.black.opacity(0.0), location: 0.0),
+                                .init(color: Color.black.opacity(0.56), location: 0.52),
+                                .init(color: Color.black.opacity(0.84), location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
                 }
             }
         }

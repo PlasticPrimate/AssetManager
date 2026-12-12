@@ -86,6 +86,7 @@ struct DownloadCenterView: View {
         ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
                 headerBar
+                    .zIndex(5)
 
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 28) {
@@ -201,17 +202,13 @@ struct DownloadCenterView: View {
 
             Spacer()
 
-            Button {
+            StudioToolbarIconButton(isActive: false, width: 28, height: 26) {
                 library.returnFromUtilityView()
-            } label: {
+            } icon: {
                 Image(systemName: "xmark")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(StudioTheme.textSecondary)
-                    .frame(width: 28, height: 26)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .help("Back to library")
+            .studioTooltip("Back to Library", shortcut: "Esc", alignment: .trailing)
         }
         .padding(.horizontal, 16)
         .frame(height: 48)

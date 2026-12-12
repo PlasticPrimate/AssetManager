@@ -63,50 +63,228 @@ struct AssetGridContainer: View {
         }
     }
 
+    enum EmptyStateKind: Equatable {
+        case searchNoMatches(query: String)
+        case offlineRoot(StorageRoot)
+        case offlineDevice(name: String, roots: [StorageRoot])
+        case emptyFavorites
+        case emptyRecent
+        case emptyLibraryFolder
+        case emptySourceFolder(name: String, roots: [StorageRoot])
+        case emptyLibrary
+    }
+
+    nonisolated static func resolveEmptyState(
+        selection: SidebarSelection,
+        searchQuery: String,
+        roots: [StorageRoot],
+        devices: [StorageDevice],
+        isRootAccessible: (StorageRoot) -> Bool
+    ) -> EmptyStateKind {
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedQuery.isEmpty {
+            return .searchNoMatches(query: trimmedQuery)
+        }
+        switch selection {
+        case .favorites:
+            return .emptyFavorites
+        case .recent:
+            return .emptyRecent
+        case .libraryFolder:
+            return .emptyLibraryFolder
+        case .root(let rootID):
+            if let root = roots.first(where: { $0.id == rootID }) {
+                return isRootAccessible(root)
+                    ? .emptySourceFolder(name: root.name, roots: [root])
+                    : .offlineRoot(root)
+            }
+            return .emptyLibrary
+        case .folder(let folderURL, let rootID):
+            if let root = roots.first(where: { $0.id == rootID }) {
+                if !isRootAccessible(root) {
+                    return .offlineRoot(root)
+                }
+                return .emptySourceFolder(name: folderURL.lastPathComponent, roots: [root])
+            }
+            return .emptySourceFolder(name: folderURL.lastPathComponent, roots: [])
+        case .device(let deviceID):
+            if let device = devices.first(where: { $0.id == deviceID }) {
+                let anyReachable = device.roots.contains(where: isRootAccessible)
+                return anyReachable
+                    ? .emptySourceFolder(name: device.name, roots: device.roots)
+                    : .offlineDevice(name: device.name, roots: device.roots)
+            }
+            return .emptyLibrary
+        case .allAssets, .downloads, .settings:
+            return .emptyLibrary
+        }
+    }
+
     private var emptyStateView: some View {
-        let isLibraryFolder: Bool
-        if case .libraryFolder = library.selection {
-            isLibraryFolder = true
-        } else {
-            isLibraryFolder = false
+        let kind = Self.resolveEmptyState(
+            selection: library.selection,
+            searchQuery: library.searchQuery,
+            roots: library.roots,
+            devices: library.devices,
+            isRootAccessible: { library.isRootAccessible($0) }
+        )
+
+        let iconName: String
+        let iconColor: Color
+        let title: String
+        let subtitle: String
+        switch kind {
+        case .searchNoMatches(let query):
+            iconName = "magnifyingglass"
+            iconColor = StudioTheme.textMuted
+            title = "No matches for \"\(query)\""
+            subtitle = "Try a different filename, folder, or extension, or clear the search filter."
+        case .offlineRoot(let root):
+            iconName = "externaldrive.badge.xmark"
+            iconColor = StudioTheme.accentOffline
+            title = "\"\(root.name)\" is offline"
+            subtitle = root.kind == .local
+                ? "This folder was moved or removed on disk. Relocate it to keep your favorites and custom order."
+                : "Reconnect your drive or NAS share, then refresh to load its files."
+        case .offlineDevice(let name, _):
+            iconName = "externaldrive.badge.xmark"
+            iconColor = StudioTheme.accentOffline
+            title = "\"\(name)\" is offline"
+            subtitle = "Reconnect this drive or NAS share, then refresh to load its files."
+        case .emptyFavorites:
+            iconName = "star"
+            iconColor = StudioTheme.textMuted
+            title = "No favorites yet"
+            subtitle = "Press F on any selected photo or video, or right-click and choose Add to Favorites."
+        case .emptyRecent:
+            iconName = "clock"
+            iconColor = StudioTheme.textMuted
+            title = "No recent assets"
+            subtitle = "Photos and videos added or downloaded recently will appear here automatically."
+        case .emptyLibraryFolder:
+            iconName = "folder"
+            iconColor = StudioTheme.textMuted
+            title = "This folder is empty"
+            subtitle = "Drag assets onto this folder in the sidebar, or right-click any asset and choose Add to Folder."
+        case .emptySourceFolder(let name, _):
+            iconName = "folder"
+            iconColor = StudioTheme.textMuted
+            title = "No media in \"\(name)\""
+            subtitle = "Add images or videos to this folder, or press ⌘D to download directly into it."
+        case .emptyLibrary:
+            iconName = "photo.on.rectangle.angled"
+            iconColor = StudioTheme.textMuted
+            title = "No assets yet"
+            subtitle = "Add a local folder, mount your NAS share, or press ⌘D to download from a URL."
         }
 
-        return VStack(spacing: 14) {
-            Image(systemName: isLibraryFolder ? "folder" : "photo.on.rectangle.angled")
+        return VStack(spacing: 12) {
+            Image(systemName: iconName)
                 .font(.system(size: 28, weight: .light))
-                .foregroundStyle(StudioTheme.textMuted)
+                .foregroundStyle(iconColor)
+                .padding(.bottom, 2)
 
-            Text(isLibraryFolder ? "This folder is empty" : "No assets in this view")
+            Text(title)
                 .font(StudioTheme.ui(15, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 380)
 
-            Text(isLibraryFolder
-                 ? "Drag assets onto this folder in the sidebar, or right-click any asset and choose Add to Folder."
-                 : "Add a local folder, mount your ZimaOS SMB share, or press ⌘D to download from a URL.")
+            Text(subtitle)
                 .font(StudioTheme.ui(12.5))
                 .foregroundStyle(StudioTheme.textSecondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 340)
+                .frame(maxWidth: 360)
 
-            if !isLibraryFolder {
-                HStack(spacing: 10) {
-                    Button {
-                        library.addStorageRootViaPanel()
-                    } label: {
-                        Text("Add Storage Folder")
-                            .font(StudioTheme.ui(12.5, weight: .medium))
-                            .foregroundStyle(StudioTheme.bgCanvas)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
+            HStack(spacing: 10) {
+                switch kind {
+                case .searchNoMatches:
+                    EmptyStatePrimaryButton(title: "Clear Search") {
+                        library.searchQuery = ""
                     }
-                    .buttonStyle(.plain)
+                case .offlineRoot(let root):
+                    EmptyStatePrimaryButton(title: "Refresh") {
+                        Task { await library.refresh(roots: [root]) }
+                    }
+                    EmptyStateSecondaryButton(title: "Relocate Folder…") {
+                        library.relocateStorageRootViaPanel(root)
+                    }
+                case .offlineDevice(_, let roots):
+                    if !roots.isEmpty {
+                        EmptyStatePrimaryButton(title: "Refresh") {
+                            Task { await library.refresh(roots: roots) }
+                        }
+                    }
+                case .emptySourceFolder(_, let roots):
+                    if !roots.isEmpty {
+                        EmptyStateSecondaryButton(title: "Refresh") {
+                            Task { await library.refresh(roots: roots) }
+                        }
+                    }
+                case .emptyLibrary:
+                    EmptyStatePrimaryButton(title: "Add Storage Folder") {
+                        library.addStorageRootViaPanel()
+                    }
+                case .emptyFavorites, .emptyRecent, .emptyLibraryFolder:
+                    EmptyView()
                 }
-                .padding(.top, 4)
             }
+            .padding(.top, 6)
         }
+        .padding(.horizontal, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(StudioTheme.bgCanvas)
+    }
+}
+
+private struct EmptyStatePrimaryButton: View {
+    let title: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(StudioTheme.ui(12.5, weight: .medium))
+                .foregroundStyle(StudioTheme.bgCanvas)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(
+                    StudioTheme.textPrimary.opacity(isHovered ? 0.90 : 1.0),
+                    in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct EmptyStateSecondaryButton: View {
+    let title: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(StudioTheme.ui(12.5, weight: .medium))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(isHovered ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                .stroke(isHovered ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
+                        )
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }
 

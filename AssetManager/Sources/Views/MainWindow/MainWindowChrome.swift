@@ -122,7 +122,7 @@ struct NativePaneDivider: NSViewRepresentable {
 
 struct StudioTooltipModifier: ViewModifier {
     let title: String
-    let shortcut: String
+    let shortcut: String?
     let alignment: HorizontalAlignment
 
     @ViewState private var isVisible: Bool = false
@@ -159,12 +159,14 @@ struct StudioTooltipModifier: ViewModifier {
                         Text(title)
                             .font(StudioTheme.ui(11, weight: .medium))
                             .foregroundStyle(StudioTheme.textPrimary)
-                        Text(shortcut)
-                            .font(StudioTheme.mono(10, weight: .medium))
-                            .foregroundStyle(StudioTheme.textSecondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(StudioTheme.bgChip, in: RoundedRectangle(cornerRadius: 4))
+                        if let shortcut, !shortcut.isEmpty {
+                            Text(shortcut)
+                                .font(StudioTheme.mono(10, weight: .medium))
+                                .foregroundStyle(StudioTheme.textSecondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(StudioTheme.bgChip, in: RoundedRectangle(cornerRadius: 4))
+                        }
                     }
                     .fixedSize()
                     .padding(.horizontal, 9)
@@ -187,7 +189,7 @@ struct StudioTooltipModifier: ViewModifier {
 }
 
 extension View {
-    func studioTooltip(_ title: String, shortcut: String, alignment: HorizontalAlignment = .trailing) -> some View {
+    func studioTooltip(_ title: String, shortcut: String? = nil, alignment: HorizontalAlignment = .trailing) -> some View {
         modifier(StudioTooltipModifier(title: title, shortcut: shortcut, alignment: alignment))
     }
 }
@@ -246,18 +248,65 @@ struct StudioToastPill: View {
 }
 
 
-/// Box behind a toolbar icon, shown only while that control is active.
+/// Box behind a toolbar icon: full chip + border while active, subtle surface hover when hovered.
 struct ToolbarActiveBox: View {
     let isActive: Bool
+    var isHovered: Bool = false
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 6)
-            .fill(StudioTheme.bgChip)
+        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+            .fill(isActive ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
             .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(StudioTheme.borderHairline, lineWidth: 1)
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                    .stroke(isActive ? StudioTheme.borderHairline : Color.clear, lineWidth: 1)
             )
-            .opacity(isActive ? 1 : 0)
+    }
+}
+
+/// Consistent Studio Dark toolbar icon button with quiet hover feedback and active box state.
+struct StudioToolbarIconButton<Icon: View>: View {
+    let isActive: Bool
+    var width: CGFloat = 30
+    var height: CGFloat = 26
+    var idleColor: Color = StudioTheme.textSecondary
+    let action: () -> Void
+    @ViewBuilder let icon: () -> Icon
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            icon()
+                .foregroundStyle((isActive || isHovered) ? StudioTheme.textPrimary : idleColor)
+                .frame(width: width, height: height)
+                .background(ToolbarActiveBox(isActive: isActive, isHovered: isHovered))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+/// Clickable parent breadcrumb segment with quiet Studio Dark hover highlight.
+struct BreadcrumbLinkButton: View {
+    let title: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(StudioTheme.ui(13))
+                .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(isHovered ? StudioTheme.bgSurfaceHover : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }
 

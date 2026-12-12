@@ -174,7 +174,8 @@ private struct SidebarPaneHost: View {
 }
 
 /// Thin width-owning host so dragging the inspector divider at 60–120fps never invalidates `InspectorView.body`.
-private struct InspectorPaneHost: View {
+/// Shared by both the grid workspace and the Lightbox so the Inspector always keeps the user's saved width.
+struct InspectorPaneHost: View {
     let library: LibraryStore
 
     var body: some View {
@@ -219,14 +220,9 @@ private struct MainTopToolbarView: View {
                     }
                     let isLast = idx == segments.count - 1
                     if let target = segment.selection, !isLast {
-                        Button {
+                        BreadcrumbLinkButton(title: segment.title) {
                             library.selection = target
-                        } label: {
-                            Text(segment.title)
-                                .font(StudioTheme.ui(13))
-                                .foregroundStyle(StudioTheme.textSecondary)
                         }
-                        .buttonStyle(.plain)
                     } else {
                         Text(segment.title)
                             .font(isLast ? StudioTheme.ui(13.5, weight: .medium) : StudioTheme.ui(13))
@@ -256,59 +252,44 @@ private struct MainTopToolbarView: View {
                 .padding(.trailing, 8)
                 .help("Thumbnail Size · \(library.gridColumnCount) columns (⌘- / ⌘=)")
 
-                Button {
+                StudioToolbarIconButton(isActive: library.isLayoutMenuOpen) {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
                     withAnimation(MainWindowView.sortMenuAnimation) {
                         library.isSortMenuOpen = false
                         library.isLayoutMenuOpen.toggle()
                     }
-                } label: {
+                } icon: {
                     LayoutGlyph(mode: library.viewMode)
-                        .foregroundStyle(library.isLayoutMenuOpen ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                        .frame(width: 30, height: 26)
-                        .background(ToolbarActiveBox(isActive: library.isLayoutMenuOpen))
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .onGeometryChange(for: CGRect.self) { geo in
                     geo.frame(in: .global)
                 } action: { frame in
                     buttonFrames.layout = frame
                 }
 
-                Button {
+                StudioToolbarIconButton(isActive: library.isSortMenuOpen) {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
                     withAnimation(MainWindowView.sortMenuAnimation) {
                         library.isLayoutMenuOpen = false
                         library.isSortMenuOpen.toggle()
                     }
-                } label: {
+                } icon: {
                     Image(systemName: "arrow.up.arrow.down")
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(library.isSortMenuOpen ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                        .frame(width: 30, height: 26)
-                        .background(ToolbarActiveBox(isActive: library.isSortMenuOpen))
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .onGeometryChange(for: CGRect.self) { geo in
                     geo.frame(in: .global)
                 } action: { frame in
                     buttonFrames.sort = frame
                 }
 
-                Button {
+                StudioToolbarIconButton(isActive: library.isInspectorVisible) {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
                     library.isInspectorVisible.toggle()
-                } label: {
+                } icon: {
                     Image(systemName: "info.circle")
                         .font(.system(size: 13.5))
-                        .foregroundStyle(library.isInspectorVisible ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                        .frame(width: 30, height: 26)
-                        .background(ToolbarActiveBox(isActive: library.isInspectorVisible))
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .studioTooltip(
                     library.isInspectorVisible ? "Hide Inspector" : "Show Inspector",
                     shortcut: "I",
@@ -336,18 +317,19 @@ private struct MainSidebarToggleButton: View {
 
     var body: some View {
         let isLightboxClosed = library.lightboxAssetID == nil
-        Button {
+        StudioToolbarIconButton(
+            isActive: false,
+            width: 28,
+            height: 26,
+            idleColor: library.isSidebarVisible ? StudioTheme.textSecondary : StudioTheme.textPrimary
+        ) {
             withAnimation(.easeOut(duration: 0.18)) {
                 library.isSidebarVisible.toggle()
             }
-        } label: {
+        } icon: {
             Image(systemName: "sidebar.left")
                 .font(.system(size: 13))
-                .foregroundStyle(library.isSidebarVisible ? StudioTheme.textSecondary : StudioTheme.textPrimary)
-                .frame(width: 28, height: 26)
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .studioTooltip(
             library.isSidebarVisible ? "Hide Sidebar" : "Show Sidebar",
             shortcut: "⌘\\",

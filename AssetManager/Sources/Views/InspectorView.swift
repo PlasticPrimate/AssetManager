@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct InspectorView: View {
@@ -49,68 +50,26 @@ struct InspectorView: View {
                         )
 
                         VStack(spacing: 8) {
-                            Button {
+                            InspectorListActionButton(
+                                icon: allFav ? "star.slash" : "star.fill",
+                                title: allFav ? "Remove All from Favorites" : "Add All to Favorites"
+                            ) {
                                 library.toggleFavorites(items)
-                            } label: {
-                                HStack(spacing: 7) {
-                                    Image(systemName: allFav ? "star.slash" : "star.fill")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                    Text(allFav ? "Remove All from Favorites" : "Add All to Favorites")
-                                        .font(StudioTheme.ui(12, weight: .medium))
-                                    Spacer()
-                                }
-                                .foregroundStyle(StudioTheme.textPrimary)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 8)
-                                .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                                        .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                                )
                             }
-                            .buttonStyle(.plain)
 
-                            Button {
+                            InspectorListActionButton(
+                                icon: "folder",
+                                title: "Reveal in Finder"
+                            ) {
                                 library.revealInFinder(items)
-                            } label: {
-                                HStack(spacing: 7) {
-                                    Image(systemName: "folder")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                    Text("Reveal in Finder")
-                                        .font(StudioTheme.ui(12, weight: .medium))
-                                    Spacer()
-                                }
-                                .foregroundStyle(StudioTheme.textPrimary)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 8)
-                                .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                                        .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                                )
                             }
-                            .buttonStyle(.plain)
 
-                            Button {
+                            InspectorListActionButton(
+                                icon: "doc.on.doc",
+                                title: "Copy File Paths"
+                            ) {
                                 library.copyPaths(items)
-                            } label: {
-                                HStack(spacing: 7) {
-                                    Image(systemName: "doc.on.doc")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                    Text("Copy File Paths")
-                                        .font(StudioTheme.ui(12, weight: .medium))
-                                    Spacer()
-                                }
-                                .foregroundStyle(StudioTheme.textPrimary)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 8)
-                                .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                                        .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                                )
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                     .padding(.horizontal, 18)
@@ -153,17 +112,14 @@ struct InspectorView: View {
 
                                 Spacer(minLength: 4)
 
-                                Button {
+                                InspectorIconButton(
+                                    symbol: "pencil",
+                                    help: asset.url.path.hasPrefix("/Volumes/")
+                                        ? "Rename in AssetManager (keeps NAS file unchanged)"
+                                        : "Rename File on Disk"
+                                ) {
                                     library.renamingAsset = asset
-                                } label: {
-                                    Image(systemName: "pencil")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(StudioTheme.textSecondary)
-                                        .frame(width: 22, height: 22)
-                                        .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
                                 }
-                                .buttonStyle(.plain)
-                                .help(asset.url.path.hasPrefix("/Volumes/") ? "Rename in AssetManager (keeps ZimaOS file unchanged)" : "Rename File on Disk")
                             }
 
                             if library.isVirtualName(for: asset) {
@@ -230,13 +186,12 @@ struct InspectorView: View {
 
                                 HStack(spacing: 6) {
                                     ForEach(Array(palette.enumerated()), id: \.offset) { _, color in
-                                        RoundedRectangle(cornerRadius: 4)
-                                            .fill(color)
-                                            .frame(height: 22)
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 4)
-                                                    .stroke(Color.white.opacity(0.1), lineWidth: 1)
-                                            )
+                                        let hex = Self.hexString(for: color)
+                                        PaletteSwatchButton(color: color, hex: hex) {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(hex, forType: .string)
+                                            library.showToast("Copied \(hex)", icon: "doc.on.doc")
+                                        }
                                     }
                                 }
                             }
@@ -286,22 +241,20 @@ struct InspectorView: View {
     }
 
     private func inspectorAction(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(StudioTheme.ui(11.5, weight: .medium))
-                .foregroundStyle(StudioTheme.textPrimary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(StudioTheme.bgSurface)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                        )
-                )
-        }
-        .buttonStyle(.plain)
+        InspectorCompactActionButton(title: title, action: action)
+    }
+
+    /// Formats a SwiftUI `Color` as uppercase `#RRGGBB` in sRGB for click-to-copy swatches.
+    nonisolated static func hexString(for color: Color) -> String {
+        hexString(forNSColor: NSColor(color))
+    }
+
+    nonisolated static func hexString(forNSColor nsColor: NSColor) -> String {
+        guard let rgb = nsColor.usingColorSpace(.sRGB) else { return "#000000" }
+        let r = Int((min(max(rgb.redComponent, 0), 1) * 255).rounded())
+        let g = Int((min(max(rgb.greenComponent, 0), 1) * 255).rounded())
+        let b = Int((min(max(rgb.blueComponent, 0), 1) * 255).rounded())
+        return String(format: "#%02X%02X%02X", r, g, b)
     }
 
     private func metaRow(_ key: String, _ value: String) -> some View {
@@ -316,5 +269,119 @@ struct InspectorView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
+    }
+}
+
+private struct InspectorListActionButton: View {
+    let icon: String
+    let title: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: icon)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                Text(title)
+                    .font(StudioTheme.ui(12, weight: .medium))
+                Spacer()
+            }
+            .foregroundStyle(StudioTheme.textPrimary)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                    .fill(isHovered ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                            .stroke(isHovered ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct InspectorCompactActionButton: View {
+    let title: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(StudioTheme.ui(11.5, weight: .medium))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(isHovered ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                .stroke(isHovered ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
+                        )
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct InspectorIconButton: View {
+    let symbol: String
+    let help: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .frame(width: 22, height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(isHovered ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                .stroke(isHovered ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
+                        )
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(help)
+    }
+}
+
+private struct PaletteSwatchButton: View {
+    let color: Color
+    let hex: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                .fill(color)
+                .frame(height: 24)
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .stroke(Color.white.opacity(isHovered ? 0.38 : 0.12), lineWidth: 1)
+                )
+                .scaleEffect(isHovered ? 1.04 : 1.0)
+                .animation(.easeOut(duration: 0.12), value: isHovered)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help("Copy \(hex)")
     }
 }

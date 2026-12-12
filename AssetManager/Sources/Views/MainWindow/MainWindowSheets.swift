@@ -44,27 +44,15 @@ struct RenameAssetSheet: View {
                     }
                 }
 
-            HStack {
+            let isEmpty = draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            HStack(spacing: 8) {
                 Spacer()
-                Button("Cancel") {
+                StudioSheetSecondaryButton(title: "Cancel") {
                     dismiss()
                 }
-                .buttonStyle(.plain)
-                .font(StudioTheme.ui(12.5, weight: .medium))
-                .foregroundStyle(StudioTheme.textSecondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-
-                Button("Save") {
+                StudioSheetPrimaryButton(title: "Save", isDisabled: isEmpty) {
                     commitRename()
                 }
-                .buttonStyle(.plain)
-                .font(StudioTheme.ui(12.5, weight: .medium))
-                .foregroundStyle(StudioTheme.bgCanvas)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
-                .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(20)
@@ -129,38 +117,23 @@ struct RenameDeviceSheet: View {
                     }
                 }
 
-            HStack {
+            let isEmpty = draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            HStack(spacing: 8) {
                 if library.hasCustomDeviceName(device.id) {
-                    Button("Reset") {
+                    StudioSheetSecondaryButton(title: "Reset") {
                         library.renameDevice(device, to: "")
                         dismiss()
                     }
-                    .buttonStyle(.plain)
-                    .font(StudioTheme.ui(12.5, weight: .medium))
-                    .foregroundStyle(StudioTheme.textSecondary)
                 }
 
                 Spacer()
 
-                Button("Cancel") {
+                StudioSheetSecondaryButton(title: "Cancel") {
                     dismiss()
                 }
-                .buttonStyle(.plain)
-                .font(StudioTheme.ui(12.5, weight: .medium))
-                .foregroundStyle(StudioTheme.textSecondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-
-                Button("Save") {
+                StudioSheetPrimaryButton(title: "Save", isDisabled: isEmpty) {
                     commitRename()
                 }
-                .buttonStyle(.plain)
-                .font(StudioTheme.ui(12.5, weight: .medium))
-                .foregroundStyle(StudioTheme.bgCanvas)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
-                .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(20)
@@ -257,38 +230,23 @@ struct LibraryFolderEditorSheet: View {
                     commit()
                 }
 
-            HStack {
+            let isEmpty = draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            HStack(spacing: 8) {
                 if showResetButton, case .renameBuiltIn(let kind) = request.mode {
-                    Button("Reset") {
+                    StudioSheetSecondaryButton(title: "Reset") {
                         library.renameBuiltInLibraryItem(kind, to: "")
                         dismiss()
                     }
-                    .buttonStyle(.plain)
-                    .font(StudioTheme.ui(12.5, weight: .medium))
-                    .foregroundStyle(StudioTheme.textSecondary)
                 }
 
                 Spacer()
 
-                Button("Cancel") {
+                StudioSheetSecondaryButton(title: "Cancel") {
                     dismiss()
                 }
-                .buttonStyle(.plain)
-                .font(StudioTheme.ui(12.5, weight: .medium))
-                .foregroundStyle(StudioTheme.textSecondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-
-                Button(primaryButtonTitle) {
+                StudioSheetPrimaryButton(title: primaryButtonTitle, isDisabled: isEmpty) {
                     commit()
                 }
-                .buttonStyle(.plain)
-                .font(StudioTheme.ui(12.5, weight: .medium))
-                .foregroundStyle(StudioTheme.bgCanvas)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
-                .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(20)
@@ -322,5 +280,55 @@ struct LibraryFolderEditorSheet: View {
             library.renameBuiltInLibraryItem(kind, to: trimmed)
         }
         dismiss()
+    }
+}
+
+private struct StudioSheetPrimaryButton: View {
+    let title: String
+    let isDisabled: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(StudioTheme.ui(12.5, weight: .medium))
+                .foregroundStyle(isDisabled ? StudioTheme.textMuted : StudioTheme.bgCanvas)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(
+                    isDisabled
+                        ? StudioTheme.bgChip
+                        : StudioTheme.textPrimary.opacity(isHovered ? 0.88 : 1.0),
+                    in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct StudioSheetSecondaryButton: View {
+    let title: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(StudioTheme.ui(12.5, weight: .medium))
+                .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(isHovered ? StudioTheme.bgSurfaceHover : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }

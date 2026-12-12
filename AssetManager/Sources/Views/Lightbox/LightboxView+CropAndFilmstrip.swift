@@ -404,43 +404,47 @@ extension LightboxView {
 
     // MARK: - Helpers
 
-    func toolbarIconButton(_ systemName: String, isActive: Bool, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    func toolbarIconButton(
+        _ systemName: String,
+        isActive: Bool,
+        tooltip: String,
+        shortcut: String? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        StudioToolbarIconButton(isActive: isActive, action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 13.5))
-                .foregroundStyle(isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                .frame(width: 30, height: 26)
-                .background {
-                    if isActive {
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(StudioTheme.bgChip)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(StudioTheme.borderHairline, lineWidth: 1)
-                            )
-                    }
-                }
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .help(help)
+        .studioTooltip(tooltip, shortcut: shortcut, alignment: .trailing)
     }
 
     func navButton(_ systemName: String, action: @escaping () -> Void) -> some View {
+        LightboxNavButton(systemName: systemName, action: action)
+    }
+}
+
+private struct LightboxNavButton: View {
+    let systemName: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(StudioTheme.textSecondary)
+                .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                 .frame(width: 36, height: 36)
                 .background(
                     Circle()
-                        .fill(StudioTheme.bgSurface.opacity(0.88))
+                        .fill((isHovered ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface).opacity(0.92))
                         .overlay(
-                            Circle().stroke(StudioTheme.borderHairline, lineWidth: 1)
+                            Circle().stroke(isHovered ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
                         )
                 )
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }
 

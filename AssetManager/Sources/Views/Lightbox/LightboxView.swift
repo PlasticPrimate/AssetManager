@@ -88,6 +88,7 @@ struct LightboxView: View {
             VStack(spacing: 0) {
                 if !isChromeless {
                     topBar
+                        .zIndex(5)
                         .transition(.opacity)
                 }
 
@@ -159,7 +160,8 @@ struct LightboxView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                         if !isChromeless && library.isInspectorVisible {
-                            InspectorView(library: library)
+                            InspectorPaneHost(library: library)
+                                .zIndex(2)
                                 .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
                     }
@@ -207,17 +209,13 @@ struct LightboxView: View {
 
             // Quiet X button in the exact top-right slot where Info sat during Total Full Screen
             if isChromeless {
-                Button {
+                StudioToolbarIconButton(isActive: false) {
                     setChromeless(false)
-                } label: {
+                } icon: {
                     Image(systemName: "xmark")
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(StudioTheme.textSecondary)
-                        .frame(width: 30, height: 26)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .help("Exit Full Screen (Esc)")
+                .studioTooltip("Exit Full Screen", shortcut: "Esc", alignment: .trailing)
                 .padding(.top, 11)
                 .padding(.trailing, 16)
                 .zIndex(5)
@@ -544,17 +542,13 @@ struct LightboxView: View {
                 Spacer().frame(width: 68)
             }
 
-            Button {
+            StudioToolbarIconButton(isActive: false, width: 28, height: 26) {
                 library.closeLightbox()
-            } label: {
+            } icon: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(StudioTheme.textSecondary)
-                    .frame(width: 28, height: 26)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .help("Back to Library (Esc)")
+            .studioTooltip("Back to Library", shortcut: "Esc", alignment: .leading)
 
             // File Path Breadcrumb
             let path = displayPath
@@ -620,7 +614,7 @@ struct LightboxView: View {
                     toolbarIconButton(
                         "slider.horizontal.3",
                         isActive: isEditBarVisible,
-                        help: "Quick Edit & Adjustments"
+                        tooltip: "Quick Edit & Adjustments"
                     ) {
                         withAnimation(.easeOut(duration: 0.14)) {
                             isEditBarVisible.toggle()
@@ -630,7 +624,7 @@ struct LightboxView: View {
                     toolbarIconButton(
                         "crop",
                         isActive: isCropping,
-                        help: "Crop Image"
+                        tooltip: "Crop Image"
                     ) {
                         withAnimation(.easeOut(duration: 0.14)) {
                             isCropping.toggle()
@@ -647,7 +641,8 @@ struct LightboxView: View {
                 toolbarIconButton(
                     "info.circle",
                     isActive: library.isInspectorVisible,
-                    help: "Toggle Inspector (I)"
+                    tooltip: library.isInspectorVisible ? "Hide Inspector" : "Show Inspector",
+                    shortcut: "I"
                 ) {
                     withAnimation(.easeOut(duration: 0.15)) {
                         library.isInspectorVisible.toggle()

@@ -2262,6 +2262,46 @@ struct AssetManagerTestMain {
                 "Full-res alpha detection preserves PNG transparency for 8x8 details in 2048x2048 images (8-bit and 16-bit) while keeping opaque images false",
                 "opaque8=\(!ThumbnailCache.hasMeaningfulAlpha(opaque2048)) hole8=\(ThumbnailCache.hasMeaningfulAlpha(hole2048)) opaque16=\(!ThumbnailCache.hasMeaningfulAlpha(opaque16)) hole16=\(ThumbnailCache.hasMeaningfulAlpha(hole16)) keptPNG=\(croppedKeptPNG)"
             )
+
+            // (5) Context-aware empty state resolver & Inspector swatch hex formatter
+            let onlineRoot = StorageRoot(name: "Studio", path: "/tmp/Studio", kind: .local)
+            let offlineRoot = StorageRoot(name: "ZimaNAS", path: "/Volumes/ZimaNAS/Photos", kind: .smb)
+            let offlineDev = StorageDevice(id: "nas-1", name: "ZimaNAS", kind: .smb, roots: [offlineRoot], allOnline: false)
+            let rootsList = [onlineRoot, offlineRoot]
+            let devsList = [offlineDev]
+            let reach: (StorageRoot) -> Bool = { $0.id == onlineRoot.id }
+
+            let sSearch = AssetGridContainer.resolveEmptyState(selection: .favorites, searchQuery: "  sunset  ", roots: rootsList, devices: devsList, isRootAccessible: reach)
+            let sOfflineRoot = AssetGridContainer.resolveEmptyState(selection: .root(offlineRoot.id), searchQuery: "", roots: rootsList, devices: devsList, isRootAccessible: reach)
+            let sOfflineSub = AssetGridContainer.resolveEmptyState(selection: .folder(URL(fileURLWithPath: "/Volumes/ZimaNAS/Photos/Trip"), rootID: offlineRoot.id), searchQuery: "", roots: rootsList, devices: devsList, isRootAccessible: reach)
+            let sOfflineDev = AssetGridContainer.resolveEmptyState(selection: .device(offlineDev.id), searchQuery: "", roots: rootsList, devices: devsList, isRootAccessible: reach)
+            let sFav = AssetGridContainer.resolveEmptyState(selection: .favorites, searchQuery: "", roots: rootsList, devices: devsList, isRootAccessible: reach)
+            let sRecent = AssetGridContainer.resolveEmptyState(selection: .recent, searchQuery: "", roots: rootsList, devices: devsList, isRootAccessible: reach)
+            let sLibFolder = AssetGridContainer.resolveEmptyState(selection: .libraryFolder(UUID()), searchQuery: "", roots: rootsList, devices: devsList, isRootAccessible: reach)
+            let sOnlineEmpty = AssetGridContainer.resolveEmptyState(selection: .root(onlineRoot.id), searchQuery: "", roots: rootsList, devices: devsList, isRootAccessible: reach)
+            let sAllEmpty = AssetGridContainer.resolveEmptyState(selection: .allAssets, searchQuery: "", roots: rootsList, devices: devsList, isRootAccessible: reach)
+
+            let hexMint = InspectorView.hexString(forNSColor: NSColor(srgbRed: 0x34 / 255.0, green: 0xD3 / 255.0, blue: 0x99 / 255.0, alpha: 1))
+            let hexWhite = InspectorView.hexString(forNSColor: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+            let hexBlack = InspectorView.hexString(forNSColor: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
+
+            let emptyAndSwatchOK = sSearch == .searchNoMatches(query: "sunset")
+                && sOfflineRoot == .offlineRoot(offlineRoot)
+                && sOfflineSub == .offlineRoot(offlineRoot)
+                && sOfflineDev == .offlineDevice(name: "ZimaNAS", roots: [offlineRoot])
+                && sFav == .emptyFavorites
+                && sRecent == .emptyRecent
+                && sLibFolder == .emptyLibraryFolder
+                && sOnlineEmpty == .emptySourceFolder(name: "Studio", roots: [onlineRoot])
+                && sAllEmpty == .emptyLibrary
+                && hexMint == "#34D399"
+                && hexWhite == "#FFFFFF"
+                && hexBlack == "#000000"
+            TestRunner.check(
+                emptyAndSwatchOK,
+                "Context-aware empty states distinguish search, offline drives, favorites, recent, and folders, and Inspector swatches format exact #RRGGBB hex",
+                "ok=\(emptyAndSwatchOK) hex=\(hexMint)/\(hexWhite)/\(hexBlack)"
+            )
         } catch {
             TestRunner.check(false, "Audit regression test setup", "\(error)")
         }

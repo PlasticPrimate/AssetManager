@@ -238,8 +238,8 @@ struct GridContent: View, Equatable {
         )
         let low = buildRange.low
         let high = buildRange.high
-        let pinned: Set<String> = (dragController.draggingID != nil || !dragController.hiddenIDs.isEmpty)
-            ? dragController.hiddenIDs.union([dragController.draggingID].compactMap { $0 })
+        let pinned: Set<String> = (dragController.draggingID != nil || dragController.hiddenID != nil)
+            ? Set([dragController.draggingID, dragController.hiddenID].compactMap { $0 } + dragController.liftedCompanions.map(\.id))
             : []
         let keep: Set<String> = Date() < dragController.switchUntil ? dragController.glideKeepBuilt : []
         let resizeKeep: Set<Int> = Date() < dragController.resizeKeepUntil ? dragController.resizeKeepIndices : []

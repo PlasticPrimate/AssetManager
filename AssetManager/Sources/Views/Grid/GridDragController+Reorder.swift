@@ -98,9 +98,10 @@ extension GridDragController {
         let inputs = layoutInputs(for: items, listVersion: library.listVersion)
         guard let idx = resolved.indexByID[itemID], idx < resolved.result.frames.count else { return }
 
-        // Animate ALL visible selected cards (capped at 48 for ⌘A on huge folders) lifting out of
-        // their grid slots into the stack: the closest 4 fan out visibly behind the lead card, and
-        // any additional visible selected cards fly straight under the deck and emerge again on release.
+        // Animate ALL visible (and partially visible) selected cards on screen lifting out of their
+        // grid slots into the stack: the closest 4 fan out visibly behind the lead card, and any
+        // additional visible selected cards fly straight under the deck and emerge again on release.
+        // Off-screen selected cards are blanked out via `hiddenIDs` without spawning animation layers.
         var companions: [LiftedCompanion] = []
         if draggedAssetIDs.count > 1 {
             let leadFrame = resolved.result.frames[idx]
@@ -131,7 +132,7 @@ extension GridDragController {
                 (CGSize(width: 7, height: 15), 3.0)
             ]
             let visibleCount = candidates.filter(\.isVisible).count
-            let maxCompanions = min(48, max(fanSlots.count, visibleCount))
+            let maxCompanions = min(150, max(fanSlots.count, visibleCount))
             for (slotIdx, cand) in candidates.prefix(maxCompanions).enumerated() {
                 let isFanned = slotIdx < fanSlots.count
                 let (offset, angle) = isFanned ? fanSlots[slotIdx] : (CGSize.zero, 0.0)
@@ -270,7 +271,7 @@ extension GridDragController {
         )
         compactSize = Self.compactPreviewSize(tileWidth: tileSize.width, aspectRatio: ratios[idx])
         hiddenID = itemID
-        hiddenIDs = Set([itemID] + liftedCompanions.map(\.id))
+        hiddenIDs = Set(draggedAssetIDs.isEmpty ? [itemID] : draggedAssetIDs)
         grabPoint = grab
         startEdgeScrolling()
     }

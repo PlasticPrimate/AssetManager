@@ -1633,6 +1633,34 @@ struct AssetManagerTestMain {
                 "Multi-drag gathers up to 4 companions, blocks single-card grid reorder, and runs release settle on cancel",
                 "built=\(companionsBuilt) noReorder=\(noReorderTarget) settle=\(releaseSettling)"
             )
+
+            // Large 8-col multi-drag: ALL visible (including partially visible) selected cards animate
+            // beyond 48, off-screen cards are skipped from animation layers, and ALL selected cards
+            // (including off-screen) are blanked out via `hiddenIDs`.
+            let bigItems = (0..<100).map { i in mkItem(String(format: "b%03d.jpg", i), Int64(100 + i)) }
+            msLib.allAssets = bigItems
+            msLib.renderedGridColumns = 8
+            msLib.gridLayoutWidth = 1000
+            msLib.drag.layoutOrigin = .zero
+            // At 8 columns in 1000pt width, each square uniform tile is ~112.75pt + 14pt spacing (~126.75pt/row).
+            // A 900pt-tall viewport intersects 8 rows = 64 visible cards (and leaves 36 off-screen).
+            msLib.drag.gridViewport = CGRect(x: 0, y: 0, width: 1000, height: 900)
+            msLib.drag.beginDrag(
+                itemID: bigItems[0].id,
+                draggedIDs: bigItems.map(\.id),
+                library: msLib,
+                image: nil,
+                grab: CGPoint(x: 40, y: 40)
+            )
+            let bigVisibleAnimated = msLib.drag.liftedCompanions.count > 48 && msLib.drag.liftedCompanions.count < 100
+            let bigAllHidden = msLib.drag.hiddenIDs.count == 100
+            msLib.drag.endDrag()
+            msLib.drag.gridViewport = .zero
+            TestRunner.check(
+                bigVisibleAnimated && bigAllHidden,
+                "Large 8-col multi-drag animates all visible selected cards (>48), skips off-screen animations, and blanks all selected IDs",
+                "companions=\(msLib.drag.liftedCompanions.count) hidden=\(bigAllHidden)"
+            )
         }
 
         // 25. O(1)/O(log N) indicesInBand & hitTestFrame match brute-force exactly across all 4 layout modes

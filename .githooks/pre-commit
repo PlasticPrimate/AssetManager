@@ -29,6 +29,14 @@ if [ "$blocked" -ne 0 ]; then
   exit 1
 fi
 
+# Blocking: enforce delete-guard allowlist so no unguarded removeItem/trashItem can be committed.
+if [ -x "./scripts/check_delete_guard.sh" ]; then
+  if ! ./scripts/check_delete_guard.sh; then
+    IFS=$OLD_IFS
+    exit 1
+  fi
+fi
+
 # Warn-only: doc budgets
 check_doc() {
   [ -f "$1" ] || return 0

@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+./scripts/check_delete_guard.sh
 ./scripts/fetch_sparkle.sh
 
 mkdir -p .build/tests

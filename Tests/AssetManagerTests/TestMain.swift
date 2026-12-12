@@ -2375,8 +2375,9 @@ struct AssetManagerTestMain {
             try fm.createDirectory(at: simNASDir, withIntermediateDirectories: true)
             let simNASFile = simNASDir.appendingPathComponent("original.jpg")
             try Data("precious".utf8).write(to: simNASFile)
+            let simNASMtime = (try? simNASFile.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? now
             let simNASRoot = StorageRoot(name: "SimNAS", path: simNASDir.path, kind: .smb)
-            let simNASItem = AssetItem(url: simNASFile, rootID: simNASRoot.id, filename: "original.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 8, dateModified: now, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            let simNASItem = AssetItem(url: simNASFile, rootID: simNASRoot.id, filename: "original.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 8, dateModified: simNASMtime, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
             trashLib.roots = [simNASRoot]
             trashLib.allAssets = [simNASItem]
             trashLib.favoritePaths = [simNASItem.id]
@@ -2415,6 +2416,66 @@ struct AssetManagerTestMain {
                 hiddenEverywhere && visibleInTrash && readOnlyProtected && persistedTrashOK && restoredOK && optOutDeleted,
                 "Soft Trash hides/restores/persists items cleanly and NAS read-only strictly protects NAS originals on Empty Trash",
                 "hidden=\(hiddenEverywhere) inTrash=\(visibleInTrash) protected=\(readOnlyProtected) persisted=\(persistedTrashOK) restored=\(restoredOK) optOut=\(optOutDeleted)"
+            )
+
+            // (8) Fail-closed Trash deletion guard refuses replaced files, symlinks, folders, outside-root paths,
+            //     unverified volumes (even with NAS read-only OFF), and live network drives misclassified as local.
+            let guardDir = tmp.appendingPathComponent("GuardRoot", isDirectory: true)
+            try fm.createDirectory(at: guardDir, withIntermediateDirectories: true)
+            let guardLocalRoot = StorageRoot(name: "GuardLocal", path: guardDir.path, kind: .local)
+            let replacedURL = guardDir.appendingPathComponent("replaced.jpg")
+            try Data("v1-bytes".utf8).write(to: replacedURL)
+            let origMtime = (try? replacedURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? now
+            let replacedItem = AssetItem(url: replacedURL, rootID: guardLocalRoot.id, filename: "replaced.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 8, dateModified: origMtime, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            // Replace with a different file at the same path!
+            try Data("brand-new-replacement-photo".utf8).write(to: replacedURL)
+            let vSizeChanged = LibraryStore.evaluateTrashDeletionGuard(item: replacedItem, root: guardLocalRoot, nasReadOnly: false)
+
+            // Same size, different mtime (+60s)
+            let mtimeURL = guardDir.appendingPathComponent("mtime.jpg")
+            try Data("12345678".utf8).write(to: mtimeURL)
+            let mtimeItem = AssetItem(url: mtimeURL, rootID: guardLocalRoot.id, filename: "mtime.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 8, dateModified: now.addingTimeInterval(-300), dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            let vMtimeChanged = LibraryStore.evaluateTrashDeletionGuard(item: mtimeItem, root: guardLocalRoot, nasReadOnly: false)
+
+            // Symlink & directory refusal
+            let symURL = guardDir.appendingPathComponent("link.jpg")
+            try fm.createSymbolicLink(at: symURL, withDestinationURL: mtimeURL)
+            let symItem = AssetItem(url: symURL, rootID: guardLocalRoot.id, filename: "link.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 8, dateModified: now, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            let vSymlink = LibraryStore.evaluateTrashDeletionGuard(item: symItem, root: guardLocalRoot, nasReadOnly: false)
+
+            let subFolderURL = guardDir.appendingPathComponent("SubDir", isDirectory: true)
+            try fm.createDirectory(at: subFolderURL, withIntermediateDirectories: true)
+            let dirItem = AssetItem(url: subFolderURL, rootID: guardLocalRoot.id, filename: "SubDir", fileExtension: "", mediaType: .image, fileSize: 0, dateModified: now, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            let vDir = LibraryStore.evaluateTrashDeletionGuard(item: dirItem, root: guardLocalRoot, nasReadOnly: false)
+
+            // Valid regular file for root/volume checks
+            let validURL = guardDir.appendingPathComponent("valid.jpg")
+            try Data("exact123".utf8).write(to: validURL)
+            let validMtime = (try? validURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? now
+            let validItem = AssetItem(url: validURL, rootID: guardLocalRoot.id, filename: "valid.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 8, dateModified: validMtime, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            let vNoRoot = LibraryStore.evaluateTrashDeletionGuard(item: validItem, root: nil, nasReadOnly: false)
+            let otherRoot = StorageRoot(name: "Other", path: tmp.appendingPathComponent("OtherRoot").path, kind: .local)
+            let vOutsideRoot = LibraryStore.evaluateTrashDeletionGuard(item: validItem, root: otherRoot, nasReadOnly: false)
+            let vUnverifiedVol = LibraryStore.evaluateTrashDeletionGuard(item: validItem, root: guardLocalRoot, nasReadOnly: false, liveVolumeIsLocalOverride: .some(nil))
+            let vLiveNetworkButLocalRoot = LibraryStore.evaluateTrashDeletionGuard(item: validItem, root: guardLocalRoot, nasReadOnly: true, liveVolumeIsLocalOverride: .some(false))
+
+            func isRefused(_ v: LibraryStore.TrashDeletionGuardVerdict) -> Bool {
+                if case .refuse = v { return true }
+                return false
+            }
+            let allGuardsOK = isRefused(vSizeChanged)
+                && isRefused(vMtimeChanged)
+                && isRefused(vSymlink)
+                && isRefused(vDir)
+                && isRefused(vNoRoot)
+                && isRefused(vOutsideRoot)
+                && isRefused(vUnverifiedVol)
+                && vLiveNetworkButLocalRoot == .skipNASReadOnly
+                && fm.fileExists(atPath: replacedURL.path)
+            TestRunner.check(
+                allGuardsOK,
+                "Fail-closed Trash deletion guard refuses replaced files, symlinks, folders, outside-root paths, unverified volumes, and misclassified network mounts",
+                "size=\(vSizeChanged) mtime=\(vMtimeChanged) sym=\(vSymlink) dir=\(vDir) noRoot=\(vNoRoot) outside=\(vOutsideRoot) unverified=\(vUnverifiedVol) liveNet=\(vLiveNetworkButLocalRoot)"
             )
         } catch {
             TestRunner.check(false, "Audit regression test setup", "\(error)")

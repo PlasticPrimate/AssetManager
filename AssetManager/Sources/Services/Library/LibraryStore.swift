@@ -70,6 +70,8 @@ final class LibraryStore {
     @ObservationIgnored var trashedSnapshotsByPath: [String: TrashFileSnapshot] = [:]
     @ObservationIgnored var trashFingerprintTask: Task<Void, Never>?
     @ObservationIgnored var onTrashSnapshotPersisted: ((String) -> Void)?
+    /// True while the Trash grid is playing its gentle lift-and-fade Restore All animation.
+    var isRestoringAllTrash: Bool = false
     nonisolated static let nasReadOnlyDefaultsKey = "AssetManager.NASReadOnly.v1"
     /// ON by default: prevents Empty Trash from deleting original files on SMB/NAS shares.
     var nasReadOnly: Bool = (UserDefaults.standard.object(forKey: LibraryStore.nasReadOnlyDefaultsKey) as? Bool) ?? true {

@@ -7,43 +7,55 @@ struct AssetGridContainer: View {
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
-        if library.filteredAssets.isEmpty {
-            if library.isScanning {
-                ScanLoadingView(library: library)
-            } else {
-                emptyStateView
-            }
-        } else {
-            GridScroller(library: library, columns: renderedColumns)
-            .background(StudioTheme.bgCanvas)
-            .overlay(alignment: .top) {
-                PreviewPrepBar(library: library)
-            }
-            .onAppear {
-                renderedColumns = library.gridColumnCount
-                library.renderedGridColumns = library.gridColumnCount
-            }
-            .onChange(of: library.isSizeSliderDragging) { _, dragging in
-                // Letting go of the size slider rearranges at once if it hadn't yet.
-                if !dragging { commitColumns(library.gridColumnCount) }
-            }
-            .onChange(of: library.gridColumnCount) { _, targetCols in
-                // While the slider is dragged, wait for a pause (~0.2s): one drag across several marks
-                // used to rearrange the whole grid at nearly every mark. Clicks and ⌘− / ⌘= stay quick.
-                let wait = library.isSizeSliderDragging ? 200 : 55
-                columnCommitTask?.cancel()
-                columnCommitTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(wait))
-                    guard !Task.isCancelled else { return }
-                    commitColumns(targetCols)
+        let isTrashEmpty = library.selection == .trash && library.filteredAssets.isEmpty
+        ZStack {
+            if library.filteredAssets.isEmpty {
+                if library.isScanning {
+                    ScanLoadingView(library: library)
+                } else {
+                    emptyStateView
+                        .transition(.opacity.combined(with: .scale(scale: 0.985)))
                 }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-                if dragController.draggingID != nil {
-                    dragController.endDrag()
+            } else {
+                let liftingOut = library.selection == .trash && library.isRestoringAllTrash
+                GridScroller(library: library, columns: renderedColumns)
+                .background(StudioTheme.bgCanvas)
+                .overlay(alignment: .top) {
+                    PreviewPrepBar(library: library)
+                }
+                .scaleEffect(liftingOut ? 0.97 : 1.0)
+                .offset(y: liftingOut ? -14 : 0)
+                .opacity(liftingOut ? 0 : 1)
+                .allowsHitTesting(!liftingOut)
+                .animation(.easeOut(duration: 0.22), value: liftingOut)
+                .onAppear {
+                    renderedColumns = library.gridColumnCount
+                    library.renderedGridColumns = library.gridColumnCount
+                }
+                .onChange(of: library.isSizeSliderDragging) { _, dragging in
+                    // Letting go of the size slider rearranges at once if it hadn't yet.
+                    if !dragging { commitColumns(library.gridColumnCount) }
+                }
+                .onChange(of: library.gridColumnCount) { _, targetCols in
+                    // While the slider is dragged, wait for a pause (~0.2s): one drag across several marks
+                    // used to rearrange the whole grid at nearly every mark. Clicks and ⌘− / ⌘= stay quick.
+                    let wait = library.isSizeSliderDragging ? 200 : 55
+                    columnCommitTask?.cancel()
+                    columnCommitTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(wait))
+                        guard !Task.isCancelled else { return }
+                        commitColumns(targetCols)
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                    if dragController.draggingID != nil {
+                        dragController.endDrag()
+                    }
                 }
             }
         }
+        .background(StudioTheme.bgCanvas)
+        .animation(.easeOut(duration: 0.2), value: isTrashEmpty)
     }
 
     /// Moves to a new column count; the grid scrolls with the cards' own spring so the top card holds

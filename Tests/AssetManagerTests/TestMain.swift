@@ -2712,6 +2712,21 @@ struct AssetManagerTestMain {
                 "Restoring Trash notifies SwiftUI observers reading cached filteredAssets so Trash clears immediately",
                 "notified=\(trashViewNotified) empty=\(trashLib.filteredAssets.isEmpty)"
             )
+
+            // (14) Animated Restore All enters lifting state, restores all items, and resets cleanly.
+            trashLib.moveToTrash([brandNewItem])
+            await trashLib.trashFingerprintTask?.value
+            trashLib.restoreAllTrashAnimated()
+            let startedAnimating = trashLib.isRestoringAllTrash && !trashLib.trashedPaths.isEmpty
+            try? await Task.sleep(for: .milliseconds(320))
+            let finishedAnimatedRestore = !trashLib.isRestoringAllTrash
+                && trashLib.trashedPaths.isEmpty
+                && trashLib.filteredAssets.isEmpty
+            TestRunner.check(
+                startedAnimating && finishedAnimatedRestore,
+                "Animated Restore All lifts Trash cleanly, restores all items, and resets animation state",
+                "started=\(startedAnimating) finished=\(finishedAnimatedRestore)"
+            )
         } catch {
             TestRunner.check(false, "Audit regression test setup", "\(error)")
         }

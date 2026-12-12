@@ -230,6 +230,23 @@ extension LibraryStore {
         restoreFromTrash(items)
     }
 
+    /// Plays the gentle lift-and-fade animation in Trash before restoring all items, so the
+    /// grid lifts and dissolves cleanly into the "Trash is empty" view instead of snapping.
+    func restoreAllTrashAnimated() {
+        guard !isRestoringAllTrash else { return }
+        guard !trashedAssets.isEmpty else {
+            restoreAllTrash()
+            return
+        }
+        isRestoringAllTrash = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(230))
+            guard let self else { return }
+            self.restoreAllTrash()
+            self.isRestoringAllTrash = false
+        }
+    }
+
     /// Forgets a Soft Trash entry only when its storage root is confirmed online in a completed
     /// scan and the file is definitely absent from both the scan results and disk (`ENOENT`).
     /// Offline or unmounted drives never lose their Trash records.

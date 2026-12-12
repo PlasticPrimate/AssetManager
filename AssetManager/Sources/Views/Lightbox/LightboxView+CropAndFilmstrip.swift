@@ -51,24 +51,22 @@ extension LightboxView {
                     }
                 }
 
-                if canFlip {
-                    CropBarIconButton(
-                        systemName: "rectangle.portrait.rotate",
-                        isActive: cropAspectPortrait,
-                        isDisabled: isSavingCrop,
-                        help: "Flip Portrait / Landscape"
-                    ) {
-                        cropAspectPortrait.toggle()
-                        if let ratio = cropAspectPreset.ratio(forImageAspect: visualAspect, portrait: cropAspectPortrait) {
-                            cropRect = CropGeometry.fittedRect(
-                                targetRatio: ratio,
-                                around: cropRect,
-                                imageAspect: visualAspect
-                            )
-                        }
+                CropBarIconButton(
+                    systemName: "rectangle.portrait.rotate",
+                    isActive: canFlip && cropAspectPortrait,
+                    isDisabled: isSavingCrop || !canFlip,
+                    help: "Flip Portrait / Landscape"
+                ) {
+                    cropAspectPortrait.toggle()
+                    if let ratio = cropAspectPreset.ratio(forImageAspect: visualAspect, portrait: cropAspectPortrait) {
+                        cropRect = CropGeometry.fittedRect(
+                            targetRatio: ratio,
+                            around: cropRect,
+                            imageAspect: visualAspect
+                        )
                     }
-                    .padding(.leading, 2)
                 }
+                .padding(.leading, 2)
             }
 
             Rectangle()

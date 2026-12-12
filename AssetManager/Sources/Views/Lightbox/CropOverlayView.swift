@@ -657,13 +657,21 @@ struct CropBarIconButton: View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 11.5))
-                .foregroundStyle(isActive ? StudioTheme.textPrimary : (isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary))
+                .foregroundStyle(
+                    isDisabled
+                        ? StudioTheme.textMuted.opacity(0.45)
+                        : (isActive || isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                )
                 .frame(width: 26, height: 24)
                 .background {
                     RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                        .fill(isActive ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
+                        .fill(
+                            isDisabled
+                                ? Color.clear
+                                : (isActive ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
+                        )
                         .overlay {
-                            if isActive {
+                            if isActive && !isDisabled {
                                 RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                     .stroke(StudioTheme.borderHairline, lineWidth: 1)
                             }

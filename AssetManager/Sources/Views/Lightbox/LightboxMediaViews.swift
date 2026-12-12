@@ -127,26 +127,30 @@ struct ZoomableImageScrollView: NSViewRepresentable {
                 "contents": NSNull(),
                 "cornerRadius": NSNull(),
                 "bounds": NSNull(),
-                "position": NSNull()
+                "position": NSNull(),
+                "transform": NSNull()
             ]
         }
     }
 
-    /// Resets `frameCenterRotation` and `frame.origin` before resizing so rotating a photo 90°/270°
-    /// and stepping to the next photo never permanently corrupts `imageView.frame.origin`.
+    /// Keeps the scroll view's `documentView` axis-aligned at `(0, 0)` with the exact rotated display
+    /// size while rotating `ClickableImageView.imageLayer` around its own center `(0.5, 0.5)`.
+    /// Never uses `NSView.frameCenterRotation` on a layer-backed scroll document, which shifts
+    /// `frame.origin` / swings the backing layer off-screen.
     @MainActor
     static func applyLayout(to imageView: NSView, targetSize: NSSize, rotationDegrees: Double) {
-        let targetRot = CGFloat(-rotationDegrees)
-        let rotChanged = abs(imageView.frameCenterRotation - targetRot) > 0.01
-        let sizeChanged = abs(imageView.bounds.width - targetSize.width) > 0.25
-            || abs(imageView.bounds.height - targetSize.height) > 0.25
-        let originDrifted = abs(targetRot) < 0.01
-            && (abs(imageView.frame.origin.x) > 0.25 || abs(imageView.frame.origin.y) > 0.25)
-        guard rotChanged || sizeChanged || originDrifted else { return }
-        imageView.frameCenterRotation = 0
-        imageView.frame = NSRect(origin: .zero, size: targetSize)
-        if abs(targetRot) > 0.01 {
-            imageView.frameCenterRotation = targetRot
+        if abs(imageView.frameCenterRotation) > 0.01 {
+            imageView.frameCenterRotation = 0
+        }
+        let frameNeedsUpdate = abs(imageView.frame.origin.x) > 0.25
+            || abs(imageView.frame.origin.y) > 0.25
+            || abs(imageView.frame.width - targetSize.width) > 0.25
+            || abs(imageView.frame.height - targetSize.height) > 0.25
+        if frameNeedsUpdate {
+            imageView.frame = NSRect(origin: .zero, size: targetSize)
+        }
+        if let clickable = imageView as? ClickableImageView {
+            clickable.applyRotation(rotationDegrees, containerSize: targetSize)
         }
     }
 
@@ -234,6 +238,9 @@ private final class ResponsiveZoomScrollView: NSScrollView {
 final class ClickableImageView: NSView {
     var onSingleClick: () -> Void = {}
     private var downPoint: NSPoint?
+    let imageLayer = CALayer()
+    private(set) var appliedRotationDegrees: Double = 0
+
     var image: NSImage? {
         didSet {
             guard image !== oldValue else { return }
@@ -243,16 +250,27 @@ final class ClickableImageView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        layerContentsRedrawPolicy = .never
-        applyImageToLayer()
+        configureLayers()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
+        configureLayers()
+    }
+
+    private func configureLayers() {
         wantsLayer = true
         layerContentsRedrawPolicy = .never
+        if let rootLayer = layer {
+            rootLayer.masksToBounds = false
+            if imageLayer.superlayer !== rootLayer {
+                rootLayer.addSublayer(imageLayer)
+            }
+        }
+        imageLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        ZoomableImageScrollView.configureLayerFiltering(imageLayer, gravity: .resizeAspect)
         applyImageToLayer()
+        applyRotation(appliedRotationDegrees, containerSize: bounds.size)
     }
 
     override var mouseDownCanMoveWindow: Bool { false }
@@ -260,17 +278,49 @@ final class ClickableImageView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         applyImageToLayer()
+        applyRotation(appliedRotationDegrees, containerSize: bounds.size)
+    }
+
+    override func layout() {
+        super.layout()
+        applyRotation(appliedRotationDegrees, containerSize: bounds.size)
+    }
+
+    func applyRotation(_ degrees: Double, containerSize: NSSize) {
+        appliedRotationDegrees = degrees
+        if let rootLayer = layer, imageLayer.superlayer !== rootLayer {
+            rootLayer.addSublayer(imageLayer)
+        }
+        let w = max(1, containerSize.width)
+        let h = max(1, containerSize.height)
+        let normalized = ((Int(degrees.rounded()) % 360) + 360) % 360
+        let quarterTurn = normalized % 180 != 0
+        let contentW = quarterTurn ? h : w
+        let contentH = quarterTurn ? w : h
+        let radians = -CGFloat(degrees) * .pi / 180.0
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        imageLayer.position = CGPoint(x: w * 0.5, y: h * 0.5)
+        imageLayer.bounds = CGRect(x: 0, y: 0, width: contentW, height: contentH)
+        imageLayer.transform = CATransform3DMakeRotation(radians, 0, 0, 1)
+        CATransaction.commit()
     }
 
     private func applyImageToLayer() {
-        guard let layer else { return }
+        if let rootLayer = layer, imageLayer.superlayer !== rootLayer {
+            rootLayer.addSublayer(imageLayer)
+        }
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        ZoomableImageScrollView.configureLayerFiltering(layer, gravity: .resizeAspect)
+        ZoomableImageScrollView.configureLayerFiltering(imageLayer, gravity: .resizeAspect)
+        imageLayer.contentsScale = scale
         if let image {
-            layer.contents = image.cgImage(forProposedRect: nil, context: nil, hints: nil) ?? image
+            imageLayer.contents = image.cgImage(forProposedRect: nil, context: nil, hints: nil) ?? image
         } else {
-            layer.contents = nil
+            imageLayer.contents = nil
         }
         CATransaction.commit()
     }

@@ -814,11 +814,14 @@ struct LightboxView: View {
             }()
 
             if let displayImage {
-                // Exact same aspect + pixel-rounded fitted size as HeroZoom.fittedRect so handoff is 0.0px seamless.
+                // Exact same aspect + pixel-rounded fitted size as HeroZoom.fittedRect (accounting for
+                // 90°/270° rotation so rotated photos stay fitted inside the stage without clipping).
                 let aspect = HeroZoom.aspectRatio(for: asset, fallbackImage: displayImage)
+                let quarterTurn = Int(rotationDegrees.rounded()) % 180 != 0
+                let visualAspect = quarterTurn ? (1.0 / max(0.05, aspect)) : aspect
                 let fitted = HeroZoom.fittedRect(
                     in: CGRect(origin: .zero, size: size),
-                    aspect: aspect,
+                    aspect: visualAspect,
                     chromeless: isChromeless
                 )
                 let fitWidth = fitted.width

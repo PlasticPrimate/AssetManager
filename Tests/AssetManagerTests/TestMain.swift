@@ -211,16 +211,32 @@ struct AssetManagerTestMain {
             TestRunner.check(slice.count == 10 && emptySlice.isEmpty, "Filmstrip slice safely ignores stale cachedIndex=500 when list shrinks to 10")
         }
 
-        // 2. ZoomableImageScrollView.applyLayout prevents rotation from corrupting next photo's frame.origin
+        // 2. ZoomableImageScrollView.applyLayout keeps rotated image centered in bounds at 0/90/180/270° and never shifts off-screen
         do {
-            let iv = NSImageView(frame: NSRect(x: 0, y: 0, width: 800, height: 400))
-            ZoomableImageScrollView.applyLayout(to: iv, targetSize: NSSize(width: 800, height: 400), rotationDegrees: 90)
-            ZoomableImageScrollView.applyLayout(to: iv, targetSize: NSSize(width: 400, height: 600), rotationDegrees: 0)
-            let originOK = abs(iv.frame.origin.x) < 0.01 && abs(iv.frame.origin.y) < 0.01
-            let sizeOK = abs(iv.frame.width - 400) < 0.01 && abs(iv.frame.height - 600) < 0.01
-            TestRunner.check(originOK && sizeOK && abs(iv.frameCenterRotation) < 0.01,
-                             "ZoomableImageScrollView rotation->nextPhoto keeps frame.origin at (0,0)",
-                             "frame=\(iv.frame) rot=\(iv.frameCenterRotation)")
+            let iv = ClickableImageView(frame: NSRect(x: 0, y: 0, width: 800, height: 400))
+            var allAnglesCentered = true
+            let cases: [(deg: Double, size: NSSize)] = [
+                (0, NSSize(width: 800, height: 400)),
+                (90, NSSize(width: 400, height: 800)),
+                (180, NSSize(width: 800, height: 400)),
+                (270, NSSize(width: 400, height: 800)),
+                (0, NSSize(width: 400, height: 600))
+            ]
+            for c in cases {
+                ZoomableImageScrollView.applyLayout(to: iv, targetSize: c.size, rotationDegrees: c.deg)
+                let docOK = abs(iv.frame.origin.x) < 0.01 && abs(iv.frame.origin.y) < 0.01
+                    && abs(iv.frame.width - c.size.width) < 0.01 && abs(iv.frame.height - c.size.height) < 0.01
+                    && abs(iv.frameCenterRotation) < 0.01
+                let lf = iv.imageLayer.frame
+                let layerOK = abs(lf.origin.x) < 0.5 && abs(lf.origin.y) < 0.5
+                    && abs(lf.width - c.size.width) < 0.5 && abs(lf.height - c.size.height) < 0.5
+                if !docOK || !layerOK {
+                    allAnglesCentered = false
+                }
+            }
+            TestRunner.check(allAnglesCentered,
+                             "ZoomableImageScrollView rotation keeps document & rotated image layer centered at (0,0) across 0/90/180/270°",
+                             "frame=\(iv.frame) layerFrame=\(iv.imageLayer.frame) rot=\(iv.frameCenterRotation)")
         }
 
         // 3. LightboxView.exportCroppedOriginal preserves PNG transparency, crops accurately, and never overwrites
@@ -1124,7 +1140,7 @@ struct AssetManagerTestMain {
             viewerHost.image = sample
 
             let heroLayer = heroHost.imageLayer
-            let viewerLayer = viewerHost.layer
+            let viewerLayer: CALayer? = viewerHost.imageLayer
             let fitted = HeroZoom.fittedRect(in: CGRect(x: 0, y: 0, width: 1441, height: 873), aspect: 1.5, chromeless: false)
             let halfPointAligned = [fitted.minX, fitted.minY, fitted.width, fitted.height].allSatisfy { abs(($0 * 2).rounded() - ($0 * 2)) < 0.001 }
 

@@ -28,6 +28,12 @@ AssetManager browses pictures and videos **where they already are**, on the Mac 
 
 The app's own data lives in a single local SQLite database at `~/Library/Application Support/AssetManager/catalog.sqlite` (originals stay on the NAS; legacy JSON files are imported once on upgrade and kept as a backup). Roots track macOS `volumeUUID` so NAS remounts (`/Volumes/Media-1`) rebase cleanly, and overlapping folders are absorbed into the outermost parent so each file has one owner. Picture copies live in `~/Library/Caches/com.atelier.AssetManager/Thumbnails/`; macOS may clear them, and they're rebuilt when needed.
 
+### Trash safety
+- Moving to Trash records disk identity immediately and streams the whole file through SHA-256 in the background. Sampling only the ends missed middle edits with preserved timestamps. Scans never refresh the saved identity.
+- Only a completed full fingerprint stored in the catalog can qualify for deletion. Older, interrupted or unreadable entries stay protected. Restore and review the file before moving it to Trash again to start a new check.
+- Empty Trash checks each file before the dialog and again before removal. Confirmation covers only the listed identities and their specific actions (Mac Trash or permanent network deletion). A batch-wide permission let a disconnected file rejoin after confirmation. Missing files now stay in Trash.
+- NAS read-only defaults on. It blocks permanent network deletion in Empty Trash. It does not restrict other writes such as downloads or folder layouts.
+
 ### Release build cache (`scripts/build.sh`) and offline safety net (`scripts/test.sh`)
 Swift 6.4's `swiftbuild` engine on Command Line Tools alternates its synthesized `TOOLCHAINS` identifier between `com.apple.dt.toolchain.XcodeDefault` and `org.swift.CommandLineTools` across runs, invalidating `.build`'s build description and forcing a full ~28s recompile on unchanged code. `scripts/build.sh` hashes `Package.swift` and `AssetManager/Sources/` into `.build/<config>/.source-fingerprint` and reuses the existing binary when unchanged (`FORCE_BUILD=1` forces a recompile). `scripts/test.sh` compiles and runs `Tests/AssetManagerTests/TestMain.swift` offline on synthetic/isolated data (zero NAS or live-catalog access) to guard layout math, deep-scroll resize mapping, data/catalog/scanner/downloader safety, viewer/crop/HeroZoom invariants, and loader/cache/BoardSync correctness.
 

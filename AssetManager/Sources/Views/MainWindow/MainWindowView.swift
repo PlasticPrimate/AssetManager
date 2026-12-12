@@ -477,7 +477,7 @@ private struct TrashTopBarActions: View {
             let refusedCount = preflight.refusedCount
             let missingCount = preflight.missingCount
 
-            if localCount == 0 && nasCount == 0 && missingCount == 0 {
+            if localCount == 0 && nasCount == 0 {
                 isEmptying = false
                 let alert = NSAlert()
                 if skippedNASCount > 0 {
@@ -495,7 +495,7 @@ private struct TrashTopBarActions: View {
                     }
                 } else {
                     alert.messageText = "Files couldn't be verified"
-                    alert.informativeText = "\(refusedCount) \(refusedCount == 1 ? "file changed on disk or couldn't" : "files changed on disk or couldn't") be verified safely, so nothing was deleted."
+                    alert.informativeText = "\(refusedCount + missingCount) \(refusedCount + missingCount == 1 ? "file changed on disk or couldn't" : "files changed on disk or couldn't") be verified safely, so nothing was deleted."
                     alert.alertStyle = .informational
                     alert.addButton(withTitle: "OK")
                     alert.runModal()
@@ -518,8 +518,8 @@ private struct TrashTopBarActions: View {
             if refusedCount > 0 {
                 parts.append("\(refusedCount) \(refusedCount == 1 ? "file that changed or couldn't be verified" : "files that changed or couldn't be verified") will be skipped.")
             }
-            if parts.isEmpty && missingCount > 0 {
-                parts.append("\(missingCount) missing \(missingCount == 1 ? "entry" : "entries") will be cleared from Trash.")
+            if missingCount > 0 {
+                parts.append("\(missingCount) missing \(missingCount == 1 ? "entry" : "entries") will stay in Trash.")
             }
             alert.informativeText = parts.joined(separator: " ")
             alert.alertStyle = nasCount > 0 ? .critical : .warning
@@ -534,13 +534,7 @@ private struct TrashTopBarActions: View {
                 isEmptying = false
                 return
             }
-            // Permanent NAS deletion is ONLY permitted if the user explicitly confirmed a dialog that
-            // actually reported live network files (`nasCount > 0`) while `nasReadOnly == false`.
-            let allowPermanentNAS = (nasCount > 0) && !library.nasReadOnly
-            _ = await library.emptyTrash(
-                items: items,
-                confirmedAllowPermanentNASDelete: allowPermanentNAS
-            )
+            _ = await library.emptyTrash(confirmed: preflight)
             isEmptying = false
         }
     }

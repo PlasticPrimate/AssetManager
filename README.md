@@ -14,6 +14,8 @@ How it works and why is in [ARCHITECTURE.md](ARCHITECTURE.md). The visual style 
   - Sort by name, date added or your own arrangement (remembered per folder). Click the active option again to reverse it.
   - Favorites and Recent.
   - Rename, or Move to Trash with Undo. NAS files are renamed inside the app only.
+  - Move to Trash hides files in the app and leaves originals in place. Empty Trash verifies whole files, which can take time for large videos. Local files go to macOS Trash. Network files stay protected by default. Turning off NAS read-only allows permanent deletion after confirmation.
+  - Files that cannot be verified stay in Trash. For entries from older versions, restore and review the file before moving it to Trash again.
 - **Inspector:** size, format, path, Reveal in Finder, Copy Path, source info and a 5-color palette.
 - **Full-screen viewer:**
   - Shows the original file, with trackpad zoom and video playback.

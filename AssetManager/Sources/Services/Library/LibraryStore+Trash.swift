@@ -4,14 +4,25 @@ import Darwin
 import Foundation
 
 extension TrashFileSnapshot {
-    /// Captures the file's real disk identity via `lstat` + `O_NOFOLLOW` head/tail SHA-256 read.
-    /// Returns `nil` for missing files, directories, symlinks, or unreadable files.
-    nonisolated static func capture(at url: URL) -> TrashFileSnapshot? {
-        let path = url.path
+    // Pin metadata immediately. The change time also catches edits with a restored mtime
+    // while a large batch waits for background hashing.
+    nonisolated static func identity(at url: URL) -> stat? {
         var st = stat()
-        guard lstat(path, &st) == 0 else { return nil }
-        guard (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return st
+    }
 
+    private nonisolated static func unchanged(_ a: stat, _ b: stat) -> Bool {
+        a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size
+            && a.st_mtimespec.tv_sec == b.st_mtimespec.tv_sec
+            && a.st_mtimespec.tv_nsec == b.st_mtimespec.tv_nsec
+            && a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec
+            && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec
+    }
+
+    nonisolated static func capture(at url: URL, initial: stat? = nil) -> TrashFileSnapshot? {
+        let path = url.path
+        guard let st = initial ?? identity(at: url) else { return nil }
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
@@ -19,38 +30,23 @@ extension TrashFileSnapshot {
         var fst = stat()
         guard fstat(fd, &fst) == 0,
               (fst.st_mode & S_IFMT) == S_IFREG,
-              fst.st_dev == st.st_dev,
-              fst.st_ino == st.st_ino else {
-            return nil
-        }
+              unchanged(fst, st) else { return nil }
 
         let size = Int64(fst.st_size)
         var hasher = SHA256()
-        var sizeLE = size.littleEndian
-        withUnsafeBytes(of: &sizeLE) { hasher.update(bufferPointer: $0) }
-
-        let chunkSize = 4096
-        var buf = [UInt8](repeating: 0, count: chunkSize)
-        if size > 0 {
-            let headLen = Int(min(Int64(chunkSize), size))
-            let headRead = buf.withUnsafeMutableBytes { ptr -> Int in
-                guard let base = ptr.baseAddress else { return -1 }
-                return Darwin.pread(fd, base, headLen, 0)
-            }
-            guard headRead == headLen else { return nil }
-            hasher.update(data: buf[0..<headRead])
-
-            if size > Int64(chunkSize) {
-                let tailOffset = off_t(size - Int64(chunkSize))
-                let tailRead = buf.withUnsafeMutableBytes { ptr -> Int in
-                    guard let base = ptr.baseAddress else { return -1 }
-                    return Darwin.pread(fd, base, chunkSize, tailOffset)
-                }
-                guard tailRead == chunkSize else { return nil }
-                hasher.update(data: buf[0..<tailRead])
-            }
+        var buf = [UInt8](repeating: 0, count: min(Int(size), 1024 * 1024))
+        var offset: off_t = 0
+        while offset < size {
+            guard !Task.isCancelled else { return nil }
+            let count = min(buf.count, Int(size - offset))
+            let n = buf.withUnsafeMutableBytes { Darwin.pread(fd, $0.baseAddress, count, offset) }
+            guard n > 0 else { return nil }
+            buf.withUnsafeBytes { hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0[..<n])) }
+            offset += off_t(n)
         }
-
+        var end = stat()
+        guard fstat(fd, &end) == 0, unchanged(fst, end),
+              let named = identity(at: url), unchanged(end, named) else { return nil }
         let digest = hasher.finalize()
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         return TrashFileSnapshot(
@@ -59,25 +55,19 @@ extension TrashFileSnapshot {
             mtimeNsec: Int64(fst.st_mtimespec.tv_nsec),
             deviceID: Int64(fst.st_dev),
             inode: UInt64(fst.st_ino),
-            contentHash: hex
+            contentHash: "full-sha256:" + hex
         )
     }
 }
 
 extension LibraryStore {
-    struct TrashBreakdown: Equatable, Sendable {
-        let local: [AssetItem]
-        let nas: [AssetItem]
-
-        var totalCount: Int { local.count + nas.count }
-    }
-
     struct TrashPreflightSummary: Equatable, Sendable {
         let localItems: [AssetItem]
         let nasItems: [AssetItem]
         let nasSkippedReadOnlyItems: [AssetItem]
         let refusedCount: Int
         let missingCount: Int
+        fileprivate let verifiedSnapshots: [String: TrashFileSnapshot]
     }
 
     struct EmptyTrashResult: Equatable, Sendable {
@@ -124,45 +114,41 @@ extension LibraryStore {
         trashedPaths.contains(item.id)
     }
 
-    func isOnNAS(_ item: AssetItem) -> Bool {
-        usesVirtualRename(for: item)
-    }
-
-    func trashBreakdown(for items: [AssetItem]) -> TrashBreakdown {
-        var local: [AssetItem] = []
-        var nas: [AssetItem] = []
-        for item in items {
-            if isOnNAS(item) {
-                nas.append(item)
-            } else {
-                local.append(item)
-            }
-        }
-        return TrashBreakdown(local: local, nas: nas)
-    }
-
     func persistTrashedPaths() {
         catalog.saveTrashedPaths(trashedPaths, snapshots: trashedSnapshotsByPath)
     }
 
-    /// Moves one or more assets into AssetManager's in-app Soft Trash without touching disk.
-    /// Freezes each file's disk identity snapshot (`TrashFileSnapshot`) at the moment it enters Trash
-    /// so later refreshes or replacement files at the same path can never pass Empty Trash verification.
+    /// Hide immediately, then stream the full files off the main thread. A pending entry
+    /// cannot authorize removal, including after a quit, restore, or second trip to Trash.
     func moveToTrash(_ items: [AssetItem]) {
         let fresh = items.filter { !trashedPaths.contains($0.id) }
         guard !fresh.isEmpty else { return }
         let addedIDs = Set(fresh.map(\.id))
-        var capturedSnapshots: [String: TrashFileSnapshot] = [:]
-        for item in fresh {
-            if let snap = TrashFileSnapshot.capture(at: item.url) {
-                capturedSnapshots[item.id] = snap
-            }
-        }
-        for (path, snap) in capturedSnapshots {
-            trashedSnapshotsByPath[path] = snap
+        let pending = "pending:" + UUID().uuidString
+        let inputs = fresh.compactMap { item -> (String, URL, stat)? in
+            trashedSnapshotsByPath.removeValue(forKey: item.id)
+            guard let st = TrashFileSnapshot.identity(at: item.url) else { return nil }
+            trashedSnapshotsByPath[item.id] = TrashFileSnapshot(
+                fileSize: st.st_size, mtimeSec: Int64(st.st_mtimespec.tv_sec),
+                mtimeNsec: Int64(st.st_mtimespec.tv_nsec), deviceID: Int64(st.st_dev),
+                inode: st.st_ino, contentHash: pending)
+            return (item.id, item.url, st)
         }
         trashedPaths.formUnion(addedIDs)
         persistTrashedPaths()
+        let previous = trashFingerprintTask
+        trashFingerprintTask = Task { @MainActor [weak self] in
+            await previous?.value
+            for (id, url, st) in inputs {
+                guard self?.trashedSnapshotsByPath[id]?.contentHash == pending else { continue }
+                let snapshot = await Task.detached(priority: .utility) {
+                    TrashFileSnapshot.capture(at: url, initial: st)
+                }.value
+                guard self?.trashedSnapshotsByPath[id]?.contentHash == pending else { continue }
+                self?.trashedSnapshotsByPath[id] = snapshot
+            }
+            self?.persistTrashedPaths()
+        }
 
         // Clear trashed items from active selection / Lightbox.
         let remaining = selectedAssetIDs.subtracting(addedIDs)
@@ -241,7 +227,7 @@ extension LibraryStore {
     ///    of the file sits strictly inside the canonical `realpath` of the root.
     /// 2. Refuses directories, symlinks, and non-regular files.
     /// 3. Requires a frozen `TrashFileSnapshot` captured when the item entered Trash and verifies exact
-    ///    `(fileSize, mtimeSec, mtimeNsec, inode, contentHash)` against the live file on disk —
+    ///    `(fileSize, mtimeSec, mtimeNsec, deviceID, inode, contentHash)` against the live file on disk —
     ///    blocking same-size replacements AND replacements followed by a library refresh.
     /// 4. Independently verifies live OS volume locality (`volumeIsLocal`) — refusing deletion if
     ///    unverifiable even when `nasReadOnly == false`, and refusing permanent NAS deletion unless
@@ -318,17 +304,13 @@ extension LibraryStore {
         }
 
         // 3. Frozen trash-time file identity verification (fail-closed if snapshot is missing or mismatched).
-        guard let expectedSnapshot else {
+        guard let expectedSnapshot, expectedSnapshot.contentHash.hasPrefix("full-sha256:") else {
             return .refuse(reason: "missing trash identity snapshot")
         }
         guard let liveSnapshot = TrashFileSnapshot.capture(at: URL(fileURLWithPath: canonicalFile)) else {
             return .refuse(reason: "unreadable live file snapshot")
         }
-        guard liveSnapshot.fileSize == expectedSnapshot.fileSize
-                && liveSnapshot.mtimeSec == expectedSnapshot.mtimeSec
-                && liveSnapshot.mtimeNsec == expectedSnapshot.mtimeNsec
-                && liveSnapshot.inode == expectedSnapshot.inode
-                && liveSnapshot.contentHash == expectedSnapshot.contentHash else {
+        guard liveSnapshot == expectedSnapshot else {
             return .refuse(reason: "file identity changed on disk")
         }
 
@@ -366,6 +348,7 @@ extension LibraryStore {
         items targetItems: [AssetItem]? = nil,
         liveVolumeIsLocalOverride: Bool?? = nil
     ) async -> TrashPreflightSummary {
+        await trashFingerprintTask?.value
         let candidates = (targetItems ?? trashedAssets).filter { trashedPaths.contains($0.id) }
         let rootsByID = Dictionary(uniqueKeysWithValues: roots.map { ($0.id, $0) })
         let snapshotsByPath = trashedSnapshotsByPath
@@ -406,25 +389,31 @@ extension LibraryStore {
                 nasItems: nasItems,
                 nasSkippedReadOnlyItems: nasSkippedReadOnlyItems,
                 refusedCount: refusedCount,
-                missingCount: missingCount
+                missingCount: missingCount,
+                verifiedSnapshots: snapshotsByPath
             )
         }.value
     }
 
-    /// Permanently empties Trash (or a specific subset of trashed items) through `evaluateTrashDeletionGuard`:
-    /// - Local Mac / external SSD files move safely to the macOS system Trash (`FileManager.trashItem`).
-    /// - NAS / network files are strictly blocked when `nasReadOnly == true` OR when
-    ///   `confirmedAllowPermanentNASDelete == false` (so a confirmation dialog promising macOS Trash
-    ///   can never escalate into permanent deletion on a misclassified network drive).
+    // Full reads of large videos can take time. Recheck the user's current decisions after hashing.
+    private func stillApproved(_ item: AssetItem, plan: TrashPreflightSummary, network: Bool) -> Bool {
+        (!network || !nasReadOnly) && trashedPaths.contains(item.id)
+            && trashedSnapshotsByPath[item.id] == plan.verifiedSnapshots[item.id]
+    }
+
+    /// Only act on the exact files, frozen identities and removal methods shown in this dialog.
+    /// An unavailable file stays in Trash and needs a fresh confirmation when it returns.
     @discardableResult
     func emptyTrash(
-        items targetItems: [AssetItem]? = nil,
-        confirmedAllowPermanentNASDelete: Bool = false,
+        confirmed plan: TrashPreflightSummary,
         liveVolumeIsLocalOverride: Bool?? = nil
     ) async -> EmptyTrashResult {
-        let candidates = (targetItems ?? trashedAssets).filter { trashedPaths.contains($0.id) }
+        let approvedNAS = Set(plan.nasItems.map(\.id))
+        let candidates = (plan.localItems + plan.nasItems).filter {
+            trashedPaths.contains($0.id) && plan.verifiedSnapshots[$0.id] == trashedSnapshotsByPath[$0.id]
+        }
         guard !candidates.isEmpty else {
-            return EmptyTrashResult(localRemoved: 0, nasRemoved: 0, nasSkippedReadOnly: 0, refusedForSafety: 0, failed: 0)
+            return EmptyTrashResult(localRemoved: 0, nasRemoved: 0, nasSkippedReadOnly: plan.nasSkippedReadOnlyItems.count, refusedForSafety: plan.refusedCount, failed: 0)
         }
 
         let rootsByID = Dictionary(uniqueKeysWithValues: roots.map { ($0.id, $0) })
@@ -443,8 +432,8 @@ extension LibraryStore {
             var removedIDs = Set<String>()
             var localRemoved = 0
             var nasRemoved = 0
-            var nasSkippedReadOnly = 0
-            var refusedForSafety = 0
+            var nasSkippedReadOnly = plan.nasSkippedReadOnlyItems.count
+            var refusedForSafety = plan.refusedCount
             var failed = 0
 
             for item in candidates {
@@ -453,22 +442,22 @@ extension LibraryStore {
                     root: rootsByID[item.rootID],
                     expectedSnapshot: snapshotsByPath[item.id],
                     nasReadOnly: readOnly,
-                    confirmedAllowPermanentNASDelete: confirmedAllowPermanentNASDelete,
+                    confirmedAllowPermanentNASDelete: approvedNAS.contains(item.id),
                     liveVolumeIsLocalOverride: liveVolumeIsLocalOverride
                 )
                 switch verdict {
                 case .skipMissing:
-                    removedIDs.insert(item.id)
-                    if rootsByID[item.rootID]?.kind == .smb {
-                        nasRemoved += 1
-                    } else {
-                        localRemoved += 1
-                    }
+                    refusedForSafety += 1
                 case .skipNASReadOnly:
                     nasSkippedReadOnly += 1
                 case .refuse:
                     refusedForSafety += 1
                 case .allowLocalTrash:
+                    guard !approvedNAS.contains(item.id),
+                          await self.stillApproved(item, plan: plan, network: false) else {
+                        refusedForSafety += 1
+                        continue
+                    }
                     do {
                         try fm.trashItem(at: item.url, resultingItemURL: nil)
                         removedIDs.insert(item.id)
@@ -477,6 +466,10 @@ extension LibraryStore {
                         failed += 1
                     }
                 case .allowNASDelete:
+                    guard await self.stillApproved(item, plan: plan, network: true) else {
+                        refusedForSafety += 1
+                        continue
+                    }
                     do {
                         try fm.removeItem(at: item.url)
                         removedIDs.insert(item.id)

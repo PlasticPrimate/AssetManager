@@ -59,7 +59,7 @@ final class LibraryStore {
         }
     }
     /// In-app soft trash paths persisted in `catalog.sqlite`. Hidden from normal views until restored
-    /// or explicitly emptied. Never touches disk until the user clicks Empty Trash.
+    /// or explicitly emptied. Originals are read for verification and left in place until Empty Trash.
     var trashedPaths: Set<String> = [] {
         didSet {
             invalidateFilteredData()
@@ -68,6 +68,7 @@ final class LibraryStore {
     }
     /// Frozen disk-identity snapshots captured when each path entered Trash (never overwritten by scans).
     @ObservationIgnored var trashedSnapshotsByPath: [String: TrashFileSnapshot] = [:]
+    @ObservationIgnored var trashFingerprintTask: Task<Void, Never>?
     nonisolated static let nasReadOnlyDefaultsKey = "AssetManager.NASReadOnly.v1"
     /// ON by default: prevents Empty Trash from deleting original files on SMB/NAS shares.
     var nasReadOnly: Bool = (UserDefaults.standard.object(forKey: LibraryStore.nasReadOnlyDefaultsKey) as? Bool) ?? true {

@@ -2392,7 +2392,8 @@ struct AssetManagerTestMain {
             trashLib.selection = .trash
             let visibleInTrash = trashLib.filteredAssets.count == 1
             // Empty Trash while NAS read-only is ON -> file MUST survive on disk!
-            let readOnlyRes = await trashLib.emptyTrash()
+            let protectedPlan = await trashLib.preflightEmptyTrash()
+            let readOnlyRes = await trashLib.emptyTrash(confirmed: protectedPlan)
             let readOnlyProtected = readOnlyRes.nasSkippedReadOnly == 1
                 && readOnlyRes.nasRemoved == 0
                 && fm.fileExists(atPath: simNASFile.path)
@@ -2401,13 +2402,15 @@ struct AssetManagerTestMain {
             trashCat.flush()
             let reloadedSnap = CatalogStore(directory: trashCatDir, userDefaults: trashDefs).loadSnapshot()
             let persistedTrashOK = reloadedSnap.trashedPaths.contains(simNASItem.id)
+                && reloadedSnap.trashedSnapshots[simNASItem.id]?.contentHash.hasPrefix("full-sha256:") == true
             // Restore puts it right back
             trashLib.restoreFromTrash([simNASItem])
             let restoredOK = trashLib.trashedCount == 0 && trashLib.activeAssetsCount == 1 && trashLib.liveFavoriteCount == 1
             // Opt-out (NAS read-only OFF + explicit permanent-NAS confirmation) removes the disposable test file
             trashLib.moveToTrash([simNASItem])
             trashLib.nasReadOnly = false
-            let optOutRes = await trashLib.emptyTrash(confirmedAllowPermanentNASDelete: true)
+            let optOutPlan = await trashLib.preflightEmptyTrash()
+            let optOutRes = await trashLib.emptyTrash(confirmed: optOutPlan)
             let optOutDeleted = optOutRes.nasRemoved == 1
                 && !fm.fileExists(atPath: simNASFile.path)
                 && trashLib.trashedCount == 0
@@ -2429,6 +2432,54 @@ struct AssetManagerTestMain {
             try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
             let guardLocalRoot = StorageRoot(name: "GuardLocal", path: guardDir.path, kind: .local)
 
+            // A missing file can return while the confirmation is open. Only the listed file is approved.
+            let first = guardDir.appendingPathComponent("listed.jpg")
+            let second = guardDir.appendingPathComponent("offline.jpg")
+            let held = outsideDir.appendingPathComponent("held.jpg")
+            let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+            let pair = try [first, second].map { url -> AssetItem in
+                try Data(repeating: 1, count: 16384).write(to: url)
+                try fm.setAttributes([.modificationDate: stamp], ofItemAtPath: url.path)
+                return AssetItem(url: url, rootID: guardLocalRoot.id, filename: url.lastPathComponent,
+                    fileExtension: "jpg", mediaType: .image, fileSize: 16384, dateModified: stamp,
+                    dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            }
+            trashLib.roots = [guardLocalRoot]
+            trashLib.allAssets = pair
+            trashLib.moveToTrash(pair)
+            await trashLib.trashFingerprintTask?.value
+
+            try fm.moveItem(at: second, to: held)
+            let plan = await trashLib.preflightEmptyTrash(items: pair, liveVolumeIsLocalOverride: .some(false))
+            try fm.moveItem(at: held, to: second)
+            let result = await trashLib.emptyTrash(confirmed: plan, liveVolumeIsLocalOverride: .some(false))
+            TestRunner.check(plan.nasItems.count == 1 && plan.missingCount == 1 && result.nasRemoved == 1
+                && !fm.fileExists(atPath: first.path) && fm.fileExists(atPath: second.path) && trashLib.isTrashed(pair[1]),
+                "Empty Trash excludes a network file that returned after confirmation was prepared",
+                "removed=\(result.nasRemoved)")
+            trashLib.restoreAllTrash()
+
+            // Keep the inode, size, timestamps and both ends unchanged.
+            let frozen = TrashFileSnapshot.capture(at: second)
+            let handle = try FileHandle(forWritingTo: second)
+            try handle.seek(toOffset: 8192)
+            try handle.write(contentsOf: Data([2]))
+            try handle.close()
+            try fm.setAttributes([.modificationDate: stamp], ofItemAtPath: second.path)
+            let edited = LibraryStore.evaluateTrashDeletionGuard(item: pair[1], root: guardLocalRoot,
+                expectedSnapshot: frozen, nasReadOnly: false, confirmedAllowPermanentNASDelete: true,
+                liveVolumeIsLocalOverride: .some(false))
+            TestRunner.check(frozen != nil && isRefused(edited),
+                "Trash detects a middle-only edit even with unchanged size and timestamp", "\(edited)")
+
+            // Pre-upgrade and interrupted fingerprints cannot authorize deletion, even after a restart.
+            let original = try JSONEncoder().encode(TrashFileSnapshot.capture(at: second))
+            let legacy = String(decoding: original, as: UTF8.self).replacingOccurrences(of: "full-sha256:", with: "")
+            let oldSnapshot = try JSONDecoder().decode(TrashFileSnapshot.self, from: Data(legacy.utf8))
+            let oldVerdict = LibraryStore.evaluateTrashDeletionGuard(item: pair[1], root: guardLocalRoot,
+                expectedSnapshot: oldSnapshot, nasReadOnly: false, confirmedAllowPermanentNASDelete: true)
+            TestRunner.check(oldVerdict == .refuse(reason: "missing trash identity snapshot"), "Trash refuses older partial fingerprints", "\(oldVerdict)")
+
             // 8a: Replacement file with IDENTICAL byte size AND IDENTICAL timestamp, PLUS a simulated library refresh!
             let sameSizeURL = guardDir.appendingPathComponent("same_size.jpg")
             try Data("ORIGINAL".utf8).write(to: sameSizeURL)
@@ -2439,6 +2490,7 @@ struct AssetManagerTestMain {
             trashLib.allAssets = [origItem]
             trashLib.nasReadOnly = false
             trashLib.moveToTrash([origItem])
+            await trashLib.trashFingerprintTask?.value
             // Replace with a brand-new file of IDENTICAL size (8 bytes) AND IDENTICAL modification date!
             try fm.removeItem(at: sameSizeURL)
             try Data("REPLACED".utf8).write(to: sameSizeURL)
@@ -2446,7 +2498,8 @@ struct AssetManagerTestMain {
             // Also simulate a library refresh updating `allAssets` with the replacement file's metadata!
             let refreshedReplacement = AssetItem(url: sameSizeURL, rootID: guardLocalRoot.id, filename: "same_size.jpg", fileExtension: "jpg", mediaType: .image, fileSize: 8, dateModified: fixedDate, dateAdded: now, pixelWidth: 100, pixelHeight: 100, durationSeconds: nil, sourceURL: nil, sourceTool: nil)
             trashLib.allAssets = [refreshedReplacement]
-            let sameSizeEmptyRes = await trashLib.emptyTrash(confirmedAllowPermanentNASDelete: true)
+            let refreshedPlan = await trashLib.preflightEmptyTrash()
+            let sameSizeEmptyRes = await trashLib.emptyTrash(confirmed: refreshedPlan)
             let sameSizeBlocked = sameSizeEmptyRes.refusedForSafety == 1
                 && sameSizeEmptyRes.localRemoved == 0
                 && ((try? String(contentsOf: sameSizeURL, encoding: .utf8)) == "REPLACED")
@@ -2487,13 +2540,14 @@ struct AssetManagerTestMain {
             // 8d: Misclassified network drive (`root.kind == .local`, live OS says network `false`):
             //     - With NAS read-only ON -> skipped
             //     - With NAS read-only OFF -> preflight classifies it as `nasItems` (NOT `localItems`),
-            //       AND `emptyTrash(confirmedAllowPermanentNASDelete: false)` refuses permanent deletion!
+            //       AND a local-only confirmation cannot authorize a network delete.
             let vLiveNetReadOnly = LibraryStore.evaluateTrashDeletionGuard(item: validItem, root: guardLocalRoot, expectedSnapshot: validSnap, nasReadOnly: true, liveVolumeIsLocalOverride: .some(false))
             trashLib.allAssets = [validItem]
             trashLib.nasReadOnly = false
             trashLib.moveToTrash([validItem])
             let preflightNet = await trashLib.preflightEmptyTrash(liveVolumeIsLocalOverride: .some(false))
-            let unconfirmedNetRes = await trashLib.emptyTrash(confirmedAllowPermanentNASDelete: false, liveVolumeIsLocalOverride: .some(false))
+            let localPlan = await trashLib.preflightEmptyTrash(liveVolumeIsLocalOverride: .some(true))
+            let unconfirmedNetRes = await trashLib.emptyTrash(confirmed: localPlan, liveVolumeIsLocalOverride: .some(false))
             let confirmMismatchProtected = preflightNet.nasItems.count == 1
                 && preflightNet.localItems.isEmpty
                 && unconfirmedNetRes.refusedForSafety == 1

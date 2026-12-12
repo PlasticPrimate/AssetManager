@@ -675,3 +675,25 @@ struct CropBarIconButton: View {
         .onHover { isHovered = $0 }
     }
 }
+
+/// Quiet secondary text button with subtle Studio Dark hover feedback.
+struct CropBarTextButton: View {
+    let title: String
+    let isDisabled: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(StudioTheme.ui(11.5))
+                .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .onHover { isHovered = $0 }
+    }
+}

@@ -99,11 +99,6 @@ struct LightboxView: View {
                             .transition(.opacity)
                     }
 
-                    if !isChromeless && isCropping && asset.mediaType == .image {
-                        cropBar
-                            .transition(.opacity)
-                    }
-
                     // Main Stage + Optional Inspector
                     HStack(spacing: 0) {
                         GeometryReader { stageGeo in
@@ -187,13 +182,19 @@ struct LightboxView: View {
                                 // so 25+ individual thumbnail strokes don't stall Core Animation mid-flight.
                                 .compositingGroup()
                                 .offset(y: filmstripOffsetY)
-                                .opacity(hideFilmstrip ? 0 : 1)
+                                .opacity(hideFilmstrip || isCropping ? 0 : 1)
+                                .allowsHitTesting(!isCropping)
                                 .animation(
                                     isClosingViewer
                                         ? HeroZoom.ChromeTiming.filmstripCloseAnimation
-                                        : HeroZoom.ChromeTiming.openFlightAnimation,
-                                    value: hideFilmstrip
+                                        : (isCropping ? .easeOut(duration: 0.14) : HeroZoom.ChromeTiming.openFlightAnimation),
+                                    value: hideFilmstrip || isCropping
                                 )
+
+                            if isCropping && asset.mediaType == .image {
+                                cropBar
+                                    .transition(.opacity)
+                            }
                         }
                         .frame(height: 68)
                         .clipped()

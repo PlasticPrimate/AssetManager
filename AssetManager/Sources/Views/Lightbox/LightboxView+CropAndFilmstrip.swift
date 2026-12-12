@@ -18,8 +18,9 @@ extension LightboxView {
         return quarterTurn ? (1.0 / max(0.1, base)) : max(0.1, base)
     }
 
-    /// Docked 40pt Studio Dark crop bar — matches `quickEditBar` (`bgSidebar`, 1px `borderHairline`,
-    /// strict `radiusControl` 6pt controls, zero floating capsules or drop shadows).
+    /// Compact bottom Studio Dark crop bar occupying the 68pt bottom filmstrip slot (zero photo shift
+    /// when toggling Crop). Follows `DESIGN.md` strictly: `radiusMenu` (10pt) surface (`bgSurface` +
+    /// 1px `borderStrong`), `radiusControl` (6pt) controls, one hairline divider, zero pixel readout.
     var cropBar: some View {
         let visualAspect = currentCropVisualAspect
         let isModified = abs(cropRect.minX) > 0.002 || abs(cropRect.minY) > 0.002
@@ -28,8 +29,8 @@ extension LightboxView {
             || cropAspectPreset == .threeTwo
             || cropAspectPreset == .sixteenNine
 
-        return HStack(spacing: 14) {
-            HStack(spacing: 4) {
+        return HStack(spacing: 10) {
+            HStack(spacing: 2) {
                 ForEach(CropAspectPreset.allCases) { preset in
                     CropBarOptionButton(
                         title: preset.rawValue,
@@ -66,52 +67,52 @@ extension LightboxView {
                             )
                         }
                     }
-                    .padding(.leading, 4)
+                    .padding(.leading, 2)
                 }
             }
 
-            Spacer()
+            Rectangle()
+                .fill(StudioTheme.borderHairline)
+                .frame(width: 1, height: 14)
 
-            if isModified || cropAspectPreset != .free {
-                Button("Reset") {
+            HStack(spacing: 8) {
+                if isModified || cropAspectPreset != .free {
+                    CropBarTextButton(title: "Reset", isDisabled: isSavingCrop) {
+                        cropAspectPreset = .free
+                        cropAspectPortrait = false
+                        cropRect = CropGeometry.full
+                    }
+                }
+
+                CropBarTextButton(title: "Cancel", isDisabled: isSavingCrop) {
+                    isCropping = false
+                    cropRect = CropGeometry.full
                     cropAspectPreset = .free
                     cropAspectPortrait = false
-                    cropRect = CropGeometry.full
+                }
+
+                Button(isSavingCrop ? "Saving…" : "Save Copy") {
+                    saveCroppedCopy()
                 }
                 .buttonStyle(.plain)
-                .font(StudioTheme.ui(11.5))
-                .foregroundStyle(StudioTheme.textSecondary)
+                .font(StudioTheme.ui(11.5, weight: .medium))
+                .foregroundStyle(StudioTheme.bgCanvas)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
                 .disabled(isSavingCrop)
             }
-
-            Button("Cancel") {
-                isCropping = false
-                cropRect = CropGeometry.full
-                cropAspectPreset = .free
-                cropAspectPortrait = false
-            }
-            .buttonStyle(.plain)
-            .font(StudioTheme.ui(11.5))
-            .foregroundStyle(StudioTheme.textSecondary)
-            .disabled(isSavingCrop)
-
-            Button(isSavingCrop ? "Saving…" : "Save Copy") {
-                saveCroppedCopy()
-            }
-            .buttonStyle(.plain)
-            .font(StudioTheme.ui(11.5, weight: .medium))
-            .foregroundStyle(StudioTheme.bgCanvas)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
-            .disabled(isSavingCrop)
         }
-        .padding(.horizontal, 20)
-        .frame(height: 40)
-        .background(StudioTheme.bgSidebar)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
-        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
+                .fill(StudioTheme.bgSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
+                        .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                )
+        )
     }
 
     func cropStageView(

@@ -138,7 +138,7 @@ struct AssetGridContainer: View {
             iconName = "magnifyingglass"
             iconColor = StudioTheme.textMuted
             title = "No matches for \"\(query)\""
-            subtitle = "Try a different filename, file extension, or source URL, or clear the search filter."
+            subtitle = "Try a different filename, file extension, or source URL."
         case .offlineRoot(let root):
             iconName = "externaldrive.badge.xmark"
             iconColor = StudioTheme.accentOffline

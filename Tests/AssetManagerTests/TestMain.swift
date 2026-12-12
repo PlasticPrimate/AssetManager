@@ -1580,17 +1580,26 @@ struct AssetManagerTestMain {
 
             // GridInteractionNSView covers the outer 24x20pt grid padding so drags in margins or
             // below the last row start marquee selection instead of moving the window.
+            // Also verify `isFlipped` is safe when AppKit's `beginDraggingSession` calls it via ObjC
+            // from background `dispatch_apply` worker threads during large multi-item drags.
             let interactionView = GridInteractionOverlay.GridInteractionNSView(frame: CGRect(x: 0, y: 0, width: 648, height: 800))
             interactionView.library = msLib
             interactionView.contentInset = CGSize(width: 24, height: 20)
             let firstFrame = interactionView.cardFrameInGrid(for: msItems[0].id)
+            let bgView: NSView = interactionView
+            let bgFlippedOK: Bool = await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .userInteractive).async {
+                    cont.resume(returning: (bgView.value(forKey: "isFlipped") as? Bool) == true)
+                }
+            }
             TestRunner.check(
                 !interactionView.mouseDownCanMoveWindow
+                    && bgFlippedOK
                     && firstFrame != nil
                     && abs((firstFrame?.minX ?? -1) - 24) < 0.5
                     && abs((firstFrame?.minY ?? -1) - 20) < 0.5,
-                "GridInteractionNSView blocks window background dragging and offsets card frames by outer contentInset",
-                "canMove=\(interactionView.mouseDownCanMoveWindow) firstFrame=\(String(describing: firstFrame))"
+                "GridInteractionNSView blocks window dragging, allows off-main isFlipped for large drags, and offsets card frames",
+                "canMove=\(interactionView.mouseDownCanMoveWindow) bgFlipped=\(bgFlippedOK) firstFrame=\(String(describing: firstFrame))"
             )
 
             // Multi-drag animates all visible selected cards (top 4 fanned, remaining tucked cleanly under

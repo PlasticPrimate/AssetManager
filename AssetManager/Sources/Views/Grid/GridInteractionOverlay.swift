@@ -190,8 +190,11 @@ struct GridInteractionOverlay: NSViewRepresentable {
         /// Inside the window the system drag image is invisible: the app draws the lifted tile itself.
         private static let clearImage = NSImage(size: NSSize(width: 1, height: 1), flipped: false) { _ in true }
 
-        override var isFlipped: Bool { true }
-        override var mouseDownCanMoveWindow: Bool { false }
+        // `nonisolated` is required under Swift 6: when dragging many items, AppKit's
+        // `beginDraggingSession(with:event:source:)` converts draggingFrames concurrently via
+        // `dispatch_apply` on background worker threads, which calls `-[NSView isFlipped]` off-main.
+        nonisolated override var isFlipped: Bool { true }
+        nonisolated override var mouseDownCanMoveWindow: Bool { false }
 
         override func hitTest(_ point: NSPoint) -> NSView? {
             if library?.isGridInteractionBlocked == true { return nil }

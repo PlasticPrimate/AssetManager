@@ -11,8 +11,6 @@ enum MarqueeSelectionMode {
 extension LibraryStore {
     // MARK: - Multi-Selection
 
-    var hasMultipleSelection: Bool { selectedAssetIDs.count > 1 }
-
     /// Selected items in the current view's display order (O(1) for single select, O(N) for multi).
     var selectedAssets: [AssetItem] {
         guard !selectedAssetIDs.isEmpty else { return [] }

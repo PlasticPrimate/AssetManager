@@ -25,49 +25,60 @@ final class DownloadManager {
     nonisolated static let lastToolUpdateDefaultsKey = "AssetManager.lastToolUpdateDate"
     private static let weeklyToolUpdateInterval: TimeInterval = 7 * 24 * 3600
 
-    private var activeProcesses: [UUID: Process] = [:]
-    private var ytDlpStreamStage: [UUID: Int] = [:] // 0 = first stream (video), 1 = second stream (audio)
-    private let stagingRoot: URL
+    struct PendingMoveState {
+        let workDir: URL
+        let stagingArchive: URL
+        let permanentArchive: URL
+    }
+
+    /// Maps each job ID to its currently active run's unique attempt ID so stale callbacks
+    /// (probe tasks, stdout chunks, termination handlers) from a cancelled attempt can never
+    /// interfere with an immediately retried attempt.
+    var activeAttemptByJob: [UUID: UUID] = [:]
+    private var activeProcesses: [UUID: Process] = [:] // keyed by attemptID
+    private var ytDlpStreamStage: [UUID: Int] = [:] // keyed by attemptID (0 = video, 1 = audio)
+    var pendingMoveByJob: [UUID: PendingMoveState] = [:]
+    let stagingRoot: URL
     let managedBinDir: URL
 
     /// Called with the folder the files were saved to.
     var onDownloadCompleted: ((URL) -> Void)?
 
-    init() {
+    init(
+        stagingRoot customStagingRoot: URL? = nil,
+        managedBinDir customBinDir: URL? = nil,
+        startBackgroundTasks: Bool = true
+    ) {
         let fm = FileManager.default
         let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first!
-        stagingRoot = caches.appendingPathComponent("com.atelier.AssetManager/Staging", isDirectory: true)
+        stagingRoot = customStagingRoot ?? caches.appendingPathComponent("com.atelier.AssetManager/Staging", isDirectory: true)
         try? fm.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
 
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        managedBinDir = appSupport.appendingPathComponent("AssetManager/bin", isDirectory: true)
+        managedBinDir = customBinDir ?? appSupport.appendingPathComponent("AssetManager/bin", isDirectory: true)
         try? fm.createDirectory(at: managedBinDir, withIntermediateDirectories: true)
 
-        if let savedBrowser = UserDefaults.standard.string(forKey: Self.cookieBrowserDefaultsKey),
-           let parsed = BrowserCookieSource(rawValue: savedBrowser) {
-            cookieBrowser = parsed
-        }
-        if let savedTime = UserDefaults.standard.object(forKey: Self.lastToolUpdateDefaultsKey) as? Double {
-            lastToolUpdateDate = Date(timeIntervalSince1970: savedTime)
-        }
+        if startBackgroundTasks {
+            if let savedBrowser = UserDefaults.standard.string(forKey: Self.cookieBrowserDefaultsKey),
+               let parsed = BrowserCookieSource(rawValue: savedBrowser) {
+                cookieBrowser = parsed
+            }
+            if let savedTime = UserDefaults.standard.object(forKey: Self.lastToolUpdateDefaultsKey) as? Double {
+                lastToolUpdateDate = Date(timeIntervalSince1970: savedTime)
+            }
 
-        // Sweep abandoned staging directories left behind by crashes or force-quits (>24h old).
-        let staging = stagingRoot
-        Task.detached(priority: .background) {
-            Self.cleanupStaleStaging(in: staging)
-        }
+            // Sweep abandoned staging directories left behind by crashes or force-quits (>24h old).
+            let staging = stagingRoot
+            Task.detached(priority: .background) {
+                Self.cleanupStaleStaging(in: staging)
+            }
 
-        scheduleWeeklyToolUpdateIfNeeded()
+            scheduleWeeklyToolUpdateIfNeeded()
+        }
     }
 
     var activeJobCount: Int {
         jobs.filter { $0.status == .downloading || $0.status == .movingToDestination || $0.status == .queued }.count
-    }
-
-    var overallProgress: Double {
-        let active = jobs.filter { $0.status == .downloading || $0.status == .movingToDestination }
-        guard !active.isEmpty else { return 0 }
-        return active.map(\.progress).reduce(0, +) / Double(active.count)
     }
 
     var ytDlpPath: String? {
@@ -480,13 +491,75 @@ final class DownloadManager {
         }
     }
 
+    /// Copies the destination's permanent archive to a per-attempt temporary archive so failed or
+    /// cancelled staged downloads never pollute the permanent archive and cause retries to skip files.
+    nonisolated static func prepareStagingArchive(permanentArchive: URL, stagingArchive: URL) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: stagingArchive)
+        if fm.fileExists(atPath: permanentArchive.path) {
+            try? fm.copyItem(at: permanentArchive, to: stagingArchive)
+        }
+    }
+
+    /// Atomically merges new entries from a completed staged download's temporary archive into the
+    /// destination's permanent archive ONLY after files have been safely delivered to the destination.
+    nonisolated static func commitStagingArchive(from stagingArchive: URL, into permanentArchive: URL) {
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: stagingArchive) }
+        guard let stagedText = try? String(contentsOf: stagingArchive, encoding: .utf8) else { return }
+        let existingText = (try? String(contentsOf: permanentArchive, encoding: .utf8)) ?? ""
+        var seen = Set<String>()
+        var merged: [String] = []
+        for line in existingText.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                merged.append(trimmed)
+            }
+        }
+        var addedAny = false
+        for line in stagedText.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                merged.append(trimmed)
+                addedAny = true
+            }
+        }
+        guard addedAny else { return }
+        let payload = merged.joined(separator: "\n") + "\n"
+        try? fm.createDirectory(at: permanentArchive.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? payload.write(to: permanentArchive, atomically: true, encoding: .utf8)
+    }
+
+    /// Unique staging directory and sibling temporary archive path for a single download attempt.
+    nonisolated static func attemptPaths(in stagingRoot: URL, attemptID: UUID) -> (workDir: URL, stagingArchive: URL) {
+        let workDir = stagingRoot.appendingPathComponent(attemptID.uuidString, isDirectory: true)
+        let stagingArchive = stagingRoot.appendingPathComponent("\(attemptID.uuidString)_archive.txt")
+        return (workDir, stagingArchive)
+    }
+
     func retryJob(_ id: UUID) {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
-        if jobs[idx].stageLocally {
-            let dir = stagingRoot.appendingPathComponent(id.uuidString, isDirectory: true)
-            try? FileManager.default.removeItem(at: dir)
+
+        // If a previous attempt already finished downloading into staging and only failed while
+        // moving files to the destination (e.g. NAS was offline), deliver those staged files directly
+        // instead of deleting them or re-downloading.
+        if let pending = pendingMoveByJob.removeValue(forKey: id),
+           let items = try? FileManager.default.contentsOfDirectory(atPath: pending.workDir.path),
+           !items.isEmpty {
+            let attemptID = UUID()
+            activeAttemptByJob[id] = attemptID
+            Task { @MainActor [weak self] in
+                await self?.deliverStagedFiles(
+                    jobID: id,
+                    attemptID: attemptID,
+                    workDir: pending.workDir,
+                    stagingArchive: pending.stagingArchive,
+                    permanentArchive: pending.permanentArchive
+                )
+            }
+            return
         }
-        ytDlpStreamStage[id] = 0
+
         jobs[idx].status = .queued
         jobs[idx].progress = 0
         jobs[idx].filesDownloaded = 0
@@ -497,20 +570,32 @@ final class DownloadManager {
     }
 
     func cancelJob(_ id: UUID) {
-        if let proc = activeProcesses[id] {
+        let oldAttempt = activeAttemptByJob.removeValue(forKey: id)
+        if let oldAttempt, let proc = activeProcesses.removeValue(forKey: oldAttempt) {
             proc.terminate()
-            activeProcesses.removeValue(forKey: id)
+        }
+        if let oldAttempt {
+            ytDlpStreamStage.removeValue(forKey: oldAttempt)
+        }
+        if let pending = pendingMoveByJob.removeValue(forKey: id) {
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: pending.workDir)
+                try? FileManager.default.removeItem(at: pending.stagingArchive)
+            }
         }
         if let idx = jobs.firstIndex(where: { $0.id == id }) {
             let wasMoving = jobs[idx].status == .movingToDestination
             let staged = jobs[idx].stageLocally
             jobs[idx].status = .cancelled
             jobs[idx].detailText = "Cancelled"
-            // Never delete the staging folder concurrently while `moveContents` is still copying from it;
-            // `handleCompletion` cleans it up as soon as the copy finishes.
-            if staged && !wasMoving {
-                let dir = stagingRoot.appendingPathComponent(id.uuidString, isDirectory: true)
-                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: dir) }
+            // Never delete this attempt's staging folder concurrently while `moveContents` is still copying
+            // from it; `deliverStagedFiles` cleans up its own attempt folder as soon as the copy finishes.
+            if staged && !wasMoving, let oldAttempt {
+                let paths = Self.attemptPaths(in: stagingRoot, attemptID: oldAttempt)
+                Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: paths.workDir)
+                    try? FileManager.default.removeItem(at: paths.stagingArchive)
+                }
             }
         }
     }
@@ -520,10 +605,20 @@ final class DownloadManager {
             proc.terminate()
         }
         activeProcesses.removeAll()
+        activeAttemptByJob.removeAll()
     }
 
     func clearCompleted() {
-        jobs.removeAll { $0.status == .completed || $0.status == .cancelled || $0.status == .failed }
+        let removedIDs = Set(jobs.filter { $0.status == .completed || $0.status == .cancelled || $0.status == .failed }.map(\.id))
+        for rid in removedIDs {
+            if let pending = pendingMoveByJob.removeValue(forKey: rid) {
+                Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: pending.workDir)
+                    try? FileManager.default.removeItem(at: pending.stagingArchive)
+                }
+            }
+        }
+        jobs.removeAll { removedIDs.contains($0.id) }
     }
 
     // MARK: - Process Execution
@@ -553,20 +648,32 @@ final class DownloadManager {
             return
         }
 
+        let attemptID = UUID()
+        activeAttemptByJob[id] = attemptID
+
+        let permanentArchive = Self.archiveFileURL(for: job.destinationFolder)
         let workDir: URL
+        let effectiveArchive: URL
+        let stagingArchive: URL?
         if job.stageLocally {
-            workDir = stagingRoot.appendingPathComponent(job.id.uuidString, isDirectory: true)
+            let paths = Self.attemptPaths(in: stagingRoot, attemptID: attemptID)
+            workDir = paths.workDir
+            stagingArchive = paths.stagingArchive
+            effectiveArchive = paths.stagingArchive
             try? FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+            Self.prepareStagingArchive(permanentArchive: permanentArchive, stagingArchive: paths.stagingArchive)
         } else {
             guard StorageDeviceResolver.isMountedVolumePath(job.destinationFolder.path) else {
+                activeAttemptByJob.removeValue(forKey: id)
                 jobs[idx].status = .failed
                 jobs[idx].detailText = "Destination drive is offline or unmounted"
                 return
             }
             workDir = job.destinationFolder
+            effectiveArchive = permanentArchive
+            stagingArchive = nil
         }
 
-        let archiveFile = Self.archiveFileURL(for: job.destinationFolder)
         let activeCookieBrowser = cookieBrowser
         let args = Self.buildArguments(
             for: job,
@@ -574,7 +681,7 @@ final class DownloadManager {
             workDir: workDir,
             ffmpegPath: ffmpegPath,
             cookieBrowser: activeCookieBrowser,
-            archiveFile: archiveFile
+            archiveFile: effectiveArchive
         )
 
         jobs[idx].status = .downloading
@@ -591,26 +698,59 @@ final class DownloadManager {
                     binDir: self.managedBinDir.path,
                     cookieBrowser: activeCookieBrowser
                 )
-                if let currentIdx = self.jobs.firstIndex(where: { $0.id == id }),
-                   self.jobs[currentIdx].status == .downloading {
-                    if let total = meta.totalCount, total > 0 {
-                        let effectiveTotal = job.itemLimit.map { min(total, $0) } ?? total
-                        self.jobs[currentIdx].totalFiles = effectiveTotal
+                guard self.activeAttemptByJob[id] == attemptID,
+                      let currentIdx = self.jobs.firstIndex(where: { $0.id == id }),
+                      self.jobs[currentIdx].status == .downloading else {
+                    if let sa = stagingArchive {
+                        Task.detached(priority: .utility) {
+                            try? FileManager.default.removeItem(at: workDir)
+                            try? FileManager.default.removeItem(at: sa)
+                        }
                     }
-                    if let title = meta.title, !title.isEmpty {
-                        self.jobs[currentIdx].title = title
-                    }
-                    self.jobs[currentIdx].detailText = self.jobs[currentIdx].totalFiles.map { "0 / \($0) · Starting..." } ?? "Starting gallery-dl..."
-                    self.launchProcess(id: id, executable: executable, args: args, workDir: workDir)
+                    return
                 }
+                if let total = meta.totalCount, total > 0 {
+                    let effectiveTotal = job.itemLimit.map { min(total, $0) } ?? total
+                    self.jobs[currentIdx].totalFiles = effectiveTotal
+                }
+                if let title = meta.title, !title.isEmpty {
+                    self.jobs[currentIdx].title = title
+                }
+                self.jobs[currentIdx].detailText = self.jobs[currentIdx].totalFiles.map { "0 / \($0) · Starting..." } ?? "Starting gallery-dl..."
+                self.launchProcess(
+                    id: id,
+                    attemptID: attemptID,
+                    executable: executable,
+                    args: args,
+                    workDir: workDir,
+                    stagingArchive: stagingArchive,
+                    permanentArchive: permanentArchive
+                )
             }
         } else {
-            launchProcess(id: id, executable: executable, args: args, workDir: workDir)
+            launchProcess(
+                id: id,
+                attemptID: attemptID,
+                executable: executable,
+                args: args,
+                workDir: workDir,
+                stagingArchive: stagingArchive,
+                permanentArchive: permanentArchive
+            )
         }
     }
 
-    private func launchProcess(id: UUID, executable: String, args: [String], workDir: URL) {
-        guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+    private func launchProcess(
+        id: UUID,
+        attemptID: UUID,
+        executable: String,
+        args: [String],
+        workDir: URL,
+        stagingArchive: URL?,
+        permanentArchive: URL
+    ) {
+        guard activeAttemptByJob[id] == attemptID,
+              let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -627,7 +767,7 @@ final class DownloadManager {
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
-        activeProcesses[id] = process
+        activeProcesses[attemptID] = process
 
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
@@ -638,7 +778,7 @@ final class DownloadManager {
             }
             let chunk = String(decoding: data, as: UTF8.self)
             Task { @MainActor [weak self] in
-                self?.handleOutput(chunk, for: id)
+                self?.handleOutput(chunk, for: id, attemptID: attemptID)
             }
         }
 
@@ -646,7 +786,14 @@ final class DownloadManager {
             pipe.fileHandleForReading.readabilityHandler = nil
             let exitCode = proc.terminationStatus
             Task { @MainActor [weak self] in
-                await self?.handleCompletion(id: id, exitCode: exitCode, workDir: workDir)
+                await self?.handleCompletion(
+                    id: id,
+                    attemptID: attemptID,
+                    exitCode: exitCode,
+                    workDir: workDir,
+                    stagingArchive: stagingArchive,
+                    permanentArchive: permanentArchive
+                )
             }
         }
 
@@ -656,7 +803,16 @@ final class DownloadManager {
             pipe.fileHandleForReading.readabilityHandler = nil
             jobs[idx].status = .failed
             jobs[idx].detailText = "Failed to launch: \(error.localizedDescription)"
-            activeProcesses.removeValue(forKey: id)
+            activeProcesses.removeValue(forKey: attemptID)
+            if activeAttemptByJob[id] == attemptID {
+                activeAttemptByJob.removeValue(forKey: id)
+            }
+            if let sa = stagingArchive {
+                Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: workDir)
+                    try? FileManager.default.removeItem(at: sa)
+                }
+            }
         }
     }
 
@@ -762,8 +918,9 @@ final class DownloadManager {
         return nil
     }
 
-    private func handleOutput(_ chunk: String, for id: UUID) {
-        guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+    private func handleOutput(_ chunk: String, for id: UUID, attemptID: UUID) {
+        guard activeAttemptByJob[id] == attemptID,
+              let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
         jobs[idx].logs.append(chunk)
 
         let lines = chunk.components(separatedBy: .newlines)
@@ -781,7 +938,7 @@ final class DownloadManager {
                         jobs[idx].title = filename
                     }
                     if jobs[idx].progress > 0.5 {
-                        ytDlpStreamStage[id] = 1
+                        ytDlpStreamStage[attemptID] = 1
                     }
                     continue
                 }
@@ -798,7 +955,7 @@ final class DownloadManager {
                     let numStr = line[range].replacingOccurrences(of: "%", with: "")
                     if let pct = Double(numStr) {
                         let raw = min(max(pct / 100.0, 0), 1)
-                        let stage = ytDlpStreamStage[id] ?? 0
+                        let stage = ytDlpStreamStage[attemptID] ?? 0
                         // Map video stream to 0%..84%, audio stream to 84%..95% so bar moves smoothly forward
                         let mapped = stage == 0 ? (raw * 0.84) : (0.84 + raw * 0.11)
                         jobs[idx].progress = max(jobs[idx].progress, mapped)
@@ -826,71 +983,117 @@ final class DownloadManager {
         }
     }
 
-    private func handleCompletion(id: UUID, exitCode: Int32, workDir: URL) async {
-        activeProcesses.removeValue(forKey: id)
-        ytDlpStreamStage.removeValue(forKey: id)
-        guard let initialIdx = jobs.firstIndex(where: { $0.id == id }) else {
-            if workDir.path.hasPrefix(stagingRoot.path) {
-                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: workDir) }
+    func handleCompletion(
+        id: UUID,
+        attemptID: UUID,
+        exitCode: Int32,
+        workDir: URL,
+        stagingArchive: URL?,
+        permanentArchive: URL
+    ) async {
+        activeProcesses.removeValue(forKey: attemptID)
+        ytDlpStreamStage.removeValue(forKey: attemptID)
+
+        let cleanupOwnAttempt = {
+            if let sa = stagingArchive {
+                Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: workDir)
+                    try? FileManager.default.removeItem(at: sa)
+                }
             }
-            return
         }
-        if jobs[initialIdx].status == .cancelled {
-            if jobs[initialIdx].stageLocally {
-                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: workDir) }
-            }
+
+        // Stale completion from a cancelled or superseded attempt: clean up ONLY its own temp files
+        // and never touch the newer retry's state or staging directory.
+        guard activeAttemptByJob[id] == attemptID,
+              let initialIdx = jobs.firstIndex(where: { $0.id == id }),
+              jobs[initialIdx].status != .cancelled else {
+            cleanupOwnAttempt()
             return
         }
 
         let job = jobs[initialIdx]
         guard exitCode == 0 else {
+            activeAttemptByJob.removeValue(forKey: id)
             jobs[initialIdx].status = .failed
             jobs[initialIdx].detailText = "Exited with code \(exitCode) — check logs"
-            if job.stageLocally {
-                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: workDir) }
-            }
+            // Permanent archive was never modified, so retrying cleanly re-downloads everything.
+            cleanupOwnAttempt()
             return
         }
 
-        if job.stageLocally {
-            jobs[initialIdx].status = .movingToDestination
-            jobs[initialIdx].progress = 0.95
-            jobs[initialIdx].detailText = "Moving staged files → \(job.destinationFolder.lastPathComponent)..."
-
-            let dest = job.destinationFolder
-            let moveError: String? = await Task.detached(priority: .userInitiated) {
-                Self.moveContents(from: workDir, to: dest)
-            }.value
-
-            // Re-lookup by permanent ID: adding jobs or clicking Clear Finished shifts array indices during the await.
-            guard let currentIdx = jobs.firstIndex(where: { $0.id == id }) else {
-                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: workDir) }
-                return
-            }
-            if jobs[currentIdx].status == .cancelled {
-                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: workDir) }
-                return
-            }
-
-            if let moveError {
-                jobs[currentIdx].status = .failed
-                jobs[currentIdx].detailText = "Move failed: \(moveError)"
-                return
-            }
-
-            jobs[currentIdx].status = .completed
-            jobs[currentIdx].progress = 1.0
-            jobs[currentIdx].detailText = "Completed · \(job.destinationFolder.lastPathComponent)"
-            onDownloadCompleted?(job.destinationFolder)
+        if job.stageLocally, let stagingArchive {
+            await deliverStagedFiles(
+                jobID: id,
+                attemptID: attemptID,
+                workDir: workDir,
+                stagingArchive: stagingArchive,
+                permanentArchive: permanentArchive
+            )
             return
         }
 
+        activeAttemptByJob.removeValue(forKey: id)
         guard let currentIdx = jobs.firstIndex(where: { $0.id == id }),
               jobs[currentIdx].status != .cancelled else { return }
         jobs[currentIdx].status = .completed
         jobs[currentIdx].progress = 1.0
         jobs[currentIdx].detailText = "Completed · \(job.destinationFolder.lastPathComponent)"
         onDownloadCompleted?(job.destinationFolder)
+    }
+
+    private func deliverStagedFiles(
+        jobID id: UUID,
+        attemptID: UUID,
+        workDir: URL,
+        stagingArchive: URL,
+        permanentArchive: URL
+    ) async {
+        guard activeAttemptByJob[id] == attemptID,
+              let initialIdx = jobs.firstIndex(where: { $0.id == id }) else { return }
+        let dest = jobs[initialIdx].destinationFolder
+        jobs[initialIdx].status = .movingToDestination
+        jobs[initialIdx].progress = 0.95
+        jobs[initialIdx].detailText = "Moving staged files → \(dest.lastPathComponent)..."
+
+        let moveError: String? = await Task.detached(priority: .userInitiated) {
+            let err = Self.moveContents(from: workDir, to: dest)
+            if err == nil {
+                Self.commitStagingArchive(from: stagingArchive, into: permanentArchive)
+            }
+            return err
+        }.value
+
+        // Re-lookup by permanent ID & verify this attempt wasn't cancelled/superseded during the copy.
+        guard activeAttemptByJob[id] == attemptID,
+              let currentIdx = jobs.firstIndex(where: { $0.id == id }),
+              jobs[currentIdx].status != .cancelled else {
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: workDir)
+                try? FileManager.default.removeItem(at: stagingArchive)
+            }
+            return
+        }
+
+        activeAttemptByJob.removeValue(forKey: id)
+
+        if let moveError {
+            // Keep staged files + temp archive intact so clicking Retry delivers them without losing
+            // files or polluting the permanent download history.
+            pendingMoveByJob[id] = PendingMoveState(
+                workDir: workDir,
+                stagingArchive: stagingArchive,
+                permanentArchive: permanentArchive
+            )
+            jobs[currentIdx].status = .failed
+            jobs[currentIdx].detailText = "Move failed: \(moveError)"
+            return
+        }
+
+        jobs[currentIdx].status = .completed
+        jobs[currentIdx].progress = 1.0
+        jobs[currentIdx].detailText = "Completed · \(dest.lastPathComponent)"
+        onDownloadCompleted?(dest)
     }
 
     nonisolated static func uniqueDestinationURL(for filename: String, in destDir: URL) -> URL {

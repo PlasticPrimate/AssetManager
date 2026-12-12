@@ -794,16 +794,6 @@ enum VideoFormat: String, CaseIterable, Identifiable, Sendable {
         self == .mp3 || self == .wav
     }
 
-    var menuLabel: String {
-        switch self {
-        case .mp4:  return "MP4 (Default · Best Compatibility)"
-        case .mkv:  return "MKV (Highest Quality)"
-        case .webm: return "WebM (Native YouTube)"
-        case .mp3:  return "MP3 (Audio Only)"
-        case .wav:  return "WAV (Lossless Audio)"
-        }
-    }
-
     var ytDlpArgs: [String] {
         ytDlpArgs(quality: .best)
     }

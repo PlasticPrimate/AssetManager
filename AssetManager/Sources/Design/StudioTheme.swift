@@ -53,54 +53,6 @@ enum StudioTheme {
     }
 }
 
-/// Shared uppercase SF Mono section header matching the sidebar's `LIBRARY` and `SOURCES` headings.
-struct StudioSectionHeader<Trailing: View>: View {
-    let title: String
-    let icon: String
-    var showDivider: Bool = true
-    @ViewBuilder let trailing: () -> Trailing
-
-    init(
-        _ title: String,
-        icon: String,
-        showDivider: Bool = true,
-        @ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() }
-    ) {
-        self.title = title
-        self.icon = icon
-        self.showDivider = showDivider
-        self.trailing = trailing
-    }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 7) {
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(StudioTheme.textMuted)
-                    .frame(width: 16, alignment: .center)
-
-                Text(title)
-                    .font(StudioTheme.eyebrow(12.5))
-                    .tracking(0.9)
-                    .foregroundStyle(StudioTheme.textMuted)
-            }
-
-            Spacer(minLength: 12)
-
-            trailing()
-        }
-        .padding(.bottom, showDivider ? 10 : 0)
-        .overlay(alignment: .bottom) {
-            if showDivider {
-                Rectangle()
-                    .fill(StudioTheme.borderHairline)
-                    .frame(height: 1)
-            }
-        }
-    }
-}
-
 extension Color {
     init(hex: UInt32, opacity: Double = 1.0) {
         let r = Double((hex >> 16) & 0xFF) / 255.0

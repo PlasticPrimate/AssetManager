@@ -148,9 +148,9 @@ struct AssetManagerTestMain {
             try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: tmp) }
             let now = Date()
-            let fOld = tmp.appendingPathComponent("old.jpg")
-            let fMid = tmp.appendingPathComponent("mid.jpg")
-            let fNew = tmp.appendingPathComponent("new.jpg")
+            let fOld = tmp.appendingPathComponent("v2_old.jpg")
+            let fMid = tmp.appendingPathComponent("v2_mid.jpg")
+            let fNew = tmp.appendingPathComponent("v2_new.jpg")
             try Data(repeating: 1, count: 1000).write(to: fOld)
             try Data(repeating: 2, count: 1000).write(to: fMid)
             try Data(repeating: 3, count: 1000).write(to: fNew)
@@ -2052,7 +2052,7 @@ struct AssetManagerTestMain {
             defer { try? FileManager.default.removeItem(at: tmp) }
             let now = Date()
             for i in 0..<10 {
-                let u = tmp.appendingPathComponent("f\(i).jpg")
+                let u = tmp.appendingPathComponent("v2_f\(i).jpg")
                 try Data(repeating: UInt8(i), count: 1000).write(to: u)
                 try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(Double(-1000 + i * 50))], ofItemAtPath: u.path)
             }
@@ -2066,6 +2066,169 @@ struct AssetManagerTestMain {
             )
         } catch {
             TestRunner.check(false, "Viewer cache headroom test setup", "\(error)")
+        }
+
+        // 27b. Bug-fix regressions: ViewerPreviews clearing safety, Download retry/cancel isolation, and 2048x2048 tiny-alpha PNG crop
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-audit-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let fm = FileManager.default
+
+            // (1) Clearing / pruning ViewerPreviews deletes ONLY managed `v2_*.jpg`/`v2_*.png` files,
+            //     never unrelated user files or nested subfolders.
+            let vpDir = tmp.appendingPathComponent("ViewerPreviews", isDirectory: true)
+            let nestedDir = vpDir.appendingPathComponent("UserSubfolder", isDirectory: true)
+            try fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+            let managedJpg = vpDir.appendingPathComponent("v2_abc123.jpg")
+            let managedPng = vpDir.appendingPathComponent("v2_def456.png")
+            let unrelatedTxt = vpDir.appendingPathComponent("notes.txt")
+            let unrelatedJpg = vpDir.appendingPathComponent("my_photo.jpg")
+            let nestedFile = nestedDir.appendingPathComponent("keep.txt")
+            try Data(repeating: 1, count: 500).write(to: managedJpg)
+            try Data(repeating: 2, count: 500).write(to: managedPng)
+            try Data("user".utf8).write(to: unrelatedTxt)
+            try Data(repeating: 3, count: 500).write(to: unrelatedJpg)
+            try Data("nested".utf8).write(to: nestedFile)
+
+            let cleared = CacheSettingsStore.clearManagedFiles(in: vpDir)
+            let cacheSafeOK = cleared == 2
+                && !fm.fileExists(atPath: managedJpg.path)
+                && !fm.fileExists(atPath: managedPng.path)
+                && fm.fileExists(atPath: unrelatedTxt.path)
+                && fm.fileExists(atPath: unrelatedJpg.path)
+                && fm.fileExists(atPath: nestedFile.path)
+            TestRunner.check(
+                cacheSafeOK,
+                "Clearing ViewerPreviews deletes only managed v2_ preview files and preserves unrelated files and subfolders",
+                "cleared=\(cleared) txt=\(fm.fileExists(atPath: unrelatedTxt.path)) photo=\(fm.fileExists(atPath: unrelatedJpg.path)) nested=\(fm.fileExists(atPath: nestedFile.path))"
+            )
+
+            // (2) Staged download failure leaves permanent archive untouched; move failure keeps staged files
+            //     so retrying delivers them directly without losing files or polluting history.
+            let dlStaging = tmp.appendingPathComponent("Staging", isDirectory: true)
+            let dlBin = tmp.appendingPathComponent("Bin", isDirectory: true)
+            let dlDest = tmp.appendingPathComponent("Dest", isDirectory: true)
+            let permArchive = tmp.appendingPathComponent("perm_archive.txt")
+            try fm.createDirectory(at: dlDest, withIntermediateDirectories: true)
+            let dm = DownloadManager(stagingRoot: dlStaging, managedBinDir: dlBin, startBackgroundTasks: false)
+
+            // 2a: Download exits non-zero after writing to staging archive -> permanent archive stays untouched.
+            let failJob = DownloadJob(sourceURL: "https://example.com/album", resolvedEngine: .galleryDl, destinationFolder: dlDest, stageLocally: true, saveMetadata: false)
+            dm.jobs.append(failJob)
+            let failAttempt = UUID()
+            dm.activeAttemptByJob[failJob.id] = failAttempt
+            let failPaths = DownloadManager.attemptPaths(in: dlStaging, attemptID: failAttempt)
+            try fm.createDirectory(at: failPaths.workDir, withIntermediateDirectories: true)
+            DownloadManager.prepareStagingArchive(permanentArchive: permArchive, stagingArchive: failPaths.stagingArchive)
+            try "flickr 1001\n".write(to: failPaths.stagingArchive, atomically: true, encoding: .utf8)
+            await dm.handleCompletion(id: failJob.id, attemptID: failAttempt, exitCode: 1, workDir: failPaths.workDir, stagingArchive: failPaths.stagingArchive, permanentArchive: permArchive)
+            let permUntouchedOnFail = !fm.fileExists(atPath: permArchive.path)
+
+            // 2b: Download succeeds (exitCode 0) but destination is unavailable -> staged files preserved & delivered on retry.
+            let blockedDest = tmp.appendingPathComponent("ReconnectDest", isDirectory: true)
+            try Data("blocker".utf8).write(to: blockedDest) // blocks directory creation until destination recovers
+            let moveJob = DownloadJob(sourceURL: "https://example.com/v1", resolvedEngine: .ytDlp, destinationFolder: blockedDest, stageLocally: true, saveMetadata: false)
+            dm.jobs.append(moveJob)
+            let moveAttempt = UUID()
+            dm.activeAttemptByJob[moveJob.id] = moveAttempt
+            let movePaths = DownloadManager.attemptPaths(in: dlStaging, attemptID: moveAttempt)
+            try fm.createDirectory(at: movePaths.workDir, withIntermediateDirectories: true)
+            let stagedMedia = movePaths.workDir.appendingPathComponent("clip.mp4")
+            try Data("video-bytes".utf8).write(to: stagedMedia)
+            try "youtube abc123\n".write(to: movePaths.stagingArchive, atomically: true, encoding: .utf8)
+            await dm.handleCompletion(id: moveJob.id, attemptID: moveAttempt, exitCode: 0, workDir: movePaths.workDir, stagingArchive: movePaths.stagingArchive, permanentArchive: permArchive)
+            let preservedAfterMoveFail = dm.pendingMoveByJob[moveJob.id] != nil
+                && fm.fileExists(atPath: stagedMedia.path)
+                && !fm.fileExists(atPath: permArchive.path)
+            // Make destination reachable again and retry: delivers staged file & commits archive!
+            try fm.removeItem(at: blockedDest)
+            dm.retryJob(moveJob.id)
+            // Wait briefly for the local copy Task to finish.
+            for _ in 0..<40 {
+                if dm.jobs.first(where: { $0.id == moveJob.id })?.status == .completed { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let deliveredOnRetry = dm.jobs.first(where: { $0.id == moveJob.id })?.status == .completed
+                && fm.fileExists(atPath: blockedDest.appendingPathComponent("clip.mp4").path)
+                && ((try? String(contentsOf: permArchive, encoding: .utf8)) ?? "").contains("youtube abc123")
+            TestRunner.check(
+                permUntouchedOnFail && preservedAfterMoveFail && deliveredOnRetry,
+                "Failed downloads never pollute permanent archive, and retrying a failed move delivers staged files safely",
+                "untouched=\(permUntouchedOnFail) preserved=\(preservedAfterMoveFail) delivered=\(deliveredOnRetry)"
+            )
+
+            // (3) Cancelling attempt 1 and immediately retrying attempt 2 isolates temp directories and ignores stale callbacks.
+            var raceJob = DownloadJob(sourceURL: "https://example.com/race", resolvedEngine: .ytDlp, destinationFolder: dlDest, stageLocally: true, saveMetadata: false)
+            raceJob.status = .downloading
+            dm.jobs.append(raceJob)
+            let attempt1 = UUID()
+            let attempt2 = UUID()
+            let paths1 = DownloadManager.attemptPaths(in: dlStaging, attemptID: attempt1)
+            let paths2 = DownloadManager.attemptPaths(in: dlStaging, attemptID: attempt2)
+            try fm.createDirectory(at: paths1.workDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: paths2.workDir, withIntermediateDirectories: true)
+            try Data("new-attempt".utf8).write(to: paths2.workDir.appendingPathComponent("part2.mp4"))
+            // Simulate attempt 2 now active when attempt 1's stale terminationHandler arrives with exit code 15.
+            dm.activeAttemptByJob[raceJob.id] = attempt2
+            await dm.handleCompletion(id: raceJob.id, attemptID: attempt1, exitCode: 15, workDir: paths1.workDir, stagingArchive: paths1.stagingArchive, permanentArchive: permArchive)
+            let raceIsolatedOK = paths1.workDir != paths2.workDir
+                && dm.activeAttemptByJob[raceJob.id] == attempt2
+                && dm.jobs.first(where: { $0.id == raceJob.id })?.status == .downloading
+                && fm.fileExists(atPath: paths2.workDir.appendingPathComponent("part2.mp4").path)
+            TestRunner.check(
+                raceIsolatedOK,
+                "Cancelled download attempt uses isolated staging directory and its stale completion never interferes with a retry",
+                "isolated=\(raceIsolatedOK)"
+            )
+
+            // (4) Exact full-res alpha detection catches an 8x8 transparent detail inside a 2048x2048 PNG
+            //     (and keeps fully opaque 2048x2048 images false so screenshots stay compact JPEGs).
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            func make2048Image(transparentHole: Bool) -> CGImage {
+                let ctx = CGContext(data: nil, width: 2048, height: 2048, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+                ctx.setFillColor(CGColor(colorSpace: cs, components: [0.2, 0.4, 0.8, 1.0])!)
+                ctx.fill(CGRect(x: 0, y: 0, width: 2048, height: 2048))
+                if transparentHole {
+                    ctx.clear(CGRect(x: 1000, y: 1000, width: 8, height: 8))
+                }
+                return ctx.makeImage()!
+            }
+            let opaque2048 = make2048Image(transparentHole: false)
+            let hole2048 = make2048Image(transparentHole: true)
+            let holePNGURL = tmp.appendingPathComponent("tiny_hole_2048.png")
+            let dest = CGImageDestinationCreateWithURL(holePNGURL as CFURL, "public.png" as CFString, 1, nil)!
+            CGImageDestinationAddImage(dest, hole2048, nil)
+            CGImageDestinationFinalize(dest)
+            let cropRes = LightboxView.exportCroppedOriginal(from: holePNGURL, cropRect: CropGeometry.full, rotationDegrees: 0, brightness: 0, contrast: 1, saturation: 1)
+            var croppedKeptPNG = false
+            if case .success(let outURL) = cropRes {
+                croppedKeptPNG = outURL.pathExtension.lowercased() == "png"
+            }
+            // Also exercise the 16-bit strip-based fallback path on a 512x512 image with a 4x4 hole in strip 2.
+            func make16BitImage(transparentHole: Bool) -> CGImage {
+                let ctx = CGContext(data: nil, width: 512, height: 512, bitsPerComponent: 16, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+                ctx.setFillColor(CGColor(colorSpace: cs, components: [0.3, 0.5, 0.7, 1.0])!)
+                ctx.fill(CGRect(x: 0, y: 0, width: 512, height: 512))
+                if transparentHole {
+                    ctx.clear(CGRect(x: 200, y: 100, width: 4, height: 4))
+                }
+                return ctx.makeImage()!
+            }
+            let opaque16 = make16BitImage(transparentHole: false)
+            let hole16 = make16BitImage(transparentHole: true)
+            let alphaExactOK = !ThumbnailCache.hasMeaningfulAlpha(opaque2048)
+                && ThumbnailCache.hasMeaningfulAlpha(hole2048)
+                && !ThumbnailCache.hasMeaningfulAlpha(opaque16)
+                && ThumbnailCache.hasMeaningfulAlpha(hole16)
+                && croppedKeptPNG
+            TestRunner.check(
+                alphaExactOK,
+                "Full-res alpha detection preserves PNG transparency for 8x8 details in 2048x2048 images (8-bit and 16-bit) while keeping opaque images false",
+                "opaque8=\(!ThumbnailCache.hasMeaningfulAlpha(opaque2048)) hole8=\(ThumbnailCache.hasMeaningfulAlpha(hole2048)) opaque16=\(!ThumbnailCache.hasMeaningfulAlpha(opaque16)) hole16=\(ThumbnailCache.hasMeaningfulAlpha(hole16)) keptPNG=\(croppedKeptPNG)"
+            )
+        } catch {
+            TestRunner.check(false, "Audit regression test setup", "\(error)")
         }
 
         // 28. Scoped invalidation (favorites/virtual folders) & search LRU preservation + cached sidebar counts

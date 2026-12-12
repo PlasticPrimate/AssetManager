@@ -333,7 +333,7 @@ actor ThumbnailCache {
     nonisolated static let smallTier = 560
     nonisolated static let largeTier = 1600
     nonisolated static let gridTiers = [smallTier, largeTier]
-    private nonisolated static let cacheFilePrefix = "v2_"
+    nonisolated static let cacheFilePrefix = "v2_"
     private nonisolated static let hexTable: [UInt8] = Array("0123456789abcdef".utf8)
 
     private nonisolated let microMemoryCache = MicroImageMap(maxCount: 25_000)
@@ -412,14 +412,6 @@ actor ThumbnailCache {
         let w = size.width * scale, h = size.height * scale
         let needed = r >= 1 ? max(w, h * r) : max(h, w / r)
         return needed <= CGFloat(smallTier) ? smallTier : largeTier
-    }
-
-    /// Instant RAM lookup: the sharpest grid preview already decoded, up to `tier` (560 or 1,600).
-    nonisolated func cachedGridThumbnail(for item: AssetItem, upTo tier: Int) -> NSImage? {
-        for size in Self.gridTiers.reversed() where size <= tier {
-            if let mem = memoryCache(for: size).object(forKey: cacheKey(for: item, size: size)) { return mem }
-        }
-        return nil
     }
 
     /// Instant RAM lookup for the tiny ~80px micro-thumbnail (0ms RAM bitmap hit, or ~0.15ms synchronous
@@ -1028,8 +1020,10 @@ actor ThumbnailCache {
         }
     }
 
-    /// Fast (<0.2ms) check for whether an image actually has see-through pixels, so opaque PNG screenshots
-    /// stay compact JPEGs while stickers and transparent PNGs stay transparent.
+    /// Exact full-resolution check for whether an image actually has any see-through pixel, so opaque
+    /// PNG screenshots stay compact JPEGs while stickers and PNGs with even tiny (e.g. 1×1 or 8×8)
+    /// transparent regions preserve PNG transparency. Zero-copy direct byte scan for standard 32-bit
+    /// buffers, with a bounded-memory full-resolution RGBA8 strip fallback for 16-bit/exotic formats.
     nonisolated static func hasMeaningfulAlpha(_ cgImage: CGImage) -> Bool {
         switch cgImage.alphaInfo {
         case .none, .noneSkipFirst, .noneSkipLast:
@@ -1037,26 +1031,75 @@ actor ThumbnailCache {
         default:
             break
         }
-        let sampleW = min(cgImage.width, 128)
-        let sampleH = min(cgImage.height, 128)
-        guard sampleW > 0, sampleH > 0 else { return false }
-        var pixels = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: sampleW,
-            height: sampleH,
-            bitsPerComponent: 8,
-            bytesPerRow: sampleW * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return false }
-        ctx.interpolationQuality = .low
-        ctx.setBlendMode(.copy)
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
-        for i in stride(from: 3, to: pixels.count, by: 4) {
-            if pixels[i] < 250 { return true }
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return false }
+
+        if cgImage.bitsPerComponent == 8 && cgImage.bitsPerPixel == 32,
+           let alphaOffset = alphaByteOffset(for: cgImage.alphaInfo, bitmapInfo: cgImage.bitmapInfo),
+           let cfData = cgImage.dataProvider?.data,
+           let ptr = CFDataGetBytePtr(cfData) {
+            let bytesPerRow = cgImage.bytesPerRow
+            let totalBytes = CFDataGetLength(cfData)
+            if bytesPerRow >= width * 4 && bytesPerRow * (height - 1) + width * 4 <= totalBytes {
+                for y in 0..<height {
+                    var idx = y * bytesPerRow + alphaOffset
+                    let end = y * bytesPerRow + width * 4
+                    while idx < end {
+                        if ptr[idx] < 255 { return true }
+                        idx += 4
+                    }
+                }
+                return false
+            }
+        }
+
+        // Exact full-resolution fallback for 16-bit/float/indexed formats, rendered in horizontal
+        // RGBA8 strips so memory stays bounded even for very large images while checking every pixel.
+        let stripHeight = min(height, 256)
+        let bytesPerRow = width * 4
+        var rgba = [UInt8](repeating: 255, count: bytesPerRow * stripHeight)
+        let rgbSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        var stripY = 0
+        while stripY < height {
+            let rows = min(stripHeight, height - stripY)
+            guard let slice = cgImage.cropping(to: CGRect(x: 0, y: stripY, width: width, height: rows)),
+                  let ctx = CGContext(
+                      data: &rgba,
+                      width: width,
+                      height: rows,
+                      bitsPerComponent: 8,
+                      bytesPerRow: bytesPerRow,
+                      space: rgbSpace,
+                      bitmapInfo: bitmapInfo
+                  ) else { return true }
+            ctx.setBlendMode(.copy)
+            ctx.draw(slice, in: CGRect(x: 0, y: 0, width: width, height: rows))
+            let byteCount = bytesPerRow * rows
+            var idx = 3
+            while idx < byteCount {
+                if rgba[idx] < 255 { return true }
+                idx += 4
+            }
+            stripY += rows
         }
         return false
+    }
+
+    private nonisolated static func alphaByteOffset(for alphaInfo: CGImageAlphaInfo, bitmapInfo: CGBitmapInfo) -> Int? {
+        let order = bitmapInfo.intersection(.byteOrderMask)
+        let isLittle = (order == .byteOrder32Little)
+        let isBigOrDefault = (order == .byteOrder32Big || order == CGBitmapInfo(rawValue: 0))
+        guard isLittle || isBigOrDefault else { return nil }
+        switch alphaInfo {
+        case .premultipliedLast, .last:
+            return isLittle ? 0 : 3
+        case .premultipliedFirst, .first:
+            return isLittle ? 3 : 0
+        default:
+            return nil
+        }
     }
 
     nonisolated static let legacyLargeSweepKey = "AssetManager.didSweepLegacyLargeThumbnails.v1"

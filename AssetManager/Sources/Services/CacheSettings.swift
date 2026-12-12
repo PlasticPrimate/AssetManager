@@ -140,7 +140,6 @@ final class CacheSettingsStore {
     var customBasePath: String?
     var stats = CacheStorageStats()
     var isRefreshingStats = false
-    var statusMessage: String?
 
     var effectiveBaseDirectory: URL {
         if let customBasePath, !customBasePath.isEmpty {
@@ -251,16 +250,41 @@ final class CacheSettingsStore {
         let dir = viewerCacheDirectory
         ThumbnailCache.shared.clearViewerMemoryCache()
         await Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
-            for url in urls {
-                try? fm.removeItem(at: url)
-            }
+            _ = Self.clearManagedFiles(in: dir)
         }.value
         await refreshStats()
     }
 
     // MARK: - Pure File Helpers (Testable Offline)
+
+    /// Strict ownership check so cache clearing, pruning, stats, and moves ONLY ever touch
+    /// AssetManager's own `v2_*.jpg` / `v2_*.png` preview files—never unrelated user files or subfolders.
+    nonisolated static func isManagedPreviewFile(_ url: URL) -> Bool {
+        guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              vals.isRegularFile == true,
+              vals.isSymbolicLink != true else { return false }
+        let name = url.lastPathComponent
+        guard name.hasPrefix(ThumbnailCache.cacheFilePrefix) else { return false }
+        let ext = url.pathExtension.lowercased()
+        return ext == "jpg" || ext == "png"
+    }
+
+    @discardableResult
+    nonisolated static func clearManagedFiles(in dir: URL) -> Int {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var removed = 0
+        for url in urls where isManagedPreviewFile(url) {
+            if (try? fm.removeItem(at: url)) != nil {
+                removed += 1
+            }
+        }
+        return removed
+    }
 
     /// If the user picked `.../ViewerPreviews` directly, normalize to its parent so we never nest `ViewerPreviews/ViewerPreviews`.
     nonisolated static func normalizedCacheBase(_ url: URL) -> URL {
@@ -295,21 +319,20 @@ final class CacheSettingsStore {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
             at: dir,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else { return (0, 0) }
         var total: Int64 = 0
         var count = 0
-        for url in urls {
-            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                  vals.isRegularFile == true else { continue }
+        for url in urls where isManagedPreviewFile(url) {
+            guard let vals = try? url.resourceValues(forKeys: [.fileSizeKey]) else { continue }
             total += Int64(vals.fileSize ?? 0)
             count += 1
         }
         return (total, count)
     }
 
-    /// Removes oldest-modified files in `dir` once total size exceeds `limitBytes` (0 = unlimited).
+    /// Removes oldest-modified managed preview files in `dir` once total size exceeds `limitBytes` (0 = unlimited).
     /// When `targetRatio < 1.0` (e.g. `0.85` for background pruning), prunes down to `limitBytes * targetRatio`
     /// to leave headroom so subsequent writes don't trigger repeated full-directory scans.
     @discardableResult
@@ -322,7 +345,7 @@ final class CacheSettingsStore {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
             at: dir,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) else { return (0, 0) }
 
@@ -333,9 +356,8 @@ final class CacheSettingsStore {
         }
         var entries: [Entry] = []
         var totalBytes: Int64 = 0
-        for url in urls {
-            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
-                  vals.isRegularFile == true else { continue }
+        for url in urls where isManagedPreviewFile(url) {
+            guard let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else { continue }
             let sz = Int64(vals.fileSize ?? 0)
             totalBytes += sz
             entries.append(Entry(url: url, size: sz, mtime: vals.contentModificationDate ?? .distantPast))
@@ -360,8 +382,12 @@ final class CacheSettingsStore {
 
     private nonisolated static func moveContents(from oldDir: URL, to newDir: URL) {
         let fm = FileManager.default
-        guard let urls = try? fm.contentsOfDirectory(at: oldDir, includingPropertiesForKeys: nil) else { return }
-        for src in urls {
+        guard let urls = try? fm.contentsOfDirectory(
+            at: oldDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        for src in urls where isManagedPreviewFile(src) {
             let dst = newDir.appendingPathComponent(src.lastPathComponent)
             if fm.fileExists(atPath: dst.path) {
                 try? fm.removeItem(at: src)

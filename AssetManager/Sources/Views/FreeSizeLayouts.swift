@@ -349,13 +349,6 @@ struct SliceTree: Sendable {
         return build(range.lowerBound, range.upperBound - 1)
     }
 
-    static func random(range: Range<Int>, rng: inout SeededRandom) -> SliceTree {
-        var nodes: [Node] = []
-        nodes.reserveCapacity(range.count * 2)
-        let root = buildRandom(range: range, rng: &rng, into: &nodes)
-        return SliceTree(nodes: nodes, root: root, range: range)
-    }
-
     /// Height = a·width + b for every node (children come before parents in `nodes`).
     private static func fillTerms(
         nodes: [Node], ratios: [CGFloat], spacing: CGFloat, into t: inout [(a: CGFloat, b: CGFloat)]

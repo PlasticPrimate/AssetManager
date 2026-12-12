@@ -186,7 +186,7 @@ struct AssetTileView: View, Equatable {
         .task(id: "\(item.id)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSinceReferenceDate))|\(isInViewport ? previewTier : 0)") {
             let base = ThumbnailCache.smallTier
             guard isInViewport else {
-                if library.drag.draggingID != item.id && library.drag.hiddenID != item.id,
+                if library.drag.draggingID != item.id && !library.drag.hiddenIDs.contains(item.id),
                    loadedTier > base,
                    let quick = ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: base),
                    quick !== thumbnail {
@@ -255,6 +255,12 @@ struct GridDragOverlay: View {
                     .strokeBorder(StudioTheme.borderStrong, lineWidth: 1)
                     .frame(width: src.width, height: src.height)
                     .offset(x: src.minX, y: src.minY)
+            }
+            ForEach(Array(controller.companionSourceFrames.enumerated()), id: \.offset) { _, frame in
+                RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                    .strokeBorder(StudioTheme.borderStrong, lineWidth: 1)
+                    .frame(width: frame.width, height: frame.height)
+                    .offset(x: frame.minX, y: frame.minY)
             }
 
         }

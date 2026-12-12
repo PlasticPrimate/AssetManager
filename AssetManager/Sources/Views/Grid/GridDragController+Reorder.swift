@@ -97,6 +97,52 @@ extension GridDragController {
         )
         let inputs = layoutInputs(for: items, listVersion: library.listVersion)
         guard let idx = resolved.indexByID[itemID], idx < resolved.result.frames.count else { return }
+
+        // Build up to 4 visual companion cards for multi-drag so selected cards visibly flock from
+        // their grid slots into a fanned deck behind the lead card (prioritizing visible, nearby cards).
+        var companions: [LiftedCompanion] = []
+        if draggedAssetIDs.count > 1 {
+            let leadFrame = resolved.result.frames[idx]
+            let leadCenter = CGPoint(x: leadFrame.midX, y: leadFrame.midY)
+            var candidates: [(id: String, idx: Int, frame: CGRect, isVisible: Bool, distSq: CGFloat)] = []
+            for otherID in draggedAssetIDs where otherID != itemID {
+                guard let cIdx = resolved.indexByID[otherID], cIdx < resolved.result.frames.count else { continue }
+                let cf = resolved.result.frames[cIdx]
+                let globalRect = CGRect(
+                    x: layoutOrigin.x + cf.minX,
+                    y: layoutOrigin.y + cf.minY,
+                    width: cf.width,
+                    height: cf.height
+                )
+                let visible = gridViewport == .zero || gridViewport.intersects(globalRect)
+                let dx = cf.midX - leadCenter.x
+                let dy = cf.midY - leadCenter.y
+                candidates.append((otherID, cIdx, cf, visible, dx * dx + dy * dy))
+            }
+            candidates.sort { a, b in
+                if a.isVisible != b.isVisible { return a.isVisible }
+                return a.distSq < b.distSq
+            }
+            let fanSlots: [(CGSize, Double)] = [
+                (CGSize(width: -11, height: 6), -5.0),
+                (CGSize(width: 11, height: 8), 4.5),
+                (CGSize(width: -6, height: 13), -2.5),
+                (CGSize(width: 7, height: 15), 3.0)
+            ]
+            for (slotIdx, cand) in candidates.prefix(fanSlots.count).enumerated() {
+                let (offset, angle) = fanSlots[slotIdx]
+                companions.append(LiftedCompanion(
+                    id: cand.id,
+                    image: dragImage(for: items[cand.idx]),
+                    homeLayoutFrame: cand.frame,
+                    stackOffset: offset,
+                    stackRotation: angle
+                ))
+            }
+        }
+        liftedCompanions = companions
+        companionSourceFrames = companions.map(\.homeLayoutFrame)
+
         beginDragResolved(
             itemID: itemID,
             idx: idx,
@@ -205,6 +251,7 @@ extension GridDragController {
         settleToken = UUID()
         didCommit = false
         settleTarget = nil
+        settleStartOrigin = nil
         settleClip = nil
         isOutsideWindow = false
         dragDelta = .zero
@@ -218,6 +265,7 @@ extension GridDragController {
         )
         compactSize = Self.compactPreviewSize(tileWidth: tileSize.width, aspectRatio: ratios[idx])
         hiddenID = itemID
+        hiddenIDs = Set([itemID] + liftedCompanions.map(\.id))
         grabPoint = grab
         startEdgeScrolling()
     }
@@ -227,6 +275,7 @@ extension GridDragController {
     /// The new order of the pictures on screen, and in Masonry every picture's column after the move
     /// (only the moved one changes).
     func commitDrop() -> (newOrder: [String], columns: [String: Int]?, columnCount: Int)? {
+        guard !isMultiDrag else { return nil }
         guard let id = draggingID, let src = sourceIndex, let position = targetIndex else { return nil }
         guard let landing = landingFrame ?? computeLandingFrame(srcIdx: src, position: position, column: targetColumn) else {
             return nil
@@ -303,7 +352,12 @@ extension GridDragController {
 
     private func settle(into layoutFrame: CGRect, clip: SettleClip) {
         stopEdgeScrolling()
+        settleStartOrigin = CGPoint(
+            x: liftStartOrigin.x + dragDelta.width,
+            y: liftStartOrigin.y + dragDelta.height
+        )
         sourceFrame = nil
+        companionSourceFrames = []
         landingFrame = nil
         targetIndex = nil
         let target = CGRect(
@@ -370,6 +424,7 @@ extension GridDragController {
     }
 
     func updateDrop(at point: CGPoint) {
+        guard !isMultiDrag else { return }
         let count = snapshotFrames.count
         guard settleTarget == nil, let srcIdx = sourceIndex, count > 1 else { return }
 
@@ -456,8 +511,12 @@ extension GridDragController {
         settleToken = UUID()
         didCommit = false
         hiddenID = nil
+        hiddenIDs = []
+        liftedCompanions = []
+        companionSourceFrames = []
         liftImage = nil
         settleTarget = nil
+        settleStartOrigin = nil
         settleClip = nil
         isOutsideWindow = false
         dragDelta = .zero

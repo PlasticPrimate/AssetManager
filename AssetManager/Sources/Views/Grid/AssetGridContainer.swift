@@ -162,7 +162,7 @@ struct GridContent: View, Equatable {
         let hoveredID = dragController.hoveredID
         let hoveredStep = dragController.hoveredStep
         let isDragging = dragController.draggingID != nil
-        let hiddenID = dragController.hiddenID
+        let hiddenIDs = dragController.hiddenIDs
         let glideHidden = dragController.glideHidden
         let cached = resolveCachedLayout(
             items: items, mode: mode, columns: renderedColumns, settledWidth: settledWidth
@@ -238,8 +238,8 @@ struct GridContent: View, Equatable {
         )
         let low = buildRange.low
         let high = buildRange.high
-        let pinned: Set<String> = (dragController.draggingID != nil || dragController.hiddenID != nil)
-            ? Set([dragController.draggingID, dragController.hiddenID].compactMap { $0 })
+        let pinned: Set<String> = (dragController.draggingID != nil || !dragController.hiddenIDs.isEmpty)
+            ? dragController.hiddenIDs.union([dragController.draggingID].compactMap { $0 })
             : []
         let keep: Set<String> = Date() < dragController.switchUntil ? dragController.glideKeepBuilt : []
         let resizeKeep: Set<Int> = Date() < dragController.resizeKeepUntil ? dragController.resizeKeepIndices : []
@@ -298,7 +298,7 @@ struct GridContent: View, Equatable {
                     isSelected: selectedIDs.contains(item.id),
                     isHovered: cardHovered,
                     hoveredStep: cardHovered ? hoveredStep : nil,
-                    isHidden: item.id == hiddenID || (!glideHidden.isEmpty && glideHidden.contains(item.id)),
+                    isHidden: hiddenIDs.contains(item.id) || (!glideHidden.isEmpty && glideHidden.contains(item.id)),
                     isInViewport: zone == .visible,
                     initialZone: zone
                 )

@@ -1592,6 +1592,33 @@ struct AssetManagerTestMain {
                 "GridInteractionNSView blocks window background dragging and offsets card frames by outer contentInset",
                 "canMove=\(interactionView.mouseDownCanMoveWindow) firstFrame=\(String(describing: firstFrame))"
             )
+
+            // Multi-drag builds up to 4 fanned companions, hides all lifted cards, never reorders a single
+            // item when dropped back on the grid, and triggers the release settle animation on cancel.
+            msLib.drag.beginDrag(
+                itemID: msItems[0].id,
+                draggedIDs: msItems.map(\.id),
+                library: msLib,
+                image: nil,
+                grab: CGPoint(x: 40, y: 40)
+            )
+            let companionsBuilt = msLib.drag.isMultiDrag
+                && msLib.drag.liftedCompanions.count == 4
+                && msLib.drag.hiddenIDs.count == 5
+                && msLib.drag.companionSourceFrames.count == 4
+            msLib.drag.dragDelta = CGSize(width: 120, height: 80)
+            msLib.drag.updateDrop(at: CGPoint(x: 450, y: 200))
+            let noReorderTarget = msLib.drag.targetIndex == nil && msLib.drag.commitDrop() == nil
+            msLib.drag.dragSessionEnded(operation: [])
+            let releaseSettling = msLib.drag.settleTarget != nil
+                && msLib.drag.settleStartOrigin != nil
+                && msLib.drag.companionSourceFrames.isEmpty
+            msLib.drag.endDrag()
+            TestRunner.check(
+                companionsBuilt && noReorderTarget && releaseSettling && msLib.drag.hiddenIDs.isEmpty && msLib.drag.liftedCompanions.isEmpty,
+                "Multi-drag gathers up to 4 companions, blocks single-card grid reorder, and runs release settle on cancel",
+                "built=\(companionsBuilt) noReorder=\(noReorderTarget) settle=\(releaseSettling)"
+            )
         }
 
         // 25. O(1)/O(log N) indicesInBand & hitTestFrame match brute-force exactly across all 4 layout modes

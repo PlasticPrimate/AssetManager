@@ -15,10 +15,25 @@ extension NSPasteboard.PasteboardType {
 @MainActor
 @Observable
 final class GridDragController {
+    struct LiftedCompanion: Identifiable {
+        let id: String
+        let image: NSImage?
+        /// Home frame in grid layout coordinates (matches `sourceFrame`), so `layoutOrigin + homeLayoutFrame`
+        /// stays accurate even if the grid scrolled during the drag.
+        let homeLayoutFrame: CGRect
+        /// Fanned deck offset relative to the lead card's origin when gathered.
+        let stackOffset: CGSize
+        /// Fanned deck rotation in degrees when gathered.
+        let stackRotation: Double
+    }
+
     var draggingID: String?
     /// All asset IDs carried by the active drag (1 for single drag, >1 when dragging a multi-selection).
     var draggedAssetIDs: [String] = []
+    var isMultiDrag: Bool { draggedAssetIDs.count > 1 }
     var sourceFrame: CGRect?
+    /// Empty-slot outlines for companion cards lifted into a multi-drag stack.
+    var companionSourceFrames: [CGRect] = []
     var targetIndex: Int?
     var targetColumn: Int?
     var landingFrame: CGRect?
@@ -26,6 +41,10 @@ final class GridDragController {
     // MARK: Atelier-style lifted tile (drawn by the app, not by the system drag image)
     /// The tile hidden in the grid while its lifted copy is carried.
     var hiddenID: String?
+    /// All tiles hidden in the grid while lifted (lead card + fanned companions in multi-drag).
+    var hiddenIDs: Set<String> = []
+    /// Trailing cards that flock from their grid slots into a fanned deck behind the lead card.
+    var liftedCompanions: [LiftedCompanion] = []
     var liftImage: NSImage?
     var liftSize: CGSize = .zero
     /// Pointer travel since mouse-down, in SwiftUI points (y down). Changes on every mouse move:
@@ -34,6 +53,8 @@ final class GridDragController {
     var isOutsideWindow = false
     /// When set, the lifted tile glides here (global coordinates) and straightens out.
     var settleTarget: CGRect?
+    /// Lead card's global origin at the moment release/settle begins (anchors companion fan-back).
+    var settleStartOrigin: CGPoint?
     /// Global origin of the tile when it was picked up.
     var liftStartOrigin: CGPoint = .zero
     /// Where on the tile it was grabbed (0–1), as a fraction of its size.

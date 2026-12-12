@@ -788,12 +788,18 @@ struct GridReorderDropDelegate: DropDelegate {
     let library: LibraryStore
 
     func dropEntered(info: DropInfo) {
+        guard !controller.isMultiDrag else { return }
         controller.updateDrop(at: info.location)
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
         guard controller.draggingID != nil else {
             return DropProposal(operation: .forbidden)
+        }
+        if controller.isMultiDrag {
+            // Multi-drag targets sidebar folders or external apps; dropping back on the grid
+            // cancels cleanly and fans the group back to their original slots without reordering.
+            return DropProposal(operation: .move)
         }
         controller.updateDrop(at: info.location)
         return DropProposal(operation: .move)
@@ -804,6 +810,7 @@ struct GridReorderDropDelegate: DropDelegate {
     }
 
     func performDrop(info: DropInfo) -> Bool {
+        if controller.isMultiDrag { return false }
         // No target (dropped back on its own slot): the drag session ends as failed and the tile flies home.
         guard let drop = controller.commitDrop() else { return false }
         withAnimation(GridDragController.reorderMotion) {
@@ -833,11 +840,61 @@ struct LiftedTileLayer: View {
     }
 }
 
+private struct LiftedCompanionCard: View, Animatable {
+    let image: NSImage?
+    let homeRect: CGRect
+    let targetRect: CGRect
+    let targetRotation: Double
+    let stackDepth: Int
+    var gatherProgress: CGFloat
+    let fileProgress: CGFloat
+
+    nonisolated var animatableData: CGFloat {
+        get { gatherProgress }
+        set { gatherProgress = newValue }
+    }
+
+    var body: some View {
+        let t = gatherProgress
+        let clamped = min(1, max(0, t))
+        let x = homeRect.minX + (targetRect.minX - homeRect.minX) * t
+        let y = homeRect.minY + (targetRect.minY - homeRect.minY) * t
+        let w = max(1, homeRect.width + (targetRect.width - homeRect.width) * t)
+        let h = max(1, homeRect.height + (targetRect.height - homeRect.height) * t)
+        let rot = targetRotation * Double(t) * Double(1 - fileProgress)
+
+        Group {
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                StudioTheme.bgSurface
+            }
+        }
+        .frame(width: w, height: h)
+        .overlay(Color.black.opacity(0.08 * Double(stackDepth + 1) * Double(clamped)))
+        .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
+        .overlay(
+            RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                .stroke(Color.white.opacity(0.10 * Double(clamped)), lineWidth: 1)
+        )
+        .shadow(
+            color: .black.opacity(0.32 * Double(clamped) * Double(1 - fileProgress)),
+            radius: 14 * clamped,
+            y: 8 * clamped
+        )
+        .rotationEffect(.degrees(rot))
+        .offset(x: x, y: y)
+    }
+}
+
 private struct LiftedTile: View {
     let controller: GridDragController
     let layerOrigin: CGPoint
     let layerSize: CGSize
     @ViewState private var raised = false
+    @ViewState private var gatherProgress: CGFloat = 0
 
     /// How far the picture has turned into the small Mac file (0 = full picture, 1 = exactly the file
     /// preview macOS shows outside). It follows the pointer's distance to the window's left, right and top
@@ -882,41 +939,76 @@ private struct LiftedTile: View {
             y: layerOrigin.y + pointer.y - anchor.y * size.height
         )
         let lifted = raised && !settling
-
-        Group {
-            if let image = controller.liftImage {
-                Image(nsImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-            } else {
-                StudioTheme.bgSurface
-            }
-        }
-        .frame(width: size.width, height: size.height)
-        .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
-        .overlay(
-            // Blends into the file preview's border (white 35%, 2pt) as it becomes the file.
-            RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
-                .stroke(Color.white.opacity(0.10 + 0.25 * p), lineWidth: 1 + p)
+        let companions = controller.liftedCompanions
+        let leadStackOrigin = CGPoint(
+            x: (settling ? (controller.settleStartOrigin ?? globalOrigin).x : globalOrigin.x) - layerOrigin.x,
+            y: (settling ? (controller.settleStartOrigin ?? globalOrigin).y : globalOrigin.y) - layerOrigin.y
         )
-        .overlay(alignment: .topTrailing) {
-            if controller.draggedAssetIDs.count > 1 && !settling {
-                Text("\(controller.draggedAssetIDs.count)")
-                    .font(StudioTheme.ui(11, weight: .semibold))
-                    .foregroundStyle(Color.black)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(StudioTheme.accentFocus, in: Capsule())
-                    .shadow(color: .black.opacity(0.45), radius: 4, y: 2)
-                    .padding(8)
+        let badgeT = min(1, max(0, gatherProgress))
+
+        ZStack(alignment: .topLeading) {
+            ForEach(Array(companions.enumerated().reversed()), id: \.element.id) { idx, comp in
+                let homeRect = CGRect(
+                    x: controller.layoutOrigin.x + comp.homeLayoutFrame.minX - layerOrigin.x,
+                    y: controller.layoutOrigin.y + comp.homeLayoutFrame.minY - layerOrigin.y,
+                    width: comp.homeLayoutFrame.width,
+                    height: comp.homeLayoutFrame.height
+                )
+                let tuck = 1 - p
+                let targetRect = CGRect(
+                    x: leadStackOrigin.x + comp.stackOffset.width * tuck,
+                    y: leadStackOrigin.y + comp.stackOffset.height * tuck,
+                    width: size.width,
+                    height: size.height
+                )
+                LiftedCompanionCard(
+                    image: comp.image,
+                    homeRect: homeRect,
+                    targetRect: targetRect,
+                    targetRotation: comp.stackRotation,
+                    stackDepth: idx,
+                    gatherProgress: gatherProgress,
+                    fileProgress: p
+                )
             }
+
+            Group {
+                if let image = controller.liftImage {
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    StudioTheme.bgSurface
+                }
+            }
+            .frame(width: size.width, height: size.height)
+            .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
+            .overlay(
+                // Blends into the file preview's border (white 35%, 2pt) as it becomes the file.
+                RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                    .stroke(Color.white.opacity(0.10 + 0.25 * p), lineWidth: 1 + p)
+            )
+            .overlay(alignment: .topTrailing) {
+                if controller.draggedAssetIDs.count > 1 {
+                    Text("\(controller.draggedAssetIDs.count)")
+                        .font(StudioTheme.ui(11, weight: .semibold))
+                        .foregroundStyle(Color.black)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(StudioTheme.accentFocus, in: Capsule())
+                        .shadow(color: .black.opacity(0.45), radius: 4, y: 2)
+                        .padding(8)
+                        .scaleEffect(0.65 + 0.35 * badgeT)
+                        .opacity(Double(badgeT) * Double(1 - p * 0.5))
+                }
+            }
+            .shadow(color: .black.opacity(lifted ? 0.45 * (1 - p) : 0.0), radius: lifted ? 22 : 4, y: lifted ? 14 : 2)
+            .rotationEffect(.degrees(lifted ? 1.5 * (1 - p) : 0))
+            .scaleEffect(lifted ? 1 + 0.04 * (1 - p) : 1, anchor: anchor)
+            .offset(x: globalOrigin.x - layerOrigin.x, y: globalOrigin.y - layerOrigin.y)
         }
-        .shadow(color: .black.opacity(lifted ? 0.45 * (1 - p) : 0.0), radius: lifted ? 22 : 4, y: lifted ? 14 : 2)
-        .rotationEffect(.degrees(lifted ? 1.5 * (1 - p) : 0))
-        .scaleEffect(lifted ? 1 + 0.04 * (1 - p) : 1, anchor: anchor)
         // Outside the window macOS shows the file preview; by then this copy is the same size and spot.
         .opacity(controller.isOutsideWindow ? 0 : 1)
-        .offset(x: globalOrigin.x - layerOrigin.x, y: globalOrigin.y - layerOrigin.y)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .mask(alignment: .topLeading) {
             if let clip = controller.settleClip {
@@ -929,6 +1021,12 @@ private struct LiftedTile: View {
         }
         .onAppear {
             withAnimation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.18)) { raised = true }
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) { gatherProgress = 1 }
+        }
+        .onChange(of: settling) { _, isSettling in
+            if isSettling {
+                withAnimation(GridDragController.settleAnimation) { gatherProgress = 0 }
+            }
         }
     }
 }

@@ -21,11 +21,18 @@ struct GridScroller: View {
     @ViewState var crossfade: GridCrossfade?
     @ViewState var fadePhase: Double = 0
     @ViewState var fadeTarget: Double = 0
+    @ViewState var viewportHeight: CGFloat = 0
     var dragController: GridDragController { library.drag }
 
     var body: some View {
         ScrollView(.vertical) {
-                GridContent(library: library, columns: columns, window: window, isCrossfading: crossfade != nil)
+                GridContent(
+                    library: library,
+                    columns: columns,
+                    window: window,
+                    isCrossfading: crossfade != nil,
+                    minCanvasHeight: viewportHeight
+                )
                     .equatable()
                     .modifier(GlideShift(phase: glidePhase, target: glideTarget, delta: glideDelta))
                     .modifier(GridFadeIn(phase: fadePhase, target: fadeTarget,
@@ -48,6 +55,9 @@ struct GridScroller: View {
                 geo.frame(in: .global)
             } action: { rect in
                 dragController.gridViewport = rect
+                if abs(rect.height - viewportHeight) > 1 {
+                    viewportHeight = rect.height
+                }
             }
             .scrollPosition($scrollPosition)
             .onScrollGeometryChange(for: CGPoint.self) { geo in
@@ -143,7 +153,7 @@ struct GridScroller: View {
                 let visBot = band.visBot
                 let visH = max(300, visBot - visTop)
                 let scale = settled > 0 ? settled / liveHeight : 1
-                let isResizing = library.isWindowLiveResizing || abs(scale - 1) >= 0.02
+                let isResizing = library.isWindowLiveResizing || (settled > viewH && abs(scale - 1) >= 0.02)
                 let trigger: CGFloat = isResizing ? 80 : min(visH * 0.15, 160)
                 let curKey = library.currentViewKey
                 if let cur = dragController.builtWindow,

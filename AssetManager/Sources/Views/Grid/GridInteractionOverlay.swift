@@ -6,21 +6,25 @@ import UniformTypeIdentifiers
 /// tracking areas, and context menus with ONE NSView hit-testing against the cached layout frames).
 struct GridInteractionOverlay: NSViewRepresentable {
     let library: LibraryStore
+    var contentInset: CGSize = .zero
 
     func makeNSView(context: Context) -> GridInteractionNSView {
         let view = GridInteractionNSView()
         view.library = library
+        view.contentInset = contentInset
         TileFrames.registerGrid(view)
         return view
     }
 
     func updateNSView(_ nsView: GridInteractionNSView, context: Context) {
         nsView.library = library
+        nsView.contentInset = contentInset
         TileFrames.registerGrid(nsView)
     }
 
     final class GridInteractionNSView: NSView, NSDraggingSource, GridCardFrameProviding {
         var library: LibraryStore?
+        var contentInset: CGSize = .zero
 
         private var trackingArea: NSTrackingArea?
         private var pressedCard: (item: AssetItem, frame: CGRect)?
@@ -97,20 +101,21 @@ struct GridInteractionOverlay: NSViewRepresentable {
                 && cached?.key.columnMemoryVersion == library.columnMemoryVersion)
                 ? cached?.masonryPlan
                 : nil
+            let cardRect = rect.offsetBy(dx: -contentInset.width, dy: -contentInset.height)
             let candidates = AssetGalleryLayout.indicesInBand(
                 frames: frames,
                 mode: mode,
                 columns: cols,
                 spacing: 14,
                 masonryPlan: masonryPlan,
-                low: rect.minY,
-                high: rect.maxY
+                low: cardRect.minY,
+                high: cardRect.maxY
             )
             var intersected = Set<String>()
             intersected.reserveCapacity(candidates.count)
             var leadID: String?
             for i in candidates where i < count {
-                if frames[i].intersects(rect) {
+                if frames[i].intersects(cardRect) {
                     let id = items[i].id
                     intersected.insert(id)
                     leadID = id
@@ -211,7 +216,8 @@ struct GridInteractionOverlay: NSViewRepresentable {
             guard let library else { return [] }
             let items = library.filteredAssets
             guard !items.isEmpty else { return [] }
-            let w = bounds.width > 10 ? bounds.width : library.gridLayoutWidth
+            let innerW = bounds.width - contentInset.width * 2
+            let w = innerW > 10 ? innerW : library.gridLayoutWidth
             let mode = library.viewMode
             let cols = library.renderedGridColumns
             let colMemVer = mode == .masonry ? library.columnMemoryVersion : 0
@@ -284,7 +290,7 @@ struct GridInteractionOverlay: NSViewRepresentable {
             }
             guard let idx else { return nil }
             let frames = currentFrames()
-            return idx < frames.count ? frames[idx] : nil
+            return idx < frames.count ? frames[idx].offsetBy(dx: contentInset.width, dy: contentInset.height) : nil
         }
 
         private var lastHitIndex: Int?
@@ -305,8 +311,9 @@ struct GridInteractionOverlay: NSViewRepresentable {
                 && cached?.key.columnMemoryVersion == library.columnMemoryVersion)
                 ? cached?.masonryPlan
                 : nil
+            let cardPt = CGPoint(x: pt.x - contentInset.width, y: pt.y - contentInset.height)
             guard let i = AssetGalleryLayout.hitTestFrame(
-                at: pt,
+                at: cardPt,
                 frames: frames,
                 mode: mode,
                 columns: cols,
@@ -329,7 +336,7 @@ struct GridInteractionOverlay: NSViewRepresentable {
             } else {
                 role = nil
             }
-            return (i, items[i], frames[i], role)
+            return (i, items[i], frames[i].offsetBy(dx: contentInset.width, dy: contentInset.height), role)
         }
 
         override func mouseMoved(with event: NSEvent) {

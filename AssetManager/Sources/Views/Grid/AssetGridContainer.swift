@@ -138,6 +138,7 @@ struct GridContent: View, Equatable {
     let columns: Int
     let window: GridWindow
     let isCrossfading: Bool
+    let minCanvasHeight: CGFloat
     @Environment(\.displayScale) private var displayScale
     private var dragController: GridDragController { library.drag }
 
@@ -146,6 +147,7 @@ struct GridContent: View, Equatable {
             && lhs.columns == rhs.columns
             && lhs.window == rhs.window
             && lhs.isCrossfading == rhs.isCrossfading
+            && abs(lhs.minCanvasHeight - rhs.minCanvasHeight) < 0.5
     }
 
     var body: some View {
@@ -307,9 +309,6 @@ struct GridContent: View, Equatable {
         }
         .animation(nil, value: library.currentViewKey)
         .modifier(GridRevealModifier(token: library.gridRevealToken))
-        .overlay {
-            GridInteractionOverlay(library: library)
-        }
         .overlay(alignment: .topLeading) {
             GridDragOverlay(controller: dragController)
         }
@@ -335,6 +334,17 @@ struct GridContent: View, Equatable {
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
+        // Fill at least the visible viewport height and cover the outer 24/20pt margins so
+        // `GridInteractionOverlay` (`mouseDownCanMoveWindow = false`) catches marquee drags anywhere
+        // on the grid canvas (margins, gutters, and below the last row) instead of moving the window.
+        .frame(
+            maxWidth: .infinity,
+            minHeight: max(100, minCanvasHeight),
+            alignment: .topLeading
+        )
+        .overlay {
+            GridInteractionOverlay(library: library, contentInset: CGSize(width: 24, height: 20))
+        }
     }
 
     /// How cards glide to a new layout (the grid scrolls with the same curve, see keepTopCard(fromMode:)).

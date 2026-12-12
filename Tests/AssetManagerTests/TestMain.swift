@@ -1577,6 +1577,21 @@ struct AssetManagerTestMain {
                 "Multi-selection handles Shift-range pivot, Cmd-toggle, marquee replace/add/toggle, Shift+Arrow, Cmd+A, and batch favorites",
                 "fwd=\(rangeFwdOK) pivot=\(rangePivotOK) cmd=\(cmdAddOK && cmdRemOK) marq=\(marqReplaceOK && marqAddOK && marqToggleOK) shiftArr=\(shiftArrowOK) all=\(selectAllOK) fav=\(batchFavAddOK && batchFavRemOK) clear=\(clearOK)"
             )
+
+            // GridInteractionNSView covers the outer 24x20pt grid padding so drags in margins or
+            // below the last row start marquee selection instead of moving the window.
+            let interactionView = GridInteractionOverlay.GridInteractionNSView(frame: CGRect(x: 0, y: 0, width: 648, height: 800))
+            interactionView.library = msLib
+            interactionView.contentInset = CGSize(width: 24, height: 20)
+            let firstFrame = interactionView.cardFrameInGrid(for: msItems[0].id)
+            TestRunner.check(
+                !interactionView.mouseDownCanMoveWindow
+                    && firstFrame != nil
+                    && abs((firstFrame?.minX ?? -1) - 24) < 0.5
+                    && abs((firstFrame?.minY ?? -1) - 20) < 0.5,
+                "GridInteractionNSView blocks window background dragging and offsets card frames by outer contentInset",
+                "canMove=\(interactionView.mouseDownCanMoveWindow) firstFrame=\(String(describing: firstFrame))"
+            )
         }
 
         // 25. O(1)/O(log N) indicesInBand & hitTestFrame match brute-force exactly across all 4 layout modes

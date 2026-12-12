@@ -1507,6 +1507,27 @@ struct AssetManagerTestMain {
                 "OKLCH Color sort orders spectrum light->dark + neutrals last, preserves poster/sticker hues, persists in SQLite, and keeps sort strictly per-folder",
                 "spectrum=\(spectrumOK) posterSticker=\(posterAndStickerOK) persisted=\(persistedOK) libSort=\(libSortOK) perFolder=\(perFolderSortOK)"
             )
+
+            // Switching from a deep-scrolled tall folder (e.g. All Assets at y=2500) into a short folder
+            // (e.g. 1-item Favorites, settledHeight=320) must clamp `effectiveBuildRange` to the top so
+            // Favorites never renders a blank page.
+            let staleDeepWindow = GridWindow(low: 2000, high: 4300, basis: 320, viewKey: "favorites")
+            let favRange = AssetGalleryLayout.effectiveBuildRange(
+                window: staleDeepWindow,
+                settledHeight: 320,
+                visBand: (visTop: 0, visBot: 900),
+                anchorSettledFrame: nil,
+                viewportHeight: 900
+            )
+            let favFrames = [CGRect(x: 0, y: 0, width: 240, height: 280)]
+            let favBuilt = AssetGalleryLayout.indicesInBand(
+                frames: favFrames, mode: .uniform, columns: 4, low: favRange.low, high: favRange.high
+            )
+            TestRunner.check(
+                favRange.low == 0 && favRange.high >= 320 && favBuilt == [0],
+                "Switching from a deep-scrolled folder into a short folder (e.g. Favorites) clamps build range and never renders blank",
+                "range=\(favRange) built=\(favBuilt)"
+            )
         }
 
         // 25. O(1)/O(log N) indicesInBand & hitTestFrame match brute-force exactly across all 4 layout modes

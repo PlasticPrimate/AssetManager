@@ -123,8 +123,9 @@ struct GridScroller: View {
                           idx < cached.result.frames.count else { return (nil, 0) }
                     return (idx, anchor.ratio)
                 }()
+                let clampedOffsetY = min(max(0, geo.contentOffset.y), max(0, liveHeight - viewH))
                 let band = AssetGalleryLayout.resizeSafeSettledBand(
-                    liveOffsetY: geo.contentOffset.y,
+                    liveOffsetY: clampedOffsetY,
                     viewportHeight: viewH,
                     liveWidth: liveWidth,
                     liveHeight: liveHeight,

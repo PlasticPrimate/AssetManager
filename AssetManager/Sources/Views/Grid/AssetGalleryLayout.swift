@@ -474,6 +474,12 @@ struct AssetGalleryLayout: Layout {
                 high = max(high, anchorHigh)
             }
         }
+        // Never let a stale deep scroll offset from a taller previous folder push `low` past the bottom
+        // of a short folder (e.g. switching from scrolled All Assets into 1-item Favorites).
+        if settledHeight > 0 {
+            low = min(low, max(0, settledHeight - visH))
+            high = max(high, min(settledHeight, low + visH))
+        }
         return (low, high)
     }
 

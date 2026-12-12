@@ -699,3 +699,47 @@ struct CropBarTextButton: View {
         .onHover { isHovered = $0 }
     }
 }
+
+struct CropBarPrimaryButton: View {
+    let title: String
+    let isDisabled: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(StudioTheme.ui(11.5, weight: .medium))
+                .foregroundStyle(isDisabled ? StudioTheme.textMuted : StudioTheme.bgCanvas)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    isDisabled
+                        ? StudioTheme.bgChip
+                        : StudioTheme.textPrimary.opacity(isHovered ? 0.88 : 1.0),
+                    in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .onHover { isHovered = $0 }
+    }
+}
+
+/// Shared Studio Dark docked bottom tool-bar container used by both Crop and Edit panels.
+struct LightboxToolBarContainerModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
+                    .fill(StudioTheme.bgSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
+                            .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                    )
+            )
+    }
+}

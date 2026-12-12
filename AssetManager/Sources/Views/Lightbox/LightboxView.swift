@@ -95,11 +95,6 @@ struct LightboxView: View {
                 // Single continuous darkroom background shared by the stage and transparent filmstrip
                 // (never duplicated behind topBar or inside stageGeo, so exiting never splits into uneven opacity bands).
                 VStack(spacing: 0) {
-                    if !isChromeless && isEditBarVisible && asset.mediaType == .image {
-                        quickEditBar
-                            .transition(.opacity)
-                    }
-
                     // Main Stage + Optional Inspector
                     HStack(spacing: 0) {
                         GeometryReader { stageGeo in
@@ -177,6 +172,7 @@ struct LightboxView: View {
                             : (isClosingViewer
                                 ? HeroZoom.ChromeTiming.filmstripCloseOffset
                                 : (deferHeavyOpenChrome ? HeroZoom.ChromeTiming.filmstripOpenOffset : 0))
+                        let showsBottomToolBar = (isCropping || isEditBarVisible) && asset.mediaType == .image
                         ZStack {
                             Color.clear
                             filmstripView
@@ -184,17 +180,20 @@ struct LightboxView: View {
                                 // so 25+ individual thumbnail strokes don't stall Core Animation mid-flight.
                                 .compositingGroup()
                                 .offset(y: filmstripOffsetY)
-                                .opacity(hideFilmstrip || isCropping ? 0 : 1)
-                                .allowsHitTesting(!isCropping)
+                                .opacity(hideFilmstrip || showsBottomToolBar ? 0 : 1)
+                                .allowsHitTesting(!showsBottomToolBar)
                                 .animation(
                                     isClosingViewer
                                         ? HeroZoom.ChromeTiming.filmstripCloseAnimation
-                                        : (isCropping ? .easeOut(duration: 0.14) : HeroZoom.ChromeTiming.openFlightAnimation),
-                                    value: hideFilmstrip || isCropping
+                                        : (showsBottomToolBar ? .easeOut(duration: 0.14) : HeroZoom.ChromeTiming.openFlightAnimation),
+                                    value: hideFilmstrip || showsBottomToolBar
                                 )
 
                             if isCropping && asset.mediaType == .image {
                                 cropBar
+                                    .transition(.opacity)
+                            } else if isEditBarVisible && asset.mediaType == .image {
+                                quickEditBar
                                     .transition(.opacity)
                             }
                         }
@@ -445,6 +444,10 @@ struct LightboxView: View {
                         cropRect = CropGeometry.full
                         cropAspectPreset = .free
                         cropAspectPortrait = false
+                    } else if isEditBarVisible {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            isEditBarVisible = false
+                        }
                     } else if isChromeless {
                         setChromeless(false)
                     } else {
@@ -617,6 +620,12 @@ struct LightboxView: View {
                         tooltip: "Quick Edit & Adjustments"
                     ) {
                         withAnimation(.easeOut(duration: 0.14)) {
+                            if isCropping {
+                                isCropping = false
+                                cropRect = CropGeometry.full
+                                cropAspectPreset = .free
+                                cropAspectPortrait = false
+                            }
                             isEditBarVisible.toggle()
                         }
                     }
@@ -627,6 +636,9 @@ struct LightboxView: View {
                         tooltip: "Crop Image"
                     ) {
                         withAnimation(.easeOut(duration: 0.14)) {
+                            if isEditBarVisible {
+                                isEditBarVisible = false
+                            }
                             isCropping.toggle()
                             if isCropping {
                                 zoomScale = 1.0
@@ -664,73 +676,78 @@ struct LightboxView: View {
         }
     }
 
-    // MARK: - Quick Edit Bar (Non-destructive preview + Rotate / Open in Editor)
+    // MARK: - Quick Edit Bar (Matches Docked Studio Dark Crop Bar Visually)
 
     var quickEditBar: some View {
-        HStack(spacing: 18) {
-            adjustSlider("Brightness", value: $brightness, range: -0.4...0.4)
-            adjustSlider("Contrast", value: $contrast, range: 0.5...1.6)
-            adjustSlider("Saturation", value: $saturation, range: 0.0...2.0)
+        let isModified = abs(brightness) > 0.001
+            || abs(contrast - 1.0) > 0.001
+            || abs(saturation - 1.0) > 0.001
+            || Int(rotationDegrees.rounded()) % 360 != 0
 
-            Button {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    rotationDegrees = (rotationDegrees + 90).truncatingRemainder(dividingBy: 360)
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "rotate.right")
-                        .font(.system(size: 11))
-                    Text("Rotate")
-                        .font(StudioTheme.ui(11.5, weight: .medium))
-                }
-                .foregroundStyle(StudioTheme.textPrimary)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(StudioTheme.bgSurface, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
-            }
-            .buttonStyle(.plain)
+        return HStack(spacing: 10) {
+            HStack(spacing: 12) {
+                adjustSlider("Brightness", value: $brightness, defaultValue: 0.0, range: -0.4...0.4)
+                adjustSlider("Contrast", value: $contrast, defaultValue: 1.0, range: 0.5...1.6)
+                adjustSlider("Saturation", value: $saturation, defaultValue: 1.0, range: 0.0...2.0)
 
-            Spacer()
-
-            Button("Reset") {
-                withAnimation(.easeOut(duration: 0.14)) {
-                    brightness = 0.0
-                    contrast = 1.0
-                    saturation = 1.0
-                    rotationDegrees = 0.0
+                CropBarIconButton(
+                    systemName: "rotate.right",
+                    isActive: Int(rotationDegrees.rounded()) % 360 != 0,
+                    isDisabled: false,
+                    help: "Rotate 90° Clockwise"
+                ) {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        rotationDegrees = (rotationDegrees + 90).truncatingRemainder(dividingBy: 360)
+                    }
                 }
             }
-            .buttonStyle(.plain)
-            .font(StudioTheme.ui(11.5))
-            .foregroundStyle(StudioTheme.textSecondary)
+            .padding(.leading, 4)
 
-            Button("Open in Default Editor") {
-                NSWorkspace.shared.open(asset.url)
+            Rectangle()
+                .fill(StudioTheme.borderHairline)
+                .frame(width: 1, height: 14)
+
+            HStack(spacing: 8) {
+                if isModified {
+                    CropBarTextButton(title: "Reset", isDisabled: false) {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            brightness = 0.0
+                            contrast = 1.0
+                            saturation = 1.0
+                            rotationDegrees = 0.0
+                        }
+                    }
+                }
+
+                CropBarTextButton(title: "Done", isDisabled: false) {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        isEditBarVisible = false
+                    }
+                }
+
+                CropBarPrimaryButton(title: "Open in Editor", isDisabled: false) {
+                    NSWorkspace.shared.open(asset.url)
+                }
             }
-            .buttonStyle(.plain)
-            .font(StudioTheme.ui(11.5, weight: .medium))
-            .foregroundStyle(StudioTheme.bgCanvas)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
         }
-        .padding(.horizontal, 20)
-        .frame(height: 40)
-        .background(StudioTheme.bgSidebar)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
-        }
+        .modifier(LightboxToolBarContainerModifier())
     }
 
-    func adjustSlider(_ label: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
-        HStack(spacing: 8) {
+    func adjustSlider(_ label: String, value: Binding<Double>, defaultValue: Double, range: ClosedRange<Double>) -> some View {
+        let isChanged = abs(value.wrappedValue - defaultValue) > 0.001
+        return HStack(spacing: 6) {
             Text(label)
-                .font(StudioTheme.ui(11))
-                .foregroundStyle(StudioTheme.textSecondary)
+                .font(StudioTheme.ui(11.5, weight: isChanged ? .medium : .regular))
+                .foregroundStyle(isChanged ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .onTapGesture(count: 2) {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        value.wrappedValue = defaultValue
+                    }
+                }
             Slider(value: value, in: range)
                 .controlSize(.mini)
                 .tint(StudioTheme.textSecondary)
-                .frame(width: 78)
+                .frame(width: 72)
         }
     }
 

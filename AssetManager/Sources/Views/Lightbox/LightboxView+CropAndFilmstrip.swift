@@ -91,28 +91,12 @@ extension LightboxView {
                     cropAspectPortrait = false
                 }
 
-                Button(isSavingCrop ? "Saving…" : "Save Copy") {
+                CropBarPrimaryButton(title: isSavingCrop ? "Saving…" : "Save Copy", isDisabled: isSavingCrop) {
                     saveCroppedCopy()
                 }
-                .buttonStyle(.plain)
-                .font(StudioTheme.ui(11.5, weight: .medium))
-                .foregroundStyle(StudioTheme.bgCanvas)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
-                .disabled(isSavingCrop)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
-                .fill(StudioTheme.bgSurface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
-                        .stroke(StudioTheme.borderStrong, lineWidth: 1)
-                )
-        )
+        .modifier(LightboxToolBarContainerModifier())
     }
 
     func cropStageView(

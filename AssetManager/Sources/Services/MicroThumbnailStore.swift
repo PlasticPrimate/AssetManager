@@ -33,7 +33,7 @@ final class MicroBlobIndex: @unchecked Sendable {
     }
 }
 
-/// Compact local SQLite store of ~112px micro-thumbnails (`~/Library/Caches/com.atelier.AssetManager/micro_thumbs.sqlite`),
+/// Compact local SQLite store of ~80px micro-thumbnails (`~/Library/Caches/com.atelier.AssetManager/micro_thumbs.sqlite`),
 /// matching how Apple Photos and Lightroom keep tiny previews ready in memory for an entire library.
 ///
 /// - **Zero NAS traffic:** always downsampled locally from already-saved 560px SSD previews (or directly
@@ -98,7 +98,7 @@ final class MicroThumbnailStore: @unchecked Sendable {
         }
     }
 
-    /// Encodes a compact 112px micro-thumbnail directly from an already-decoded `CGImage` (~0.3ms).
+    /// Encodes a compact 80px micro-thumbnail directly from an already-decoded `CGImage` (~0.3ms).
     static func encodeMicro(from cgImage: CGImage, preserveAlpha: Bool) -> (image: NSImage, data: Data)? {
         let maxSide = CGFloat(maxPixelSize)
         let srcW = CGFloat(cgImage.width)
@@ -128,7 +128,7 @@ final class MicroThumbnailStore: @unchecked Sendable {
         return (nsImage, encoded)
     }
 
-    /// Fast local-SSD downsample of an existing 560px JPEG/PNG file to 112px using ImageIO DCT scaling (~0.4ms).
+    /// Fast local-SSD downsample of an existing 560px JPEG/PNG file to 80px using ImageIO DCT scaling (~0.4ms).
     static func makeMicro(fromLocalPreviewURL url: URL) -> (image: NSImage, data: Data)? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [

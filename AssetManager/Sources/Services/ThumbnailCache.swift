@@ -327,7 +327,7 @@ private actor DiskDecodeQueue {
 actor ThumbnailCache {
     static let shared = ThumbnailCache()
 
-    /// Two permanent saved preview sizes (longest side, pixels), plus tiny ~112px micro-thumbnails
+    /// Two permanent saved preview sizes (longest side, pixels), plus tiny ~80px micro-thumbnails
     /// kept in memory for the whole library so rapid scrollbar drags never show a wall of placeholders.
     nonisolated static let microTier = MicroThumbnailStore.maxPixelSize
     nonisolated static let smallTier = 560
@@ -677,7 +677,7 @@ actor ThumbnailCache {
         )
     }
 
-    /// Warms ~112px micro-thumbnails into RAM for the entire library in the background (100% local SSD,
+    /// Warms ~80px micro-thumbnails into RAM for the entire library in the background (100% local SSD,
     /// zero NAS reads): loads existing blobs from `micro_thumbs.sqlite` in one sequential pass and quietly
     /// backfills any missing ones from already-saved local 560px previews.
     nonisolated func warmMicroThumbnails(for items: [AssetItem]) async {
@@ -1019,7 +1019,7 @@ actor ThumbnailCache {
     }
 
     /// Saves transparent images as PNG (preserving see-through areas on PNGs/stickers/WebPs) and opaque
-    /// images as compact 90% JPEG. For 560px previews, also saves a ~112px micro-thumbnail locally.
+    /// images as compact 90% JPEG. For 560px previews, also saves a ~80px micro-thumbnail locally.
     private nonisolated func saveToDisk(image: NSImage, key: String, tier: Int = smallTier, saveMicro: Bool = false) {
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
         let keepAlpha = Self.hasMeaningfulAlpha(cg)

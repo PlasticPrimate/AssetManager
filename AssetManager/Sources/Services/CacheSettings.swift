@@ -31,8 +31,6 @@ enum ViewerCacheLimit: Int, CaseIterable, Identifiable, Sendable {
 struct CacheStorageStats: Equatable, Sendable {
     var viewerBytes: Int64 = 0
     var viewerCount: Int = 0
-    var gridBytes: Int64 = 0
-    var gridCount: Int = 0
 }
 
 /// Thread-safe runtime mirror read by `ThumbnailCache` from background decode threads with zero actor hops.
@@ -123,10 +121,6 @@ final class CacheSettingsStore {
         return caches.appendingPathComponent("com.atelier.AssetManager", isDirectory: true)
     }
 
-    nonisolated static var defaultGridCacheDir: URL {
-        defaultAppCacheDir.appendingPathComponent("Thumbnails", isDirectory: true)
-    }
-
     var limit: ViewerCacheLimit {
         didSet {
             guard limit != oldValue else { return }
@@ -139,7 +133,6 @@ final class CacheSettingsStore {
     /// Custom base folder chosen by the user (`nil` = default `~/Library/Caches/com.atelier.AssetManager`).
     var customBasePath: String?
     var stats = CacheStorageStats()
-    var isRefreshingStats = false
 
     var effectiveBaseDirectory: URL {
         if let customBasePath, !customBasePath.isEmpty {
@@ -187,16 +180,12 @@ final class CacheSettingsStore {
     }
 
     func refreshStats() async {
-        isRefreshingStats = true
         let vDir = viewerCacheDirectory
-        let gDir = Self.defaultGridCacheDir
         let computed = await Task.detached(priority: .utility) { () -> CacheStorageStats in
             let v = Self.directoryUsage(vDir)
-            let g = Self.directoryUsage(gDir)
-            return CacheStorageStats(viewerBytes: v.bytes, viewerCount: v.count, gridBytes: g.bytes, gridCount: g.count)
+            return CacheStorageStats(viewerBytes: v.bytes, viewerCount: v.count)
         }.value
         stats = computed
-        isRefreshingStats = false
     }
 
     /// Switches the viewer cache base folder, moving existing cached 1,600 px previews cleanly.

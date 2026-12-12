@@ -60,6 +60,6 @@ RELEASE_NOTES="..." ./scripts/release.sh   # bump, sign, publish a GitHub releas
 
 ## Roadmap
 
-- **Done:** local and NAS browsing, preview caching, Uniform, Masonry, Justified and Mosaic grids, Inspector, full-screen viewer, Download Center, auto-updates.
-- **Next:** two preview sizes with transparency, an offline-capable index, tags, smart collections and ratings.
+- **Done:** local and NAS browsing, two-tier preview caching with PNG transparency and an offline-capable SQLite catalog, Uniform, Masonry, Justified and Mosaic grids, Inspector, full-screen viewer, interactive crop, Download Center, auto-updates.
+- **Next:** tags, smart collections and ratings.
 - **Later:** on-device auto-tagging, text search inside images, visual similarity, and merging with Atelier's Freeform canvas.

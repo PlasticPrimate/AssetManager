@@ -53,7 +53,6 @@ struct GridInteractionOverlay: NSViewRepresentable {
             return layer
         }()
         private var marqueeStartPoint: CGPoint?
-        private var marqueeCurrentPoint: CGPoint?
         private var marqueeBaseSelection: Set<String> = []
         private var marqueeMode: MarqueeSelectionMode = .replace
         private var marqueeActive = false
@@ -73,7 +72,6 @@ struct GridInteractionOverlay: NSViewRepresentable {
                 x: min(max(0, localPoint.x), bounds.width),
                 y: min(max(0, localPoint.y), bounds.height)
             )
-            marqueeCurrentPoint = clamped
             let rect = CGRect(
                 x: min(start.x, clamped.x),
                 y: min(start.y, clamped.y),
@@ -182,7 +180,6 @@ struct GridInteractionOverlay: NSViewRepresentable {
             marqueeLayer.frame = .zero
             CATransaction.commit()
             marqueeStartPoint = nil
-            marqueeCurrentPoint = nil
             marqueeBaseSelection = []
             marqueeActive = false
         }
@@ -397,7 +394,6 @@ struct GridInteractionOverlay: NSViewRepresentable {
                 mouseDownPoint = nil
                 let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
                 marqueeStartPoint = pt
-                marqueeCurrentPoint = pt
                 marqueeLastWindowPoint = event.locationInWindow
                 marqueeBaseSelection = library.selectedAssetIDs
                 if mods.contains(.shift) {

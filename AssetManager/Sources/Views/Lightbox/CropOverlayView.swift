@@ -500,16 +500,18 @@ struct CropOverlayRepresentable: NSViewRepresentable {
                 NSCursor.resizeUpDown.set()
             case .left, .right:
                 NSCursor.resizeLeftRight.set()
-            case .topLeft, .bottomRight, .topRight, .bottomLeft:
-                NSCursor.crosshair.set()
+            case .topLeft:
+                NSCursor.frameResize(position: .topLeft, directions: .all).set()
+            case .topRight:
+                NSCursor.frameResize(position: .topRight, directions: .all).set()
+            case .bottomLeft:
+                NSCursor.frameResize(position: .bottomLeft, directions: .all).set()
+            case .bottomRight:
+                NSCursor.frameResize(position: .bottomRight, directions: .all).set()
             case .inside:
                 (dragging ? NSCursor.closedHand : NSCursor.openHand).set()
             case .outside:
-                if imageFrame.contains(convert(window?.mouseLocationOutsideOfEventStream ?? .zero, from: nil)) {
-                    NSCursor.crosshair.set()
-                } else {
-                    NSCursor.arrow.set()
-                }
+                NSCursor.arrow.set()
             }
         }
 

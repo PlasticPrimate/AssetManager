@@ -98,42 +98,57 @@ extension GridDragController {
         let inputs = layoutInputs(for: items, listVersion: library.listVersion)
         guard let idx = resolved.indexByID[itemID], idx < resolved.result.frames.count else { return }
 
-        // Animate ALL visible (and partially visible) selected cards on screen lifting out of their
-        // grid slots into the stack: the closest 4 fan out visibly behind the lead card, and any
-        // additional visible selected cards fly straight under the deck and emerge again on release.
-        // Off-screen selected cards are blanked out via `hiddenIDs` without spawning animation layers.
+        // Animate ONLY the selected cards intersecting the visible viewport (including partially
+        // visible rows), with no artificial cap and no off-screen pull-in: the closest 4 fan out
+        // visibly behind the lead card, and the remaining visible cards tuck cleanly under the deck.
+        // Off-screen selected cards are blanked out via `hiddenIDs` without sorting or animating them.
         var companions: [LiftedCompanion] = []
         if draggedAssetIDs.count > 1 {
-            let leadFrame = resolved.result.frames[idx]
+            let frames = resolved.result.frames
+            let leadFrame = frames[idx]
             let leadCenter = CGPoint(x: leadFrame.midX, y: leadFrame.midY)
-            var candidates: [(id: String, idx: Int, frame: CGRect, isVisible: Bool, distSq: CGFloat)] = []
-            for otherID in draggedAssetIDs where otherID != itemID {
-                guard let cIdx = resolved.indexByID[otherID], cIdx < resolved.result.frames.count else { continue }
-                let cf = resolved.result.frames[cIdx]
-                let globalRect = CGRect(
-                    x: layoutOrigin.x + cf.minX,
-                    y: layoutOrigin.y + cf.minY,
-                    width: cf.width,
-                    height: cf.height
+            var visibleCandidates: [(id: String, idx: Int, frame: CGRect, distSq: CGFloat)] = []
+            if gridViewport != .zero {
+                let selectedSet = Set(draggedAssetIDs)
+                let localViewport = gridViewport.offsetBy(dx: -layoutOrigin.x, dy: -layoutOrigin.y)
+                let bandIndices = AssetGalleryLayout.indicesInBand(
+                    frames: frames,
+                    mode: mode,
+                    columns: columns,
+                    spacing: 14,
+                    masonryPlan: resolved.masonryPlan,
+                    low: localViewport.minY,
+                    high: localViewport.maxY
                 )
-                let visible = gridViewport == .zero || gridViewport.intersects(globalRect)
-                let dx = cf.midX - leadCenter.x
-                let dy = cf.midY - leadCenter.y
-                candidates.append((otherID, cIdx, cf, visible, dx * dx + dy * dy))
+                visibleCandidates.reserveCapacity(min(bandIndices.count, draggedAssetIDs.count))
+                for cIdx in bandIndices where cIdx < inputs.ids.count && cIdx < frames.count {
+                    let otherID = inputs.ids[cIdx]
+                    guard otherID != itemID, selectedSet.contains(otherID) else { continue }
+                    let cf = frames[cIdx]
+                    guard cf.intersects(localViewport) else { continue }
+                    let dx = cf.midX - leadCenter.x
+                    let dy = cf.midY - leadCenter.y
+                    visibleCandidates.append((otherID, cIdx, cf, dx * dx + dy * dy))
+                }
+            } else {
+                // Viewport not yet measured (e.g. headless unit test): include selected items directly.
+                for otherID in draggedAssetIDs where otherID != itemID {
+                    guard let cIdx = resolved.indexByID[otherID], cIdx < frames.count else { continue }
+                    let cf = frames[cIdx]
+                    let dx = cf.midX - leadCenter.x
+                    let dy = cf.midY - leadCenter.y
+                    visibleCandidates.append((otherID, cIdx, cf, dx * dx + dy * dy))
+                }
             }
-            candidates.sort { a, b in
-                if a.isVisible != b.isVisible { return a.isVisible }
-                return a.distSq < b.distSq
-            }
+            visibleCandidates.sort { $0.distSq < $1.distSq }
             let fanSlots: [(CGSize, Double)] = [
                 (CGSize(width: -11, height: 6), -5.0),
                 (CGSize(width: 11, height: 8), 4.5),
                 (CGSize(width: -6, height: 13), -2.5),
                 (CGSize(width: 7, height: 15), 3.0)
             ]
-            let visibleCount = candidates.filter(\.isVisible).count
-            let maxCompanions = min(150, max(fanSlots.count, visibleCount))
-            for (slotIdx, cand) in candidates.prefix(maxCompanions).enumerated() {
+            companions.reserveCapacity(visibleCandidates.count)
+            for (slotIdx, cand) in visibleCandidates.enumerated() {
                 let isFanned = slotIdx < fanSlots.count
                 let (offset, angle) = isFanned ? fanSlots[slotIdx] : (CGSize.zero, 0.0)
                 companions.append(LiftedCompanion(

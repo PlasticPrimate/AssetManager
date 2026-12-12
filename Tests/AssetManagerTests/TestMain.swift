@@ -1634,32 +1634,49 @@ struct AssetManagerTestMain {
                 "built=\(companionsBuilt) noReorder=\(noReorderTarget) settle=\(releaseSettling)"
             )
 
-            // Large 8-col multi-drag: ALL visible (including partially visible) selected cards animate
-            // beyond 48, off-screen cards are skipped from animation layers, and ALL selected cards
-            // (including off-screen) are blanked out via `hiddenIDs`.
-            let bigItems = (0..<100).map { i in mkItem(String(format: "b%03d.jpg", i), Int64(100 + i)) }
+            // Multi-drag viewport exactness across 433 items:
+            // - Standard 8-col grid: exact visible set animated, zero off-screen pull-in
+            // - Sparse selection (only 2 visible of 6 selected): exact 2 animated (no 4-card off-screen pull-in)
+            // - Tall narrow 8-col window (>150 visible): exact 160 visible animated (no artificial cap)
+            // - Scrolled halfway down (with partial rows): exact visible set animated, all 433 blanked in hiddenIDs
+            let bigItems = (0..<433).map { i in mkItem(String(format: "b%03d.jpg", i), Int64(100 + i)) }
             msLib.allAssets = bigItems
             msLib.renderedGridColumns = 8
-            msLib.gridLayoutWidth = 1000
-            msLib.drag.layoutOrigin = .zero
-            // At 8 columns in 1000pt width, each square uniform tile is ~112.75pt + 14pt spacing (~126.75pt/row).
-            // A 900pt-tall viewport intersects 8 rows = 64 visible cards (and leaves 36 off-screen).
-            msLib.drag.gridViewport = CGRect(x: 0, y: 0, width: 1000, height: 900)
-            msLib.drag.beginDrag(
-                itemID: bigItems[0].id,
-                draggedIDs: bigItems.map(\.id),
-                library: msLib,
-                image: nil,
-                grab: CGPoint(x: 40, y: 40)
-            )
-            let bigVisibleAnimated = msLib.drag.liftedCompanions.count > 48 && msLib.drag.liftedCompanions.count < 100
-            let bigAllHidden = msLib.drag.hiddenIDs.count == 100
-            msLib.drag.endDrag()
+            let bigOrdered = msLib.filteredAssets
+            func checkExactVisibleDrag(width: CGFloat, height: CGFloat, selected: [Int], scrollOffset: CGFloat = 0) -> (ok: Bool, desc: String) {
+                msLib.gridLayoutWidth = width
+                let viewport = CGRect(x: 0, y: 0, width: width + 48, height: height)
+                msLib.drag.gridViewport = viewport
+                msLib.drag.layoutOrigin = CGPoint(x: 24, y: 20 - scrollOffset)
+                let ids = selected.map { bigOrdered[$0].id }
+                let lead = ids[0]
+                msLib.drag.beginDrag(
+                    itemID: lead,
+                    draggedIDs: ids,
+                    library: msLib,
+                    image: nil,
+                    grab: CGPoint(x: 10, y: 10)
+                )
+                let expectedVisible = Set(selected.filter { i in
+                    let f = AssetGalleryLayout.uniformFrame(at: i, containerWidth: width, columns: 8, spacing: 14)
+                    return viewport.intersects(f.offsetBy(dx: 24, dy: 20 - scrollOffset))
+                }.map { bigOrdered[$0].id })
+                let actualAnimated = Set(msLib.drag.liftedCompanions.map(\.id) + [lead])
+                let hiddenExact = msLib.drag.hiddenIDs == Set(ids)
+                msLib.drag.endDrag()
+                let ok = actualAnimated == expectedVisible && hiddenExact
+                return (ok, "vis=\(expectedVisible.count) anim=\(actualAnimated.count) hiddenOK=\(hiddenExact)")
+            }
+            let rStd = checkExactVisibleDrag(width: 1000, height: 920, selected: Array(0..<433))
+            let rSparse = checkExactVisibleDrag(width: 1000, height: 920, selected: [0, 1, 200, 300, 400, 432])
+            let rTall = checkExactVisibleDrag(width: 450, height: 1150, selected: Array(0..<433))
+            let rScrolled = checkExactVisibleDrag(width: 1000, height: 920, selected: Array(128..<433) + Array(0..<128), scrollOffset: 2050)
             msLib.drag.gridViewport = .zero
+            msLib.drag.layoutOrigin = .zero
             TestRunner.check(
-                bigVisibleAnimated && bigAllHidden,
-                "Large 8-col multi-drag animates all visible selected cards (>48), skips off-screen animations, and blanks all selected IDs",
-                "companions=\(msLib.drag.liftedCompanions.count) hidden=\(bigAllHidden)"
+                rStd.ok && rSparse.ok && rTall.ok && rScrolled.ok,
+                "Multi-drag animates exact visible selection (8-col, sparse, >150 tall/narrow, and scrolled partial rows) while hiding all selected IDs",
+                "std=(\(rStd.desc)) sparse=(\(rSparse.desc)) tall=(\(rTall.desc)) scrolled=(\(rScrolled.desc))"
             )
         }
 

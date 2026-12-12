@@ -274,6 +274,9 @@ struct StorageRoot: Identifiable, Codable, Hashable, Sendable {
     var deviceID: String?
     var deviceName: String?
     var volumeUUID: String?
+    /// macOS folder bookmark (local/external drives only) so moving or renaming a Source folder
+    /// anywhere on the same drive updates its saved path automatically.
+    var bookmarkData: Data?
 
     init(
         id: UUID = UUID(),
@@ -282,7 +285,8 @@ struct StorageRoot: Identifiable, Codable, Hashable, Sendable {
         kind: StorageKind? = nil,
         deviceID: String? = nil,
         deviceName: String? = nil,
-        volumeUUID: String? = nil
+        volumeUUID: String? = nil,
+        bookmarkData: Data? = nil
     ) {
         self.id = id
         self.name = name
@@ -299,6 +303,7 @@ struct StorageRoot: Identifiable, Codable, Hashable, Sendable {
             self.deviceName = deviceName ?? resolved.name
             self.volumeUUID = volumeUUID ?? resolved.volumeUUID
         }
+        self.bookmarkData = bookmarkData ?? (self.kind != .smb ? Self.makeBookmark(for: path) : nil)
     }
 
     /// Fast stored initializer used when loading already-saved roots from SQLite (never touches the filesystem/NAS).
@@ -309,7 +314,8 @@ struct StorageRoot: Identifiable, Codable, Hashable, Sendable {
         kind: StorageKind,
         deviceID: String?,
         deviceName: String?,
-        volumeUUID: String?
+        volumeUUID: String?,
+        bookmarkData: Data? = nil
     ) {
         self.id = id
         self.name = name
@@ -318,6 +324,42 @@ struct StorageRoot: Identifiable, Codable, Hashable, Sendable {
         self.deviceID = deviceID
         self.deviceName = deviceName
         self.volumeUUID = volumeUUID
+        self.bookmarkData = bookmarkData
+    }
+
+    /// Creates a standard macOS folder bookmark for tracking local/external moves (never used for NAS).
+    static func makeBookmark(for path: String) -> Data? {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
+            return nil
+        }
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        return try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+    }
+
+    /// Resolves a stored macOS folder bookmark without mounting volumes or showing UI.
+    /// Returns nil if the folder no longer exists, isn't a directory, or was moved to Trash.
+    static func resolveBookmark(_ data: Data) -> (path: String, refreshedBookmark: Data?)? {
+        var isStale = false
+        guard let resolved = try? URL(
+            resolvingBookmarkData: data,
+            options: [.withoutUI, .withoutMounting],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ) else { return nil }
+        let path = StorageDeviceResolver.normalizePath(resolved.standardizedFileURL.path)
+        guard !isInTrash(path) else { return nil }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
+            return nil
+        }
+        let refreshed = isStale ? makeBookmark(for: path) : nil
+        return (path, refreshed)
+    }
+
+    private static func isInTrash(_ path: String) -> Bool {
+        let components = path.split(separator: "/")
+        return components.contains(".Trash") || components.contains(".Trashes")
     }
 
     var url: URL { URL(fileURLWithPath: path, isDirectory: true) }

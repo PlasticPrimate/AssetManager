@@ -167,15 +167,24 @@ extension LibraryStore {
                     prevByPath[item.id] = item
                 }
                 var upserted: [AssetItem] = []
+                var addedItems: [AssetItem] = []
                 var freshPaths = Set<String>()
                 freshPaths.reserveCapacity(result.freshAssets.count)
                 for item in result.freshAssets {
                     freshPaths.insert(item.id)
-                    if prevByPath[item.id] != item {
+                    let prev = prevByPath[item.id]
+                    if prev == nil {
+                        addedItems.append(item)
+                    }
+                    if prev != item {
                         upserted.append(item)
                     }
                 }
-                let removedPaths = prevByPath.keys.filter { !freshPaths.contains($0) }
+                let removedItems = prevByPath.values.filter { !freshPaths.contains($0.id) }
+                let removedPaths = removedItems.map(\.id)
+                if !removedItems.isEmpty && !addedItems.isEmpty {
+                    reconcileMovedAssets(removed: removedItems, added: addedItems, liveAssets: result.merged)
+                }
                 catalog.syncRootAssetsDelta(
                     removedPaths: removedPaths,
                     upserted: upserted,

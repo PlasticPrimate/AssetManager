@@ -376,7 +376,7 @@ struct SidebarView: View {
                         indent: 12,
                         hasChildren: !subfolders.isEmpty,
                         isExpanded: rootExpanded,
-                        statusColor: (root.kind != .local && !library.isRootAccessible(root)) ? StudioTheme.accentOffline : nil,
+                        statusColor: !library.isRootAccessible(root) ? StudioTheme.accentOffline : nil,
                         onToggleExpand: {
                             withAnimation(.easeOut(duration: 0.15)) {
                                 library.toggleFolderExpanded(root.path)
@@ -392,6 +392,9 @@ struct SidebarView: View {
                         }
                         Button("Refresh Folder") {
                             Task { await library.refresh(roots: [root]) }
+                        }
+                        Button("Relocate Folder…") {
+                            library.relocateStorageRootViaPanel(root)
                         }
                         Divider()
                         Button("Remove from Sidebar", role: .destructive) {

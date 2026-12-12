@@ -313,7 +313,8 @@ final class CatalogStore: @unchecked Sendable {
             kind TEXT NOT NULL,
             device_id TEXT,
             device_name TEXT,
-            volume_uuid TEXT
+            volume_uuid TEXT,
+            bookmark_data BLOB
         );
         CREATE TABLE IF NOT EXISTS assets (
             path TEXT PRIMARY KEY,
@@ -347,6 +348,8 @@ final class CatalogStore: @unchecked Sendable {
             reportError("Local catalog database error: \(msg)")
             return
         }
+        // Safe additive column migration for existing catalogs created before bookmark tracking.
+        sqlite3_exec(handle, "ALTER TABLE roots ADD COLUMN bookmark_data BLOB;", nil, nil, nil)
         var checkStmt: OpaquePointer?
         if sqlite3_prepare_v2(handle, "PRAGMA quick_check(1);", -1, &checkStmt, nil) == SQLITE_OK {
             defer { sqlite3_finalize(checkStmt) }
@@ -466,6 +469,7 @@ final class CatalogStore: @unchecked Sendable {
         case double(Double)
         case optionalDouble(Double?)
         case blob(Data)
+        case optionalBlob(Data?)
     }
 
     private struct SQLiteError: Error {
@@ -508,8 +512,8 @@ final class CatalogStore: @unchecked Sendable {
         for (idx, root) in roots.enumerated() {
             try execute(
                 """
-                INSERT OR REPLACE INTO roots(sort_order, id, name, path, kind, device_id, device_name, volume_uuid)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                INSERT OR REPLACE INTO roots(sort_order, id, name, path, kind, device_id, device_name, volume_uuid, bookmark_data)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 bindings: [
                     .int64(Int64(idx)),
@@ -519,7 +523,8 @@ final class CatalogStore: @unchecked Sendable {
                     .text(root.kind.rawValue),
                     .optionalText(root.deviceID),
                     .optionalText(root.deviceName),
-                    .optionalText(root.volumeUUID)
+                    .optionalText(root.volumeUUID),
+                    .optionalBlob(root.bookmarkData)
                 ]
             )
         }
@@ -681,7 +686,7 @@ final class CatalogStore: @unchecked Sendable {
         do {
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
-            if sqlite3_prepare_v2(db, "SELECT id, name, path, kind, device_id, device_name, volume_uuid FROM roots ORDER BY sort_order ASC;", -1, &stmt, nil) == SQLITE_OK {
+            if sqlite3_prepare_v2(db, "SELECT id, name, path, kind, device_id, device_name, volume_uuid, bookmark_data FROM roots ORDER BY sort_order ASC;", -1, &stmt, nil) == SQLITE_OK {
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     guard let idStr = columnString(stmt, 0), let id = UUID(uuidString: idStr),
                           let name = columnString(stmt, 1),
@@ -692,9 +697,11 @@ final class CatalogStore: @unchecked Sendable {
                     let devID = columnString(stmt, 4)
                     let devName = columnString(stmt, 5)
                     let volUUID = columnString(stmt, 6)
+                    let bookmark = columnBlob(stmt, 7)
                     snap.roots.append(StorageRoot(
                         storedID: id, name: name, path: path, kind: kind,
-                        deviceID: devID, deviceName: devName, volumeUUID: volUUID
+                        deviceID: devID, deviceName: devName, volumeUUID: volUUID,
+                        bookmarkData: bookmark
                     ))
                 }
             }
@@ -837,6 +844,14 @@ final class CatalogStore: @unchecked Sendable {
                 _ = data.withUnsafeBytes { raw in
                     sqlite3_bind_blob(stmt, idx, raw.baseAddress, Int32(data.count), sqliteTransient)
                 }
+            case .optionalBlob(let data):
+                if let data {
+                    _ = data.withUnsafeBytes { raw in
+                        sqlite3_bind_blob(stmt, idx, raw.baseAddress, Int32(data.count), sqliteTransient)
+                    }
+                } else {
+                    sqlite3_bind_null(stmt, idx)
+                }
             }
         }
         let stepResult = sqlite3_step(stmt)
@@ -848,6 +863,13 @@ final class CatalogStore: @unchecked Sendable {
     private func columnString(_ stmt: OpaquePointer?, _ idx: Int32) -> String? {
         guard let cStr = sqlite3_column_text(stmt, idx) else { return nil }
         return String(cString: cStr)
+    }
+
+    private func columnBlob(_ stmt: OpaquePointer?, _ idx: Int32) -> Data? {
+        guard let bytes = sqlite3_column_blob(stmt, idx) else { return nil }
+        let count = Int(sqlite3_column_bytes(stmt, idx))
+        guard count > 0 else { return nil }
+        return Data(bytes: bytes, count: count)
     }
 
     private func lastErrorMessage() -> String {

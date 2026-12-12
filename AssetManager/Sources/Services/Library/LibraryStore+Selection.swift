@@ -165,10 +165,12 @@ extension LibraryStore {
             let removed = items.map(\.id)
             for p in removed { favoritePaths.remove(p) }
             catalog.saveFavorites(favoritePaths)
+            markBoardFavoritesChanged(forPaths: removed)
             showToast("Removed \(removed.count) items from \(favTitle)", icon: "star", undoLabel: "Undo") { [weak self] in
                 guard let self else { return }
                 for p in removed { self.favoritePaths.insert(p) }
                 self.catalog.saveFavorites(self.favoritePaths)
+                self.markBoardFavoritesChanged(forPaths: removed)
                 self.showToast("Restored \(removed.count) items to \(favTitle)", icon: "star.fill")
             }
         } else {
@@ -176,10 +178,12 @@ extension LibraryStore {
             guard !added.isEmpty else { return }
             for p in added { favoritePaths.insert(p) }
             catalog.saveFavorites(favoritePaths)
+            markBoardFavoritesChanged(forPaths: added)
             showToast("Added \(added.count) items to \(favTitle)", icon: "star.fill", undoLabel: "Undo") { [weak self] in
                 guard let self else { return }
                 for p in added { self.favoritePaths.remove(p) }
                 self.catalog.saveFavorites(self.favoritePaths)
+                self.markBoardFavoritesChanged(forPaths: added)
                 self.showToast("Removed \(added.count) items from \(favTitle)", icon: "star")
             }
         }
@@ -198,10 +202,12 @@ extension LibraryStore {
         }
         for p in added { favoritePaths.insert(p) }
         catalog.saveFavorites(favoritePaths)
+        markBoardFavoritesChanged(forPaths: added)
         showToast("Added \(added.count) items to \(favTitle)", icon: "star.fill", undoLabel: "Undo") { [weak self] in
             guard let self else { return }
             for p in added { self.favoritePaths.remove(p) }
             self.catalog.saveFavorites(self.favoritePaths)
+            self.markBoardFavoritesChanged(forPaths: added)
             self.showToast("Removed \(added.count) items from \(favTitle)", icon: "star")
         }
     }
@@ -314,7 +320,10 @@ extension LibraryStore {
         }
 
         allAssets.removeAll { removedIDs.contains($0.id) }
-        if favChanged { catalog.saveFavorites(favoritePaths) }
+        if favChanged {
+            catalog.saveFavorites(favoritePaths)
+            markBoardFavoritesChanged(forPaths: trashedEntries.filter(\.wasFav).map(\.item.url.path))
+        }
         if foldersChanged { persistLibrarySidebar() }
         catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
         if !selectedAssetIDs.isDisjoint(with: removedIDs) {
@@ -357,7 +366,10 @@ extension LibraryStore {
                 }
                 if restoredCount > 0 {
                     self.allAssets.sort { $0.dateModified != $1.dateModified ? $0.dateModified > $1.dateModified : $0.id < $1.id }
-                    if didFav { self.catalog.saveFavorites(self.favoritePaths) }
+                    if didFav {
+                        self.catalog.saveFavorites(self.favoritePaths)
+                        self.markBoardFavoritesChanged(forPaths: restorable.filter(\.wasFav).map(\.item.url.path))
+                    }
                     if didFolders { self.persistLibrarySidebar() }
                     self.catalog.replaceAllAssets(self.allAssets, subfolders: self.subfoldersByRoot)
                     self.showToast("Restored \(restoredCount) items", icon: "arrow.uturn.backward")

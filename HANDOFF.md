@@ -6,7 +6,7 @@ Open work only; maintenance rules are in AGENTS.md. The owner picks the order.
 2. **Folder-only scans** *(found by Antigravity)*. After a crop or download, scan just that folder, not the whole drive. Then recount the top-level folders from the merged list.
 3. **Custom sort fallback:** pictures without a custom position should follow `dateAdded`.
 4. **Maybe:** ask the owner whether the grid's columns reflowing after entering full screen still looks glitchy.
-5. **Folder layouts saved on the NAS**, plan in [docs/board-layout-plan.md](docs/board-layout-plan.md) (owner approved). Done: real folders save to `.board` (v0.5.155). Next: All Assets and other views; favourites; files renamed in Finder (size + date); newest wins per card instead of per kind.
+5. **Folder layouts saved on the NAS**, plan in [docs/board-layout-plan.md](docs/board-layout-plan.md) (owner approved). Done: real folders save layout, order, columns, Mosaic sizes, and favorites to `.board` (v0.5.155–v0.5.266). Next: All Assets and other views; files renamed in Finder (size + date) inside `.board`; newest wins per card instead of per kind.
 6. **Show the app as "Asset Manager"** (two words) in the Dock, menus and installer; keep the internal name so updates and saved data keep working.
 7. **Remove display-only names:** renames should be real renames (owner).
 8. **Test folder sharing between two Macs (v0.5.155), not yet done.** The Studio needs Asset Manager installed, the NAS connected and the library added (owner's steps: login and clicks). Then arrange a folder on the Air and check it matches on the Studio within ~4 seconds.

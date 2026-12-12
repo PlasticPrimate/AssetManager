@@ -37,7 +37,11 @@ struct ToastNotice: Identifiable, Equatable {
 @Observable
 final class LibraryStore {
     var roots: [StorageRoot] = [] {
-        didSet { devicesVersion &+= 1; invalidateFilteredData() }
+        didSet {
+            devicesVersion &+= 1
+            invalidateFilteredData()
+            syncLocalFolderWatcher()
+        }
     }
     /// Cached online/offline status per storage root, updated off the main thread so SwiftUI views never
     /// issue synchronous SMB `stat()` calls while rendering the sidebar, toolbar, or inspector.
@@ -535,6 +539,8 @@ final class LibraryStore {
     @ObservationIgnored let catalog: CatalogStore
     @ObservationIgnored nonisolated(unsafe) var volumeObservers: [NSObjectProtocol] = []
     @ObservationIgnored nonisolated(unsafe) var appActiveObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) var localFolderWatcher: LocalFolderWatcher?
+    @ObservationIgnored var isMonitoringEnabled = false
 
     init(catalog: CatalogStore = CatalogStore(), startMonitoring: Bool = true) {
         self.catalog = catalog
@@ -549,7 +555,9 @@ final class LibraryStore {
         isApplyingViewSettings = false
         applyViewSettings()
         guard startMonitoring else { return }
+        isMonitoringEnabled = true
         setupVolumeMonitoring()
+        setupLocalFolderWatcher()
         // Start decoding the first screenful of saved SSD thumbnails into RAM immediately, and warm
         // ~112px micro-thumbnails for the entire library in the background (100% local SSD, zero NAS reads)
         // so even rapid scrollbar drags never show a wall of placeholders.
@@ -566,6 +574,7 @@ final class LibraryStore {
 
     deinit {
         boardTimer?.invalidate()
+        localFolderWatcher?.stop()
         for obs in volumeObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }

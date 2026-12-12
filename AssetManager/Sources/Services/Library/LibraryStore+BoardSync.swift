@@ -44,6 +44,32 @@ extension LibraryStore {
         scheduleBoardWrite(key)
     }
 
+    /// Marks `.favorites` changed in `.board/` for every real folder (owning root + direct parent folder)
+    /// containing any of `paths` so favorites travel with moved folders and sync across Macs.
+    func markBoardFavoritesChanged(forPaths paths: [String]) {
+        guard !paths.isEmpty else { return }
+        var keys = Set<String>()
+        for rawPath in paths {
+            let normalized = StorageDeviceResolver.normalizePath(rawPath)
+            let parentDir = StorageDeviceResolver.normalizePath(
+                URL(fileURLWithPath: normalized).deletingLastPathComponent().path
+            )
+            if let root = roots.first(where: {
+                let rp = StorageDeviceResolver.normalizePath($0.path)
+                return normalized == rp || StorageDeviceResolver.isPath(normalized, inside: rp)
+            }) {
+                let rootPath = StorageDeviceResolver.normalizePath(root.path)
+                keys.insert("root:\(root.id.uuidString)")
+                if parentDir != rootPath && StorageDeviceResolver.isPath(parentDir, inside: rootPath) {
+                    keys.insert("folder:\(parentDir)")
+                }
+            }
+        }
+        for key in keys {
+            markBoardChanged([.favorites], key: key)
+        }
+    }
+
     func markBoardChangedAfterRename(_ newPath: String) {
         for key in Set(customOrderByView.keys).union(mosaicRoles.keys) where boardFolder(for: key) != nil {
             let inOrder = customOrderByView[key]?.contains(newPath) ?? false
@@ -98,6 +124,9 @@ extension LibraryStore {
             let chosen = mosaicRoles[key] ?? [:]
             file.mosaic = Stamped(stamp: st, value: Dictionary(chosen.compactMap { k, v in rel(k).map { ($0, v) } }, uniquingKeysWith: { a, _ in a }))
         }
+        if let st = stamps[BoardKind.favorites.rawValue] {
+            file.favorites = Stamped(stamp: st, value: favoritePaths.compactMap(rel).sorted())
+        }
         return file
     }
 
@@ -126,8 +155,13 @@ extension LibraryStore {
             }
         }
         appActiveObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            // Force a fresh read on app focus so macOS SMB attribute caching never misses another Mac's edit.
-            Task { @MainActor in self?.syncBoard(forceRead: true) }
+            // Force a fresh board read and check local bookmarks on app focus so folders moved in
+            // Finder while the app was in the background update right away.
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.remapRemountedVolumesAsync()
+                self.syncBoard(forceRead: true)
+            }
         }
     }
 
@@ -216,6 +250,17 @@ extension LibraryStore {
             persistMosaicRoles()
             changedOnScreen = changedOnScreen || key == currentViewKey
         }
+        if let s = newest({ $0.favorites }), adopt(.favorites, s.stamp) {
+            var next = favoritePaths.filter { !$0.hasPrefix(prefix) }
+            for relPath in s.value {
+                next.insert(full(relPath))
+            }
+            if next != favoritePaths {
+                favoritePaths = next
+                catalog.saveFavorites(favoritePaths)
+                changedOnScreen = changedOnScreen || key == currentViewKey || selection == .favorites
+            }
+        }
         // Retry any earlier offline write once the folder is reachable again.
         if dirtyBoardKeys.contains(key) {
             scheduleBoardWrite(key)
@@ -234,6 +279,7 @@ extension LibraryStore {
             old(.order, has: !(customOrderByView[key] ?? []).isEmpty)
             old(.columns, has: columnMemory.keys.contains { Self.columnMemoryColumnCount(memKey: $0, viewKey: key) != nil })
             old(.mosaic, has: !(mosaicRoles[key] ?? [:]).isEmpty)
+            old(.favorites, has: favoritePaths.contains { $0.hasPrefix(prefix) })
             let hasOwn = BoardKind.allCases.contains { stamps[$0.rawValue]?.by == boardFileName }
             if migrated || hasOwn {
                 if boardStamps[key] != stamps {

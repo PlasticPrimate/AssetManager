@@ -1678,6 +1678,158 @@ struct AssetManagerTestMain {
                 "Multi-drag animates exact visible selection (8-col, sparse, >150 tall/narrow, and scrolled partial rows) while hiding all selected IDs",
                 "std=(\(rStd.desc)) sparse=(\(rSparse.desc)) tall=(\(rTall.desc)) scrolled=(\(rScrolled.desc))"
             )
+
+            // Folder move tracking (macOS bookmark + SQLite round-trip + manual Relocate Folder),
+            // LocalFolderWatcher noise filtering, subfolder/file move reconciliation, and .board Favorites sync.
+            let moveBase = tempBase.appendingPathComponent("move_tracking", isDirectory: true)
+            let oldSource = moveBase.appendingPathComponent("OldSource", isDirectory: true)
+            let newParent = moveBase.appendingPathComponent("NewParent", isDirectory: true)
+            let movedSource = newParent.appendingPathComponent("RenamedSource", isDirectory: true)
+            let manualReloc = moveBase.appendingPathComponent("ManualTarget", isDirectory: true)
+            try? FileManager.default.createDirectory(at: oldSource, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: newParent, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: manualReloc, withIntermediateDirectories: true)
+            let imgA = oldSource.appendingPathComponent("hero.jpg")
+            try? Data(repeating: 0xAA, count: 2048).write(to: imgA)
+
+            let mvDefs = UserDefaults(suiteName: "com.test.am.mv.\(UUID().uuidString)")!
+            let mvCat = CatalogStore(directory: moveBase.appendingPathComponent("mv_cat", isDirectory: true), userDefaults: mvDefs)
+            let mvLib = LibraryStore(catalog: mvCat, startMonitoring: false)
+            let mvRoot = StorageRoot(name: "OldSource", path: StorageDeviceResolver.normalizePath(oldSource.path))
+            mvLib.roots = [mvRoot]
+            mvLib.persistRoots()
+            mvCat.flush()
+            let reloadedSnap = mvCat.loadSnapshot()
+            let bookmarkPersisted = reloadedSnap.roots.first?.bookmarkData != nil
+
+            let oldImgPath = StorageDeviceResolver.normalizePath(imgA.path)
+            let movedImgPath = StorageDeviceResolver.normalizePath(movedSource.appendingPathComponent("hero.jpg").path)
+            mvLib.allAssets = [AssetItem(
+                url: URL(fileURLWithPath: oldImgPath), rootID: mvRoot.id,
+                filename: "hero.jpg", fileExtension: "jpg", mediaType: .image,
+                fileSize: 2048, dateModified: Date(timeIntervalSince1970: 1_700_000_000),
+                dateAdded: Date(timeIntervalSince1970: 1_700_000_000),
+                pixelWidth: 800, pixelHeight: 600, durationSeconds: nil,
+                sourceURL: nil, sourceTool: nil, metadataProbed: true
+            )]
+            mvLib.favoritePaths = [oldImgPath]
+            let lf = LibraryFolder(name: "Keepers", assetPaths: [oldImgPath])
+            mvLib.libraryFolders = [lf]
+            mvLib.customOrderByView["root:\(mvRoot.id.uuidString)"] = [oldImgPath]
+
+            // Move the Source folder on disk into a new parent with a new name and verify bookmark auto-follows.
+            try? FileManager.default.moveItem(at: oldSource, to: movedSource)
+            await mvLib.remapRemountedVolumesAsync()
+            let bmFollowed = mvLib.roots.first?.path == StorageDeviceResolver.normalizePath(movedSource.path)
+                && mvLib.roots.first?.name == "RenamedSource"
+                && mvLib.favoritePaths.contains(movedImgPath)
+                && mvLib.libraryFolders.first?.assetPaths == [movedImgPath]
+                && mvLib.customOrderByView["root:\(mvRoot.id.uuidString)"] == [movedImgPath]
+
+            // Manual Relocate Folder carries over Favorites, Library Folders, and custom order.
+            let relocOK = mvLib.relocateStorageRoot(mvLib.roots[0], to: manualReloc)
+            let relocImgPath = StorageDeviceResolver.normalizePath(manualReloc.appendingPathComponent("hero.jpg").path)
+            let relocPreserved = relocOK
+                && mvLib.roots.first?.path == StorageDeviceResolver.normalizePath(manualReloc.path)
+                && mvLib.favoritePaths.contains(relocImgPath)
+                && mvLib.libraryFolders.first?.assetPaths == [relocImgPath]
+
+            // LocalFolderWatcher filters out `.board`, `.DS_Store`, and `._` noise while keeping real paths.
+            let watcherFilterOK = LocalFolderWatcher.shouldIgnoreEventPath("/Users/test/Refs/.board/Mac.json")
+                && LocalFolderWatcher.shouldIgnoreEventPath("/Users/test/Refs/.DS_Store")
+                && LocalFolderWatcher.shouldIgnoreEventPath("/Users/test/Refs/._hero.jpg")
+                && !LocalFolderWatcher.shouldIgnoreEventPath("/Users/test/Refs/Sub/hero.jpg")
+
+            TestRunner.check(
+                bookmarkPersisted && bmFollowed && relocPreserved && watcherFilterOK,
+                "Source folder bookmark auto-follows moves, Relocate Folder rebases metadata, and FSEvents filters .board/Finder noise",
+                "bmSaved=\(bookmarkPersisted) bmFollowed=\(bmFollowed) reloc=\(relocPreserved) filter=\(watcherFilterOK)"
+            )
+
+            // Subfolder rename + file move reconciliation carries Favorites, Library Folders, custom order,
+            // color keys, and per-folder view settings while ignoring ambiguous duplicate files.
+            let subMod = Date(timeIntervalSince1970: 1_700_001_234)
+            let oldSubDir = "/tmp/refs/OldSub"
+            let newSubDir = "/tmp/refs/NewSub"
+            let oldFile1 = "\(oldSubDir)/poster.jpg"
+            let newFile1 = "\(newSubDir)/poster.jpg"
+            let oldFile2 = "\(oldSubDir)/sketch.jpg"
+            let newFile2 = "\(newSubDir)/sketch_renamed.jpg"
+            let dupOldA = "\(oldSubDir)/dup.jpg"
+            let dupOldB = "\(oldSubDir)/sub2/dup.jpg"
+            let dupNewA = "\(newSubDir)/dup.jpg"
+            let dupNewB = "\(newSubDir)/sub2/dup.jpg"
+            func mkMv(_ path: String, size: Int64, w: Int = 1000, h: Int = 800) -> AssetItem {
+                let u = URL(fileURLWithPath: path)
+                return AssetItem(
+                    url: u, rootID: mvRoot.id, filename: u.lastPathComponent,
+                    fileExtension: u.pathExtension, mediaType: .image,
+                    fileSize: size, dateModified: subMod, dateAdded: subMod,
+                    pixelWidth: w, pixelHeight: h, durationSeconds: nil,
+                    sourceURL: nil, sourceTool: nil, metadataProbed: true
+                )
+            }
+            let remAssets = [mkMv(oldFile1, size: 4096), mkMv(oldFile2, size: 8192, w: 1200, h: 900), mkMv(dupOldA, size: 3000), mkMv(dupOldB, size: 3000)]
+            let addAssets = [mkMv(newFile1, size: 4096), mkMv(newFile2, size: 8192, w: 1200, h: 900), mkMv(dupNewA, size: 3000), mkMv(dupNewB, size: 3000)]
+            let det = LibraryStore.detectMovedAssets(removed: remAssets, added: addAssets, liveAssets: addAssets)
+            let moveSet = Set(det.fileMoves)
+            let strictUniqueOK = moveSet.contains(LibraryStore.FileMoveMatch(oldPath: oldFile1, newPath: newFile1))
+                && moveSet.contains(LibraryStore.FileMoveMatch(oldPath: oldFile2, newPath: newFile2))
+                && !moveSet.contains(LibraryStore.FileMoveMatch(oldPath: dupOldA, newPath: dupNewA))
+            // Whole-folder rename detection when all files in OldSub move cleanly into NewSub:
+            mvLib.favoritePaths = [oldFile1, oldFile2]
+            mvLib.libraryFolders = [LibraryFolder(name: "Favs", assetPaths: [oldFile1])]
+            mvLib.customOrderByView["folder:\(oldSubDir)"] = [oldFile1, oldFile2]
+            mvLib.viewSettings["folder:\(oldSubDir)"] = StoredViewSettings(mode: GridViewMode.uniform.rawValue, sort: AssetSortOrder.colorAsc.rawValue)
+            mvLib.colorKeyByPath[oldFile1] = 0x123456
+            mvLib.reconcileMovedAssets(
+                removed: [mkMv(oldFile1, size: 4096), mkMv(oldFile2, size: 8192, w: 1200, h: 900)],
+                added: [mkMv(newFile1, size: 4096), mkMv(newFile2, size: 8192, w: 1200, h: 900)],
+                liveAssets: [mkMv(newFile1, size: 4096), mkMv(newFile2, size: 8192, w: 1200, h: 900)]
+            )
+            let subReconcileOK = mvLib.favoritePaths == Set([newFile1, newFile2])
+                && mvLib.libraryFolders.first?.assetPaths == [newFile1]
+                && mvLib.customOrderByView["folder:\(newSubDir)"] == [newFile1, newFile2]
+                && mvLib.viewSettings["folder:\(newSubDir)"]?.sort == AssetSortOrder.colorAsc.rawValue
+                && mvLib.colorKeyByPath[newFile1] == 0x123456
+            TestRunner.check(
+                strictUniqueOK && subReconcileOK,
+                "Subfolder/file move reconciliation transfers Favorites, Library folders, custom order, color keys, and folder sort while skipping duplicates",
+                "strict=\(strictUniqueOK) reconcile=\(subReconcileOK)"
+            )
+
+            // Favorites stored in .board travel with the folder and merge cleanly without wiping other folders' favorites.
+            let boardFavDir = moveBase.appendingPathComponent("BoardFavFolder", isDirectory: true)
+            try? FileManager.default.createDirectory(at: boardFavDir, withIntermediateDirectories: true)
+            let bRoot = StorageRoot(name: "BoardFavFolder", path: StorageDeviceResolver.normalizePath(boardFavDir.path))
+            let bFavImg = StorageDeviceResolver.normalizePath(boardFavDir.appendingPathComponent("star.jpg").path)
+            let otherFavImg = "/Volumes/Other/keep_me.jpg"
+            let bDefs1 = UserDefaults(suiteName: "com.test.am.bf1.\(UUID().uuidString)")!
+            let bDefs2 = UserDefaults(suiteName: "com.test.am.bf2.\(UUID().uuidString)")!
+            let bStore1 = LibraryStore(catalog: CatalogStore(directory: moveBase.appendingPathComponent("b1", isDirectory: true), userDefaults: bDefs1), startMonitoring: false)
+            bStore1.roots = [bRoot]
+            bStore1.favoritePaths = [bFavImg, otherFavImg]
+            let bKey = "root:\(bRoot.id.uuidString)"
+            bStore1.markBoardChanged([.favorites], key: bKey)
+            let writtenFile = bStore1.boardFile(for: bKey, folder: boardFavDir)
+            let wroteOK = BoardIO.write(writtenFile, named: "MacA.json", folder: boardFavDir)
+            // Read into a second Mac's store pointing at a relocated path (relative paths still match!)
+            let bStore2 = LibraryStore(catalog: CatalogStore(directory: moveBase.appendingPathComponent("b2", isDirectory: true), userDefaults: bDefs2), startMonitoring: false)
+            bStore2.roots = [bRoot]
+            bStore2.favoritePaths = [otherFavImg]
+            let readBack = BoardIO.read(folder: boardFavDir)
+            let movedCopyDir = moveBase.appendingPathComponent("MovedCopy", isDirectory: true)
+            let expectedRelocatedStar = StorageDeviceResolver.normalizePath(movedCopyDir.appendingPathComponent("star.jpg").path)
+            bStore2.mergeBoard(readBack, hasOwnFile: true, key: bKey, folder: movedCopyDir)
+            let boardFavOK = wroteOK
+                && writtenFile.favorites?.value == ["star.jpg"]
+                && bStore2.favoritePaths.contains(expectedRelocatedStar)
+                && bStore2.favoritePaths.contains(otherFavImg)
+            TestRunner.check(
+                boardFavOK,
+                ".board saves relative Favorites, restores them at a moved folder path, and preserves other folders' Favorites",
+                "wrote=\(wroteOK) rel=\(String(describing: writtenFile.favorites?.value)) favs=\(bStore2.favoritePaths)"
+            )
         }
 
         // 25. O(1)/O(log N) indicesInBand & hitTestFrame match brute-force exactly across all 4 layout modes

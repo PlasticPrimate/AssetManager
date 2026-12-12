@@ -9,15 +9,18 @@ extension LibraryStore {
         if favoritePaths.contains(path) {
             favoritePaths.remove(path)
             catalog.saveFavorites(favoritePaths)
+            markBoardFavoritesChanged(forPaths: [path])
             showToast("Removed from \(favTitle)", icon: "star", undoLabel: "Undo") { [weak self] in
                 guard let self else { return }
                 self.favoritePaths.insert(path)
                 self.catalog.saveFavorites(self.favoritePaths)
+                self.markBoardFavoritesChanged(forPaths: [path])
                 self.showToast("Restored to \(favTitle)", icon: "star.fill")
             }
         } else {
             favoritePaths.insert(path)
             catalog.saveFavorites(favoritePaths)
+            markBoardFavoritesChanged(forPaths: [path])
             showToast("Added to \(favTitle)", icon: "star.fill")
         }
     }
@@ -132,6 +135,75 @@ extension LibraryStore {
         }
     }
 
+    func relocateStorageRootViaPanel(_ root: StorageRoot) {
+        let panel = NSOpenPanel()
+        panel.title = "Relocate “\(displayName(for: root))”"
+        panel.message = "Choose the folder's new location. Favorites, Library folders, and custom order will carry over."
+        panel.prompt = "Relocate Folder"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        let parent = URL(fileURLWithPath: root.path).deletingLastPathComponent()
+        if FileManager.default.fileExists(atPath: parent.path) {
+            panel.directoryURL = parent
+        }
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                if self.relocateStorageRoot(root, to: url) {
+                    if let updated = self.roots.first(where: { $0.id == root.id }) {
+                        await self.refresh(roots: [updated])
+                    }
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func relocateStorageRoot(_ root: StorageRoot, to url: URL) -> Bool {
+        let newPath = StorageDeviceResolver.normalizePath(url.standardizedFileURL.path)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: newPath, isDirectory: &isDir), isDir.boolValue else {
+            showToast("Selected path is not a folder", icon: "exclamationmark.triangle")
+            return false
+        }
+        guard let idx = roots.firstIndex(where: { $0.id == root.id }) else { return false }
+        let oldPath = StorageDeviceResolver.normalizePath(roots[idx].path)
+        if newPath == oldPath {
+            rootReachability[root.id] = true
+            if roots[idx].kind != .smb {
+                roots[idx].bookmarkData = StorageRoot.makeBookmark(for: newPath)
+                persistRoots()
+            }
+            return true
+        }
+        if roots.contains(where: { $0.id != root.id && StorageDeviceResolver.normalizePath($0.path) == newPath }) {
+            showToast("That folder is already in your Sources", icon: "folder")
+            return false
+        }
+
+        let resolved = StorageDeviceResolver.resolve(path: newPath, fallbackKind: roots[idx].kind)
+        let oldLast = URL(fileURLWithPath: oldPath).lastPathComponent
+        let newLast = URL(fileURLWithPath: newPath).lastPathComponent
+        if roots[idx].name == oldLast && !newLast.isEmpty {
+            roots[idx].name = newLast
+        }
+        roots[idx].path = newPath
+        roots[idx].kind = resolved.kind
+        roots[idx].deviceID = resolved.id
+        roots[idx].deviceName = resolved.name
+        roots[idx].volumeUUID = resolved.volumeUUID
+        roots[idx].bookmarkData = resolved.kind != .smb ? StorageRoot.makeBookmark(for: newPath) : nil
+        rootReachability[root.id] = true
+        scanGenerationByRoot[root.id, default: 0] += 1
+
+        applyVolumeRemaps([(oldPath, newPath)])
+        showToast("Relocated “\(displayName(for: roots[idx]))”", icon: "folder.badge.gearshape")
+        return true
+    }
+
     func removeStorageRoot(_ root: StorageRoot) {
         let previousIndex = roots.firstIndex(where: { $0.id == root.id }) ?? roots.count
         let removedSubfolders = subfoldersByRoot[root.id]
@@ -216,6 +288,7 @@ extension LibraryStore {
             let wasFavorite = favoritePaths.remove(item.url.path) != nil
             if wasFavorite {
                 catalog.saveFavorites(favoritePaths)
+                markBoardFavoritesChanged(forPaths: [item.url.path])
             }
             var removedFromFolderIDs: [UUID] = []
             for idx in libraryFolders.indices {
@@ -250,6 +323,7 @@ extension LibraryStore {
                         if wasFavorite {
                             self.favoritePaths.insert(originalURL.path)
                             self.catalog.saveFavorites(self.favoritePaths)
+                            self.markBoardFavoritesChanged(forPaths: [originalURL.path])
                         }
                         if !removedFromFolderIDs.isEmpty {
                             for id in removedFromFolderIDs {

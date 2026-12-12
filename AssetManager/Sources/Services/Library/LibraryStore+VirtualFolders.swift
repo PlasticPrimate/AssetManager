@@ -397,10 +397,12 @@ extension LibraryStore {
         }
         favoritePaths.insert(assetPath)
         catalog.saveFavorites(favoritePaths)
+        markBoardFavoritesChanged(forPaths: [assetPath])
         showToast("Added to \(favTitle)", icon: "star.fill", undoLabel: "Undo") { [weak self] in
             guard let self else { return }
             self.favoritePaths.remove(assetPath)
             self.catalog.saveFavorites(self.favoritePaths)
+            self.markBoardFavoritesChanged(forPaths: [assetPath])
             self.showToast("Removed from \(favTitle)", icon: "star")
         }
     }

@@ -35,10 +35,12 @@ struct BoardFile: Codable, Sendable {
     /// Column count -> picture -> column.
     var columns: Stamped<[String: [String: Int]]>?
     var mosaic: Stamped<[String: Int]>?
+    /// Relative paths of favorited pictures inside this folder (travels with the folder and syncs across Macs).
+    var favorites: Stamped<[String]>?
 }
 
 enum BoardKind: String, Codable, Sendable, CaseIterable {
-    case settings, order, columns, mosaic
+    case settings, order, columns, mosaic, favorites
 }
 
 struct BoardFileMeta: Equatable, Sendable {

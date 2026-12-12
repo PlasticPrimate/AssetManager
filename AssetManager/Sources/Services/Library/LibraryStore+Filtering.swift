@@ -144,6 +144,7 @@ extension LibraryStore {
         if favoritePaths.remove(oldPath) != nil {
             favoritePaths.insert(newPath)
             catalog.saveFavorites(favoritePaths)
+            markBoardFavoritesChanged(forPaths: [oldPath, newPath])
         }
         for (viewKey, list) in customOrderByView {
             if list.contains(oldPath) {

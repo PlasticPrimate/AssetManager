@@ -32,6 +32,7 @@ struct CatalogSnapshot: Sendable {
     var subfolders: [UUID: [FolderNode]] = [:]
     var favorites: Set<String> = []
     var trashedPaths: Set<String> = []
+    var trashedSnapshots: [String: TrashFileSnapshot] = [:]
     var assetColors: [String: UInt32] = [:]
     var customOrderByView: [String: [String]] = [:]
     var columnMemory: [String: [String: Int]] = [:]
@@ -212,13 +213,13 @@ final class CatalogStore: @unchecked Sendable {
         }
     }
 
-    func saveTrashedPaths(_ trashedPaths: Set<String>) {
-        let list = Array(trashedPaths)
+    func saveTrashedPaths(_ trashedPaths: Set<String>, snapshots: [String: TrashFileSnapshot] = [:]) {
+        let entries: [(String, TrashFileSnapshot?)] = trashedPaths.map { ($0, snapshots[$0]) }
         queue.async { [weak self] in
             guard let self else { return }
             self.inTransactionLocked {
                 try self.execute("DELETE FROM trashed_paths;")
-                try self.insertTrashedPathsBatchLocked(list)
+                try self.insertTrashedPathsBatchLocked(entries)
             }
         }
     }
@@ -349,7 +350,8 @@ final class CatalogStore: @unchecked Sendable {
             path TEXT PRIMARY KEY
         );
         CREATE TABLE IF NOT EXISTS trashed_paths (
-            path TEXT PRIMARY KEY
+            path TEXT PRIMARY KEY,
+            snapshot_json TEXT
         );
         CREATE TABLE IF NOT EXISTS asset_colors (
             path TEXT PRIMARY KEY,
@@ -363,8 +365,9 @@ final class CatalogStore: @unchecked Sendable {
             reportError("Local catalog database error: \(msg)")
             return
         }
-        // Safe additive column migration for existing catalogs created before bookmark tracking.
+        // Safe additive column migrations for existing catalogs.
         sqlite3_exec(handle, "ALTER TABLE roots ADD COLUMN bookmark_data BLOB;", nil, nil, nil)
+        sqlite3_exec(handle, "ALTER TABLE trashed_paths ADD COLUMN snapshot_json TEXT;", nil, nil, nil)
         var checkStmt: OpaquePointer?
         if sqlite3_prepare_v2(handle, "PRAGMA quick_check(1);", -1, &checkStmt, nil) == SQLITE_OK {
             defer { sqlite3_finalize(checkStmt) }
@@ -614,16 +617,22 @@ final class CatalogStore: @unchecked Sendable {
         }
     }
 
-    private func insertTrashedPathsBatchLocked(_ paths: [String]) throws {
-        guard !paths.isEmpty else { return }
+    private func insertTrashedPathsBatchLocked(_ entries: [(String, TrashFileSnapshot?)]) throws {
+        guard !entries.isEmpty else { return }
         guard let db else { throw SQLiteError(message: "Catalog database is closed") }
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
-        guard sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO trashed_paths(path) VALUES (?);", -1, &stmt, nil) == SQLITE_OK else {
+        guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO trashed_paths(path, snapshot_json) VALUES (?, ?);", -1, &stmt, nil) == SQLITE_OK else {
             throw SQLiteError(message: lastErrorMessage())
         }
-        for path in paths {
+        let encoder = JSONEncoder()
+        for (path, snapshot) in entries {
             sqlite3_bind_text(stmt, 1, path, -1, sqliteTransient)
+            if let snapshot, let data = try? encoder.encode(snapshot), let json = String(data: data, encoding: .utf8) {
+                sqlite3_bind_text(stmt, 2, json, -1, sqliteTransient)
+            } else {
+                sqlite3_bind_null(stmt, 2)
+            }
             let stepResult = sqlite3_step(stmt)
             guard stepResult == SQLITE_DONE else {
                 throw SQLiteError(message: lastErrorMessage())
@@ -820,14 +829,20 @@ final class CatalogStore: @unchecked Sendable {
             }
         }
 
-        // Trashed paths (in-app soft trash)
+        // Trashed paths & frozen file-identity snapshots (in-app soft trash)
         do {
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
-            if sqlite3_prepare_v2(db, "SELECT path FROM trashed_paths;", -1, &stmt, nil) == SQLITE_OK {
+            let decoder = JSONDecoder()
+            if sqlite3_prepare_v2(db, "SELECT path, snapshot_json FROM trashed_paths;", -1, &stmt, nil) == SQLITE_OK {
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     if let path = columnString(stmt, 0) {
                         snap.trashedPaths.insert(path)
+                        if let json = columnString(stmt, 1),
+                           let data = json.data(using: .utf8),
+                           let snapshot = try? decoder.decode(TrashFileSnapshot.self, from: data) {
+                            snap.trashedSnapshots[path] = snapshot
+                        }
                     }
                 }
             }

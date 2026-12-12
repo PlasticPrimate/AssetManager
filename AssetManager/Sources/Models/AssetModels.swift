@@ -508,6 +508,18 @@ struct LibraryFolderEditorRequest: Identifiable, Equatable, Sendable {
     let mode: Mode
 }
 
+/// Frozen disk-identity snapshot captured at the exact moment an item enters Soft Trash.
+/// Persisted in `catalog.sqlite` and never overwritten by library refreshes, so replacing a file
+/// with another file at the same path (even with identical size and timestamp) is refused on Empty Trash.
+struct TrashFileSnapshot: Codable, Equatable, Sendable {
+    let fileSize: Int64
+    let mtimeSec: Int64
+    let mtimeNsec: Int64
+    let deviceID: Int64
+    let inode: UInt64
+    let contentHash: String
+}
+
 enum SidebarSelection: Hashable, Sendable {
     case allAssets
     case recent

@@ -467,54 +467,80 @@ private struct TrashTopBarActions: View {
     }
 
     private func confirmAndEmptyTrash(_ items: [AssetItem]) {
-        guard !items.isEmpty else { return }
-        let breakdown = library.trashBreakdown(for: items)
-        let localCount = breakdown.local.count
-        let nasCount = breakdown.nas.count
-        let nasReadOnly = library.nasReadOnly
-
-        let alert = NSAlert()
-        if nasReadOnly && localCount == 0 && nasCount > 0 {
-            alert.messageText = "NAS read-only is on"
-            alert.informativeText = "\(nasCount) \(nasCount == 1 ? "file is" : "files are") on your NAS. AssetManager won't delete NAS originals while NAS read-only is enabled in Settings."
-            alert.alertStyle = .informational
-            alert.addButton(withTitle: "Reveal in Finder")
-            alert.addButton(withTitle: "Open Settings")
-            alert.addButton(withTitle: "Cancel")
-            let response = alert.runModal()
-            if response == .alertFirstButtonReturn {
-                library.revealInFinder(breakdown.nas)
-            } else if response == .alertSecondButtonReturn {
-                library.selection = .settings
-            }
-            return
-        }
-
-        alert.messageText = "Empty Trash?"
-        if localCount > 0 && nasCount == 0 {
-            alert.informativeText = "\(localCount) local \(localCount == 1 ? "file" : "files") will be moved to your Mac's Trash."
-            alert.alertStyle = .warning
-        } else if localCount > 0 && nasCount > 0 && nasReadOnly {
-            alert.informativeText = "\(localCount) local \(localCount == 1 ? "file" : "files") will be moved to your Mac's Trash. \(nasCount) NAS \(nasCount == 1 ? "file" : "files") will stay untouched because NAS read-only is on."
-            alert.alertStyle = .warning
-        } else if localCount == 0 && nasCount > 0 {
-            alert.informativeText = "\(nasCount) \(nasCount == 1 ? "file" : "files") on your NAS will be permanently deleted. This cannot be undone."
-            alert.alertStyle = .critical
-        } else {
-            alert.informativeText = "\(localCount) local \(localCount == 1 ? "file" : "files") will be moved to your Mac's Trash, and \(nasCount) \(nasCount == 1 ? "file" : "files") on your NAS will be permanently deleted. This cannot be undone."
-            alert.alertStyle = .critical
-        }
-
-        let confirmButton = alert.addButton(withTitle: "Empty Trash")
-        if !nasReadOnly && nasCount > 0 {
-            confirmButton.hasDestructiveAction = true
-        }
-        alert.addButton(withTitle: "Cancel")
-
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard !items.isEmpty, !isEmptying else { return }
         isEmptying = true
         Task {
-            _ = await library.emptyTrash(items: items)
+            let preflight = await library.preflightEmptyTrash(items: items)
+            let localCount = preflight.localItems.count
+            let nasCount = preflight.nasItems.count
+            let skippedNASCount = preflight.nasSkippedReadOnlyItems.count
+            let refusedCount = preflight.refusedCount
+            let missingCount = preflight.missingCount
+
+            if localCount == 0 && nasCount == 0 && missingCount == 0 {
+                isEmptying = false
+                let alert = NSAlert()
+                if skippedNASCount > 0 {
+                    alert.messageText = "NAS read-only is on"
+                    alert.informativeText = "\(skippedNASCount) \(skippedNASCount == 1 ? "file is" : "files are") on a network drive. AssetManager won't delete network originals while NAS read-only is enabled in Settings."
+                    alert.alertStyle = .informational
+                    alert.addButton(withTitle: "Reveal in Finder")
+                    alert.addButton(withTitle: "Open Settings")
+                    alert.addButton(withTitle: "Cancel")
+                    let response = alert.runModal()
+                    if response == .alertFirstButtonReturn {
+                        library.revealInFinder(preflight.nasSkippedReadOnlyItems)
+                    } else if response == .alertSecondButtonReturn {
+                        library.selection = .settings
+                    }
+                } else {
+                    alert.messageText = "Files couldn't be verified"
+                    alert.informativeText = "\(refusedCount) \(refusedCount == 1 ? "file changed on disk or couldn't" : "files changed on disk or couldn't") be verified safely, so nothing was deleted."
+                    alert.alertStyle = .informational
+                    alert.addButton(withTitle: "OK")
+                    alert.runModal()
+                }
+                return
+            }
+
+            let alert = NSAlert()
+            alert.messageText = "Empty Trash?"
+            var parts: [String] = []
+            if localCount > 0 {
+                parts.append("\(localCount) local \(localCount == 1 ? "file" : "files") will be moved to your Mac's Trash.")
+            }
+            if nasCount > 0 {
+                parts.append("\(nasCount) \(nasCount == 1 ? "file" : "files") on a network drive will be permanently deleted. This cannot be undone.")
+            }
+            if skippedNASCount > 0 {
+                parts.append("\(skippedNASCount) network \(skippedNASCount == 1 ? "file" : "files") will stay untouched because NAS read-only is on.")
+            }
+            if refusedCount > 0 {
+                parts.append("\(refusedCount) \(refusedCount == 1 ? "file that changed or couldn't be verified" : "files that changed or couldn't be verified") will be skipped.")
+            }
+            if parts.isEmpty && missingCount > 0 {
+                parts.append("\(missingCount) missing \(missingCount == 1 ? "entry" : "entries") will be cleared from Trash.")
+            }
+            alert.informativeText = parts.joined(separator: " ")
+            alert.alertStyle = nasCount > 0 ? .critical : .warning
+
+            let confirmButton = alert.addButton(withTitle: "Empty Trash")
+            if nasCount > 0 {
+                confirmButton.hasDestructiveAction = true
+            }
+            alert.addButton(withTitle: "Cancel")
+
+            guard alert.runModal() == .alertFirstButtonReturn else {
+                isEmptying = false
+                return
+            }
+            // Permanent NAS deletion is ONLY permitted if the user explicitly confirmed a dialog that
+            // actually reported live network files (`nasCount > 0`) while `nasReadOnly == false`.
+            let allowPermanentNAS = (nasCount > 0) && !library.nasReadOnly
+            _ = await library.emptyTrash(
+                items: items,
+                confirmedAllowPermanentNASDelete: allowPermanentNAS
+            )
             isEmptying = false
         }
     }

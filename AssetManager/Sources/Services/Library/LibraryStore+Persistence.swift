@@ -17,6 +17,7 @@ extension LibraryStore {
 
         self.favoritePaths = snap.favorites
         self.trashedPaths = snap.trashedPaths
+        self.trashedSnapshotsByPath = snap.trashedSnapshots
         self.colorKeyByPath = snap.assetColors
         self.customDeviceNames = snap.uiState.customDeviceNames
         self.collapsedDeviceIDs = Set(snap.uiState.collapsedDeviceIDs)
@@ -278,6 +279,10 @@ extension LibraryStore {
         subfoldersByRoot = subfoldersByRoot.mapValues(rebaseFolderNodes)
         favoritePaths = Set(favoritePaths.map(rebase))
         trashedPaths = Set(trashedPaths.map(rebase))
+        trashedSnapshotsByPath = Dictionary(
+            trashedSnapshotsByPath.map { (rebase($0.key), $0.value) },
+            uniquingKeysWith: { existing, _ in existing }
+        )
         colorKeyByPath = Dictionary(
             colorKeyByPath.map { (rebase($0.key), $0.value) },
             uniquingKeysWith: { existing, _ in existing }
@@ -341,7 +346,7 @@ extension LibraryStore {
         persistRoots()
         catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
         catalog.saveFavorites(favoritePaths)
-        catalog.saveTrashedPaths(trashedPaths)
+        catalog.saveTrashedPaths(trashedPaths, snapshots: trashedSnapshotsByPath)
         catalog.replaceAssetColors(colorKeyByPath)
         persistLibrarySidebar()
         persistCustomOrder()

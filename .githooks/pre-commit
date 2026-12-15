@@ -47,6 +47,21 @@ check_doc() {
 check_doc AGENTS.md 60
 check_doc HANDOFF.md 30
 
+# Warn-only: broken local markdown links in root docs
+/usr/bin/python3 -c '
+import glob, os, re, sys
+for md in sorted(glob.glob("*.md")):
+    base = os.path.dirname(os.path.abspath(md))
+    text = re.sub(r"```.*?```", "", open(md, errors="ignore").read(), flags=re.S)
+    for m in re.finditer(r"\[[^\]]*\]\((?:<([^>]+)>|([^)\s]+))\)", text):
+        raw = (m.group(1) or m.group(2) or "").strip()
+        if not raw or raw.startswith(("#", "http://", "https://", "mailto:", "t3-thread://", "conversation://")): continue
+        t = raw[7:].split("#", 1)[0] if raw.startswith("file://") else raw.split("#", 1)[0]
+        p = os.path.expanduser(t) if t.startswith("~/") else (t if t.startswith("/") else os.path.normpath(os.path.join(base, t)))
+        if p and not os.path.exists(p):
+            print(f"⚠️  {md}: broken link -> {raw}", file=sys.stderr)
+' 2>&1 || true
+
 # Warn-only: oversized staged Swift files, owner-signed-off files, & core-subsystem doc reminder
 core_hit=""
 arch_staged=0

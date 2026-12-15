@@ -11,7 +11,7 @@ How it works and why is in [ARCHITECTURE.md](ARCHITECTURE.md). The visual style 
 - **Grid:**
   - Uniform, Masonry, Justified or Mosaic layout (make any Mosaic picture smaller or bigger with − and + on its card), a size slider and instant search.
   - Drag to rearrange, with edge scrolling. Dragging out of the window copies the file into other apps.
-  - Sort by name, date added or your own arrangement (remembered per folder). Click the active option again to reverse it.
+  - Sort by name, date added, file size, color, or your own arrangement (remembered per folder). Click the active option again to reverse it.
   - Favorites and Recent.
   - Rename, or Move to Trash with Undo. NAS files are renamed inside the app only.
   - Move to Trash hides files in the app and leaves originals in place. Empty Trash verifies whole files, which can take time for large videos. Local files go to macOS Trash. Network files stay protected by default. Turning off NAS read-only allows permanent deletion after confirmation.

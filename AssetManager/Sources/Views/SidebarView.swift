@@ -5,8 +5,6 @@ struct SidebarView: View {
     @Bindable var library: LibraryStore
     @Bindable var downloads: DownloadManager
 
-    /// Text sizes and spacing; live-tunable from View ▸ Tune Sidebar… (⌥⌘T).
-    private var tuning: SidebarTuning { .shared }
 
     @ViewState private var sidebarScrollPosition = ScrollPosition()
     @ViewState private var didRestoreSidebarScroll: Bool = false
@@ -37,12 +35,12 @@ struct SidebarView: View {
             Spacer().frame(height: 48)
 
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: tuning.sectionGap) {
+                VStack(alignment: .leading, spacing: SidebarMetrics.sectionGap) {
                     // SEARCH TAB (observation-isolated + debounced so typing never rebuilds the sidebar tree)
                     SidebarSearchBar(library: library)
 
                     // LIBRARY (collapsible with icon + new folder button)
-                    VStack(alignment: .leading, spacing: tuning.titleGap) {
+                    VStack(alignment: .leading, spacing: SidebarMetrics.titleGap) {
                         HStack(spacing: 4) {
                             collapsibleSectionHeader(
                                 title: "LIBRARY",
@@ -90,7 +88,7 @@ struct SidebarView: View {
 
                         if library.isSidebarLibraryExpanded {
                             let rows = visibleLibraryRows()
-                            VStack(alignment: .leading, spacing: tuning.rowGap) {
+                            VStack(alignment: .leading, spacing: SidebarMetrics.rowGap) {
                                 ForEach(rows) { row in
                                     LibrarySidebarRowView(
                                         row: row,
@@ -102,7 +100,7 @@ struct SidebarView: View {
                     }
 
                     // SOURCES (collapsible with icon + add folder button)
-                    VStack(alignment: .leading, spacing: tuning.titleGap) {
+                    VStack(alignment: .leading, spacing: SidebarMetrics.titleGap) {
                         HStack(spacing: 4) {
                             collapsibleSectionHeader(
                                 title: "SOURCES",
@@ -219,11 +217,10 @@ struct SidebarView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(StudioTheme.textMuted)
                     .frame(width: 16, alignment: .center)
-                    .offset(y: -tuning.titleIconRaise)
 
                 Text(title)
-                    .font(StudioTheme.eyebrow(tuning.titleSize))
-                    .tracking(tuning.titleTracking)
+                    .font(StudioTheme.eyebrow(SidebarMetrics.titleSize))
+                    .tracking(SidebarMetrics.titleTracking)
                     .foregroundStyle(StudioTheme.textMuted)
 
                 Image(systemName: "chevron.right")
@@ -314,7 +311,7 @@ struct SidebarView: View {
             ? nil
             : (device.allOnline ? StudioTheme.accentOnline : StudioTheme.accentOffline)
 
-        return VStack(alignment: .leading, spacing: tuning.rowGap) {
+        return VStack(alignment: .leading, spacing: SidebarMetrics.rowGap) {
             SidebarTreeRow(
                 title: device.name,
                 icon: device.kind.systemImage,
@@ -358,7 +355,7 @@ struct SidebarView: View {
                         count: library.assetCount(for: root.id),
                         isSelected: library.selection == .root(root.id),
                         isProminent: false,
-                        indent: tuning.indentStep,
+                        indent: SidebarMetrics.indentStep,
                         hasChildren: !subfolders.isEmpty,
                         isExpanded: rootExpanded,
                         statusColor: !library.isRootAccessible(root) ? StudioTheme.accentOffline : nil,
@@ -399,7 +396,7 @@ struct SidebarView: View {
                                 count: library.assetCount(forFolder: folder.url, fallback: folder.itemCount),
                                 isSelected: library.selection == .folder(folder.url, rootID: root.id),
                                 isProminent: false,
-                                indent: CGFloat(min(row.depth, 6)) * tuning.indentStep,
+                                indent: CGFloat(min(row.depth, 6)) * SidebarMetrics.indentStep,
                                 hasChildren: folderHasChildren,
                                 isExpanded: folderExpanded,
                                 statusColor: nil,
@@ -455,25 +452,25 @@ private struct SidebarTreeRow: View {
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(isHovered || isSelected ? StudioTheme.textSecondary : StudioTheme.textMuted)
                         .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                        .frame(width: 16, height: SidebarTuning.shared.rowHeight)
+                        .frame(width: 16, height: SidebarMetrics.rowHeight)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             } else {
                 Color.clear
-                    .frame(width: 16, height: SidebarTuning.shared.rowHeight)
+                    .frame(width: 16, height: SidebarMetrics.rowHeight)
             }
 
             Button(action: onSelect) {
-                HStack(spacing: SidebarTuning.shared.iconTextGap) {
+                HStack(spacing: SidebarMetrics.iconTextGap) {
                     Image(systemName: icon)
-                        .font(.system(size: SidebarTuning.shared.iconSize, weight: .regular))
+                        .font(.system(size: SidebarMetrics.iconSize, weight: .regular))
                         .foregroundStyle(isSelected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                         .frame(width: 16, alignment: .center)
-                        .offset(y: -SidebarTuning.shared.iconRaise)
+                        .offset(y: -SidebarMetrics.iconRaise)
 
                     Text(title)
-                        .font(StudioTheme.ui(SidebarTuning.shared.textSize, weight: (isSelected || isProminent) ? .medium : .regular))
+                        .font(StudioTheme.ui(SidebarMetrics.textSize, weight: (isSelected || isProminent) ? .medium : .regular))
                         .foregroundStyle(isSelected ? StudioTheme.textPrimary : (isProminent ? StudioTheme.textPrimary.opacity(0.88) : StudioTheme.textSecondary))
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -488,11 +485,11 @@ private struct SidebarTreeRow: View {
 
                     if count > 0 {
                         Text("\(count)")
-                            .font(StudioTheme.mono(SidebarTuning.shared.countSize))
+                            .font(StudioTheme.mono(SidebarMetrics.countSize))
                             .foregroundStyle(StudioTheme.textMuted)
                     }
                 }
-                .frame(minHeight: SidebarTuning.shared.rowHeight)
+                .frame(minHeight: SidebarMetrics.rowHeight)
                 .padding(.leading, 2)
                 .padding(.trailing, 8)
                 .contentShape(Rectangle())
@@ -572,7 +569,7 @@ private struct LibrarySidebarRowView: View {
     }
 
     private var indent: CGFloat {
-        CGFloat(min(row.depth, 6)) * SidebarTuning.shared.indentStep
+        CGFloat(min(row.depth, 6)) * SidebarMetrics.indentStep
     }
 
     var body: some View {
@@ -592,13 +589,13 @@ private struct LibrarySidebarRowView: View {
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(isHovered || isSelected ? StudioTheme.textSecondary : StudioTheme.textMuted)
                         .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                        .frame(width: 16, height: SidebarTuning.shared.rowHeight)
+                        .frame(width: 16, height: SidebarMetrics.rowHeight)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             } else {
                 Color.clear
-                    .frame(width: 16, height: SidebarTuning.shared.rowHeight)
+                    .frame(width: 16, height: SidebarMetrics.rowHeight)
             }
 
             Button {
@@ -607,15 +604,15 @@ private struct LibrarySidebarRowView: View {
                 case .folder(let folder): library.selection = .libraryFolder(folder.id)
                 }
             } label: {
-                HStack(spacing: SidebarTuning.shared.iconTextGap) {
+                HStack(spacing: SidebarMetrics.iconTextGap) {
                     Image(systemName: icon)
-                        .font(.system(size: SidebarTuning.shared.iconSize, weight: .regular))
+                        .font(.system(size: SidebarMetrics.iconSize, weight: .regular))
                         .foregroundStyle(isSelected || dropPlacement == .into ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                         .frame(width: 16, alignment: .center)
-                        .offset(y: -SidebarTuning.shared.iconRaise)
+                        .offset(y: -SidebarMetrics.iconRaise)
 
                     Text(title)
-                        .font(StudioTheme.ui(SidebarTuning.shared.textSize, weight: isSelected ? .medium : .regular))
+                        .font(StudioTheme.ui(SidebarMetrics.textSize, weight: isSelected ? .medium : .regular))
                         .foregroundStyle(isSelected || dropPlacement == .into ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -624,11 +621,11 @@ private struct LibrarySidebarRowView: View {
 
                     if let count, count > 0 {
                         Text("\(count)")
-                            .font(StudioTheme.mono(SidebarTuning.shared.countSize))
+                            .font(StudioTheme.mono(SidebarMetrics.countSize))
                             .foregroundStyle(StudioTheme.textMuted)
                     }
                 }
-                .frame(minHeight: SidebarTuning.shared.rowHeight)
+                .frame(minHeight: SidebarMetrics.rowHeight)
                 .padding(.leading, 2)
                 .padding(.trailing, 8)
                 .contentShape(Rectangle())
@@ -968,7 +965,7 @@ private struct SidebarSearchBar: View {
                 .font(.system(size: 12, weight: .regular))
                 .foregroundStyle(isSearchActive || !draftQuery.isEmpty ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                 .frame(width: 16, alignment: .center)
-                .offset(y: -SidebarTuning.shared.iconRaise)
+                .offset(y: -SidebarMetrics.iconRaise)
 
             if isSearchActive {
                 TextField("Search", text: $draftQuery)
@@ -1264,4 +1261,21 @@ private struct SidebarFooterIcon: ViewModifier {
             .frame(width: 6, height: 6)
             .offset(x: -3, y: 3)
     }
+}
+
+/// Sidebar text sizes and spacing, picked by the owner with a live tuning panel (v0.5.293–295, panel since removed).
+enum SidebarMetrics {
+    static let textSize: CGFloat = 12.5
+    static let iconSize: CGFloat = 12.5
+    static let countSize: CGFloat = 10.5
+    static let rowHeight: CGFloat = 26
+    static let rowGap: CGFloat = 1
+    static let iconTextGap: CGFloat = 7
+    /// Centred SF Symbols sat 0.25–0.75pt below the text's middle; owner chose a 0.5pt raise by eye.
+    static let iconRaise: CGFloat = 0.5
+    static let indentStep: CGFloat = 12
+    static let titleSize: CGFloat = 12.5
+    static let titleTracking: CGFloat = 0.9
+    static let titleGap: CGFloat = 6
+    static let sectionGap: CGFloat = 18
 }

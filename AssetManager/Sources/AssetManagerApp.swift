@@ -133,13 +133,6 @@ struct AssetManagerApp: App {
                     }
                 }
                 .keyboardShortcut("=", modifiers: .command)
-
-                Divider()
-
-                Button("Tune Sidebar…") {
-                    SidebarTuningWindow.show()
-                }
-                .keyboardShortcut("t", modifiers: [.command, .option])
             }
         }
     }

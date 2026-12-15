@@ -42,10 +42,6 @@ extension LibraryStore {
         return builtInOrder != BuiltInLibraryKind.allCases
     }
 
-    var hasAnyNestedLibraryFolders: Bool {
-        libraryFolders.contains { $0.parentID != nil }
-    }
-
     var topLevelLibraryItems: [LibrarySidebarItemID] {
         let topFolderIDs = Set(libraryFolders.filter { $0.parentID == nil }.map(\.id))
         var seen = Set<LibrarySidebarItemID>()

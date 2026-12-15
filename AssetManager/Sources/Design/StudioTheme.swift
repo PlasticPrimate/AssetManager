@@ -37,6 +37,12 @@ enum StudioTheme {
     static let radiusControl: CGFloat = 6
     static let radiusMenu: CGFloat    = 10
 
+    // Spacing (owner-approved v0.5.291). Use these instead of new one-off numbers so screens can't drift apart.
+    static let controlHeight: CGFloat = 30   // every regular button, field and dropdown
+    static let panelInset: CGFloat    = 20   // text inset from the edge of the sidebar and Inspector
+    static let pageMaxWidth: CGFloat  = 780  // Settings and Downloads content column (shared layout)
+    static let cardRowInset: CGFloat  = 18   // text inset inside Settings / Downloads cards
+
     // Typography helpers (macOS native SF Pro + SF Mono tabular figures)
     // Scale: UI 13.5 (titles) · 12.5 (rows/controls) · 11.5 (secondary/small buttons) · 11 (scrim/tooltips)
     //        Mono 11 (paths/stats/speeds) · 10 (badges/shortcuts/eyebrows) · 12.5 (sidebar section eyebrows)

@@ -87,12 +87,10 @@ struct SidebarView: View {
 
                         if library.isSidebarLibraryExpanded {
                             let rows = visibleLibraryRows()
-                            let showChevronSlot = library.hasAnyNestedLibraryFolders
                             VStack(alignment: .leading, spacing: 1) {
                                 ForEach(rows) { row in
                                     LibrarySidebarRowView(
                                         row: row,
-                                        showChevronSlot: showChevronSlot,
                                         library: library
                                     )
                                 }
@@ -532,7 +530,6 @@ private struct SidebarTreeRow: View {
 
 private struct LibrarySidebarRowView: View {
     let row: SidebarView.VisibleLibraryRow
-    let showChevronSlot: Bool
     @Bindable var library: LibraryStore
 
     @ViewState private var isHovered: Bool = false
@@ -598,25 +595,24 @@ private struct LibrarySidebarRowView: View {
                 Spacer().frame(width: indent)
             }
 
-            if showChevronSlot {
-                if row.hasChildren, case .folder(let folder) = row.kind {
-                    Button {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            library.toggleLibraryFolderExpanded(folder.id)
-                        }
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(isHovered || isSelected ? StudioTheme.textSecondary : StudioTheme.textMuted)
-                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                            .frame(width: 16, height: 26)
-                            .contentShape(Rectangle())
+            // Always reserve the arrow column (like Finder) so rows never shift when the first nested folder appears.
+            if row.hasChildren, case .folder(let folder) = row.kind {
+                Button {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        library.toggleLibraryFolderExpanded(folder.id)
                     }
-                    .buttonStyle(.plain)
-                } else {
-                    Color.clear
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(isHovered || isSelected ? StudioTheme.textSecondary : StudioTheme.textMuted)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
                         .frame(width: 16, height: 26)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+            } else {
+                Color.clear
+                    .frame(width: 16, height: 26)
             }
 
             Button {
@@ -625,7 +621,7 @@ private struct LibrarySidebarRowView: View {
                 case .folder(let folder): library.selection = .libraryFolder(folder.id)
                 }
             } label: {
-                HStack(spacing: showChevronSlot ? 7 : 8) {
+                HStack(spacing: 7) {
                     Image(systemName: icon)
                         .font(.system(size: 12.5, weight: .regular))
                         .foregroundStyle(isSelected || dropPlacement == .into ? StudioTheme.textPrimary : StudioTheme.textSecondary)
@@ -645,14 +641,14 @@ private struct LibrarySidebarRowView: View {
                             .foregroundStyle(StudioTheme.textMuted)
                     }
                 }
-                .padding(.vertical, showChevronSlot ? 5 : 6)
-                .padding(.leading, showChevronSlot ? 2 : 8)
+                .padding(.vertical, 5)
+                .padding(.leading, 2)
                 .padding(.trailing, 8)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
-        .padding(.leading, showChevronSlot ? 4 : 0)
+        .padding(.leading, 4)
         .background(
             RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                 .fill(
@@ -674,7 +670,7 @@ private struct LibrarySidebarRowView: View {
                 Rectangle()
                     .fill(StudioTheme.accentFocus)
                     .frame(height: 2)
-                    .padding(.leading, (showChevronSlot ? 20 : 8) + indent)
+                    .padding(.leading, 20 + indent)
                     .padding(.trailing, 6)
             }
         }
@@ -683,7 +679,7 @@ private struct LibrarySidebarRowView: View {
                 Rectangle()
                     .fill(StudioTheme.accentFocus)
                     .frame(height: 2)
-                    .padding(.leading, (showChevronSlot ? 20 : 8) + indent)
+                    .padding(.leading, 20 + indent)
                     .padding(.trailing, 6)
             }
         }

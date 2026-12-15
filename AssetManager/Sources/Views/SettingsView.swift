@@ -48,7 +48,7 @@ struct SettingsView: View {
                     }
                     .padding(.horizontal, 36)
                     .padding(.vertical, 28)
-                    .frame(maxWidth: 740, alignment: .leading)
+                    .frame(maxWidth: StudioTheme.pageMaxWidth, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
             }
@@ -247,7 +247,7 @@ struct SettingsView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, StudioTheme.cardRowInset)
                 .padding(.vertical, 15)
 
                 rowDivider
@@ -280,7 +280,7 @@ struct SettingsView: View {
                         .disabled(isMovingFolder)
                     }
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, StudioTheme.cardRowInset)
                 .padding(.vertical, 15)
             }
             .background(Self.cardFill, in: RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
@@ -356,7 +356,7 @@ struct SettingsView: View {
                         isCookieMenuOpen.toggle()
                     }
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, StudioTheme.cardRowInset)
                 .padding(.vertical, 15)
 
                 rowDivider
@@ -386,7 +386,7 @@ struct SettingsView: View {
                     .buttonStyle(T3SettingsButtonStyle())
                     .disabled(downloads.isInstallingTools || downloads.activeJobCount > 0)
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, StudioTheme.cardRowInset)
                 .padding(.vertical, 15)
             }
             .background(Self.cardFill, in: RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
@@ -424,7 +424,7 @@ struct SettingsView: View {
                         .labelsHidden()
                         .controlSize(.small)
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, StudioTheme.cardRowInset)
                 .padding(.vertical, 15)
             }
             .background(Self.cardFill, in: RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
@@ -515,13 +515,13 @@ private struct T3SettingsButtonStyle: ButtonStyle {
             .font(StudioTheme.ui(12, weight: .medium))
             .foregroundStyle(isEnabled ? StudioTheme.textPrimary : StudioTheme.textMuted)
             .padding(.horizontal, 11)
-            .padding(.vertical, 6)
+            .frame(height: StudioTheme.controlHeight)
             .background(
-                RoundedRectangle(cornerRadius: 7)
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                     .fill(configuration.isPressed ? Color(hex: 0x202028) : Color(hex: 0x16161B))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 7)
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                     .stroke(Color(hex: 0x282832), lineWidth: 1)
             )
             .opacity(isEnabled ? 1 : 0.55)

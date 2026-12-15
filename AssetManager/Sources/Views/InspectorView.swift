@@ -20,7 +20,7 @@ struct InspectorView: View {
                     .font(StudioTheme.mono(10))
                     .foregroundStyle(StudioTheme.textMuted)
             }
-            .padding(.horizontal, 18)
+            .padding(.horizontal, StudioTheme.panelInset)
             .padding(.top, 18)
             .padding(.bottom, 14)
 
@@ -72,7 +72,7 @@ struct InspectorView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, StudioTheme.panelInset)
                     .padding(.bottom, 24)
                 }
             } else if let asset = library.selectedAsset {
@@ -198,7 +198,7 @@ struct InspectorView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, StudioTheme.panelInset)
                     .padding(.bottom, 24)
                 }
                 .task(id: asset.id) {

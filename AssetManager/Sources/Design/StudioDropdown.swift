@@ -21,7 +21,7 @@ struct StudioDropdownTrigger: View {
     let label: String
     let isOpen: Bool
     var width: CGFloat? = nil
-    var height: CGFloat = 30
+    var height: CGFloat = StudioTheme.controlHeight
     var useMono: Bool = false
     var isDisabled: Bool = false
     let frameBox: StudioDropdownFrameBox
@@ -55,10 +55,10 @@ struct StudioDropdownTrigger: View {
             .padding(.horizontal, 10)
             .frame(width: width, height: height)
             .background(
-                RoundedRectangle(cornerRadius: 7)
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                     .fill(!isDisabled && (isOpen || isHovered) ? Color(hex: 0x1A1A21) : Color(hex: 0x141418))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7)
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                             .stroke(!isDisabled && isOpen ? StudioTheme.borderStrong : Color(hex: 0x282832), lineWidth: 1)
                     )
             )

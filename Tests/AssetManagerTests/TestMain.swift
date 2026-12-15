@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Foundation
 
 // Permanent offline safety-net test suite for AssetManager (synthetic/isolated data only; zero NAS access).
@@ -817,6 +818,23 @@ struct AssetManagerTestMain {
 
     static func runLayoutAndResizeTests() async {
         print("\n[Grid & Layout Math]")
+
+        // Top-bar trail (v0.5.291): clickable parents and the plain current name must take the same room,
+        // or the gaps around "/" go uneven (12pt vs 7pt) and the first name jumps 5pt when it becomes a link.
+        do {
+            let link = NSHostingView(rootView: BreadcrumbCrumb(title: "Photos", action: {})).fittingSize.width
+            let plain = NSHostingView(rootView: BreadcrumbCrumb(title: "Photos")).fittingSize.width
+            let bare = NSHostingView(rootView: Text("Photos").font(StudioTheme.ui(13))).fittingSize.width
+            TestRunner.check(
+                abs(link - plain) < 0.5 && abs(plain - bare - 2 * BreadcrumbCrumb.hoverInset) < 0.5,
+                "Trail names share one cushion so gaps stay even",
+                "link \(link), plain \(plain), bare text \(bare)"
+            )
+            TestRunner.check(
+                BreadcrumbCrumb.itemSpacing + BreadcrumbCrumb.hoverInset == BreadcrumbCrumb.textGap,
+                "Trail text-to-slash gap is \(BreadcrumbCrumb.textGap)pt"
+            )
+        }
 
         // 1. All 4 modes across edge counts, extreme/invalid widths, and extreme/invalid ratios
         let modes: [GridViewMode] = [.uniform, .masonry, .justified, .mosaic]

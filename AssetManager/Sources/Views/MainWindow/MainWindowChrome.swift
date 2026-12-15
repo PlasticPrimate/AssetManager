@@ -287,26 +287,42 @@ struct StudioToolbarIconButton<Icon: View>: View {
 }
 
 /// Clickable parent breadcrumb segment with quiet Studio Dark hover highlight.
-struct BreadcrumbLinkButton: View {
+/// One name in the top-bar trail. Clickable parents and the current (non-clickable) folder share the same
+/// hover cushion, so every gap around "/" is identical and the first name never shifts when it becomes a link.
+struct BreadcrumbCrumb: View {
+    /// Invisible cushion each side of a name (room for the hover highlight).
+    static let hoverInset: CGFloat = 5
+    /// Visible gap between a name's text and the next "/" or count pill.
+    static let textGap: CGFloat = 7
+    /// HStack spacing that yields `textGap` once the cushion is counted.
+    static let itemSpacing: CGFloat = textGap - hoverInset
+
     let title: String
-    let action: () -> Void
+    var isCurrent: Bool = false
+    var action: (() -> Void)? = nil
     @ViewState private var isHovered = false
 
     var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(StudioTheme.ui(13))
-                .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 3)
-                .background(
-                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                        .fill(isHovered ? StudioTheme.bgSurfaceHover : Color.clear)
-                )
-                .contentShape(Rectangle())
+        if let action {
+            Button(action: action) { label }
+                .buttonStyle(.plain)
+                .onHover { isHovered = $0 }
+        } else {
+            label
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+    }
+
+    private var label: some View {
+        Text(title)
+            .font(isCurrent ? StudioTheme.ui(13.5, weight: .medium) : StudioTheme.ui(13))
+            .foregroundStyle(isCurrent || isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+            .padding(.horizontal, Self.hoverInset)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                    .fill(isHovered ? StudioTheme.bgSurfaceHover : Color.clear)
+            )
+            .contentShape(Rectangle())
     }
 }
 

@@ -100,7 +100,7 @@ struct DownloadCenterView: View {
                     }
                     .padding(.horizontal, 36)
                     .padding(.vertical, 28)
-                    .frame(maxWidth: 780, alignment: .leading)
+                    .frame(maxWidth: StudioTheme.pageMaxWidth, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
                 .background {
@@ -243,12 +243,12 @@ struct DownloadCenterView: View {
                         Image(systemName: "arrow.down")
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(canSubmit ? StudioTheme.bgDarkroom : StudioTheme.textMuted)
-                            .frame(width: 30, height: 29)
+                            .frame(width: StudioTheme.controlHeight, height: StudioTheme.controlHeight)
                             .background(
-                                RoundedRectangle(cornerRadius: 7)
+                                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                     .fill(canSubmit ? StudioTheme.textPrimary : Self.controlFill)
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 7)
+                                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                             .stroke(canSubmit ? Color.clear : Self.controlBorder, lineWidth: 1)
                                     )
                             )
@@ -258,7 +258,7 @@ struct DownloadCenterView: View {
                     .disabled(!canSubmit)
                     .help("Download (↵)")
                 }
-                .padding(.leading, 16)
+                .padding(.leading, StudioTheme.cardRowInset)
                 .padding(.trailing, 10)
                 .padding(.vertical, 10)
 
@@ -283,7 +283,7 @@ struct DownloadCenterView: View {
                             Spacer()
                         }
                         .foregroundStyle(showOptions ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, StudioTheme.cardRowInset)
                         .padding(.vertical, 9)
                         .contentShape(Rectangle())
                     }
@@ -328,12 +328,12 @@ struct DownloadCenterView: View {
                                 .font(StudioTheme.mono(10.5, weight: .medium))
                                 .foregroundStyle(active ? StudioTheme.textPrimary : StudioTheme.textMuted)
                                 .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
+                                .frame(height: StudioTheme.controlHeight - 4) // sits inside 2pt padding → 30pt total
                                 .background(
-                                    RoundedRectangle(cornerRadius: 5)
+                                    RoundedRectangle(cornerRadius: 4)
                                         .fill(active ? StudioTheme.bgChip : Color.clear)
                                         .overlay(
-                                            RoundedRectangle(cornerRadius: 5)
+                                            RoundedRectangle(cornerRadius: 4)
                                                 .stroke(active ? StudioTheme.borderStrong : Color.clear, lineWidth: 1)
                                         )
                                 )
@@ -345,10 +345,10 @@ struct DownloadCenterView: View {
                 }
                 .padding(2)
                 .background(
-                    RoundedRectangle(cornerRadius: 7)
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .fill(StudioTheme.bgDarkroom)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 7)
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                 .stroke(Self.controlBorder, lineWidth: 1)
                         )
                 )
@@ -357,7 +357,7 @@ struct DownloadCenterView: View {
                     label: videoFormat.shortLabel,
                     isOpen: isFormatMenuOpen,
                     width: 76,
-                    height: 27,
+                    height: StudioTheme.controlHeight,
                     useMono: true,
                     isDisabled: selectedEngine == .galleryDl,
                     frameBox: formatMenuFrame
@@ -372,7 +372,7 @@ struct DownloadCenterView: View {
                     label: videoQuality.shortLabel,
                     isOpen: isQualityMenuOpen,
                     width: 82,
-                    height: 27,
+                    height: StudioTheme.controlHeight,
                     useMono: true,
                     isDisabled: isQualityDisabled,
                     frameBox: qualityMenuFrame
@@ -399,12 +399,12 @@ struct DownloadCenterView: View {
                         .multilineTextAlignment(.center)
                         .focused($focusedField, equals: .limit)
                         .onSubmit { unfocusInputs() }
-                        .frame(width: 50, height: 27)
+                        .frame(width: 50, height: StudioTheme.controlHeight)
                         .background(
-                            RoundedRectangle(cornerRadius: 7)
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                 .fill(Color(hex: 0x141418))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 7)
+                                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                         .stroke(focusedField == .limit ? StudioTheme.borderStrong : Self.controlBorder, lineWidth: 1)
                                 )
                         )
@@ -425,7 +425,7 @@ struct DownloadCenterView: View {
                     isOn: $politeRateLimit
                 )
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, StudioTheme.cardRowInset)
             .padding(.vertical, 11)
             .background {
                 Color.clear
@@ -468,10 +468,10 @@ struct DownloadCenterView: View {
                 .foregroundStyle(StudioTheme.bgDarkroom)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 6)
-                .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 7))
+                .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, StudioTheme.cardRowInset)
         .padding(.vertical, 12)
         .background(Self.cardFill, in: RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
         .overlay(
@@ -633,12 +633,12 @@ struct DownloadCenterView: View {
                         Image(systemName: "terminal")
                             .font(.system(size: 11))
                             .foregroundStyle(expandedLogJobID == job.id ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                            .frame(width: 28, height: 28)
+                            .frame(width: StudioTheme.controlHeight, height: StudioTheme.controlHeight)
                             .background(
-                                RoundedRectangle(cornerRadius: 7)
+                                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                     .fill(expandedLogJobID == job.id ? StudioTheme.bgChip : Self.controlFill)
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 7)
+                                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                             .stroke(Self.controlBorder, lineWidth: 1)
                                     )
                             )
@@ -654,12 +654,12 @@ struct DownloadCenterView: View {
                             Image(systemName: "xmark")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(StudioTheme.textSecondary)
-                                .frame(width: 28, height: 28)
+                                .frame(width: StudioTheme.controlHeight, height: StudioTheme.controlHeight)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 7)
+                                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                         .fill(Self.controlFill)
                                         .overlay(
-                                            RoundedRectangle(cornerRadius: 7)
+                                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                                 .stroke(Self.controlBorder, lineWidth: 1)
                                         )
                                 )
@@ -687,10 +687,10 @@ struct DownloadCenterView: View {
                     .frame(height: 140)
                     .padding(12)
                     .background(
-                        RoundedRectangle(cornerRadius: 7)
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                             .fill(StudioTheme.bgDarkroom)
                             .overlay(
-                                RoundedRectangle(cornerRadius: 7)
+                                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                     .stroke(Self.rowBorder, lineWidth: 1)
                             )
                     )
@@ -701,7 +701,7 @@ struct DownloadCenterView: View {
                 .padding(.leading, 20)
             }
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, StudioTheme.cardRowInset)
         .padding(.vertical, 14)
         .overlay(alignment: .bottom) {
             ZStack(alignment: .leading) {
@@ -770,12 +770,12 @@ struct DownloadCenterView: View {
                 .font(StudioTheme.ui(12, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
                 .padding(.horizontal, 11)
-                .frame(height: 28)
+                .frame(height: StudioTheme.controlHeight)
                 .background(
-                    RoundedRectangle(cornerRadius: 7)
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .fill(Self.controlFill)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 7)
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                                 .stroke(Self.controlBorder, lineWidth: 1)
                         )
                 )

@@ -210,7 +210,7 @@ private struct MainTopToolbarView: View {
                 Spacer().frame(width: library.topBarLeadingClearance)
             }
 
-            HStack(spacing: 7) {
+            HStack(spacing: BreadcrumbCrumb.itemSpacing) {
                 let segments = library.breadcrumbSegments
                 ForEach(Array(segments.enumerated()), id: \.offset) { idx, segment in
                     if idx > 0 {
@@ -219,15 +219,11 @@ private struct MainTopToolbarView: View {
                             .foregroundStyle(StudioTheme.textMuted)
                     }
                     let isLast = idx == segments.count - 1
-                    if let target = segment.selection, !isLast {
-                        BreadcrumbLinkButton(title: segment.title) {
-                            library.selection = target
-                        }
-                    } else {
-                        Text(segment.title)
-                            .font(isLast ? StudioTheme.ui(13.5, weight: .medium) : StudioTheme.ui(13))
-                            .foregroundStyle(isLast ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                    }
+                    BreadcrumbCrumb(
+                        title: segment.title,
+                        isCurrent: isLast,
+                        action: isLast ? nil : segment.selection.map { target in { library.selection = target } }
+                    )
                 }
 
                 Text("\(library.filteredAssets.count)")
@@ -237,6 +233,8 @@ private struct MainTopToolbarView: View {
                     .padding(.vertical, 2)
                     .background(StudioTheme.bgSurface, in: Capsule())
             }
+            // Pull back by the first name's cushion so its text sits on the bar's 16pt margin.
+            .padding(.leading, -BreadcrumbCrumb.hoverInset)
             .lineLimit(1)
             .layoutPriority(-1)
 

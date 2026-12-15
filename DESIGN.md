@@ -34,8 +34,14 @@ The Figma source is at https://www.figma.com/design/ma6nSyZ6tA7BBXMHOi1scX. It d
 - **Metadata** uses SF Mono with even-width digits on a 2-step scale: `11pt` (paths, stats, speeds, counts) and `10pt` (badges, shortcuts, inspector eyebrows). Sidebar section headers (`LIBRARY`, `SOURCES`) stay uppercase SF Mono (`eyebrow`) in `textMuted` at `12.5pt` to match the sidebar items beneath them while staying visually distinct (owner's preference).
 
 ## Shapes
-- Strict 2-radius system: `6pt` (`radiusCard` / `radiusControl`) for cards, inputs, tooltips, and buttons; `10pt` (`radiusMenu`) for floating menus.
+- Strict 2-radius system: `6pt` (`radiusCard` / `radiusControl`) for cards, inputs, tooltips, and buttons; `10pt` (`radiusMenu`) for floating menus. The only exception is `4pt` for tiny chips, checkboxes, filmstrip thumbnails, and segments nested 2pt inside a 6pt control (so the corners stay concentric).
 - **All dropdowns use `StudioDropdown`** (`StudioDropdown.swift`), matching the Layout and Sort menus (`bgSurface` fill, `borderStrong` stroke, `10pt` radius, `0.2s` scale+opacity motion, `bgChip` active row, `bgSurfaceHover` hover row) — never native macOS pop-up menus.
+
+## Spacing (`StudioTheme.swift`, owner-approved v0.5.291)
+- Use the named values, never a new one-off number: every regular button, field and dropdown is `controlHeight` 30pt tall (so controls in one row always match); sidebar and Inspector text sits `panelInset` 20pt from the panel edge; Settings and Downloads share one `pageMaxWidth` 780pt column with text `cardRowInset` 18pt inside cards.
+- New spacing goes on a 4pt scale (4, 8, 12, 16, 20, 24, 32; 2 for hairline nudges). The grid's 14pt gap is a fixed exception tied to the resize math.
+- **Library rows always keep the arrow column** (like Finder), so nothing shifts when the first nested folder appears and Library icons line up with Sources.
+- **Top-bar trail:** every name (clickable or current) carries the same 5pt hover cushion, so the gaps around `/` are always 7pt and the first name never moves (`BreadcrumbCrumb`, locked by a test).
 
 ## Settings & Downloads
 - Both keep the main Library/Sources sidebar intact and share a T3 Code–inspired Studio Dark layout on `bgDarkroom` (`#0A0A0C`) with a `48pt` top bar (`13.5pt` medium title + `×` to return to the last library folder), crisp `14pt` medium sans section headings, and ultra-quiet `10pt` hairline-bordered row groups (`#101013` fill, `#1F1F26` stroke, `#1C1C22` internal row dividers).

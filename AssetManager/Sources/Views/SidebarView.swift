@@ -5,6 +5,9 @@ struct SidebarView: View {
     @Bindable var library: LibraryStore
     @Bindable var downloads: DownloadManager
 
+    /// Gap between a section title (LIBRARY, SOURCES) and its first row (owner asked for more room, v0.5.292).
+    static let sectionTitleGap: CGFloat = 6
+
     @ViewState private var sidebarScrollPosition = ScrollPosition()
     @ViewState private var didRestoreSidebarScroll: Bool = false
 
@@ -39,7 +42,7 @@ struct SidebarView: View {
                     SidebarSearchBar(library: library)
 
                     // LIBRARY (collapsible with icon + new folder button)
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: Self.sectionTitleGap) {
                         HStack(spacing: 4) {
                             collapsibleSectionHeader(
                                 title: "LIBRARY",
@@ -99,7 +102,7 @@ struct SidebarView: View {
                     }
 
                     // SOURCES (collapsible with icon + add folder button)
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: Self.sectionTitleGap) {
                         HStack(spacing: 4) {
                             collapsibleSectionHeader(
                                 title: "SOURCES",
@@ -181,37 +184,18 @@ struct SidebarView: View {
 
             Spacer(minLength: 8)
 
-            // Bottom-left icon bubbles (Trash far left, Downloads middle, Settings right)
-            HStack(spacing: 10) {
+            // Bottom-left bare icons (Trash, Downloads, Settings), 45pt centre to centre
+            HStack(spacing: SidebarFooterIcon.spacing) {
                 SidebarTrashButton(library: library)
 
                 SidebarDownloadsButton(library: library, downloads: downloads)
 
-                Button {
-                    library.selection = .settings
-                } label: {
-                    let isActive = library.selection == .settings
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 17.5, weight: .regular))
-                        .foregroundStyle(isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                        .frame(width: 38, height: 38)
-                        .background(
-                            Circle()
-                                .fill(isActive ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
-                                .overlay(
-                                    Circle()
-                                        .stroke(isActive ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
-                                )
-                        )
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help("Settings (⌘,)")
+                SidebarSettingsButton(library: library)
 
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 12)
-            .padding(.bottom, 12)
+            .padding(.bottom, 10)
         }
         .frame(maxWidth: .infinity)
         .background(StudioTheme.bgSidebar)
@@ -1129,6 +1113,7 @@ private struct SidebarSearchBar: View {
 private struct SidebarDownloadsButton: View {
     let library: LibraryStore
     let downloads: DownloadManager
+    @ViewState private var isHovered = false
 
     var body: some View {
         let activeCount = downloads.activeJobCount
@@ -1138,32 +1123,19 @@ private struct SidebarDownloadsButton: View {
         } label: {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: "arrow.down.circle")
-                    .font(.system(size: 17.5, weight: .regular))
-                    .foregroundStyle(
-                        activeCount > 0
-                            ? StudioTheme.accentDownload
-                            : (isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                    )
-                    .frame(width: 38, height: 38)
-                    .background(
-                        Circle()
-                            .fill(isActive ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
-                            .overlay(
-                                Circle()
-                                    .stroke(isActive ? StudioTheme.borderStrong : StudioTheme.borderHairline, lineWidth: 1)
-                            )
-                    )
-                    .contentShape(Circle())
+                    .modifier(SidebarFooterIcon(
+                        isActive: isActive,
+                        isHovered: isHovered,
+                        tint: activeCount > 0 ? StudioTheme.accentDownload : nil
+                    ))
 
                 if activeCount > 0 {
-                    Circle()
-                        .fill(StudioTheme.accentDownload)
-                        .frame(width: 6, height: 6)
-                        .offset(x: -5, y: 5)
+                    SidebarFooterIcon.badge(StudioTheme.accentDownload)
                 }
             }
         }
         .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
         .help(activeCount > 0 ? "Downloads (\(activeCount) active) · ⌘D" : "Downloads (⌘D)")
     }
 }
@@ -1182,40 +1154,19 @@ private struct SidebarTrashButton: View {
             library.selection = .trash
         } label: {
             ZStack(alignment: .topTrailing) {
-                Image(systemName: count > 0 ? "trash.fill" : "trash")
-                    .font(.system(size: 16.5, weight: .regular))
-                    .foregroundStyle(
-                        isDropTargeted
-                            ? StudioTheme.accentError
-                            : (isActive || isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                    )
-                    .frame(width: 38, height: 38)
-                    .background(
-                        Circle()
-                            .fill(
-                                isDropTargeted
-                                    ? StudioTheme.accentError.opacity(0.16)
-                                    : ((isActive || isHovered) ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
-                            )
-                            .overlay(
-                                Circle()
-                                    .stroke(
-                                        isDropTargeted
-                                            ? StudioTheme.accentError
-                                            : (isActive ? StudioTheme.borderStrong : StudioTheme.borderHairline),
-                                        lineWidth: isDropTargeted ? 1.5 : 1
-                                    )
-                            )
-                    )
+                // Always the outline glyph (thin like Downloads/Settings); the dot says it has items.
+                Image(systemName: "trash")
+                    .modifier(SidebarFooterIcon(
+                        isActive: isActive,
+                        isHovered: isHovered,
+                        glyphSize: 16.5,
+                        isDropTargeted: isDropTargeted
+                    ))
                     .scaleEffect(isDropTargeted ? 1.06 : 1.0)
                     .animation(.easeOut(duration: 0.14), value: isDropTargeted)
-                    .contentShape(Circle())
 
                 if count > 0 {
-                    Circle()
-                        .fill(StudioTheme.textSecondary)
-                        .frame(width: 6, height: 6)
-                        .offset(x: -5, y: 5)
+                    SidebarFooterIcon.badge(StudioTheme.textSecondary)
                 }
             }
         }
@@ -1248,4 +1199,65 @@ private struct SidebarTrashButton: View {
     }
 }
 
+/// Settings button in the sidebar footer (bare icon, same look as Trash and Downloads).
+private struct SidebarSettingsButton: View {
+    let library: LibraryStore
+    @ViewState private var isHovered = false
 
+    var body: some View {
+        Button {
+            library.selection = .settings
+        } label: {
+            Image(systemName: "gearshape")
+                .modifier(SidebarFooterIcon(isActive: library.selection == .settings, isHovered: isHovered))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help("Settings (⌘,)")
+    }
+}
+
+/// Shared look for the sidebar footer icons: thin ~18pt glyphs with no bubble, 45pt centre to centre
+/// (owner's reference, v0.5.292). Like the top-right toolbar, a box appears only while its page is open.
+private struct SidebarFooterIcon: ViewModifier {
+    static let size: CGFloat = 32
+    static let spacing: CGFloat = 13   // 32 + 13 = 45pt centre to centre
+
+    let isActive: Bool
+    let isHovered: Bool
+    var glyphSize: CGFloat = 17.5
+    var tint: Color? = nil
+    var isDropTargeted = false
+
+    func body(content: Content) -> some View {
+        content
+            .font(.system(size: glyphSize, weight: .regular))
+            .foregroundStyle(
+                isDropTargeted
+                    ? StudioTheme.accentError
+                    : (tint ?? ((isActive || isHovered) ? StudioTheme.textPrimary : StudioTheme.textSecondary))
+            )
+            .frame(width: Self.size, height: Self.size)
+            .background {
+                if isDropTargeted {
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(StudioTheme.accentError.opacity(0.16))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                .stroke(StudioTheme.accentError, lineWidth: 1.5)
+                        )
+                } else {
+                    ToolbarActiveBox(isActive: isActive, isHovered: isHovered)
+                }
+            }
+            .contentShape(Rectangle())
+    }
+
+    /// Small status dot at the icon's top-right (Trash has items, Downloads running).
+    static func badge(_ color: Color) -> some View {
+        Circle()
+            .fill(color)
+            .frame(width: 6, height: 6)
+            .offset(x: -3, y: 3)
+    }
+}

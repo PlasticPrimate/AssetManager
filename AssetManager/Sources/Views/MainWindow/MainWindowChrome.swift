@@ -286,7 +286,6 @@ struct StudioToolbarIconButton<Icon: View>: View {
     }
 }
 
-/// Clickable parent breadcrumb segment with quiet Studio Dark hover highlight.
 /// One name in the top-bar trail. Clickable parents and the current (non-clickable) folder share the same
 /// hover cushion, so every gap around "/" is identical and the first name never shifts when it becomes a link.
 struct BreadcrumbCrumb: View {

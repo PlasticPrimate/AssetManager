@@ -40,9 +40,8 @@ The Figma source is at https://www.figma.com/design/ma6nSyZ6tA7BBXMHOi1scX. It d
 ## Spacing (`StudioTheme.swift`, owner-approved v0.5.291)
 - Use the named values, never a new one-off number: every regular button, field and dropdown is `controlHeight` 30pt tall (so controls in one row always match); sidebar and Inspector text sits `panelInset` 20pt from the panel edge; Settings and Downloads share one `pageMaxWidth` 780pt column with text `cardRowInset` 18pt inside cards.
 - New spacing goes on a 4pt scale (4, 8, 12, 16, 20, 24, 32; 2 for hairline nudges). The grid's 14pt gap is a fixed exception tied to the resize math.
-- **Sidebar:** section titles (`LIBRARY`, `SOURCES`) sit 6pt above their first row. The footer's Trash, Downloads and Settings are bare ~18pt outline icons, 45pt centre to centre (owner's reference, v0.5.292), with the toolbar's box only while that page is open and a 6pt dot for Trash items or running downloads.
-- **Sidebar row and search icons are raised 0.5pt** (owner tuned, v0.5.295; values in `SidebarMetrics`): centred SF Symbols measured 0.25–0.75pt below the text's middle and their bottom-heavy shapes read lower still (owner: "icons sit too low").
-- **Library rows always keep the arrow column** (like Finder), so nothing shifts when the first nested folder appears and Library icons line up with Sources.
+- **Sidebar footer:** Trash, Downloads and Settings are bare ~18pt outline icons, 45pt centre to centre (owner's reference, v0.5.292), with the toolbar's box only while that page is open and a 6pt dot for Trash items or running downloads.
+- **The rest of the sidebar is the owner's v0.5.290 version, restored on purpose in v0.5.296** after trying a 6pt title gap, an always-on Library arrow column and raised icons. Don't re-apply those without asking.
 - **Top-bar trail:** every name (clickable or current) carries the same 5pt hover cushion, so the gaps around `/` are always 7pt and the first name never moves (`BreadcrumbCrumb`, locked by a test).
 
 ## Settings & Downloads

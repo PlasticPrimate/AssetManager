@@ -24,8 +24,12 @@ final class SidebarTuning {
         Knob(id: "rowHeight", label: "Row height", range: 20...36, step: 1, defaultValue: 26),
         Knob(id: "rowGap", label: "Gap between rows", range: 0...8, step: 1, defaultValue: 1),
         Knob(id: "iconTextGap", label: "Icon to text gap", range: 2...14, step: 1, defaultValue: 7),
+        // Measured v0.5.294: row icons sat 0.25–0.75pt below the text's middle and look lower still
+        // (bottom-heavy shapes). Raising them 1pt puts them optically level; the owner fine-tunes here.
+        Knob(id: "iconRaise", label: "Raise row icons", range: -2...3, step: 0.5, defaultValue: 1),
         Knob(id: "indentStep", label: "Indent per level", range: 6...24, step: 1, defaultValue: 12),
         Knob(id: "titleSize", label: "Section title size", range: 9...16, step: 0.5, defaultValue: 12.5),
+        Knob(id: "titleIconRaise", label: "Raise section title icons", range: -2...3, step: 0.5, defaultValue: 0),
         Knob(id: "titleTracking", label: "Section title letter spacing", range: 0...2, step: 0.1, defaultValue: 0.9),
         Knob(id: "titleGap", label: "Title to first row", range: 0...16, step: 1, defaultValue: 6),
         Knob(id: "sectionGap", label: "Gap between sections", range: 8...40, step: 1, defaultValue: 18),
@@ -79,6 +83,8 @@ final class SidebarTuning {
     var rowHeight: CGFloat { value("rowHeight") }
     var rowGap: CGFloat { value("rowGap") }
     var iconTextGap: CGFloat { value("iconTextGap") }
+    var iconRaise: CGFloat { value("iconRaise") }
+    var titleIconRaise: CGFloat { value("titleIconRaise") }
     var indentStep: CGFloat { value("indentStep") }
     var titleSize: CGFloat { value("titleSize") }
     var titleTracking: CGFloat { value("titleTracking") }

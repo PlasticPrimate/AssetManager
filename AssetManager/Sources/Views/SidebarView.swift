@@ -219,6 +219,7 @@ struct SidebarView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(StudioTheme.textMuted)
                     .frame(width: 16, alignment: .center)
+                    .offset(y: -tuning.titleIconRaise)
 
                 Text(title)
                     .font(StudioTheme.eyebrow(tuning.titleSize))
@@ -469,6 +470,7 @@ private struct SidebarTreeRow: View {
                         .font(.system(size: SidebarTuning.shared.iconSize, weight: .regular))
                         .foregroundStyle(isSelected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                         .frame(width: 16, alignment: .center)
+                        .offset(y: -SidebarTuning.shared.iconRaise)
 
                     Text(title)
                         .font(StudioTheme.ui(SidebarTuning.shared.textSize, weight: (isSelected || isProminent) ? .medium : .regular))
@@ -610,6 +612,7 @@ private struct LibrarySidebarRowView: View {
                         .font(.system(size: SidebarTuning.shared.iconSize, weight: .regular))
                         .foregroundStyle(isSelected || dropPlacement == .into ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                         .frame(width: 16, alignment: .center)
+                        .offset(y: -SidebarTuning.shared.iconRaise)
 
                     Text(title)
                         .font(StudioTheme.ui(SidebarTuning.shared.textSize, weight: isSelected ? .medium : .regular))
@@ -965,6 +968,7 @@ private struct SidebarSearchBar: View {
                 .font(.system(size: 12, weight: .regular))
                 .foregroundStyle(isSearchActive || !draftQuery.isEmpty ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                 .frame(width: 16, alignment: .center)
+                .offset(y: -SidebarTuning.shared.iconRaise)
 
             if isSearchActive {
                 TextField("Search", text: $draftQuery)

@@ -370,6 +370,43 @@ struct AssetManagerTestMain {
             TestRunner.check(false, "Interactive crop 4-quadrant test setup", "\(error)")
         }
 
+        // 3b. MarkFreeZoomSlider keeps the 7-mark mini knob geometry with zero magnetic tick-mark catching
+        do {
+            let cell = MarkFreeZoomSlider.MarkFreeSliderCell()
+            let slider = MarkFreeZoomSlider.ZoomNSSlider(frame: NSRect(x: 0, y: 0, width: 88, height: 18))
+            slider.cell = cell
+            slider.controlSize = .mini
+            slider.numberOfTickMarks = 7
+            slider.allowsTickMarkValuesOnly = false
+            slider.minValue = -1.0
+            slider.maxValue = log2(12.0)
+            slider.doubleValue = 0.0
+
+            let p0 = NSPoint(x: 4, y: 9)
+            _ = cell.startTracking(at: p0, in: slider)
+            var prev = p0
+            var vals: [Double] = []
+            for i in 0...160 {
+                let p = NSPoint(x: 4.0 + Double(i) * 0.5, y: 9)
+                _ = cell.continueTracking(last: prev, current: p, in: slider)
+                vals.append(slider.doubleValue)
+                prev = p
+            }
+            var flatSpots = 0
+            var jumps = 0
+            for i in 10..<(vals.count - 10) {
+                let d = vals[i] - vals[i - 1]
+                if abs(d) < 1e-6 { flatSpots += 1 }
+                if d > 0.12 { jumps += 1 }
+            }
+            let monotonic = vals.last! > 3.5 && vals.first! < -0.9
+            TestRunner.check(
+                flatSpots == 0 && jumps == 0 && monotonic,
+                "MarkFreeZoomSlider drags smoothly across 88pt with zero hidden tick-mark catches or jumps",
+                "flatSpots=\(flatSpots) jumps=\(jumps) range=\(vals.first ?? 0)...\(vals.last ?? 0)"
+            )
+        }
+
         // 4. HeroZoom mid-open reversal uses closing semantics (heroScrollStart set) & lightboxBlocksZoomBack clears hero
         do {
             final class StubGridView: NSView, GridCardFrameProviding {

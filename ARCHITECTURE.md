@@ -213,7 +213,7 @@ Custom folders in Library (stored in `catalog.sqlite`) are virtual collections r
 ### Sliders (v0.5.91)
 - **The two sliders:**
   - Grid size uses SwiftUI's `Slider` (mini, 7 visible marks).
-  - Zoom uses `MarkFreeZoomSlider`: an `NSSlider` with 7 marks, whose cell overrides `drawInterior` to draw only the bar and knob.
+  - Zoom uses `MarkFreeZoomSlider`: an `NSSlider` with 7 marks whose cell overrides `drawInterior` to draw only the bar and knob, AND overrides `closestTickMarkValue(toValue:)` / `indexOfTickMark(at:)` because AppKit still magnetically catches at every hidden tick mark even with `allowsTickMarkValuesOnly = false` (47 half-point dead spots / 5 jumps on an 88pt bar). `updateNSView` skips writing `doubleValue` while tracking, and gentle 100% snapping happens only on release (matching trackpad pinch).
 - **Why:**
   - macOS gives a slider with marks a narrower knob, so a marked slider and an unmarked one can never match by styling.
   - SwiftUI overrides the control size of AppKit views, so `.controlSize(.mini)` is also set on the SwiftUI side.

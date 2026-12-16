@@ -533,7 +533,7 @@ struct MarkFreeZoomSlider: NSViewRepresentable {
     func updateNSView(_ slider: ZoomNSSlider, context: Context) {
         context.coordinator.parent = self
         if slider.controlSize != .mini { slider.controlSize = .mini }
-        if abs(slider.doubleValue - value) > 0.0005 {
+        if !slider.isTrackingDrag, abs(slider.doubleValue - value) > 0.0005 {
             slider.doubleValue = value
         }
     }
@@ -550,19 +550,25 @@ struct MarkFreeZoomSlider: NSViewRepresentable {
 
     final class ZoomNSSlider: NSSlider {
         weak var coordinator: Coordinator?
+        private(set) var isTrackingDrag = false
 
         override func mouseDown(with event: NSEvent) {
             if event.clickCount == 2 {
                 coordinator?.parent.onDoubleClick()
                 return
             }
+            isTrackingDrag = true
             coordinator?.parent.onEditingChanged(true)
+            defer {
+                isTrackingDrag = false
+                coordinator?.parent.onEditingChanged(false)
+            }
             super.mouseDown(with: event) // tracks the drag until the mouse is released
-            coordinator?.parent.onEditingChanged(false)
         }
     }
 
-    /// Draws the bar and knob only, not the size marks.
+    /// Draws the bar and knob only (not the size marks) and disables AppKit's magnetic tick-mark
+    /// snapping (which still catches at every hidden tick even when `allowsTickMarkValuesOnly = false`).
     final class MarkFreeSliderCell: NSSliderCell {
         override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
             drawBar(inside: barRect(flipped: controlView.isFlipped), flipped: controlView.isFlipped)
@@ -570,5 +576,9 @@ struct MarkFreeZoomSlider: NSViewRepresentable {
         }
 
         override func drawTickMarks() {}
+
+        override func closestTickMarkValue(toValue value: Double) -> Double { value }
+
+        override func indexOfTickMark(at point: NSPoint) -> Int { NSNotFound }
     }
 }

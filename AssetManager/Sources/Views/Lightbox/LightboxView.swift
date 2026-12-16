@@ -528,13 +528,14 @@ struct LightboxView: View {
         }
     }
 
-    /// Logarithmic slider binding so dragging feels uniform across 50%–100%–400%–1200%.
+    /// Logarithmic slider binding so dragging feels uniform and snag-free across 50%–100%–400%–1200%.
+    /// Gentle 100% snapping runs only on drag release (matching trackpad pinch) so passing 100% never catches.
     var logZoomBinding: Binding<Double> {
         Binding(
             get: { log2(max(0.5, min(12.0, zoomScale))) },
             set: { newLog in
                 let raw = pow(2.0, newLog)
-                zoomScale = abs(raw - 1.0) < 0.03 ? 1.0 : min(12.0, max(0.5, raw))
+                zoomScale = min(12.0, max(0.5, raw))
             }
         )
     }
@@ -602,6 +603,9 @@ struct LightboxView: View {
                             onEditingChanged: { editing in
                                 withAnimation(.easeOut(duration: 0.12)) {
                                     isSlidingZoom = editing
+                                    if !editing, abs(zoomScale - 1.0) < 0.03 {
+                                        zoomScale = 1.0
+                                    }
                                 }
                             },
                             onDoubleClick: {

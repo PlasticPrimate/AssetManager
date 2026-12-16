@@ -353,10 +353,18 @@ struct AssetManagerTestMain {
                 pixDebug = "TL=(\(cTL.r),\(cTL.g),\(cTL.b)) BR=(\(cBR.r),\(cBR.g),\(cBR.b)) ROT=(\(cRot.r),\(cRot.g),\(cRot.b))"
             }
 
+            let cropNS = CropOverlayRepresentable.CropOverlayNSView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
+            cropNS.imageFrame = CGRect(x: 0, y: 0, width: 200, height: 200)
+            cropNS.cropRect = CGRect(x: 0, y: 0, width: 1, height: 0.3)
+            cropNS.updateShapeLayers()
+            let shapeLayers = (cropNS.layer?.sublayers ?? []).compactMap { $0 as? CAShapeLayer }
+            let gpuCropFlippedOK = shapeLayers.count == 5
+                && shapeLayers.allSatisfy { !$0.isGeometryFlipped && $0.contentsAreFlipped() }
+
             TestRunner.check(
-                blocksWindowDrag && hitTL && hitBR && hitTop && hitIn && hitOut && moveOK && anchorOK && aspectOK && pixelsOK,
-                "Interactive crop blocks window drag, handles corners/edges/move/aspect-lock, and exports exact off-center & rotated pixels",
-                "noWinDrag=\(blocksWindowDrag) hits=\(hitTL && hitBR && hitTop && hitIn && hitOut) move=\(moveOK) anchor=\(anchorOK) aspect=\(aspectOK) pixels=\(pixelsOK) \(pixDebug)"
+                blocksWindowDrag && hitTL && hitBR && hitTop && hitIn && hitOut && moveOK && anchorOK && aspectOK && pixelsOK && gpuCropFlippedOK,
+                "Interactive crop blocks window drag, uses flipped GPU layers, handles corners/edges/move/aspect-lock, and exports exact off-center & rotated pixels",
+                "noWinDrag=\(blocksWindowDrag) gpuFlipped=\(gpuCropFlippedOK) hits=\(hitTL && hitBR && hitTop && hitIn && hitOut) move=\(moveOK) anchor=\(anchorOK) aspect=\(aspectOK) pixels=\(pixelsOK) \(pixDebug)"
             )
         } catch {
             TestRunner.check(false, "Interactive crop 4-quadrant test setup", "\(error)")

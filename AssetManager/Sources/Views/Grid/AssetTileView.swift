@@ -268,7 +268,14 @@ struct GridHoverOverlay: View {
         let draggingID = dragController.draggingID
         let selectedIDs = library.selectedAssetIDs
         let mode = library.viewMode
+        let renderedColumns = library.renderedGridColumns
+        let settledWidth = library.previewLayoutWidth
         let isLiveResizing = library.isWindowLiveResizing
+        // Subscribe to Mosaic roles & Masonry column memory so clicking +/− or tidying columns
+        // immediately moves/updates hover chrome to match the new layout frame and enabled state.
+        let _ = mode == .mosaic ? library.mosaicRoles.count : (mode == .masonry ? library.columnMemory.count : 0)
+        let rolesVer = mode == .mosaic ? library.mosaicRolesVersion : 0
+        let colMemVer = mode == .masonry ? library.columnMemoryVersion : 0
 
         Group {
             if let hoveredID,
@@ -278,6 +285,12 @@ struct GridHoverOverlay: View {
                !dragController.glideHidden.contains(hoveredID),
                let cached = dragController.cachedLayout,
                cached.key.listVersion == library.listVersion,
+               cached.key.mode == mode,
+               cached.key.columns == renderedColumns,
+               cached.key.mosaicRolesVersion == rolesVer,
+               cached.key.columnMemoryVersion == colMemVer,
+               abs(cached.key.width - settledWidth) <= 0.5,
+               abs(cached.key.width - library.gridLayoutWidth) <= 0.5,
                let idx = cached.indexByID[hoveredID],
                idx < cached.result.frames.count {
                 let items = library.filteredAssets

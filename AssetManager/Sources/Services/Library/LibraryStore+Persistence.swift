@@ -817,7 +817,14 @@ extension LibraryStore {
                                     minimal.append(f)
                                 }
                             }
-                            folderTargets.append((root, minimal))
+                            // Only run a single-subfolder scan when all changes live inside ONE subtree;
+                            // when 2+ disjoint folders change (e.g. a cross-folder move in Finder), scan the
+                            // root together so `reconcileMovedAssets` preserves Favorites/Library/custom metadata.
+                            if minimal.count == 1 {
+                                folderTargets.append((root, minimal))
+                            } else {
+                                fullRootTargets.append(root)
+                            }
                         } else {
                             fullRootTargets.append(root)
                         }

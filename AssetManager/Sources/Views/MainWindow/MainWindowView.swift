@@ -161,13 +161,17 @@ private struct MainWorkspaceContent: View {
     }
 }
 
-/// Reserves the exact inspector width while Lightbox is open so the grid behind Lightbox never
+/// Reserves the exact inspector width once Lightbox is settled opaque so the grid behind Lightbox never
 /// resizes or reflows, while unmounting the duplicate `InspectorView` and its `.task`.
+/// Keeps `InspectorPaneHost` mounted while HeroZoom is opening/closing so the backdrop fade never exposes a hole.
 private struct MainWorkspaceInspectorSlot: View {
     let library: LibraryStore
 
     var body: some View {
-        if library.lightboxAssetID == nil {
+        let hideBehindLightbox = library.lightboxAssetID != nil
+            && library.heroZoom == nil
+            && library.pendingHeroOpen == nil
+        if !hideBehindLightbox {
             InspectorPaneHost(library: library)
         } else {
             Color.clear.frame(width: library.inspectorWidth)
@@ -388,8 +392,9 @@ private struct MainToolbarMenusOverlay: View {
     let buttonFrames: ToolbarButtonFrames
 
     var body: some View {
+        let menuOpen = library.isSortMenuOpen || library.isLayoutMenuOpen
         ZStack(alignment: .topLeading) {
-            Color.clear
+            Color.black.opacity(menuOpen ? 0.001 : 0)
                 .contentShape(Rectangle())
                 .ignoresSafeArea()
                 .onTapGesture(coordinateSpace: .global) { location in
@@ -412,7 +417,7 @@ private struct MainToolbarMenusOverlay: View {
                     }
                 }
                 // Always present, only catching clicks while a menu is open (v0.5.149).
-                .allowsHitTesting(library.isSortMenuOpen || library.isLayoutMenuOpen)
+                .allowsHitTesting(menuOpen)
 
             toolbarMenuHolder(isOpen: library.isSortMenuOpen, buttonFrame: { buttonFrames.sort }) {
                 SortMenuView(library: library)

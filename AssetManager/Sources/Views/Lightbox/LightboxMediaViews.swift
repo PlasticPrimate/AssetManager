@@ -104,10 +104,28 @@ struct ZoomableImageScrollView: NSViewRepresentable {
                         color = nil
                     }
                     if let color {
-                        color.setValue(brightness, forKey: kCIInputBrightnessKey)
-                        color.setValue(contrast, forKey: kCIInputContrastKey)
-                        color.setValue(saturation, forKey: kCIInputSaturationKey)
-                        imageView.contentFilters = [color]
+                        if imageView.contentFilters.isEmpty {
+                            color.setValue(brightness, forKey: kCIInputBrightnessKey)
+                            color.setValue(contrast, forKey: kCIInputContrastKey)
+                            color.setValue(saturation, forKey: kCIInputSaturationKey)
+                            imageView.contentFilters = [color]
+                        } else if let layer = imageView.layer {
+                            // Per CALayer.h, update an attached filter's inputs via KVC on the layer
+                            // instead of mutating the attached CIFilter directly.
+                            CATransaction.begin()
+                            CATransaction.setDisableActions(true)
+                            layer.setValue(brightness, forKeyPath: "filters.quickEditColor.\(kCIInputBrightnessKey)")
+                            layer.setValue(contrast, forKeyPath: "filters.quickEditColor.\(kCIInputContrastKey)")
+                            layer.setValue(saturation, forKeyPath: "filters.quickEditColor.\(kCIInputSaturationKey)")
+                            CATransaction.commit()
+                        } else if let fresh = CIFilter(name: "CIColorControls") {
+                            fresh.name = "quickEditColor"
+                            fresh.setValue(brightness, forKey: kCIInputBrightnessKey)
+                            fresh.setValue(contrast, forKey: kCIInputContrastKey)
+                            fresh.setValue(saturation, forKey: kCIInputSaturationKey)
+                            context.coordinator.colorFilter = fresh
+                            imageView.contentFilters = [fresh]
+                        }
                     }
                 } else if !imageView.contentFilters.isEmpty {
                     imageView.contentFilters = []

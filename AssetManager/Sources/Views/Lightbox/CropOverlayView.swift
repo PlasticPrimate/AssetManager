@@ -459,6 +459,8 @@ struct CropOverlayRepresentable: NSViewRepresentable {
 
             let scale = currentBackingScale
             for shape in [scrimLayer, thirdsLayer, frameHaloLayer, frameLayer, bracketsLayer] {
+                // Keep `isGeometryFlipped = false`: the flipped NSView backing layer already flips
+                // sublayer geometry (`contentsAreFlipped() == true`), so flipping the child would double-flip.
                 shape.actions = Self.disabledLayerActions
                 shape.contentsScale = scale
                 shape.isHidden = true

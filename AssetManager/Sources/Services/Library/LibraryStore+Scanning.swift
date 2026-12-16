@@ -233,20 +233,23 @@ extension LibraryStore {
     /// solely from local SSD caches so rapid scrollbar drags never hit a wall of placeholders.
     func warmMicroThumbnails() {
         microWarmTask?.cancel()
-        var seen = Set<String>()
-        seen.reserveCapacity(allAssets.count)
-        var ordered: [AssetItem] = []
-        ordered.reserveCapacity(allAssets.count)
-        for item in filteredAssets where seen.insert(item.id).inserted {
-            ordered.append(item)
-        }
-        for item in allAssets where seen.insert(item.id).inserted {
-            ordered.append(item)
-        }
-        let batch = ordered
-        guard !batch.isEmpty else { return }
+        let visibleSnapshot = filteredAssets
+        let allSnapshot = allAssets
+        guard !allSnapshot.isEmpty || !visibleSnapshot.isEmpty else { return }
+        // Build the deduplicated priority list off the main thread (O(1) COW snapshot on `@MainActor`).
         microWarmTask = Task.detached(priority: .userInitiated) { [weak self] in
-            await ThumbnailCache.shared.warmMicroThumbnails(for: batch)
+            var seen = Set<String>()
+            seen.reserveCapacity(allSnapshot.count)
+            var ordered: [AssetItem] = []
+            ordered.reserveCapacity(allSnapshot.count)
+            for item in visibleSnapshot where seen.insert(item.id).inserted {
+                ordered.append(item)
+            }
+            for item in allSnapshot where seen.insert(item.id).inserted {
+                ordered.append(item)
+            }
+            guard !Task.isCancelled, !ordered.isEmpty else { return }
+            await ThumbnailCache.shared.warmMicroThumbnails(for: ordered)
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 self?.warmColorSortKeys()
@@ -258,20 +261,26 @@ extension LibraryStore {
     /// (zero NAS reads) and persists them to `catalog.sqlite`.
     func warmColorSortKeys() {
         colorWarmTask?.cancel()
-        var seen = Set<String>()
-        seen.reserveCapacity(allAssets.count)
-        var missing: [AssetItem] = []
-        missing.reserveCapacity(allAssets.count)
-        for item in filteredAssets where colorKeyByPath[item.id] == nil && seen.insert(item.id).inserted {
-            missing.append(item)
+        let visibleSnapshot = filteredAssets
+        let allSnapshot = allAssets
+        let existingColors = colorKeyByPath
+        guard !allSnapshot.isEmpty || !visibleSnapshot.isEmpty else { return }
+        // Fast exit when every asset already has a persisted color key (skipping task spawn & dedupe).
+        if existingColors.count >= allSnapshot.count,
+           allSnapshot.allSatisfy({ existingColors[$0.id] != nil }) {
+            return
         }
-        for item in allAssets where colorKeyByPath[item.id] == nil && seen.insert(item.id).inserted {
-            missing.append(item)
-        }
-        guard !missing.isEmpty else { return }
-        let batch = missing
         colorWarmTask = Task.detached(priority: .utility) { [weak self] in
-            let extracted = await ThumbnailCache.shared.extractColorKeys(for: batch)
+            var seen = Set<String>()
+            var missing: [AssetItem] = []
+            for item in visibleSnapshot where existingColors[item.id] == nil && seen.insert(item.id).inserted {
+                missing.append(item)
+            }
+            for item in allSnapshot where existingColors[item.id] == nil && seen.insert(item.id).inserted {
+                missing.append(item)
+            }
+            guard !Task.isCancelled, !missing.isEmpty else { return }
+            let extracted = await ThumbnailCache.shared.extractColorKeys(for: missing)
             guard !Task.isCancelled, !extracted.isEmpty else { return }
             await MainActor.run { [weak self] in
                 guard let self else { return }
@@ -288,22 +297,21 @@ extension LibraryStore {
         previewPrepTask?.cancel()
         let reachable = Set(roots.filter { isRootAccessible($0) }.map(\.id))
         let allRootsReachable = !roots.isEmpty && reachable.count == roots.count
-        // Prioritize the currently visible folder's order first so browsing it finishes preparing fastest.
-        let visibleOrdered = filteredAssets.filter { reachable.contains($0.rootID) }
-        var seen = Set<String>()
-        seen.reserveCapacity(allAssets.count)
-        var items: [AssetItem] = []
-        items.reserveCapacity(allAssets.count)
-        for item in visibleOrdered where seen.insert(item.id).inserted {
-            items.append(item)
-        }
-        for item in allAssets where reachable.contains(item.rootID) && seen.insert(item.id).inserted {
-            items.append(item)
-        }
-        let prepItems = items
+        let visibleSnapshot = filteredAssets
+        let allSnapshot = allAssets
         let size = ThumbnailCache.smallTier
         previewPrepTask = Task { [weak self] in
             let missing = await Task.detached(priority: .utility) {
+                var seen = Set<String>()
+                seen.reserveCapacity(allSnapshot.count)
+                var prepItems: [AssetItem] = []
+                prepItems.reserveCapacity(allSnapshot.count)
+                for item in visibleSnapshot where reachable.contains(item.rootID) && seen.insert(item.id).inserted {
+                    prepItems.append(item)
+                }
+                for item in allSnapshot where reachable.contains(item.rootID) && seen.insert(item.id).inserted {
+                    prepItems.append(item)
+                }
                 let existingFiles = ThumbnailCache.shared.savedDiskFilenames()
                 return prepItems.filter { !ThumbnailCache.shared.hasSavedCopy(for: $0, size: size, in: existingFiles) }
             }.value

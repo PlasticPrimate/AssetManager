@@ -37,25 +37,107 @@ private final class SendableImageCache: @unchecked Sendable {
     }
 }
 
-/// Deterministic, thread-safe in-memory LRU store for tiny ~80px micro-thumbnails.
-/// Unlike `NSCache` (which macOS `libcache` can evict unpredictably alongside larger image caches),
-/// this keeps micro-thumbnails reliably pinned in RAM (~20 KB each; 10,000 ≈ 200 MB), evicts oldest
-/// entries when full instead of stopping caching permanently, and clears on `.critical` memory pressure.
-final class MicroImageMap: @unchecked Sendable {
+/// Thread-safe `NSCache` wrapper for extracted dominant color palettes so memory-pressure handlers
+/// can clear it without an actor hop.
+private final class SendablePaletteCache: @unchecked Sendable {
+    private let cache = NSCache<NSString, NSArray>()
+
+    init(countLimit: Int) {
+        cache.countLimit = countLimit
+    }
+
+    func object(forKey key: String) -> [NSColor]? {
+        cache.object(forKey: key as NSString) as? [NSColor]
+    }
+
+    func setObject(_ colors: [NSColor], forKey key: String) {
+        cache.setObject(colors as NSArray, forKey: key as NSString)
+    }
+
+    func removeAll() {
+        cache.removeAllObjects()
+    }
+}
+
+/// Lock-protected bounded memo table for `ThumbnailCache.cacheKey(for:size:)` so hot scroll/hover/preheat
+/// lookups skip repeated SHA-256 hashing and `String`/`Data` allocations.
+private final class CacheKeyMemo: @unchecked Sendable {
+    struct LookupKey: Hashable {
+        let id: String
+        let fileSize: Int64
+        let mtimeSec: Int
+        let size: Int
+    }
+
     private let lock = NSLock()
-    private var map: [String: (image: NSImage, tick: UInt64)] = [:]
-    private var clock: UInt64 = 0
+    private var entries: [LookupKey: String] = [:]
+    private let maxCount: Int
+
+    init(maxCount: Int = 20_000) {
+        self.maxCount = max(1, maxCount)
+    }
+
+    func value(for key: LookupKey) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[key]
+    }
+
+    func insert(_ value: String, for key: LookupKey) {
+        lock.lock()
+        if entries.count >= maxCount {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[key] = value
+        lock.unlock()
+    }
+
+    func removeAll() {
+        lock.lock()
+        entries.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+}
+
+/// Deterministic, thread-safe O(1) in-memory LRU store for tiny ~80px micro-thumbnails.
+/// Unlike `NSCache` (which macOS `libcache` can evict unpredictably alongside larger image caches),
+/// this keeps micro-thumbnails reliably pinned in RAM (~24 KB each; 2,500 ≈ 60 MB), evicts the oldest
+/// tail entries in O(1) without sorting under lock, trims on `.warning`, and clears on `.critical`.
+final class MicroImageMap: @unchecked Sendable {
+    private struct Entry {
+        var key: String
+        var image: NSImage?
+        var prev: Int // -1 = head (most recently used)
+        var next: Int // -1 = tail (least recently used)
+    }
+
+    private let lock = NSLock()
+    private var indexByKey: [String: Int] = [:]
+    private var entries: [Entry] = []
+    private var freeIndices: [Int] = []
+    private var head: Int = -1
+    private var tail: Int = -1
     private let maxCount: Int
     private var pressureSource: DispatchSourceMemoryPressure?
 
-    init(maxCount: Int = 10_000) {
+    init(maxCount: Int = 2_500, handleMemoryPressure: Bool = true) {
         self.maxCount = max(1, maxCount)
-        let source = DispatchSource.makeMemoryPressureSource(eventMask: .critical, queue: .global(qos: .utility))
-        source.setEventHandler { [weak self] in
-            self?.removeAll()
+        if handleMemoryPressure {
+            let source = DispatchSource.makeMemoryPressureSource(
+                eventMask: [.warning, .critical],
+                queue: .global(qos: .utility)
+            )
+            self.pressureSource = source
+            source.setEventHandler { [weak self] in
+                guard let self, let event = self.pressureSource?.data else { return }
+                if event.contains(.critical) {
+                    self.removeAll()
+                } else if event.contains(.warning) {
+                    self.trim(to: 0.5)
+                }
+            }
+            source.resume()
         }
-        source.resume()
-        self.pressureSource = source
     }
 
     deinit {
@@ -65,32 +147,107 @@ final class MicroImageMap: @unchecked Sendable {
     func object(forKey key: String) -> NSImage? {
         lock.lock()
         defer { lock.unlock() }
-        guard var entry = map[key] else { return nil }
-        clock &+= 1
-        entry.tick = clock
-        map[key] = entry
-        return entry.image
+        guard let idx = indexByKey[key], let image = entries[idx].image else { return nil }
+        moveToFrontLocked(idx)
+        return image
     }
 
     func setObject(_ image: NSImage, forKey key: String) {
         lock.lock()
         defer { lock.unlock() }
-        if map[key] == nil, map.count >= maxCount {
-            // Evict the oldest ~10% (at least 1) so libraries >10,000 items keep caching recent photos.
-            let dropCount = max(1, maxCount / 10)
-            let oldest = map.sorted { $0.value.tick < $1.value.tick }.prefix(dropCount)
-            for (oldKey, _) in oldest {
-                map.removeValue(forKey: oldKey)
-            }
+        if let idx = indexByKey[key] {
+            entries[idx].image = image
+            moveToFrontLocked(idx)
+            return
         }
-        clock &+= 1
-        map[key] = (image, clock)
+        if indexByKey.count >= maxCount {
+            // Evict the oldest ~10% (at least 1) from the LRU tail in O(1) per entry.
+            let dropCount = max(1, maxCount / 10)
+            evictOldestLocked(count: dropCount)
+        }
+        let idx: Int
+        if let reused = freeIndices.popLast() {
+            entries[reused] = Entry(key: key, image: image, prev: -1, next: head)
+            idx = reused
+        } else {
+            idx = entries.count
+            entries.append(Entry(key: key, image: image, prev: -1, next: head))
+        }
+        if head != -1 {
+            entries[head].prev = idx
+        } else {
+            tail = idx
+        }
+        head = idx
+        indexByKey[key] = idx
+    }
+
+    /// Drops the oldest entries to retain at most `fraction` (0.0...1.0) of cached images.
+    func trim(to fraction: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        let current = indexByKey.count
+        guard current > 0 else { return }
+        let keep = max(0, Int(Double(current) * min(1.0, max(0.0, fraction))))
+        let dropCount = current - keep
+        if dropCount > 0 {
+            evictOldestLocked(count: dropCount)
+        }
     }
 
     func removeAll() {
         lock.lock()
-        map.removeAll(keepingCapacity: false)
+        indexByKey.removeAll(keepingCapacity: false)
+        entries.removeAll(keepingCapacity: false)
+        freeIndices.removeAll(keepingCapacity: false)
+        head = -1
+        tail = -1
         lock.unlock()
+    }
+
+    private func moveToFrontLocked(_ idx: Int) {
+        guard idx != head else { return }
+        let p = entries[idx].prev
+        let n = entries[idx].next
+        if p != -1 {
+            entries[p].next = n
+        }
+        if n != -1 {
+            entries[n].prev = p
+        } else {
+            tail = p
+        }
+        entries[idx].prev = -1
+        entries[idx].next = head
+        if head != -1 {
+            entries[head].prev = idx
+        } else {
+            tail = idx
+        }
+        head = idx
+    }
+
+    private func evictOldestLocked(count dropCount: Int) {
+        var remaining = dropCount
+        while remaining > 0, tail != -1 {
+            let idx = tail
+            let prevIdx = entries[idx].prev
+            let oldKey = entries[idx].key
+            indexByKey.removeValue(forKey: oldKey)
+            entries[idx].key = ""
+            entries[idx].image = nil
+            entries[idx].prev = -1
+            entries[idx].next = -1
+            freeIndices.append(idx)
+            if prevIdx != -1 {
+                entries[prevIdx].next = -1
+                tail = prevIdx
+            } else {
+                head = -1
+                tail = -1
+            }
+            remaining -= 1
+        }
     }
 }
 
@@ -341,40 +498,51 @@ actor ThumbnailCache {
     /// `v2_` + 32 lowercase hex characters + `.jpg` or `.png` (39 ASCII bytes total).
     /// Prevents cache clearing/pruning from ever matching unrelated user files like `v2_portrait.png`.
     nonisolated static func isManagedCacheFilename(_ name: String) -> Bool {
-        let bytes = Array(name.utf8)
-        let prefixBytes = Array(cacheFilePrefix.utf8)
-        let expectedLen = prefixBytes.count + cacheKeyHexLength + 4 // ".jpg" or ".png"
-        guard bytes.count == expectedLen else { return false }
-        for i in 0..<prefixBytes.count where bytes[i] != prefixBytes[i] {
-            return false
-        }
-        let hexStart = prefixBytes.count
-        let hexEnd = hexStart + cacheKeyHexLength
-        for i in hexStart..<hexEnd {
-            let b = bytes[i]
+        let utf8 = name.utf8
+        let expectedLen = 3 + cacheKeyHexLength + 4 // "v2_" + 32 hex + ".jpg" or ".png"
+        guard utf8.count == expectedLen else { return false }
+        var idx = utf8.startIndex
+        guard utf8[idx] == 0x76 else { return false } // 'v'
+        utf8.formIndex(after: &idx)
+        guard utf8[idx] == 0x32 else { return false } // '2'
+        utf8.formIndex(after: &idx)
+        guard utf8[idx] == 0x5F else { return false } // '_'
+        utf8.formIndex(after: &idx)
+        for _ in 0..<cacheKeyHexLength {
+            let b = utf8[idx]
             let isDigit = b >= 0x30 && b <= 0x39 // '0'...'9'
             let isLowerHex = b >= 0x61 && b <= 0x66 // 'a'...'f'
             if !isDigit && !isLowerHex { return false }
+            utf8.formIndex(after: &idx)
         }
-        guard bytes[hexEnd] == 0x2E else { return false } // '.'
-        let e1 = bytes[hexEnd + 1], e2 = bytes[hexEnd + 2], e3 = bytes[hexEnd + 3]
+        guard utf8[idx] == 0x2E else { return false } // '.'
+        utf8.formIndex(after: &idx)
+        let e1 = utf8[idx]; utf8.formIndex(after: &idx)
+        let e2 = utf8[idx]; utf8.formIndex(after: &idx)
+        let e3 = utf8[idx]
         let isJpg = (e1 == 0x6A && e2 == 0x70 && e3 == 0x67) // "jpg"
         let isPng = (e1 == 0x70 && e2 == 0x6E && e3 == 0x67) // "png"
         return isJpg || isPng
     }
 
-    private nonisolated let microMemoryCache = MicroImageMap(maxCount: 25_000)
+    /// Cap for eager background micro-thumbnail bitmap decoding so launching a 50k library never
+    /// saturates CPU cores or evicts the active folder; everything else decodes on demand in ~0.15ms.
+    private nonisolated static let eagerMicroDecodeLimit = 300
+
+    private nonisolated let microMemoryCache = MicroImageMap(maxCount: 2_500, handleMemoryPressure: false)
     private nonisolated let microBlobs = MicroBlobIndex()
-    private nonisolated let smallMemoryCache = SendableImageCache(countLimit: 2400, totalCostLimit: 750 * 1024 * 1024)
-    private nonisolated let largeMemoryCache = SendableImageCache(countLimit: 64, totalCostLimit: 240 * 1024 * 1024)
-    private nonisolated let fullImageCache = SendableImageCache(countLimit: 14, totalCostLimit: 280 * 1024 * 1024)
+    private nonisolated let smallMemoryCache = SendableImageCache(countLimit: 1000, totalCostLimit: 240 * 1024 * 1024)
+    private nonisolated let largeMemoryCache = SendableImageCache(countLimit: 28, totalCostLimit: 96 * 1024 * 1024)
+    private nonisolated let fullImageCache = SendableImageCache(countLimit: 7, totalCostLimit: 180 * 1024 * 1024)
     /// Separate SSD decode lanes so slow 1,600px upgrades never block fast 560px grid cards.
     private nonisolated let smallDiskQueue = DiskDecodeQueue(maxConcurrent: 10)
     private nonisolated let largeDiskQueue = DiskDecodeQueue(maxConcurrent: 4)
     private nonisolated let diskCacheDir: URL
     private nonisolated let microStore: MicroThumbnailStore
     private nonisolated let microInitialLoadTask: Task<Void, Never>
-    private let paletteCache = NSCache<NSString, NSArray>()
+    private nonisolated let paletteCache = SendablePaletteCache(countLimit: 500)
+    private nonisolated let cacheKeyMemo = CacheKeyMemo(maxCount: 20_000)
+    private nonisolated let memoryPressureSource: DispatchSourceMemoryPressure
     /// Monotonic counter so out-of-order scroll preheat Tasks never let an older tick prune the active screen.
     private nonisolated let preheatSeqLock = NSLock()
     private nonisolated(unsafe) var preheatSeq: UInt64 = 0
@@ -383,6 +551,10 @@ actor ThumbnailCache {
     /// never re-hammers the NAS repeatedly for permanently unreadable files.
     private nonisolated let failedKeysLock = NSLock()
     private nonisolated(unsafe) var failedKeys: Set<String> = []
+    /// Tracks 1,600px viewer preview keys whose `mtime` was already refreshed this session so repeat
+    /// views avoid redundant APFS metadata writes.
+    private nonisolated let touchedViewerKeysLock = NSLock()
+    private nonisolated(unsafe) var touchedViewerKeys: Set<String> = []
 
     private nonisolated func nextPreheatSeq() -> UInt64 {
         preheatSeqLock.lock(); defer { preheatSeqLock.unlock() }
@@ -399,6 +571,40 @@ actor ThumbnailCache {
         failedKeysLock.lock(); defer { failedKeysLock.unlock() }
         if failedKeys.count >= 2000 { failedKeys.removeAll(keepingCapacity: true) }
         failedKeys.insert(key)
+    }
+
+    private nonisolated func markViewerKeyTouchedIfNeeded(_ key: String) -> Bool {
+        touchedViewerKeysLock.lock(); defer { touchedViewerKeysLock.unlock() }
+        if touchedViewerKeys.contains(key) {
+            return false
+        }
+        if touchedViewerKeys.count >= 2_000 {
+            touchedViewerKeys.removeAll(keepingCapacity: true)
+        }
+        touchedViewerKeys.insert(key)
+        return true
+    }
+
+    private nonisolated func clearTouchedViewerKeys() {
+        touchedViewerKeysLock.lock()
+        touchedViewerKeys.removeAll(keepingCapacity: false)
+        touchedViewerKeysLock.unlock()
+    }
+
+    private nonisolated func handleMemoryPressure(_ event: DispatchSource.MemoryPressureEvent) {
+        if event.contains(.critical) {
+            largeMemoryCache.removeAll()
+            fullImageCache.removeAll()
+            smallMemoryCache.removeAll()
+            microMemoryCache.removeAll()
+            paletteCache.removeAll()
+            cacheKeyMemo.removeAll()
+            clearTouchedViewerKeys()
+        } else if event.contains(.warning) {
+            largeMemoryCache.removeAll()
+            smallMemoryCache.removeAll()
+            microMemoryCache.trim(to: 0.5)
+        }
     }
 
     private nonisolated func memoryCache(for tier: Int) -> SendableImageCache {
@@ -425,12 +631,30 @@ actor ThumbnailCache {
             blobIndex.merge(store.readAllBlobs())
         }
 
-        // Quietly clean up pre-v2 multi-tier cache files left on disk after upgrading.
-        let dir = diskCacheDir
-        Task.detached(priority: .background) {
-            try? await Task.sleep(for: .seconds(15))
-            Self.cleanupLegacyFiles(in: dir)
+        // Respond to macOS memory pressure by trimming caches on `.warning` and clearing all RAM caches on `.critical`.
+        let pressure = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .global(qos: .utility)
+        )
+        memoryPressureSource = pressure
+        pressure.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.handleMemoryPressure(self.memoryPressureSource.data)
         }
+        pressure.resume()
+
+        // Quietly clean up pre-v2 multi-tier cache files left on disk after upgrading (one-time per install).
+        if !UserDefaults.standard.bool(forKey: Self.legacyLargeSweepKey) {
+            let dir = diskCacheDir
+            Task.detached(priority: .background) {
+                try? await Task.sleep(for: .seconds(15))
+                Self.cleanupLegacyFiles(in: dir)
+            }
+        }
+    }
+
+    deinit {
+        memoryPressureSource.cancel()
     }
 
     /// Smallest permanent tier that fills a card of `size` points at `scale` (Retina = 2) without stretching.
@@ -484,6 +708,7 @@ actor ThumbnailCache {
     /// Clears cached 1,600 px viewer previews from RAM (called alongside disk clear in Settings).
     nonisolated func clearViewerMemoryCache() {
         largeMemoryCache.removeAll()
+        clearTouchedViewerKeys()
     }
 
     /// Synchronous 0ms RAM lookup for an already-decoded full-screen image (3,200px RAM-only copy).
@@ -709,9 +934,12 @@ actor ThumbnailCache {
             }
         }
 
-        // Phase 1: Decode already-stored micro-thumbnails into RAM (8 parallel workers on P-cores).
-        if !toDecode.isEmpty {
-            let decodeList = toDecode
+        // Phase 1: Eagerly decode only the first 300 items (active folder's top items passed first by
+        // LibraryStore) into `microMemoryCache`. Everything else stays compressed in `microBlobs`
+        // (~2 KB each) and decodes synchronously on demand in ~0.15ms when scrolled into view.
+        let eagerCount = min(Self.eagerMicroDecodeLimit, toDecode.count)
+        if eagerCount > 0 {
+            let decodeList = Array(toDecode.prefix(eagerCount))
             await withTaskGroup(of: Void.self) { group in
                 var next = 0
                 let concurrency = min(8, decodeList.count)
@@ -740,17 +968,20 @@ actor ThumbnailCache {
         guard !Task.isCancelled, !missingFromDB.isEmpty else { return }
 
         // Phase 2: One-time local backfill from already-saved 560px SSD files (zero NAS traffic).
+        // Save all backfilled blobs into `microBlobs` and SQLite, but only populate `microMemoryCache`
+        // for the first 300 items so backfilling thousands of files never evicts the active folder.
         let existingFiles = savedDiskFilenames()
-        var localSources: [(key: String, url: URL)] = []
+        var localSources: [(key: String, url: URL, cacheInRAM: Bool)] = []
         localSources.reserveCapacity(missingFromDB.count)
         for key in missingFromDB {
+            let cacheInRAM = localSources.count < Self.eagerMicroDecodeLimit
             let jpgName = "\(Self.cacheFilePrefix)\(key).jpg"
             if existingFiles.contains(jpgName) {
-                localSources.append((key, diskCacheDir.appendingPathComponent(jpgName)))
+                localSources.append((key, diskCacheDir.appendingPathComponent(jpgName), cacheInRAM))
             } else {
                 let pngName = "\(Self.cacheFilePrefix)\(key).png"
                 if existingFiles.contains(pngName) {
-                    localSources.append((key, diskCacheDir.appendingPathComponent(pngName)))
+                    localSources.append((key, diskCacheDir.appendingPathComponent(pngName), cacheInRAM))
                 }
             }
         }
@@ -768,7 +999,9 @@ actor ThumbnailCache {
                 group.addTask { [self] in
                     guard let made = MicroThumbnailStore.makeMicro(fromLocalPreviewURL: src.url) else { return nil }
                     self.microBlobs.set(made.data, forKey: src.key)
-                    self.microMemoryCache.setObject(made.image, forKey: src.key)
+                    if src.cacheInRAM {
+                        self.microMemoryCache.setObject(made.image, forKey: src.key)
+                    }
                     return (src.key, made.data)
                 }
             }
@@ -787,7 +1020,9 @@ actor ThumbnailCache {
                     group.addTask { [self] in
                         guard let made = MicroThumbnailStore.makeMicro(fromLocalPreviewURL: src.url) else { return nil }
                         self.microBlobs.set(made.data, forKey: src.key)
-                        self.microMemoryCache.setObject(made.image, forKey: src.key)
+                        if src.cacheInRAM {
+                            self.microMemoryCache.setObject(made.image, forKey: src.key)
+                        }
                         return (src.key, made.data)
                     }
                 }
@@ -936,8 +1171,8 @@ actor ThumbnailCache {
 
     /// Extracts dominant colors by reusing the saved `smallTier` copy (never generating a separate tiny file).
     func dominantPalette(for item: AssetItem) async -> [Color] {
-        let key = "pal_\(item.id)_\(item.dateModified.timeIntervalSince1970)" as NSString
-        if let cached = paletteCache.object(forKey: key) as? [NSColor] {
+        let key = "pal_\(item.id)_\(item.dateModified.timeIntervalSince1970)"
+        if let cached = paletteCache.object(forKey: key) {
             return cached.map { Color(nsColor: $0) }
         }
         guard let thumb = await thumbnail(for: item, maxPixelSize: CGFloat(Self.smallTier), lane: .viewer)?.nsImage,
@@ -946,14 +1181,24 @@ actor ThumbnailCache {
         }
 
         let colors = extractPalette(from: cgImage, count: 5)
-        paletteCache.setObject(colors as NSArray, forKey: key)
+        paletteCache.setObject(colors, forKey: key)
         return colors.map { Color(nsColor: $0) }
     }
 
     // MARK: - Disk & Transparency Helpers
 
     private nonisolated func cacheKey(for item: AssetItem, size: Int) -> String {
-        let raw = "\(item.id)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSince1970))|\(size)|v2"
+        let mtimeSec = Int(item.dateModified.timeIntervalSince1970)
+        let lookup = CacheKeyMemo.LookupKey(
+            id: item.id,
+            fileSize: item.fileSize,
+            mtimeSec: mtimeSec,
+            size: size
+        )
+        if let cached = cacheKeyMemo.value(for: lookup) {
+            return cached
+        }
+        let raw = "\(item.id)|\(item.fileSize)|\(mtimeSec)|\(size)|v2"
         let digest = SHA256.hash(data: Data(raw.utf8))
         var out: [UInt8] = []
         out.reserveCapacity(32)
@@ -961,7 +1206,9 @@ actor ThumbnailCache {
             out.append(Self.hexTable[Int(byte >> 4)])
             out.append(Self.hexTable[Int(byte & 0x0F)])
         }
-        return String(decoding: out, as: UTF8.self)
+        let key = String(decoding: out, as: UTF8.self)
+        cacheKeyMemo.insert(key, for: lookup)
+        return key
     }
 
     private nonisolated func cacheDirectory(for tier: Int) -> URL {
@@ -992,8 +1239,9 @@ actor ThumbnailCache {
 
     private nonisolated func loadFromDisk(key: String, tier: Int = smallTier) -> NSImage? {
         guard let url = existingDiskURL(forKey: key, tier: tier) else { return nil }
-        if tier > Self.smallTier {
-            // Touch mtime so LRU pruning always keeps recently viewed photos.
+        if tier > Self.smallTier && markViewerKeyTouchedIfNeeded(key) {
+            // Touch mtime at most once per session so LRU pruning keeps recently viewed photos
+            // without hammering APFS metadata on repeat views.
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
         }
         return Self.decodedImage(at: url)

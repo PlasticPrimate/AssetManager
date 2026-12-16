@@ -7,6 +7,11 @@ struct StoredViewSettings: Codable, Sendable, Equatable {
     var sort: String
 }
 
+struct TrashedAssetRecord: Sendable, Equatable {
+    var path: String
+    var snapshot: TrashFileSnapshot?
+}
+
 struct PersistedLibrarySidebar: Codable, Sendable {
     var folders: [LibraryFolder]
     var topLevelOrder: [String]
@@ -124,6 +129,33 @@ final class CatalogStore: @unchecked Sendable {
         queue.sync {}
     }
 
+    /// Runs a full SQLite B-tree `PRAGMA quick_check(1)` off the launch hot path.
+    /// Returns `true` when SQLite reports `"ok"`, or `false` (and reports via `onWriteError`) otherwise.
+    func runIntegrityCheck() -> Bool {
+        queue.sync {
+            guard let db else {
+                reportError("Local catalog database is unavailable")
+                return false
+            }
+            var checkStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "PRAGMA quick_check(1);", -1, &checkStmt, nil) == SQLITE_OK else {
+                reportError("Local catalog integrity check failed: \(lastErrorMessage())")
+                return false
+            }
+            defer { sqlite3_finalize(checkStmt) }
+            if sqlite3_step(checkStmt) == SQLITE_ROW,
+               let status = columnString(checkStmt, 0) {
+                if status.lowercased() == "ok" {
+                    return true
+                }
+                reportError("Local catalog database appears corrupted: \(status)")
+                return false
+            }
+            reportError("Local catalog integrity check failed: \(lastErrorMessage())")
+            return false
+        }
+    }
+
     // MARK: - Serialized Asynchronous Writes
 
     func saveRoots(_ roots: [StorageRoot]) {
@@ -157,20 +189,7 @@ final class CatalogStore: @unchecked Sendable {
             guard let self else { return }
             self.inTransactionLocked {
                 if !removedPaths.isEmpty {
-                    var stmt: OpaquePointer?
-                    let sql = "DELETE FROM assets WHERE path = ?;"
-                    guard sqlite3_prepare_v2(self.db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                        throw SQLiteError(message: self.lastErrorMessage())
-                    }
-                    defer { sqlite3_finalize(stmt) }
-                    for path in removedPaths {
-                        sqlite3_reset(stmt)
-                        sqlite3_clear_bindings(stmt)
-                        sqlite3_bind_text(stmt, 1, path, -1, sqliteTransient)
-                        if sqlite3_step(stmt) != SQLITE_DONE {
-                            throw SQLiteError(message: self.lastErrorMessage())
-                        }
-                    }
+                    try self.deletePathsBatchLocked(table: .assets, paths: removedPaths)
                 }
                 if !upserted.isEmpty {
                     try self.upsertAssetsBatchLocked(upserted)
@@ -178,6 +197,44 @@ final class CatalogStore: @unchecked Sendable {
                 if let subfolders {
                     try self.setKVJSONLocked("subfolders", value: subfolders)
                 }
+            }
+        }
+    }
+
+    /// Atomically replaces one renamed asset row without rewriting the rest of the catalog.
+    func renameAsset(oldPath: String, newItem: AssetItem) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                if oldPath != newItem.id {
+                    try self.execute("DELETE FROM assets WHERE path = ?;", bindings: [.text(oldPath)])
+                }
+                try self.upsertAssetsBatchLocked([newItem])
+            }
+        }
+    }
+
+    /// Deletes only the specified asset rows in a single atomic transaction.
+    func deleteAssets(paths: [String]) {
+        guard !paths.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                try self.deletePathsBatchLocked(table: .assets, paths: paths)
+            }
+        }
+    }
+
+    /// Reassigns all assets belonging to `oldRootID` over to `newRootID` using `idx_assets_root_id`.
+    func reassignRoot(from oldRootID: UUID, to newRootID: UUID) {
+        guard oldRootID != newRootID else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                try self.execute(
+                    "UPDATE assets SET root_id = ? WHERE root_id = ?;",
+                    bindings: [.text(newRootID.uuidString), .text(oldRootID.uuidString)]
+                )
             }
         }
     }
@@ -213,6 +270,26 @@ final class CatalogStore: @unchecked Sendable {
         }
     }
 
+    func addFavorites(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                try self.insertFavoritesBatchLocked(paths)
+            }
+        }
+    }
+
+    func removeFavorites(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                try self.deletePathsBatchLocked(table: .favorites, paths: paths)
+            }
+        }
+    }
+
     func saveTrashedPaths(_ trashedPaths: Set<String>, snapshots: [String: TrashFileSnapshot] = [:]) {
         let entries: [(String, TrashFileSnapshot?)] = trashedPaths.map { ($0, snapshots[$0]) }
         queue.async { [weak self] in
@@ -220,6 +297,35 @@ final class CatalogStore: @unchecked Sendable {
             self.inTransactionLocked {
                 try self.execute("DELETE FROM trashed_paths;")
                 try self.insertTrashedPathsBatchLocked(entries)
+            }
+        }
+    }
+
+    func upsertTrashedRecord(_ record: TrashedAssetRecord) {
+        upsertTrashedRecords([record])
+    }
+
+    func upsertTrashedPath(_ path: String, snapshot: TrashFileSnapshot?) {
+        upsertTrashedRecords([TrashedAssetRecord(path: path, snapshot: snapshot)])
+    }
+
+    func upsertTrashedRecords(_ records: [TrashedAssetRecord]) {
+        guard !records.isEmpty else { return }
+        let entries: [(String, TrashFileSnapshot?)] = records.map { ($0.path, $0.snapshot) }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                try self.insertTrashedPathsBatchLocked(entries)
+            }
+        }
+    }
+
+    func removeTrashedPaths(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                try self.deletePathsBatchLocked(table: .trashedPaths, paths: paths)
             }
         }
     }
@@ -234,12 +340,74 @@ final class CatalogStore: @unchecked Sendable {
         }
     }
 
+    func upsertAssetColors(_ entries: [String: UInt32]) {
+        saveAssetColors(entries)
+    }
+
+    func renameAssetColor(oldPath: String, newPath: String) {
+        guard oldPath != newPath else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                try self.execute(
+                    "UPDATE OR REPLACE asset_colors SET path = ? WHERE path = ?;",
+                    bindings: [.text(newPath), .text(oldPath)]
+                )
+            }
+        }
+    }
+
+    func deleteAssetColors(paths: [String]) {
+        guard !paths.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                try self.deletePathsBatchLocked(table: .assetColors, paths: paths)
+            }
+        }
+    }
+
     func replaceAssetColors(_ colors: [String: UInt32]) {
         queue.async { [weak self] in
             guard let self else { return }
             self.inTransactionLocked {
                 try self.execute("DELETE FROM asset_colors;")
                 try self.upsertAssetColorsBatchLocked(colors)
+            }
+        }
+    }
+
+    /// Persists a full remapped catalog snapshot (roots, assets, favorites, trash, colors, sidebar,
+    /// layout metadata, board stamps, subfolders, and UI state) in a single atomic SQLite transaction
+    /// instead of 13 separate disk flushes.
+    func applyVolumeRemapSnapshot(_ snapshot: CatalogSnapshot) {
+        let favoritesList = Array(snapshot.favorites)
+        let trashedEntries: [(String, TrashFileSnapshot?)] = snapshot.trashedPaths.map {
+            ($0, snapshot.trashedSnapshots[$0])
+        }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inTransactionLocked {
+                try self.replaceRootsRawLocked(snapshot.roots)
+                try self.execute("DELETE FROM assets;")
+                try self.upsertAssetsBatchLocked(snapshot.assets)
+                try self.execute("DELETE FROM favorites;")
+                try self.insertFavoritesBatchLocked(favoritesList)
+                try self.execute("DELETE FROM trashed_paths;")
+                try self.insertTrashedPathsBatchLocked(trashedEntries)
+                try self.execute("DELETE FROM asset_colors;")
+                try self.upsertAssetColorsBatchLocked(snapshot.assetColors)
+                try self.setKVJSONLocked("subfolders", value: snapshot.subfolders)
+                if let sidebar = snapshot.librarySidebar {
+                    try self.setKVJSONLocked("library_sidebar", value: sidebar)
+                }
+                try self.setKVJSONLocked("custom_order", value: snapshot.customOrderByView)
+                try self.setKVJSONLocked("custom_names", value: snapshot.customNamesByPath)
+                try self.setKVJSONLocked("column_memory", value: snapshot.columnMemory)
+                try self.setKVJSONLocked("mosaic_roles", value: snapshot.mosaicRoles)
+                try self.setKVJSONLocked("view_settings", value: snapshot.viewSettings)
+                try self.setKVJSONLocked("board_stamps", value: snapshot.boardStamps)
+                try self.setKVJSONLocked("ui_state", value: snapshot.uiState)
             }
         }
     }
@@ -311,7 +479,13 @@ final class CatalogStore: @unchecked Sendable {
         PRAGMA busy_timeout=5000;
         PRAGMA foreign_keys=ON;
         """
-        sqlite3_exec(handle, pragmas, nil, nil, nil)
+        if sqlite3_exec(handle, pragmas, nil, nil, nil) != SQLITE_OK {
+            let msg = lastErrorMessage()
+            sqlite3_close_v2(handle)
+            self.db = nil
+            reportError("Local catalog database error: \(msg)")
+            return
+        }
 
         let schema = """
         CREATE TABLE IF NOT EXISTS kv (
@@ -368,15 +542,19 @@ final class CatalogStore: @unchecked Sendable {
         // Safe additive column migrations for existing catalogs.
         sqlite3_exec(handle, "ALTER TABLE roots ADD COLUMN bookmark_data BLOB;", nil, nil, nil)
         sqlite3_exec(handle, "ALTER TABLE trashed_paths ADD COLUMN snapshot_json TEXT;", nil, nil, nil)
+
+        // Fast O(1) header/schema integrity probe on launch instead of full-DB PRAGMA quick_check(1),
+        // which scans every B-tree page synchronously before the window can appear.
         var checkStmt: OpaquePointer?
-        if sqlite3_prepare_v2(handle, "PRAGMA quick_check(1);", -1, &checkStmt, nil) == SQLITE_OK {
-            defer { sqlite3_finalize(checkStmt) }
-            if sqlite3_step(checkStmt) == SQLITE_ROW, let status = columnString(checkStmt, 0), status.lowercased() != "ok" {
-                sqlite3_close_v2(handle)
-                self.db = nil
-                reportError("Local catalog database appears corrupted: \(status)")
-                return
-            }
+        let prepRC = sqlite3_prepare_v2(handle, "SELECT count(*) FROM sqlite_master;", -1, &checkStmt, nil)
+        let stepRC = prepRC == SQLITE_OK ? sqlite3_step(checkStmt) : prepRC
+        sqlite3_finalize(checkStmt)
+        if prepRC != SQLITE_OK || stepRC != SQLITE_ROW {
+            let msg = lastErrorMessage()
+            sqlite3_close_v2(handle)
+            self.db = nil
+            reportError("Local catalog database appears corrupted: \(msg)")
+            return
         }
     }
 
@@ -598,6 +776,33 @@ final class CatalogStore: @unchecked Sendable {
         }
     }
 
+    private enum PathTable: String {
+        case assets = "assets"
+        case favorites = "favorites"
+        case trashedPaths = "trashed_paths"
+        case assetColors = "asset_colors"
+    }
+
+    private func deletePathsBatchLocked(table: PathTable, paths: [String]) throws {
+        guard !paths.isEmpty else { return }
+        guard let db else { throw SQLiteError(message: "Catalog database is closed") }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        let sql = "DELETE FROM \(table.rawValue) WHERE path = ?;"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw SQLiteError(message: lastErrorMessage())
+        }
+        for path in paths {
+            sqlite3_bind_text(stmt, 1, path, -1, sqliteTransient)
+            let stepResult = sqlite3_step(stmt)
+            guard stepResult == SQLITE_DONE else {
+                throw SQLiteError(message: lastErrorMessage())
+            }
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
+    }
+
     private func insertFavoritesBatchLocked(_ paths: [String]) throws {
         guard !paths.isEmpty else { return }
         guard let db else { throw SQLiteError(message: "Catalog database is closed") }
@@ -750,16 +955,20 @@ final class CatalogStore: @unchecked Sendable {
             }
         }
 
-        // Assets (pre-size array, cache root UUID parsing, and pass stored path so URL.path isn't bridged)
+        // Assets (O(1) capacity hint via MAX(rowid) instead of full-table COUNT(*),
+        // cache root UUID parsing, and pass stored path so URL.path isn't bridged)
         do {
-            var countStmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM assets;", -1, &countStmt, nil) == SQLITE_OK {
-                if sqlite3_step(countStmt) == SQLITE_ROW {
-                    let count = Int(sqlite3_column_int64(countStmt, 0))
-                    if count > 0 { snap.assets.reserveCapacity(count) }
+            var hintStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT MAX(rowid) FROM assets;", -1, &hintStmt, nil) == SQLITE_OK {
+                if sqlite3_step(hintStmt) == SQLITE_ROW,
+                   sqlite3_column_type(hintStmt, 0) != SQLITE_NULL {
+                    let maxRowID = Int(sqlite3_column_int64(hintStmt, 0))
+                    if maxRowID > 0 {
+                        snap.assets.reserveCapacity(min(maxRowID, 250_000))
+                    }
                 }
             }
-            sqlite3_finalize(countStmt)
+            sqlite3_finalize(hintStmt)
 
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }

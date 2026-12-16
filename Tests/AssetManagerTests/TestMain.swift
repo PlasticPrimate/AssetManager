@@ -83,8 +83,11 @@ struct AssetManagerTestMain {
             let keptNew = map.object(forKey: "k11") != nil
             let keptTouched = map.object(forKey: "k0") != nil
             let evictedOld = map.object(forKey: "k1") == nil
-            TestRunner.check(keptNew && keptTouched && evictedOld,
-                             "MicroImageMap evicts oldest entries at capacity and keeps recent/new entries")
+            map.trim(to: 0.5)
+            let trimmedOldest = map.object(forKey: "k2") == nil
+            let keptNewestAfterTrim = map.object(forKey: "k0") != nil && map.object(forKey: "k11") != nil
+            TestRunner.check(keptNew && keptTouched && evictedOld && trimmedOldest && keptNewestAfterTrim,
+                             "MicroImageMap O(1) LRU evicts oldest entries at capacity and trims oldest on warning")
         }
 
         // 3. ThumbnailCache.cost(of:) measures real backing CGImage pixels (not DPI-scaled points)
@@ -2965,6 +2968,45 @@ struct AssetManagerTestMain {
                 deltaOK,
                 "CatalogStore.syncRootAssetsDelta applies targeted deletes & upserts while preserving untouched rows",
                 "count=\(reloaded.count)"
+            )
+
+            // 31b. Targeted delta writes (renameAsset, deleteAssets, reassignRoot, favorites, trash, colors)
+            let rootB = UUID()
+            let renamedItem = AssetItem(
+                url: URL(fileURLWithPath: "/tmp/delta-test/photo-2-renamed.jpg"),
+                rootID: rootID, filename: "photo-2-renamed.jpg", fileExtension: "jpg",
+                mediaType: .image, fileSize: 1002, dateModified: now, dateAdded: now,
+                pixelWidth: 200, pixelHeight: 200, durationSeconds: nil, sourceURL: nil, sourceTool: nil
+            )
+            cat.renameAsset(oldPath: initial[2].id, newItem: renamedItem)
+            cat.deleteAssets(paths: [added4.id])
+            cat.addFavorites([renamedItem.id, initial[1].id])
+            cat.removeFavorites([initial[1].id])
+            let snap1 = TrashFileSnapshot(fileSize: 100, mtimeSec: 1, mtimeNsec: 0, deviceID: 1, inode: 2, contentHash: "full-sha256:abc")
+            cat.upsertTrashedPath(renamedItem.id, snapshot: snap1)
+            cat.upsertTrashedPath(initial[1].id, snapshot: nil)
+            cat.removeTrashedPaths([initial[1].id])
+            cat.upsertAssetColors([initial[2].id: 0x112233, initial[1].id: 0x445566])
+            cat.renameAssetColor(oldPath: initial[2].id, newPath: renamedItem.id)
+            cat.deleteAssetColors(paths: [initial[1].id])
+            cat.reassignRoot(from: rootID, to: rootB)
+            cat.flush()
+
+            let snapAfter = CatalogStore(directory: tmp, userDefaults: defs).loadSnapshot()
+            let byIDAfter = Dictionary(uniqueKeysWithValues: snapAfter.assets.map { ($0.id, $0) })
+            let targetedOK = snapAfter.assets.count == 3
+                && byIDAfter[initial[2].id] == nil
+                && byIDAfter[added4.id] == nil
+                && byIDAfter[renamedItem.id]?.rootID == rootB
+                && byIDAfter[initial[1].id]?.rootID == rootB
+                && snapAfter.favorites == [renamedItem.id]
+                && snapAfter.trashedPaths == [renamedItem.id]
+                && snapAfter.trashedSnapshots[renamedItem.id] == snap1
+                && snapAfter.assetColors == [renamedItem.id: 0x112233]
+            TestRunner.check(
+                targetedOK,
+                "CatalogStore targeted delta APIs update single rows without wiping untouched catalog data",
+                "assets=\(snapAfter.assets.count) favs=\(snapAfter.favorites.count) trash=\(snapAfter.trashedPaths.count) colors=\(snapAfter.assetColors.count)"
             )
         } catch {
             TestRunner.check(false, "CatalogStore delta test setup", "\(error)")

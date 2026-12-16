@@ -249,11 +249,13 @@ final class CacheSettingsStore {
     /// Strict ownership check so cache clearing, pruning, stats, and moves ONLY ever touch
     /// AssetManager's exact generated preview filenames (`v2_<32 lowercase hex>.jpg/.png`)—
     /// never unrelated user files (even `v2_portrait.png` or `v2_final.jpg`) or subfolders.
+    /// Checks the filename in memory first to avoid `resourceValues` syscalls on non-managed entries.
     nonisolated static func isManagedPreviewFile(_ url: URL) -> Bool {
+        guard ThumbnailCache.isManagedCacheFilename(url.lastPathComponent) else { return false }
         guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
               vals.isRegularFile == true,
               vals.isSymbolicLink != true else { return false }
-        return ThumbnailCache.isManagedCacheFilename(url.lastPathComponent)
+        return true
     }
 
     @discardableResult
@@ -304,15 +306,19 @@ final class CacheSettingsStore {
 
     nonisolated static func directoryUsage(_ dir: URL) -> (bytes: Int64, count: Int) {
         let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
         guard let urls = try? fm.contentsOfDirectory(
             at: dir,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+            includingPropertiesForKeys: Array(keys),
             options: [.skipsHiddenFiles]
         ) else { return (0, 0) }
         var total: Int64 = 0
         var count = 0
-        for url in urls where isManagedPreviewFile(url) {
-            guard let vals = try? url.resourceValues(forKeys: [.fileSizeKey]) else { continue }
+        for url in urls {
+            guard ThumbnailCache.isManagedCacheFilename(url.lastPathComponent),
+                  let vals = try? url.resourceValues(forKeys: keys),
+                  vals.isRegularFile == true,
+                  vals.isSymbolicLink != true else { continue }
             total += Int64(vals.fileSize ?? 0)
             count += 1
         }
@@ -330,9 +336,15 @@ final class CacheSettingsStore {
     ) -> (removedCount: Int, removedBytes: Int64) {
         guard limitBytes > 0 else { return (0, 0) }
         let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .isSymbolicLinkKey,
+            .fileSizeKey,
+            .contentModificationDateKey
+        ]
         guard let urls = try? fm.contentsOfDirectory(
             at: dir,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey],
+            includingPropertiesForKeys: Array(keys),
             options: [.skipsHiddenFiles]
         ) else { return (0, 0) }
 
@@ -342,9 +354,13 @@ final class CacheSettingsStore {
             let mtime: Date
         }
         var entries: [Entry] = []
+        entries.reserveCapacity(urls.count)
         var totalBytes: Int64 = 0
-        for url in urls where isManagedPreviewFile(url) {
-            guard let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else { continue }
+        for url in urls {
+            guard ThumbnailCache.isManagedCacheFilename(url.lastPathComponent),
+                  let vals = try? url.resourceValues(forKeys: keys),
+                  vals.isRegularFile == true,
+                  vals.isSymbolicLink != true else { continue }
             let sz = Int64(vals.fileSize ?? 0)
             totalBytes += sz
             entries.append(Entry(url: url, size: sz, mtime: vals.contentModificationDate ?? .distantPast))

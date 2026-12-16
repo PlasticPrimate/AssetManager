@@ -59,8 +59,13 @@ extension LibraryStore {
         }
 
         let validRootIDs = Set(roots.map(\.id))
-        var seenAssetPaths = Set<String>()
-        self.allAssets = snap.assets.filter { validRootIDs.contains($0.rootID) && seenAssetPaths.insert($0.id).inserted }
+        // `assets.path` is PRIMARY KEY in SQLite so loaded rows are already unique; avoid allocating a
+        // 50k `Set<String>` and copying the full array on the fast path when every root is valid.
+        if snap.assets.allSatisfy({ validRootIDs.contains($0.rootID) }) {
+            self.allAssets = snap.assets
+        } else {
+            self.allAssets = snap.assets.filter { validRootIDs.contains($0.rootID) }
+        }
         self.subfoldersByRoot = snap.subfolders.filter { validRootIDs.contains($0.key) }
 
         deduplicateOverlappingRoots()

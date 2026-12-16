@@ -167,10 +167,11 @@ struct LightboxView: View {
                         }
                     }
 
-                    // Centered, Preloaded Bottom Filmstrip
+                    // Centered, Preloaded Bottom Filmstrip (hidden on PDFs so the reader gets full vertical height;
+                    // PDFs use the left Pages / Contents / Files sidebar instead).
                     // Mounted invisibly at Frame 0 so ScrollViewReader pre-centers cleanly, then glides up
                     // on the exact same critically damped spring as HeroZoom so image and filmstrip land together.
-                    if !isChromeless {
+                    if !isChromeless && !asset.isPDF {
                         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
                         let hideFilmstrip = isClosingViewer || deferHeavyOpenChrome
                         let filmstripOffsetY: CGFloat = reduceMotion
@@ -324,7 +325,7 @@ struct LightboxView: View {
                     }
                 }
                 registerActivePDFHooks()
-                pdfController.load(url: asset.url, assetID: targetID)
+                pdfController.load(url: asset.url, assetID: targetID, expectedPageCount: asset.pageCount)
             } else {
                 pdfController.onRelativeZoomChanged = nil
                 pdfController.reset()
@@ -875,8 +876,14 @@ struct LightboxView: View {
         if asset.isPDF {
             LightboxPDFStageView(
                 controller: pdfController,
+                library: library,
+                activeAssetID: asset.id,
                 zoomScale: zoomScale,
                 isChromeless: isChromeless,
+                onSelectAsset: { item in
+                    library.endHeroZoomNow()
+                    library.lightboxAssetID = item.id
+                },
                 onStepAsset: { delta in
                     library.endHeroZoomNow()
                     library.stepLightbox(by: delta)

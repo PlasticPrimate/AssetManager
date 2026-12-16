@@ -926,6 +926,25 @@ struct AssetManagerTestMain {
                 && controller.currentPageIndex == 0
                 && controller.documentTitle == "Design Spec"
                 && controller.documentAuthor == "Studio"
+                && controller.isSidebarVisible
+                && PDFSidebarTab.allCases.map(\.label) == ["Pages", "Contents", "Files"]
+
+            // Single-page PDF keeps sidebar closed by default; manual toggle overrides auto-open on later PDFs
+            let singleCtrl = PDFReaderController()
+            singleCtrl.load(url: rotatedURL, assetID: rotatedURL.path, expectedPageCount: 1)
+            for _ in 0..<40 where singleCtrl.isLoading {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let singleDefaultClosed = !singleCtrl.isSidebarVisible
+            singleCtrl.toggleSidebar()
+            let manualOpened = singleCtrl.isSidebarVisible && singleCtrl.hasUserToggledSidebar
+            singleCtrl.toggleSidebar()
+            singleCtrl.load(url: multiURL, assetID: multiURL.path, expectedPageCount: 3)
+            for _ in 0..<40 where singleCtrl.isLoading {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let manualClosedRespected = !singleCtrl.isSidebarVisible
+            let sidebarAutoOK = singleDefaultClosed && manualOpened && manualClosedRespected
 
             controller.nextPage()
             let atPage2 = controller.currentPageIndex == 1
@@ -959,9 +978,9 @@ struct AssetManagerTestMain {
             let searchClosed = !controller.isSearchVisible && controller.searchMatches.isEmpty
 
             TestRunner.check(
-                loadedOK && atPage2 && clampedToLast && backToPage2 && rotateInMemoryOK && foundMatches && idx0 == 0 && idx1 == 1 && wrapped && searchClosed,
-                "PDFReaderController loads off-main, navigates & clamps pages, rotates strictly in-memory (NAS-safe), and searches/wraps matches",
-                "load=\(loadedOK) nav=\(atPage2 && clampedToLast && backToPage2) rot=\(rotateInMemoryOK) search=\(foundMatches) idx=\(idx0)->\(idx1) wrap=\(wrapped) close=\(searchClosed)"
+                loadedOK && sidebarAutoOK && atPage2 && clampedToLast && backToPage2 && rotateInMemoryOK && foundMatches && idx0 == 0 && idx1 == 1 && wrapped && searchClosed,
+                "PDFReaderController loads off-main, auto-opens sidebar for multi-page PDFs, navigates & clamps pages, rotates strictly in-memory (NAS-safe), and searches/wraps matches",
+                "load=\(loadedOK) sidebar=\(sidebarAutoOK) nav=\(atPage2 && clampedToLast && backToPage2) rot=\(rotateInMemoryOK) search=\(foundMatches) idx=\(idx0)->\(idx1) wrap=\(wrapped) close=\(searchClosed)"
             )
         } catch {
             TestRunner.check(false, "Formats & PDF Reader test setup", "\(error)")

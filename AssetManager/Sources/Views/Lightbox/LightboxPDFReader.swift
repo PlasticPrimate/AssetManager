@@ -44,9 +44,16 @@ enum PDFReaderViewMode: String, CaseIterable, Identifiable, Sendable {
 enum PDFSidebarTab: String, CaseIterable, Identifiable, Sendable {
     case thumbnails
     case outline
+    case files
 
     var id: String { rawValue }
-    var label: String { self == .thumbnails ? "Pages" : "Contents" }
+    var label: String {
+        switch self {
+        case .thumbnails: "Pages"
+        case .outline: "Contents"
+        case .files: "Files"
+        }
+    }
 }
 
 struct PDFOutlineItem: Identifiable {
@@ -77,6 +84,7 @@ final class PDFReaderController {
     var viewMode: PDFReaderViewMode = .continuous { didSet { applyDisplaySettingsIfNeeded() } }
     var displaysAsBook: Bool = true { didSet { applyDisplaySettingsIfNeeded() } }
     var isSidebarVisible: Bool = false
+    var hasUserToggledSidebar: Bool = false
     var sidebarTab: PDFSidebarTab = .thumbnails
     var isSearchVisible: Bool = false
     var searchQuery: String = ""
@@ -111,7 +119,7 @@ final class PDFReaderController {
 
     // MARK: Lifecycle
 
-    func load(url: URL, assetID: String) {
+    func load(url: URL, assetID: String, expectedPageCount: Int? = nil) {
         if self.assetID == assetID, self.documentURL == url, (document != nil || isLoading), !loadFailed {
             return
         }
@@ -123,6 +131,9 @@ final class PDFReaderController {
         self.isLoading = true
         self.loadFailed = false
         self.isLockedDocument = false
+        if !hasUserToggledSidebar, let expectedPageCount {
+            self.isSidebarVisible = expectedPageCount > 1
+        }
 
         loadTask = Task { [weak self] in
             let boxed = await Task.detached(priority: .userInitiated) {
@@ -153,11 +164,19 @@ final class PDFReaderController {
             self.currentPageSizePoints = Self.rotatedPageSize(for: doc.page(at: 0))
             self.outlineItems = Self.flattenOutline(doc.outlineRoot, in: doc)
             if self.sidebarTab == .outline && self.outlineItems.isEmpty { self.sidebarTab = .thumbnails }
+            if !self.hasUserToggledSidebar {
+                self.isSidebarVisible = doc.pageCount > 1
+            }
             self.baseScaleFactor = 1.0
             self.lastReportedRelativeZoom = 1.0
             self.isLoading = false
             self.loadFailed = false
         }
+    }
+
+    func toggleSidebar() {
+        hasUserToggledSidebar = true
+        isSidebarVisible.toggle()
     }
 
     func reset() {
@@ -169,6 +188,8 @@ final class PDFReaderController {
         isLoading = false
         loadFailed = false
         isLockedDocument = false
+        isSidebarVisible = false
+        hasUserToggledSidebar = false
     }
 
     private func clearDocumentState() {
@@ -762,16 +783,24 @@ struct PDFViewRepresentable: NSViewRepresentable {
 
 struct LightboxPDFStageView: View {
     @Bindable var controller: PDFReaderController
+    let library: LibraryStore
+    let activeAssetID: String
     let zoomScale: Double
     let isChromeless: Bool
+    var onSelectAsset: (AssetItem) -> Void = { _ in }
     var onStepAsset: (Int) -> Void = { _ in }
     var onEscape: () -> Void = {}
 
     var body: some View {
         HStack(spacing: 0) {
             if !isChromeless && controller.isSidebarVisible {
-                PDFSidebarView(controller: controller)
-                    .transition(.move(edge: .leading).combined(with: .opacity))
+                PDFSidebarView(
+                    controller: controller,
+                    library: library,
+                    activeAssetID: activeAssetID,
+                    onSelectAsset: onSelectAsset
+                )
+                .transition(.move(edge: .leading).combined(with: .opacity))
             }
 
             ZStack(alignment: .top) {
@@ -827,6 +856,9 @@ struct LightboxPDFStageView: View {
 
 private struct PDFSidebarView: View {
     @Bindable var controller: PDFReaderController
+    let library: LibraryStore
+    let activeAssetID: String
+    let onSelectAsset: (AssetItem) -> Void
 
     @ViewBuilder
     private func sidebarTabButton(_ tab: PDFSidebarTab) -> some View {
@@ -840,7 +872,9 @@ private struct PDFSidebarView: View {
             controller.sidebarTab = tab
         } label: {
             Text(tab.label)
-                .font(StudioTheme.ui(11.5, weight: isSelected ? .medium : .regular))
+                .font(StudioTheme.ui(11, weight: isSelected ? .medium : .regular))
+                .lineLimit(1)
+                .minimumScaleFactor(0.9)
                 .foregroundStyle(labelColor)
                 .frame(maxWidth: .infinity)
                 .frame(height: 24)
@@ -868,12 +902,13 @@ private struct PDFSidebarView: View {
                     .fill(StudioTheme.bgCanvas)
                     .overlay(RoundedRectangle(cornerRadius: StudioTheme.radiusControl).stroke(StudioTheme.borderHairline, lineWidth: 1))
             )
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .padding(.vertical, 10)
 
             Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
 
-            if controller.sidebarTab == .thumbnails {
+            switch controller.sidebarTab {
+            case .thumbnails:
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 10) {
@@ -892,7 +927,7 @@ private struct PDFSidebarView: View {
                         withAnimation(.easeOut(duration: 0.16)) { proxy.scrollTo(newIndex, anchor: .center) }
                     }
                 }
-            } else {
+            case .outline:
                 ScrollView {
                     LazyVStack(spacing: 2) {
                         ForEach(controller.outlineItems) { item in
@@ -903,12 +938,154 @@ private struct PDFSidebarView: View {
                     }
                     .padding(8)
                 }
+            case .files:
+                PDFSidebarFilesList(
+                    library: library,
+                    listVersion: library.listVersion,
+                    activeID: activeAssetID,
+                    onSelect: onSelectAsset
+                )
+                .equatable()
             }
         }
         .frame(width: 210)
         .frame(maxHeight: .infinity)
         .background(StudioTheme.bgSidebar)
         .overlay(alignment: .trailing) { Rectangle().fill(StudioTheme.borderHairline).frame(width: 1) }
+    }
+}
+
+/// Equatable vertical folder filmstrip inside the PDF sidebar (`Files` tab), reusing the same ±24
+/// windowed slice as `LightboxFilmstripBar` so huge folders stay instant.
+private struct PDFSidebarFilesList: View, Equatable {
+    let library: LibraryStore
+    let listVersion: Int
+    let activeID: String
+    let onSelect: (AssetItem) -> Void
+
+    nonisolated static func == (lhs: PDFSidebarFilesList, rhs: PDFSidebarFilesList) -> Bool {
+        lhs.listVersion == rhs.listVersion && lhs.activeID == rhs.activeID
+    }
+
+    var body: some View {
+        let items = library.filteredAssets
+        let cachedIdx: Int? = (library.drag.cachedLayout?.key.listVersion == listVersion)
+            ? library.drag.cachedLayout?.indexByID[activeID]
+            : nil
+        let visibleSlice = LightboxView.filmstripSlice(items: items, activeID: activeID, cachedIndex: cachedIdx)
+
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(visibleSlice) { item in
+                        PDFSidebarFileRow(
+                            item: item,
+                            displayName: library.displayName(for: item),
+                            isActive: item.id == activeID
+                        ) {
+                            onSelect(item)
+                        }
+                        .equatable()
+                        .id(item.id)
+                    }
+                }
+                .padding(12)
+            }
+            .onAppear {
+                proxy.scrollTo(activeID, anchor: .center)
+            }
+            .onChange(of: activeID) { _, newID in
+                withAnimation(.easeOut(duration: 0.16)) {
+                    proxy.scrollTo(newID, anchor: .center)
+                }
+            }
+        }
+    }
+}
+
+private struct PDFSidebarFileRow: View, Equatable {
+    let item: AssetItem
+    let displayName: String
+    let isActive: Bool
+    let action: () -> Void
+
+    @ViewState private var thumb: NSImage?
+    @ViewState private var isHovered: Bool = false
+
+    private let thumbWidth: CGFloat = 150
+
+    nonisolated static func == (lhs: PDFSidebarFileRow, rhs: PDFSidebarFileRow) -> Bool {
+        lhs.item.id == rhs.item.id
+            && lhs.displayName == rhs.displayName
+            && lhs.isActive == rhs.isActive
+    }
+
+    init(item: AssetItem, displayName: String, isActive: Bool, action: @escaping () -> Void) {
+        self.item = item
+        self.displayName = displayName
+        self.isActive = isActive
+        self.action = action
+        _thumb = SwiftUI.State(initialValue: ThumbnailCache.shared.syncPreviewImage(for: item)
+            ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item))
+    }
+
+    var body: some View {
+        let thumbHeight = max(64, min(140, round(thumbWidth / max(0.55, item.aspectRatio))))
+
+        Button(action: action) {
+            VStack(spacing: 5) {
+                ZStack(alignment: .bottomTrailing) {
+                    RoundedRectangle(cornerRadius: 4).fill(StudioTheme.bgSurface)
+                    if let image = thumb {
+                        Image(nsImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: thumbWidth, height: thumbHeight)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    if let badge = item.badgeText {
+                        Text(badge)
+                            .font(StudioTheme.mono(9, weight: .medium))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 3))
+                            .padding(5)
+                    }
+                }
+                .frame(width: thumbWidth, height: thumbHeight)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4).stroke(
+                        isActive ? StudioTheme.accentFocus : (isHovered ? StudioTheme.borderStrong : StudioTheme.borderHairline),
+                        lineWidth: isActive ? 2 : 1
+                    )
+                )
+
+                Text(displayName)
+                    .font(StudioTheme.ui(10.5, weight: isActive ? .medium : .regular))
+                    .foregroundStyle(isActive ? StudioTheme.textPrimary : StudioTheme.textMuted)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: thumbWidth)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .task(id: item.id) {
+            if let hot = ThumbnailCache.shared.syncPreviewImage(for: item) {
+                thumb = hot
+                return
+            }
+            if let loaded = await ThumbnailCache.shared.thumbnail(
+                for: item,
+                maxPixelSize: CGFloat(ThumbnailCache.smallTier),
+                lane: .grid
+            )?.nsImage {
+                thumb = loaded
+            }
+        }
     }
 }
 
@@ -1089,11 +1266,11 @@ struct LightboxPDFTopControls: View {
     var body: some View {
         HStack(spacing: 8) {
             StudioToolbarIconButton(isActive: controller.isSidebarVisible) {
-                withAnimation(.easeOut(duration: 0.16)) { controller.isSidebarVisible.toggle() }
+                withAnimation(.easeOut(duration: 0.16)) { controller.toggleSidebar() }
             } icon: {
                 Image(systemName: "sidebar.left").font(.system(size: 13, weight: .regular))
             }
-            .studioTooltip("Toggle Pages & Contents", alignment: .trailing)
+            .studioTooltip("Toggle Sidebar", alignment: .trailing)
 
             if controller.pageCount > 0 {
                 PDFPageJumpPill(controller: controller)

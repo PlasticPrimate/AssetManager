@@ -3,7 +3,6 @@ import SwiftUI
 struct AssetGridContainer: View {
     @Bindable var library: LibraryStore
     @ViewState private var renderedColumns: Int = 4
-    @ViewState private var columnCommitTask: Task<Void, Never>?
     /// The view shown before this update; it still holds the old value while a folder switch is drawn.
     @ViewState private var shownSelection: SidebarSelection?
     private var dragController: GridDragController { library.drag }
@@ -32,24 +31,8 @@ struct AssetGridContainer: View {
                 .opacity(liftingOut ? 0 : 1)
                 .allowsHitTesting(!liftingOut)
                 .animation(.easeOut(duration: 0.22), value: liftingOut)
-                .onAppear {
-                    renderedColumns = library.gridColumnCount
-                    library.renderedGridColumns = library.gridColumnCount
-                }
-                .onChange(of: library.isSizeSliderDragging) { _, dragging in
-                    // Letting go of the size slider rearranges at once if it hadn't yet.
-                    if !dragging { commitColumns(library.gridColumnCount) }
-                }
-                .onChange(of: library.gridColumnCount) { _, targetCols in
-                    // While the slider is dragged, wait for a pause (~0.2s): one drag across several marks
-                    // used to rearrange the whole grid at nearly every mark. Clicks and ⌘− / ⌘= stay quick.
-                    let wait = library.isSizeSliderDragging ? 200 : 55
-                    columnCommitTask?.cancel()
-                    columnCommitTask = Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(wait))
-                        guard !Task.isCancelled else { return }
-                        commitColumns(targetCols)
-                    }
+                .background {
+                    ColumnCommitObserver(library: library, renderedColumns: $renderedColumns)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
                     if dragController.draggingID != nil {
@@ -74,23 +57,6 @@ struct AssetGridContainer: View {
     /// "Trash is empty" fades only while Trash stays on screen. Switching folders is always instant.
     nonisolated static func fadesTrashEmptyState(from shown: SidebarSelection?, to selection: SidebarSelection) -> Bool {
         shown == .trash && selection == .trash
-    }
-
-    /// Moves to a new column count; the grid scrolls with the cards' own spring so the top card holds
-    /// still while the rest glide (see keepTopCard).
-    private func commitColumns(_ targetCols: Int) {
-        columnCommitTask?.cancel()
-        guard targetCols != renderedColumns else { return }
-        let from = renderedColumns
-        let change = {
-            renderedColumns = targetCols
-            library.renderedGridColumns = targetCols
-        }
-        if let crossfade = dragController.crossfadeColumns {
-            crossfade(from, targetCols, change)
-        } else {
-            change()
-        }
     }
 
     enum EmptyStateKind: Equatable {
@@ -277,6 +243,61 @@ struct AssetGridContainer: View {
     }
 }
 
+/// Observation-isolated size-slider listener so dragging the column slider never rebuilds
+/// `AssetGridContainer.body` or `GridScroller.body` until a column step actually commits.
+private struct ColumnCommitObserver: View {
+    let library: LibraryStore
+    @Binding var renderedColumns: Int
+    @ViewState private var columnCommitTask: Task<Void, Never>?
+    private var dragController: GridDragController { library.drag }
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .onAppear {
+                renderedColumns = library.gridColumnCount
+                library.renderedGridColumns = library.gridColumnCount
+            }
+            .onDisappear {
+                columnCommitTask?.cancel()
+                columnCommitTask = nil
+            }
+            .onChange(of: library.isSizeSliderDragging) { _, dragging in
+                // Letting go of the size slider rearranges at once if it hadn't yet.
+                if !dragging { commitColumns(library.gridColumnCount) }
+            }
+            .onChange(of: library.gridColumnCount) { _, targetCols in
+                // While the slider is dragged, wait for a pause (~0.2s): one drag across several marks
+                // used to rearrange the whole grid at nearly every mark. Clicks and ⌘− / ⌘= stay quick.
+                let wait = library.isSizeSliderDragging ? 200 : 55
+                columnCommitTask?.cancel()
+                columnCommitTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(wait))
+                    guard !Task.isCancelled else { return }
+                    commitColumns(targetCols)
+                }
+            }
+    }
+
+    /// Moves to a new column count; the grid scrolls with the cards' own spring so the top card holds
+    /// still while the rest glide (see keepTopCard).
+    private func commitColumns(_ targetCols: Int) {
+        columnCommitTask?.cancel()
+        guard targetCols != renderedColumns else { return }
+        let from = renderedColumns
+        let change = {
+            renderedColumns = targetCols
+            library.renderedGridColumns = targetCols
+        }
+        if let crossfade = dragController.crossfadeColumns {
+            crossfade(from, targetCols, change)
+        } else {
+            change()
+        }
+    }
+}
+
 private struct EmptyStatePrimaryButton: View {
     let title: String
     let action: () -> Void
@@ -376,9 +397,6 @@ struct GridContent: View, Equatable {
         let _ = mode == .mosaic ? library.mosaicRoles.count : (mode == .masonry ? library.columnMemory.count : 0)
         let settledWidth = library.previewLayoutWidth
         let selectedIDs = library.selectedAssetIDs
-        let hoveredID = dragController.hoveredID
-        let hoveredStep = dragController.hoveredStep
-        let isDragging = dragController.draggingID != nil
         let hiddenIDs = dragController.hiddenIDs
         let glideHidden = dragController.glideHidden
         let cached = resolveCachedLayout(
@@ -405,7 +423,7 @@ struct GridContent: View, Equatable {
         let colMemVer = mode == .masonry ? library.columnMemoryVersion : 0
         let rolesVer = mode == .mosaic ? library.mosaicRolesVersion : 0
         let liveWidth = library.gridLayoutWidth
-        let liveFrames: [CGRect]? = mode.wholePictures
+        let liveFrames: [CGRect]? = (mode.wholePictures && !(mode == .mosaic && cached.mosaicPlan != nil))
             ? dragController.liveResizeBox.lookup(
                 listVersion: library.listVersion, mode: mode, columns: renderedColumns,
                 columnMemoryVersion: colMemVer, mosaicRolesVersion: rolesVer,
@@ -417,6 +435,9 @@ struct GridContent: View, Equatable {
                 return AssetGalleryLayout.uniformTotalHeight(count: items.count, containerWidth: liveWidth, columns: renderedColumns, spacing: 14) + 40
             }
             if mode == .masonry, let plan = cached.masonryPlan {
+                return plan.totalHeight(for: liveWidth) + 40
+            }
+            if mode == .mosaic, let plan = cached.mosaicPlan {
                 return plan.totalHeight(for: liveWidth) + 40
             }
             return settledHeight
@@ -441,6 +462,7 @@ struct GridContent: View, Equatable {
             columns: renderedColumns,
             spacing: 14,
             masonryPlan: cached.masonryPlan,
+            mosaicPlan: cached.mosaicPlan,
             liveFrames: liveFrames,
             anchorIndex: anchorInfo.idx,
             anchorRatio: anchorInfo.ratio
@@ -470,6 +492,13 @@ struct GridContent: View, Equatable {
         let visHigh = visBand.visBot + 220
         let scrollDir = dragController.scrollDirection
 
+        let canvasMinHeight = max(
+            100,
+            settledHeight <= viewH + 120
+                ? max(minCanvasHeight, dragController.gridViewport.height)
+                : minCanvasHeight
+        )
+
         AssetGalleryLayout(
             columns: renderedColumns,
             spacing: 14,
@@ -482,6 +511,7 @@ struct GridContent: View, Equatable {
             fastMosaicCacheKey: cached.fastMosaicCacheKey,
             precomputedTrueRatios: cached.trueRatios,
             masonryPlan: cached.masonryPlan,
+            mosaicPlan: cached.mosaicPlan,
             liveResizeBox: dragController.liveResizeBox,
             listVersion: library.listVersion,
             columnMemoryVersion: colMemVer,
@@ -497,7 +527,6 @@ struct GridContent: View, Equatable {
                 let zone: TileLoadZone = (tileFrame.maxY >= visLow && tileFrame.minY <= visHigh)
                     ? .visible
                     : ((scrollDir >= 0 ? tileFrame.minY > visHigh : tileFrame.maxY < visLow) ? .ahead : .behind)
-                let cardHovered = item.id == hoveredID && !isDragging
                 AssetTileView(
                     item: item,
                     library: library,
@@ -513,19 +542,20 @@ struct GridContent: View, Equatable {
                         scale: screenScale
                     ),
                     isSelected: selectedIDs.contains(item.id),
-                    isHovered: cardHovered,
-                    hoveredStep: cardHovered ? hoveredStep : nil,
                     isHidden: hiddenIDs.contains(item.id) || (!glideHidden.isEmpty && glideHidden.contains(item.id)),
                     isInViewport: zone == .visible,
                     initialZone: zone
                 )
                 .equatable()
                 .id(item.id)
-                .zIndex(selectedIDs.contains(item.id) ? 2 : (cardHovered ? 1 : 0))
+                .zIndex(selectedIDs.contains(item.id) ? 2 : 0)
             }
         }
         .animation(nil, value: library.currentViewKey)
         .modifier(GridRevealModifier(token: library.gridRevealToken))
+        .overlay(alignment: .topLeading) {
+            GridHoverOverlay(library: library)
+        }
         .overlay(alignment: .topLeading) {
             GridDragOverlay(controller: dragController)
         }
@@ -546,6 +576,10 @@ struct GridContent: View, Equatable {
         } action: { oldWidth, newWidth in
             library.gridLayoutWidth = newWidth
             if oldWidth > 100, abs(newWidth - oldWidth) > 0.25 {
+                if dragController.hoveredID != nil {
+                    dragController.hoveredID = nil
+                    dragController.hoveredStep = nil
+                }
                 dragController.keepTopCard?(oldWidth, newWidth, renderedColumns)
             }
         }
@@ -556,7 +590,7 @@ struct GridContent: View, Equatable {
         // on the grid canvas (margins, gutters, and below the last row) instead of moving the window.
         .frame(
             maxWidth: .infinity,
-            minHeight: max(100, minCanvasHeight),
+            minHeight: canvasMinHeight,
             alignment: .topLeading
         )
         .overlay {

@@ -49,31 +49,7 @@ struct MainWindowView: View {
                         .transition(.move(edge: .leading))
                 }
 
-                if library.selection == .downloads {
-                    DownloadCenterView(downloads: downloads, library: library)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if library.selection == .settings {
-                    SettingsView(cacheSettings: CacheSettingsStore.shared, downloads: downloads, library: library)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    // The top bar spans the grid AND the Inspector, so opening the Inspector never
-                    // moves the top bar's controls (the Inspector button stays under the cursor).
-                    VStack(spacing: 0) {
-                        MainTopToolbarView(library: library, buttonFrames: buttonFrames)
-                            .zIndex(5)
-                        HStack(spacing: 0) {
-                            AssetGridContainer(library: library)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                            if library.isInspectorVisible {
-                                InspectorPaneHost(library: library)
-                                    .zIndex(2)
-                                    .transition(.move(edge: .trailing).combined(with: .opacity))
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+                MainWorkspaceContent(library: library, downloads: downloads, buttonFrames: buttonFrames)
             }
             .background(StudioTheme.bgCanvas)
             .ignoresSafeArea(.container, edges: .top)
@@ -107,7 +83,6 @@ struct MainWindowView: View {
                 .zIndex(30)
         }
         .animation(.easeOut(duration: 0.18), value: library.isSidebarVisible)
-        .animation(.easeOut(duration: 0.16), value: library.isInspectorVisible)
         .preferredColorScheme(.dark)
         .background(WindowChromeConfigurator(topBarHeight: 48))
         .modifier(WindowLifecycleModifier(library: library))
@@ -146,6 +121,57 @@ struct MainWindowView: View {
     static var sortMenuTransition: AnyTransition {
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return .opacity }
         return .opacity.combined(with: .scale(scale: 0.95, anchor: .topTrailing))
+    }
+}
+
+/// Observation-isolated center workspace so switching sidebar sections or toggling the Inspector
+/// never invalidates `MainWindowView.body`, window chrome, keyboard monitors, or top-level overlays.
+private struct MainWorkspaceContent: View {
+    @Bindable var library: LibraryStore
+    @Bindable var downloads: DownloadManager
+    let buttonFrames: ToolbarButtonFrames
+
+    var body: some View {
+        if library.selection == .downloads {
+            DownloadCenterView(downloads: downloads, library: library)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if library.selection == .settings {
+            SettingsView(cacheSettings: CacheSettingsStore.shared, downloads: downloads, library: library)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            // The top bar spans the grid AND the Inspector, so opening the Inspector never
+            // moves the top bar's controls (the Inspector button stays under the cursor).
+            VStack(spacing: 0) {
+                MainTopToolbarView(library: library, buttonFrames: buttonFrames)
+                    .zIndex(5)
+                HStack(spacing: 0) {
+                    AssetGridContainer(library: library)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if library.isInspectorVisible {
+                        MainWorkspaceInspectorSlot(library: library)
+                            .zIndex(2)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
+                }
+                .animation(.easeOut(duration: 0.16), value: library.isInspectorVisible)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+/// Reserves the exact inspector width while Lightbox is open so the grid behind Lightbox never
+/// resizes or reflows, while unmounting the duplicate `InspectorView` and its `.task`.
+private struct MainWorkspaceInspectorSlot: View {
+    let library: LibraryStore
+
+    var body: some View {
+        if library.lightboxAssetID == nil {
+            InspectorPaneHost(library: library)
+        } else {
+            Color.clear.frame(width: library.inspectorWidth)
+        }
     }
 }
 
@@ -240,19 +266,12 @@ private struct MainTopToolbarView: View {
 
             Spacer(minLength: 12)
 
-            if library.selection == .trash && !library.trashedAssets.isEmpty {
+            if library.selection == .trash && library.trashedCount > 0 {
                 TrashTopBarActions(library: library)
             }
 
             HStack(spacing: 8) {
-                Slider(value: $library.gridSizeStep, in: 1...7, step: 1) { editing in
-                    library.isSizeSliderDragging = editing
-                }
-                .controlSize(.mini)
-                .tint(StudioTheme.textSecondary)
-                .frame(width: 88)
-                .padding(.trailing, 8)
-                .help("Thumbnail Size · \(library.gridColumnCount) columns (⌘- / ⌘=)")
+                MainToolbarSizeSlider(library: library)
 
                 StudioToolbarIconButton(isActive: library.isLayoutMenuOpen) {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
@@ -314,6 +333,21 @@ private struct MainTopToolbarView: View {
     }
 }
 
+private struct MainToolbarSizeSlider: View {
+    @Bindable var library: LibraryStore
+
+    var body: some View {
+        Slider(value: $library.gridSizeStep, in: 1...7, step: 1) { editing in
+            library.isSizeSliderDragging = editing
+        }
+        .controlSize(.mini)
+        .tint(StudioTheme.textSecondary)
+        .frame(width: 88)
+        .padding(.trailing, 8)
+        .help("Thumbnail Size · \(library.gridColumnCount) columns (⌘- / ⌘=)")
+    }
+}
+
 private struct MainSidebarToggleButton: View {
     let library: LibraryStore
 
@@ -355,7 +389,8 @@ private struct MainToolbarMenusOverlay: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            Color.black.opacity(0.001)
+            Color.clear
+                .contentShape(Rectangle())
                 .ignoresSafeArea()
                 .onTapGesture(coordinateSpace: .global) { location in
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
@@ -444,8 +479,7 @@ private struct TrashTopBarActions: View {
     @ViewState private var isEmptying = false
 
     var body: some View {
-        let selected = library.selectedAssets.filter { library.isTrashed($0) }
-        let allTrashed = library.trashedAssets
+        let selected = library.selectedAssetIDs.isEmpty ? [] : library.selectedAssets.filter { library.isTrashed($0) }
         let restoreLabel = selected.isEmpty ? "Restore All" : "Restore (\(selected.count))"
 
         let isBusy = isEmptying || library.isRestoringAllTrash
@@ -460,7 +494,7 @@ private struct TrashTopBarActions: View {
             }
 
             TrashToolbarButton(title: isEmptying ? "Emptying…" : "Empty Trash…", isDestructive: true, isDisabled: isBusy) {
-                confirmAndEmptyTrash(allTrashed)
+                confirmAndEmptyTrash(library.trashedAssets)
             }
         }
         .padding(.trailing, 6)

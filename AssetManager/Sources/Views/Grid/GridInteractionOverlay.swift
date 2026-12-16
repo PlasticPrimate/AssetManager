@@ -22,6 +22,10 @@ struct GridInteractionOverlay: NSViewRepresentable {
         TileFrames.registerGrid(nsView)
     }
 
+    static func dismantleNSView(_ nsView: GridInteractionNSView, coordinator: ()) {
+        nsView.teardown()
+    }
+
     final class GridInteractionNSView: NSView, NSDraggingSource, GridCardFrameProviding {
         var library: LibraryStore?
         var contentInset: CGSize = .zero
@@ -56,8 +60,24 @@ struct GridInteractionOverlay: NSViewRepresentable {
         private var marqueeBaseSelection: Set<String> = []
         private var marqueeMode: MarqueeSelectionMode = .replace
         private var marqueeActive = false
-        private var marqueeScrollTimer: Timer?
+        private nonisolated(unsafe) var marqueeScrollTimer: Timer?
         private var marqueeLastWindowPoint: NSPoint = .zero
+
+        deinit {
+            stopMarqueeAutoScroll()
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if newWindow == nil {
+                teardown()
+            }
+        }
+
+        func teardown() {
+            finishMarquee()
+            liveWidthCache = nil
+        }
 
         private func ensureMarqueeLayer() {
             if !wantsLayer { wantsLayer = true }
@@ -140,14 +160,14 @@ struct GridInteractionOverlay: NSViewRepresentable {
             }
         }
 
-        private func stopMarqueeAutoScroll() {
+        nonisolated private func stopMarqueeAutoScroll() {
             marqueeScrollTimer?.invalidate()
             marqueeScrollTimer = nil
         }
 
         private func tickMarqueeAutoScroll() {
-            guard marqueeActive, let library, let window else {
-                stopMarqueeAutoScroll()
+            guard marqueeActive, let library, let window, NSApp.isActive else {
+                finishMarquee()
                 return
             }
             let vp = library.drag.gridViewport
@@ -929,6 +949,8 @@ private struct LiftedTile: View {
     let layerSize: CGSize
     @ViewState private var raised = false
     @ViewState private var gatherProgress: CGFloat = 0
+    @ViewState private var gatherSettled = false
+    @ViewState private var gatherSettleTask: Task<Void, Never>?
 
     /// How far the picture has turned into the small Mac file (0 = full picture, 1 = exactly the file
     /// preview macOS shows outside). It follows the pointer's distance to the window's left, right and top
@@ -980,8 +1002,11 @@ private struct LiftedTile: View {
         )
         let badgeT = min(1, max(0, gatherProgress))
 
+        let skipTucked = gatherSettled && gatherProgress >= 0.999 && !settling
+        let renderedCompanions = companions.enumerated().reversed().filter { !(skipTucked && $0.element.tucksUnderDeck) }
+
         ZStack(alignment: .topLeading) {
-            ForEach(Array(companions.enumerated().reversed()), id: \.element.id) { idx, comp in
+            ForEach(renderedCompanions, id: \.element.id) { idx, comp in
                 let homeRect = CGRect(
                     x: controller.layoutOrigin.x + comp.homeLayoutFrame.minX - layerOrigin.x,
                     y: controller.layoutOrigin.y + comp.homeLayoutFrame.minY - layerOrigin.y,
@@ -1057,9 +1082,22 @@ private struct LiftedTile: View {
         .onAppear {
             withAnimation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.18)) { raised = true }
             withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) { gatherProgress = 1 }
+            gatherSettleTask?.cancel()
+            gatherSettleTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(420))
+                guard !Task.isCancelled, controller.settleTarget == nil else { return }
+                gatherSettled = true
+            }
+        }
+        .onDisappear {
+            gatherSettleTask?.cancel()
+            gatherSettleTask = nil
         }
         .onChange(of: settling) { _, isSettling in
             if isSettling {
+                gatherSettleTask?.cancel()
+                gatherSettleTask = nil
+                gatherSettled = false
                 withAnimation(GridDragController.settleAnimation) { gatherProgress = 0 }
             }
         }

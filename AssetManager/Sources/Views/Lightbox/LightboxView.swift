@@ -68,9 +68,11 @@ struct LightboxView: View {
         library.heroZoom?.isOpening == true || library.pendingHeroOpen != nil
     }
 
+    private static let homeDirPath = FileManager.default.homeDirectoryForCurrentUser.path
+
     var displayPath: (folder: String, file: String) {
         let parent = asset.url.deletingLastPathComponent().path
-            .replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~")
+            .replacingOccurrences(of: Self.homeDirPath, with: "~")
         return (parent, library.displayName(for: asset))
     }
 
@@ -173,12 +175,13 @@ struct LightboxView: View {
                                 ? HeroZoom.ChromeTiming.filmstripCloseOffset
                                 : (deferHeavyOpenChrome ? HeroZoom.ChromeTiming.filmstripOpenOffset : 0))
                         let showsBottomToolBar = (isCropping || isEditBarVisible) && asset.mediaType == .image
+                        let compositeFilmstrip = hideFilmstrip || showsBottomToolBar || isHeroOpening || isClosingViewer
                         ZStack {
                             Color.clear
                             filmstripView
-                                // Composite the whole filmstrip strip as one GPU layer while sliding/fading
-                                // so 25+ individual thumbnail strokes don't stall Core Animation mid-flight.
-                                .compositingGroup()
+                                // Composite the whole filmstrip strip as one GPU layer only while sliding/fading
+                                // so idle viewing doesn't keep an offscreen compositing buffer allocated.
+                                .modifier(ConditionalCompositingGroup(active: compositeFilmstrip))
                                 .offset(y: filmstripOffsetY)
                                 .opacity(hideFilmstrip || showsBottomToolBar ? 0 : 1)
                                 .allowsHitTesting(!showsBottomToolBar)
@@ -875,5 +878,18 @@ struct LightboxView: View {
                 guard !isCropping else { return }
                 setChromeless(!isChromeless)
             }
+    }
+}
+
+private struct ConditionalCompositingGroup: ViewModifier {
+    let active: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if active {
+            content.compositingGroup()
+        } else {
+            content
+        }
     }
 }

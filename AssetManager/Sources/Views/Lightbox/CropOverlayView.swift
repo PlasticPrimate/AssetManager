@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 /// Standard aspect ratio presets for the Lightbox crop tool (Apple Photos / Lightroom parity).
@@ -339,7 +340,7 @@ enum CropGeometry {
 
 /// Native AppKit interactive crop overlay covering the entire stage:
 /// - `mouseDownCanMoveWindow = false` so dragging corners, edges, or the crop box NEVER moves the app window
-/// - Crisp CoreGraphics dimmed scrim, rule-of-thirds grid, L-shaped corner brackets, and mid-edge grab bars
+/// - Pure GPU `CAShapeLayer` dimmed scrim, rule-of-thirds grid, L-shaped corner brackets, and mid-edge grab bars
 /// - Native macOS resize/move cursors on hover and drag
 /// - Dragging outside the crop box draws a brand-new crop box (like macOS Preview)
 struct CropOverlayRepresentable: NSViewRepresentable {
@@ -350,25 +351,30 @@ struct CropOverlayRepresentable: NSViewRepresentable {
 
     func makeNSView(context: Context) -> CropOverlayNSView {
         let view = CropOverlayNSView()
-        apply(to: view)
+        apply(to: view, forceUpdate: true)
         return view
     }
 
     func updateNSView(_ nsView: CropOverlayNSView, context: Context) {
-        apply(to: nsView)
+        apply(to: nsView, forceUpdate: false)
     }
 
-    private func apply(to view: CropOverlayNSView) {
+    private func apply(to view: CropOverlayNSView, forceUpdate: Bool) {
+        let frameChanged = view.imageFrame != imageFrame
         view.imageFrame = imageFrame
         view.lockedRatio = lockedRatio
         view.imageAspect = imageAspect
         view.onCropChange = { newRect in
             cropRect = newRect
         }
-        if !view.isDragging {
+        var rectChanged = false
+        if !view.isDragging && view.cropRect != cropRect {
             view.cropRect = cropRect
+            rectChanged = true
         }
-        view.needsDisplay = true
+        if forceUpdate || frameChanged || rectChanged {
+            view.updateShapeLayers()
+        }
     }
 
     final class CropOverlayNSView: NSView {
@@ -383,12 +389,92 @@ struct CropOverlayRepresentable: NSViewRepresentable {
         private var dragStartPoint: CGPoint = .zero
         private var dragStartRect: CGRect = CropGeometry.full
         private var newBoxAnchorNormalized: CGPoint?
+        private var didNotifyModifiedDuringDrag = false
         private var hoveredHandle: CropGeometry.Handle = .outside
         private var trackingArea: NSTrackingArea?
+
+        // 5 GPU CAShapeLayers (zero CPU backing bitmap allocation or software shadow blur on drag).
+        private let scrimLayer = CAShapeLayer()
+        private let thirdsLayer = CAShapeLayer()
+        private let frameHaloLayer = CAShapeLayer()
+        private let frameLayer = CAShapeLayer()
+        private let bracketsLayer = CAShapeLayer()
+
+        private static let disabledLayerActions: [String: CAAction] = [
+            "path": NSNull(),
+            "fillColor": NSNull(),
+            "strokeColor": NSNull(),
+            "bounds": NSNull(),
+            "position": NSNull(),
+            "frame": NSNull(),
+            "hidden": NSNull()
+        ]
 
         nonisolated override var isFlipped: Bool { true }
         nonisolated override var mouseDownCanMoveWindow: Bool { false }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            setupLayers()
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            setupLayers()
+        }
+
+        private var currentBackingScale: CGFloat {
+            window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        }
+
+        private func setupLayers() {
+            wantsLayer = true
+            layerContentsRedrawPolicy = .never
+
+            scrimLayer.fillRule = .evenOdd
+            scrimLayer.strokeColor = nil
+
+            thirdsLayer.fillColor = nil
+            thirdsLayer.lineWidth = 1.0
+
+            frameHaloLayer.fillColor = nil
+            frameHaloLayer.strokeColor = NSColor.black.withAlphaComponent(0.45).cgColor
+            frameHaloLayer.lineWidth = 2.5
+
+            frameLayer.fillColor = nil
+            frameLayer.strokeColor = NSColor.white.withAlphaComponent(0.95).cgColor
+            frameLayer.lineWidth = 1.25
+
+            bracketsLayer.fillColor = nil
+            bracketsLayer.strokeColor = NSColor.white.cgColor
+            bracketsLayer.lineWidth = 3.0
+            bracketsLayer.lineCap = .round
+            bracketsLayer.lineJoin = .miter
+            bracketsLayer.shadowColor = NSColor.black.withAlphaComponent(0.65).cgColor
+            bracketsLayer.shadowRadius = 3
+            bracketsLayer.shadowOpacity = 1
+            // Core Animation shadowOffset is always bottom-up on macOS, so -1 points downward visually.
+            bracketsLayer.shadowOffset = CGSize(width: 0, height: -1)
+
+            let scale = currentBackingScale
+            for shape in [scrimLayer, thirdsLayer, frameHaloLayer, frameLayer, bracketsLayer] {
+                shape.actions = Self.disabledLayerActions
+                shape.contentsScale = scale
+                shape.isHidden = true
+                layer?.addSublayer(shape)
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            updateShapeLayers()
+        }
+
+        override func layout() {
+            super.layout()
+            updateShapeLayers()
+        }
 
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
@@ -424,6 +510,7 @@ struct CropOverlayRepresentable: NSViewRepresentable {
             activeHandle = handle
             dragStartPoint = pt
             dragStartRect = cropRect
+            didNotifyModifiedDuringDrag = false
             isDragging = true
             if handle == .outside, imageFrame.insetBy(dx: -16, dy: -16).contains(pt) {
                 let nx = min(max(0, (pt.x - imageFrame.minX) / imageFrame.width), 1)
@@ -433,7 +520,7 @@ struct CropOverlayRepresentable: NSViewRepresentable {
                 newBoxAnchorNormalized = nil
             }
             updateCursor(for: handle, dragging: true)
-            needsDisplay = true
+            updateShapeLayers()
         }
 
         override func mouseDragged(with event: NSEvent) {
@@ -479,19 +566,30 @@ struct CropOverlayRepresentable: NSViewRepresentable {
             }
 
             cropRect = next
-            onCropChange?(next)
-            needsDisplay = true
+            updateShapeLayers()
+            // Avoid 60–120Hz SwiftUI LightboxView rebuilds while dragging: only notify once when
+            // transitioning off the untouched full frame so Reset activates immediately; final rect commits on mouseUp.
+            if !didNotifyModifiedDuringDrag && dragStartRect == CropGeometry.full && next != CropGeometry.full {
+                didNotifyModifiedDuringDrag = true
+                onCropChange?(next)
+            }
         }
 
         override func mouseUp(with event: NSEvent) {
+            let finalRect = cropRect
+            let shouldCommit = isDragging && (finalRect != dragStartRect || didNotifyModifiedDuringDrag)
             isDragging = false
             activeHandle = nil
             newBoxAnchorNormalized = nil
+            didNotifyModifiedDuringDrag = false
             let pt = convert(event.locationInWindow, from: nil)
             let handle = CropGeometry.hitTest(point: pt, imageFrame: imageFrame, cropRect: cropRect)
             hoveredHandle = handle
             updateCursor(for: handle, dragging: false)
-            needsDisplay = true
+            updateShapeLayers()
+            if shouldCommit {
+                onCropChange?(finalRect)
+            }
         }
 
         private func updateCursor(for handle: CropGeometry.Handle, dragging: Bool) {
@@ -515,97 +613,93 @@ struct CropOverlayRepresentable: NSViewRepresentable {
             }
         }
 
-        override func draw(_ dirtyRect: NSRect) {
-            guard imageFrame.width > 10, imageFrame.height > 10,
-                  let ctx = NSGraphicsContext.current?.cgContext else { return }
+        func updateShapeLayers() {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+
+            let allShapes = [scrimLayer, thirdsLayer, frameHaloLayer, frameLayer, bracketsLayer]
+            guard imageFrame.width > 10, imageFrame.height > 10 else {
+                for shape in allShapes {
+                    shape.isHidden = true
+                }
+                return
+            }
+
+            let scale = currentBackingScale
+            for shape in allShapes {
+                shape.isHidden = false
+                if shape.frame != bounds {
+                    shape.frame = bounds
+                }
+                if shape.contentsScale != scale {
+                    shape.contentsScale = scale
+                }
+            }
+
             let box = CropGeometry.pixelRect(for: cropRect, in: imageFrame)
 
             // 1. Dimmed outer scrim strictly over the cropped-out portions of the image.
-            ctx.saveGState()
             let scrimPath = CGMutablePath()
             scrimPath.addRect(imageFrame)
             scrimPath.addRect(box)
-            ctx.addPath(scrimPath)
-            ctx.setFillColor(NSColor.black.withAlphaComponent(isDragging ? 0.62 : 0.54).cgColor)
-            ctx.fillPath(using: .evenOdd)
-            ctx.restoreGState()
+            scrimLayer.fillColor = NSColor.black.withAlphaComponent(isDragging ? 0.62 : 0.54).cgColor
+            scrimLayer.path = scrimPath
 
             // 2. Rule-of-thirds interior hairlines (brighten subtly while dragging).
-            ctx.saveGState()
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(isDragging ? 0.42 : 0.22).cgColor)
-            ctx.setLineWidth(1.0)
+            let thirdsPath = CGMutablePath()
             for frac in [CGFloat(1.0 / 3.0), CGFloat(2.0 / 3.0)] {
                 let x = (box.minX + box.width * frac).rounded() + 0.5
-                ctx.move(to: CGPoint(x: x, y: box.minY))
-                ctx.addLine(to: CGPoint(x: x, y: box.maxY))
+                thirdsPath.move(to: CGPoint(x: x, y: box.minY))
+                thirdsPath.addLine(to: CGPoint(x: x, y: box.maxY))
                 let y = (box.minY + box.height * frac).rounded() + 0.5
-                ctx.move(to: CGPoint(x: box.minX, y: y))
-                ctx.addLine(to: CGPoint(x: box.maxX, y: y))
+                thirdsPath.move(to: CGPoint(x: box.minX, y: y))
+                thirdsPath.addLine(to: CGPoint(x: box.maxX, y: y))
             }
-            ctx.strokePath()
-            ctx.restoreGState()
+            thirdsLayer.strokeColor = NSColor.white.withAlphaComponent(isDragging ? 0.42 : 0.22).cgColor
+            thirdsLayer.path = thirdsPath
 
-            // 3. Crisp 1.5pt white crop frame with subtle dark outer halo so it's readable on bright whites.
-            ctx.saveGState()
-            ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.45).cgColor)
-            ctx.setLineWidth(2.5)
-            ctx.stroke(box)
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
-            ctx.setLineWidth(1.25)
-            ctx.stroke(box)
-            ctx.restoreGState()
+            // 3. Crisp 1.25pt white crop frame with subtle dark outer halo so it's readable on bright whites.
+            let boxPath = CGPath(rect: box, transform: nil)
+            frameHaloLayer.path = boxPath
+            frameLayer.path = boxPath
 
             // 4. Apple Photos / Lightroom L-shaped corner brackets + mid-edge grab bars.
             let arm = min(18, min(box.width, box.height) * 0.28)
             let edgeBar = min(22, min(box.width, box.height) * 0.25)
-            let t: CGFloat = 3.0
+            let brackets = CGMutablePath()
+            // Top-left
+            brackets.move(to: CGPoint(x: box.minX - 0.5, y: box.minY + arm))
+            brackets.addLine(to: CGPoint(x: box.minX - 0.5, y: box.minY - 0.5))
+            brackets.addLine(to: CGPoint(x: box.minX + arm, y: box.minY - 0.5))
+            // Top-right
+            brackets.move(to: CGPoint(x: box.maxX - arm, y: box.minY - 0.5))
+            brackets.addLine(to: CGPoint(x: box.maxX + 0.5, y: box.minY - 0.5))
+            brackets.addLine(to: CGPoint(x: box.maxX + 0.5, y: box.minY + arm))
+            // Bottom-left
+            brackets.move(to: CGPoint(x: box.minX - 0.5, y: box.maxY - arm))
+            brackets.addLine(to: CGPoint(x: box.minX - 0.5, y: box.maxY + 0.5))
+            brackets.addLine(to: CGPoint(x: box.minX + arm, y: box.maxY + 0.5))
+            // Bottom-right
+            brackets.move(to: CGPoint(x: box.maxX - arm, y: box.maxY + 0.5))
+            brackets.addLine(to: CGPoint(x: box.maxX + 0.5, y: box.maxY + 0.5))
+            brackets.addLine(to: CGPoint(x: box.maxX + 0.5, y: box.maxY - arm))
 
-            func drawBracketPath() -> CGMutablePath {
-                let p = CGMutablePath()
-                // Top-left
-                p.move(to: CGPoint(x: box.minX - 0.5, y: box.minY + arm))
-                p.addLine(to: CGPoint(x: box.minX - 0.5, y: box.minY - 0.5))
-                p.addLine(to: CGPoint(x: box.minX + arm, y: box.minY - 0.5))
-                // Top-right
-                p.move(to: CGPoint(x: box.maxX - arm, y: box.minY - 0.5))
-                p.addLine(to: CGPoint(x: box.maxX + 0.5, y: box.minY - 0.5))
-                p.addLine(to: CGPoint(x: box.maxX + 0.5, y: box.minY + arm))
-                // Bottom-left
-                p.move(to: CGPoint(x: box.minX - 0.5, y: box.maxY - arm))
-                p.addLine(to: CGPoint(x: box.minX - 0.5, y: box.maxY + 0.5))
-                p.addLine(to: CGPoint(x: box.minX + arm, y: box.maxY + 0.5))
-                // Bottom-right
-                p.move(to: CGPoint(x: box.maxX - arm, y: box.maxY + 0.5))
-                p.addLine(to: CGPoint(x: box.maxX + 0.5, y: box.maxY + 0.5))
-                p.addLine(to: CGPoint(x: box.maxX + 0.5, y: box.maxY - arm))
+            if edgeBar >= 8 {
+                // Mid-edge bars
+                brackets.move(to: CGPoint(x: box.midX - edgeBar * 0.5, y: box.minY - 0.5))
+                brackets.addLine(to: CGPoint(x: box.midX + edgeBar * 0.5, y: box.minY - 0.5))
 
-                if edgeBar >= 8 {
-                    // Mid-edge bars
-                    p.move(to: CGPoint(x: box.midX - edgeBar * 0.5, y: box.minY - 0.5))
-                    p.addLine(to: CGPoint(x: box.midX + edgeBar * 0.5, y: box.minY - 0.5))
+                brackets.move(to: CGPoint(x: box.midX - edgeBar * 0.5, y: box.maxY + 0.5))
+                brackets.addLine(to: CGPoint(x: box.midX + edgeBar * 0.5, y: box.maxY + 0.5))
 
-                    p.move(to: CGPoint(x: box.midX - edgeBar * 0.5, y: box.maxY + 0.5))
-                    p.addLine(to: CGPoint(x: box.midX + edgeBar * 0.5, y: box.maxY + 0.5))
+                brackets.move(to: CGPoint(x: box.minX - 0.5, y: box.midY - edgeBar * 0.5))
+                brackets.addLine(to: CGPoint(x: box.minX - 0.5, y: box.midY + edgeBar * 0.5))
 
-                    p.move(to: CGPoint(x: box.minX - 0.5, y: box.midY - edgeBar * 0.5))
-                    p.addLine(to: CGPoint(x: box.minX - 0.5, y: box.midY + edgeBar * 0.5))
-
-                    p.move(to: CGPoint(x: box.maxX + 0.5, y: box.midY - edgeBar * 0.5))
-                    p.addLine(to: CGPoint(x: box.maxX + 0.5, y: box.midY + edgeBar * 0.5))
-                }
-                return p
+                brackets.move(to: CGPoint(x: box.maxX + 0.5, y: box.midY - edgeBar * 0.5))
+                brackets.addLine(to: CGPoint(x: box.maxX + 0.5, y: box.midY + edgeBar * 0.5))
             }
-
-            let brackets = drawBracketPath()
-            ctx.saveGState()
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.miter)
-            ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 3, color: NSColor.black.withAlphaComponent(0.65).cgColor)
-            ctx.addPath(brackets)
-            ctx.setStrokeColor(NSColor.white.cgColor)
-            ctx.setLineWidth(t)
-            ctx.strokePath()
-            ctx.restoreGState()
+            bracketsLayer.path = brackets
         }
     }
 }

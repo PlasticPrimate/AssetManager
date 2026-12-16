@@ -204,14 +204,20 @@ struct InspectorView: View {
                 .task(id: asset.id) {
                     // Clear stale thumbnail/palette immediately so the previous asset never lingers under the new name.
                     previewImage = ThumbnailCache.shared.syncPreviewImage(for: asset)
+                        ?? ThumbnailCache.shared.cachedMicroThumbnail(for: asset)
                     palette = []
+                    // Debounce rapid arrow-key navigation so holding a key doesn't queue competing viewer-lane decodes & palettes.
+                    try? await Task.sleep(for: .milliseconds(45))
+                    guard !Task.isCancelled else { return }
                     let loaded = await ThumbnailCache.shared.thumbnail(
                         for: asset,
                         maxPixelSize: CGFloat(ThumbnailCache.smallTier),
                         lane: .viewer
                     )?.nsImage
                     guard !Task.isCancelled else { return }
-                    previewImage = loaded
+                    if let loaded {
+                        previewImage = loaded
+                    }
                     let colors = await ThumbnailCache.shared.dominantPalette(for: asset)
                     guard !Task.isCancelled else { return }
                     palette = colors

@@ -314,10 +314,11 @@ struct SidebarView: View {
 
         return VStack(alignment: .leading, spacing: 1) {
             SidebarTreeRow(
+                library: library,
+                selectionTarget: .device(device.id),
                 title: device.name,
                 icon: device.kind.systemImage,
                 count: library.assetCount(forDevice: device.id),
-                isSelected: library.selection == .device(device.id),
                 isProminent: true,
                 indent: 0,
                 hasChildren: !device.roots.isEmpty,
@@ -327,9 +328,6 @@ struct SidebarView: View {
                     withAnimation(.easeOut(duration: 0.15)) {
                         library.toggleDeviceExpanded(device.id)
                     }
-                },
-                onSelect: {
-                    library.selection = .device(device.id)
                 }
             )
             .contextMenu {
@@ -351,10 +349,11 @@ struct SidebarView: View {
                     let rootExpanded = library.isFolderExpanded(root.path)
 
                     SidebarTreeRow(
+                        library: library,
+                        selectionTarget: .root(root.id),
                         title: library.displayName(for: root),
                         icon: "folder",
                         count: library.assetCount(for: root.id),
-                        isSelected: library.selection == .root(root.id),
                         isProminent: false,
                         indent: 12,
                         hasChildren: !subfolders.isEmpty,
@@ -364,9 +363,6 @@ struct SidebarView: View {
                             withAnimation(.easeOut(duration: 0.15)) {
                                 library.toggleFolderExpanded(root.path)
                             }
-                        },
-                        onSelect: {
-                            library.selection = .root(root.id)
                         }
                     )
                     .contextMenu {
@@ -386,36 +382,36 @@ struct SidebarView: View {
                     }
 
                     if rootExpanded && !subfolders.isEmpty {
-                        ForEach(visibleFolders(from: subfolders, depth: 2)) { row in
-                            let folder = row.folder
-                            let folderHasChildren = !folder.children.isEmpty
-                            let folderExpanded = library.isFolderExpanded(folder.url.path)
+                        LazyVStack(alignment: .leading, spacing: 1) {
+                            ForEach(visibleFolders(from: subfolders, depth: 2)) { row in
+                                let folder = row.folder
+                                let folderHasChildren = !folder.children.isEmpty
+                                let folderExpanded = library.isFolderExpanded(folder.url.path)
 
-                            SidebarTreeRow(
-                                title: folder.name,
-                                icon: "folder",
-                                count: library.assetCount(forFolder: folder.url, fallback: folder.itemCount),
-                                isSelected: library.selection == .folder(folder.url, rootID: root.id),
-                                isProminent: false,
-                                indent: CGFloat(min(row.depth, 6)) * 12,
-                                hasChildren: folderHasChildren,
-                                isExpanded: folderExpanded,
-                                statusColor: nil,
-                                onToggleExpand: {
-                                    withAnimation(.easeOut(duration: 0.15)) {
-                                        library.toggleFolderExpanded(folder.url.path)
+                                SidebarTreeRow(
+                                    library: library,
+                                    selectionTarget: .folder(folder.url, rootID: root.id),
+                                    title: folder.name,
+                                    icon: "folder",
+                                    count: library.assetCount(forFolder: folder.url, fallback: folder.itemCount),
+                                    isProminent: false,
+                                    indent: CGFloat(min(row.depth, 6)) * 12,
+                                    hasChildren: folderHasChildren,
+                                    isExpanded: folderExpanded,
+                                    statusColor: nil,
+                                    onToggleExpand: {
+                                        withAnimation(.easeOut(duration: 0.15)) {
+                                            library.toggleFolderExpanded(folder.url.path)
+                                        }
                                     }
-                                },
-                                onSelect: {
-                                    library.selection = .folder(folder.url, rootID: root.id)
-                                }
-                            )
-                            .contextMenu {
-                                Button("Reveal in Finder") {
-                                    NSWorkspace.shared.open(folder.url)
-                                }
-                                Button("Refresh Folder") {
-                                    Task { await library.refresh(roots: [root]) }
+                                )
+                                .contextMenu {
+                                    Button("Reveal in Finder") {
+                                        NSWorkspace.shared.open(folder.url)
+                                    }
+                                    Button("Refresh Folder") {
+                                        Task { await library.refresh(folderPath: folder.url.path, in: root) }
+                                    }
                                 }
                             }
                         }
@@ -427,21 +423,22 @@ struct SidebarView: View {
 }
 
 private struct SidebarTreeRow: View {
+    let library: LibraryStore
+    let selectionTarget: SidebarSelection
     let title: String
     let icon: String
     let count: Int
-    let isSelected: Bool
     let isProminent: Bool
     let indent: CGFloat
     let hasChildren: Bool
     let isExpanded: Bool
     let statusColor: Color?
     let onToggleExpand: () -> Void
-    let onSelect: () -> Void
 
     @ViewState private var isHovered: Bool = false
 
     var body: some View {
+        let isSelected = library.selection == selectionTarget
         HStack(spacing: 0) {
             if indent > 0 {
                 Spacer().frame(width: indent)
@@ -462,7 +459,9 @@ private struct SidebarTreeRow: View {
                     .frame(width: 16, height: 26)
             }
 
-            Button(action: onSelect) {
+            Button {
+                library.selection = selectionTarget
+            } label: {
                 HStack(spacing: 7) {
                     Image(systemName: icon)
                         .font(.system(size: 12.5, weight: .regular))

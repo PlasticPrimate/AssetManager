@@ -89,11 +89,13 @@ final class GridDragController {
 
     var snapshotIDs: [String] = []
     var snapshotRatios: [CGFloat] = []
+    @ObservationIgnored var snapshotTrueRatios: [CGFloat] = []
     var snapshotSizes: [CGSize] = []
     var snapshotSeeds: [UInt64] = []
     var snapshotRoles: [Int] = []
     /// Masonry: each picture's column when the drag began. A move changes only the moved picture's.
     var snapshotHints: [Int] = []
+    @ObservationIgnored var snapshotMasonryPlan: AssetGalleryLayout.MasonryResizePlan? = nil
     var snapshotFrames: [CGRect] = []
     @ObservationIgnored var snapshotMaxY: CGFloat = 0
     var snapshotColumns: Int = 4
@@ -147,8 +149,22 @@ final class GridDragController {
 
     func noteDisplayedImage(_ image: NSImage?, for id: String) {
         guard let image else { return }
-        if displayedImages.count > 400 {
-            displayedImages.removeAll(keepingCapacity: true)
+        if displayedImages[id] == nil && displayedImages.count >= 180 {
+            // Drop off-screen entries first so currently mounted visible tiles never lose their image.
+            let staleKeys = displayedImages.keys.filter { !mountedTileIDs.contains($0) }
+            for key in staleKeys {
+                displayedImages.removeValue(forKey: key)
+            }
+            // If still above the hard ceiling (e.g. >320 simultaneously mounted tiles), trim only excess.
+            if displayedImages.count >= 320 {
+                let excess = displayedImages.count - 319
+                var removed = 0
+                for key in displayedImages.keys where key != id {
+                    displayedImages.removeValue(forKey: key)
+                    removed += 1
+                    if removed >= excess { break }
+                }
+            }
         }
         displayedImages[id] = image
     }
@@ -268,6 +284,13 @@ final class GridDragController {
             self.width = width
             self.result = result
         }
+
+        func clear() {
+            lock.lock(); defer { lock.unlock() }
+            self.listVersion = -1
+            self.width = -1
+            self.result = AssetGalleryLayout.LayoutResult(frames: [], totalHeight: 0)
+        }
     }
     @ObservationIgnored let liveResizeBox = LiveResizeLayoutBox()
 
@@ -345,12 +368,17 @@ final class GridDragController {
         let hints: [Int]
         let fastMosaicCacheKey: Int?
         let masonryPlan: AssetGalleryLayout.MasonryResizePlan?
+        let mosaicPlan: AssetGalleryLayout.MosaicResizePlan?
         let result: AssetGalleryLayout.LayoutResult
     }
+    private static let maxLRUEntries = 16
+    private static let maxLRUItems = 120_000
+
     @ObservationIgnored var cachedLayout: CachedGridLayout?
     @ObservationIgnored var cachedInputs: ItemLayoutInputs?
     @ObservationIgnored private var cachedInputsLRU: [ItemLayoutInputs] = []
     @ObservationIgnored private var cachedLayoutLRU: [CachedGridLayout] = []
+    @ObservationIgnored nonisolated(unsafe) private var memoryPressureSource: DispatchSourceMemoryPressure?
     @ObservationIgnored var crossfadeBuiltIndices: [Int] = []
     @ObservationIgnored private var mosaicPrewarmTask: Task<Void, Never>?
     @ObservationIgnored private var mosaicPrewarmTag: (listVersion: Int, mosaicRolesVersion: Int)?
@@ -358,6 +386,64 @@ final class GridDragController {
     @ObservationIgnored var lastPreheatTime: TimeInterval = 0
     @ObservationIgnored var preheatTrailingTask: Task<Void, Never>?
     @ObservationIgnored var scrollDirection: CGFloat = 1
+
+    init() {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.handleMemoryPressure()
+            }
+        }
+        source.resume()
+        self.memoryPressureSource = source
+    }
+
+    deinit {
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+    }
+
+    func handleMemoryPressure() {
+        if let activeInputs = cachedInputs {
+            cachedInputsLRU = [activeInputs]
+        } else if let first = cachedInputsLRU.first {
+            cachedInputsLRU = [first]
+        } else {
+            cachedInputsLRU.removeAll(keepingCapacity: false)
+        }
+        if let activeLayout = cachedLayout {
+            cachedLayoutLRU = [activeLayout]
+        } else if let first = cachedLayoutLRU.first {
+            cachedLayoutLRU = [first]
+        } else {
+            cachedLayoutLRU.removeAll(keepingCapacity: false)
+        }
+        liveResizeBox.clear()
+        if !displayedImages.isEmpty {
+            displayedImages = displayedImages.filter { mountedTileIDs.contains($0.key) }
+        }
+    }
+
+    private func trimInputsLRU() {
+        var total = cachedInputsLRU.reduce(0) { $0 + $1.ids.count }
+        while cachedInputsLRU.count > 1 && (cachedInputsLRU.count > Self.maxLRUEntries || total > Self.maxLRUItems) {
+            let evicted = cachedInputsLRU.removeLast()
+            total -= evicted.ids.count
+        }
+    }
+
+    private func trimLayoutLRU() {
+        var total = cachedLayoutLRU.reduce(0) { $0 + $1.result.frames.count }
+        while cachedLayoutLRU.count > 1 && (cachedLayoutLRU.count > Self.maxLRUEntries || total > Self.maxLRUItems) {
+            if let active = cachedLayout, cachedLayoutLRU.last?.key == active.key, cachedLayoutLRU.count > 2 {
+                let evicted = cachedLayoutLRU.remove(at: cachedLayoutLRU.count - 2)
+                total -= evicted.result.frames.count
+            } else {
+                let evicted = cachedLayoutLRU.removeLast()
+                total -= evicted.result.frames.count
+            }
+        }
+    }
 
     static func mosaicCacheKey(listVersion: Int, columns: Int, mosaicRolesVersion: Int) -> Int {
         var h = Hasher()
@@ -384,9 +470,7 @@ final class GridDragController {
         let built = ItemLayoutInputs(items: items, listVersion: listVersion)
         cachedInputs = built
         cachedInputsLRU.insert(built, at: 0)
-        if cachedInputsLRU.count > 16 {
-            cachedInputsLRU.removeLast()
-        }
+        trimInputsLRU()
         return built
     }
 
@@ -446,6 +530,7 @@ final class GridDragController {
             : nil
         let layout: AssetGalleryLayout.LayoutResult
         let masonryPlan: AssetGalleryLayout.MasonryResizePlan?
+        let mosaicPlan: AssetGalleryLayout.MosaicResizePlan?
         if mode == .masonry {
             let builtMasonry = AssetGalleryLayout.computeMasonryWithPlan(
                 containerWidth: width,
@@ -457,6 +542,24 @@ final class GridDragController {
             )
             layout = builtMasonry.result
             masonryPlan = builtMasonry.plan
+            mosaicPlan = nil
+        } else if mode == .mosaic {
+            let builtMosaic = AssetGalleryLayout.computeMosaicWithPlan(
+                containerWidth: width,
+                columns: columns,
+                spacing: 14,
+                aspectRatios: ratios,
+                pixelSizes: sizes,
+                sizeSeeds: seeds,
+                sizeRoles: roles,
+                fastMosaicCacheKey: mosaicKey,
+                precomputedTrueRatios: trueRatios,
+                precomputedTileRoles: tileRoles,
+                count: items.count
+            )
+            layout = builtMosaic.result
+            masonryPlan = nil
+            mosaicPlan = builtMosaic.plan
         } else {
             layout = AssetGalleryLayout.computeFrames(
                 containerWidth: width,
@@ -474,6 +577,7 @@ final class GridDragController {
                 count: items.count
             )
             masonryPlan = nil
+            mosaicPlan = nil
         }
         let key = CachedGridLayout.Key(
             listVersion: listVersion,
@@ -495,12 +599,11 @@ final class GridDragController {
             hints: hints,
             fastMosaicCacheKey: mosaicKey,
             masonryPlan: masonryPlan,
+            mosaicPlan: mosaicPlan,
             result: layout
         )
         cachedLayoutLRU.insert(built, at: 0)
-        if cachedLayoutLRU.count > 16 {
-            cachedLayoutLRU.removeLast()
-        }
+        trimLayoutLRU()
         if makeActive {
             cachedLayout = built
         }

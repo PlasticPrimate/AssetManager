@@ -23,6 +23,8 @@ struct AssetGalleryLayout: Layout {
     var precomputedTrueRatios: [CGFloat] = []
     /// Precomputed column assignments & cumulative inverse ratios for O(1)/O(visible) Masonry resizes.
     var masonryPlan: MasonryResizePlan? = nil
+    /// Precomputed Mosaic slice-tree sections & prefix height terms for O(1)/O(visible) Mosaic resizes.
+    var mosaicPlan: MosaicResizePlan? = nil
     /// Shared 1-slot live-width cache so `keepTopCard` and `AssetGalleryLayout` never compute twice.
     var liveResizeBox: GridDragController.LiveResizeLayoutBox? = nil
     var listVersion: Int = -1
@@ -271,6 +273,7 @@ struct AssetGalleryLayout: Layout {
         columns: Int,
         spacing: CGFloat,
         masonryPlan: MasonryResizePlan?,
+        mosaicPlan: MosaicResizePlan? = nil,
         liveFrames: [CGRect]?
     ) -> (visTop: CGFloat, visBot: CGFloat) {
         let pad: CGFloat = 20
@@ -331,6 +334,21 @@ struct AssetGalleryLayout: Layout {
             }
             return (settledFrames[topIdx].minY, settledFrames[botIdx].maxY)
         }
+        if mode == .mosaic, let plan = mosaicPlan, plan.itemCount == count, liveWidth.isFinite, liveWidth > 40 {
+            let indices = plan.indicesInBand(low: liveTop, high: liveBot, containerWidth: liveWidth)
+            if !indices.isEmpty {
+                var minSettled = CGFloat.infinity
+                var maxSettled: CGFloat = 0
+                for k in indices where k >= 0 && k < count {
+                    let sf = settledFrames[k]
+                    if sf.minY < minSettled { minSettled = sf.minY }
+                    if sf.maxY > maxSettled { maxSettled = sf.maxY }
+                }
+                if minSettled.isFinite && maxSettled >= minSettled {
+                    return (minSettled, maxSettled)
+                }
+            }
+        }
         if let liveFrames, liveFrames.count == count {
             var lo = 0, hi = count - 1
             while lo < hi {
@@ -381,6 +399,7 @@ struct AssetGalleryLayout: Layout {
         columns: Int,
         spacing: CGFloat,
         masonryPlan: MasonryResizePlan?,
+        mosaicPlan: MosaicResizePlan? = nil,
         liveFrames: [CGRect]?,
         anchorIndex: Int?,
         anchorRatio: CGFloat
@@ -394,6 +413,9 @@ struct AssetGalleryLayout: Layout {
                     return uniformFrame(at: idx, containerWidth: liveWidth, columns: columns, spacing: spacing)
                 }
                 if mode == .masonry, let plan = masonryPlan, idx < plan.slots.count, liveWidth.isFinite, liveWidth > 40 {
+                    return plan.frame(at: idx, containerWidth: liveWidth)
+                }
+                if mode == .mosaic, let plan = mosaicPlan, idx < plan.itemCount, liveWidth.isFinite, liveWidth > 40 {
                     return plan.frame(at: idx, containerWidth: liveWidth)
                 }
                 if let liveFrames, idx < liveFrames.count {
@@ -416,6 +438,7 @@ struct AssetGalleryLayout: Layout {
                     columns: columns,
                     spacing: spacing,
                     masonryPlan: masonryPlan,
+                    mosaicPlan: mosaicPlan,
                     liveFrames: liveFrames
                 )
             }
@@ -437,6 +460,7 @@ struct AssetGalleryLayout: Layout {
             columns: columns,
             spacing: spacing,
             masonryPlan: masonryPlan,
+            mosaicPlan: mosaicPlan,
             liveFrames: liveFrames
         )
     }
@@ -716,6 +740,9 @@ struct AssetGalleryLayout: Layout {
         if mode == .masonry, let plan = masonryPlan, plan.columns == max(1, columns), plan.slots.count == count {
             return CGSize(width: width, height: plan.totalHeight(for: width))
         }
+        if mode == .mosaic, let plan = mosaicPlan, plan.itemCount == count {
+            return CGSize(width: width, height: plan.totalHeight(for: width))
+        }
         return CGSize(width: width, height: frames(for: width, subviews: subviews, cache: &cache).totalHeight)
     }
 
@@ -740,6 +767,20 @@ struct AssetGalleryLayout: Layout {
                 let idx = builtIndices.map { k < $0.count ? $0[k] : -1 } ?? k
                 guard idx >= 0, idx < count else { continue }
                 let f = plan.frame(at: idx, containerWidth: bounds.width)
+                subview.place(
+                    at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: f.width, height: f.height)
+                )
+            }
+            return
+        }
+        if mode == .mosaic, bounds.width.isFinite, let plan = mosaicPlan, plan.itemCount == count {
+            let indices: [Int] = builtIndices ?? Array(0..<count)
+            let placed = plan.framesForIndices(indices, containerWidth: bounds.width)
+            for (k, subview) in subviews.enumerated() {
+                let idx = builtIndices.map { k < $0.count ? $0[k] : -1 } ?? k
+                guard let f = placed[idx] else { continue }
                 subview.place(
                     at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY),
                     anchor: .topLeading,

@@ -15,6 +15,7 @@ struct GridScroller: View {
     @ViewState var glideDelta: CGFloat = 0
     /// Copies of the cards that fade instead of gliding, pinned to the screen (see glideRearrange).
     @ViewState var ghosts: [GhostCard] = []
+    @ViewState var ghostRevision: Int = 0
     @ViewState var ghostPhase: Double = 0
     @ViewState var ghostTarget: Double = 0
     /// A column change's crossfade (see crossfadeColumns): `fadePhase` animates up to `fadeTarget`.
@@ -25,13 +26,14 @@ struct GridScroller: View {
     var dragController: GridDragController { library.drag }
 
     var body: some View {
+        let effectiveMinCanvasHeight: CGFloat = (dragController.settledContentHeight <= viewportHeight + 80) ? viewportHeight : 0
         ScrollView(.vertical) {
                 GridContent(
                     library: library,
                     columns: columns,
                     window: window,
                     isCrossfading: crossfade != nil,
-                    minCanvasHeight: viewportHeight
+                    minCanvasHeight: effectiveMinCanvasHeight
                 )
                     .equatable()
                     .modifier(GlideShift(phase: glidePhase, target: glideTarget, delta: glideDelta))
@@ -47,7 +49,7 @@ struct GridScroller: View {
             }
             .overlay(alignment: .topLeading) {
                 if !ghosts.isEmpty {
-                    GhostCards(cards: ghosts, phase: ghostPhase, target: ghostTarget)
+                    GhostCards(cards: ghosts, phase: ghostPhase, target: ghostTarget, revision: ghostRevision)
                         .allowsHitTesting(false)
                 }
             }
@@ -55,7 +57,8 @@ struct GridScroller: View {
                 geo.frame(in: .global)
             } action: { rect in
                 dragController.gridViewport = rect
-                if abs(rect.height - viewportHeight) > 1 {
+                if dragController.settledContentHeight < max(rect.height, viewportHeight) + 120,
+                   abs(rect.height - viewportHeight) > 1 {
                     viewportHeight = rect.height
                 }
             }
@@ -114,10 +117,22 @@ struct GridScroller: View {
                 let cached = dragController.cachedLayout
                 let colMemVer = mode == .masonry ? library.columnMemoryVersion : 0
                 let rolesVer = mode == .mosaic ? library.mosaicRolesVersion : 0
+                let masonryPlan: AssetGalleryLayout.MasonryResizePlan? = (cached?.key.listVersion == library.listVersion
+                    && cached?.key.mode == .masonry
+                    && cached?.key.columns == columns
+                    && cached?.key.columnMemoryVersion == colMemVer)
+                    ? cached?.masonryPlan
+                    : nil
+                let mosaicPlan: AssetGalleryLayout.MosaicResizePlan? = (cached?.key.listVersion == library.listVersion
+                    && cached?.key.mode == .mosaic
+                    && cached?.key.columns == columns
+                    && cached?.key.mosaicRolesVersion == rolesVer)
+                    ? cached?.mosaicPlan
+                    : nil
                 let needsLiveResizeLookup = library.isWindowLiveResizing
                     || dragController.resizeAnchor != nil
                     || (settled > 0 && abs(settled - liveHeight) >= 2)
-                let liveFrames: [CGRect]? = (needsLiveResizeLookup && cached != nil && mode.wholePictures)
+                let liveFrames: [CGRect]? = (needsLiveResizeLookup && cached != nil && mode.wholePictures && mosaicPlan == nil)
                     ? dragController.liveResizeBox.lookup(
                         listVersion: library.listVersion, mode: mode, columns: columns,
                         columnMemoryVersion: colMemVer, mosaicRolesVersion: rolesVer,
@@ -144,7 +159,8 @@ struct GridScroller: View {
                     mode: mode,
                     columns: columns,
                     spacing: 14,
-                    masonryPlan: (cached?.key.mode == .masonry && cached?.key.columns == columns && cached?.key.columnMemoryVersion == colMemVer) ? cached?.masonryPlan : nil,
+                    masonryPlan: masonryPlan,
+                    mosaicPlan: mosaicPlan,
                     liveFrames: liveFrames,
                     anchorIndex: anchorInfo.idx,
                     anchorRatio: anchorInfo.ratio
@@ -237,6 +253,7 @@ struct GridScroller: View {
                 t.disablesAnimations = true
                 withTransaction(t) {
                     crossfade = nil
+                    viewportHeight = dragController.gridViewport.height
                     window = GridWindow(low: 0, high: 1800, basis: 0, viewKey: newKey)
                     scrollPosition.scrollTo(edge: .top)
                 }

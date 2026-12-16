@@ -149,25 +149,237 @@ extension AssetGalleryLayout {
 
     // MARK: Mosaic (slicing tree)
 
-    /// Mosaic: the width is cut again and again, side by side or top to bottom, until every picture has
-    /// its own slice, so tiles always fill the space with no gaps and every picture is whole (the method
-    /// behind HP's photo collages). Pictures go in sections of 5–10, each the full width; for each
-    /// section the app tries about 80 cut patterns per length and keeps the one where pictures come closest
-    /// to the size their pixel size asks for. Order is kept.
-    static func mosaicFrames(
+    /// Precomputed Mosaic slice-tree sections and prefix height terms (`H = a·W + b`), so live window
+    /// resizes compute total height in O(1), visible indices in O(log S + visible), and card frames
+    /// only for the ~8–20 visible sections with zero O(N) `[CGRect]` allocation.
+    struct MosaicResizePlan: Sendable {
+        private struct SectionTerm: Sendable {
+            let a: CGFloat
+            let b: CGFloat
+        }
+
+        let itemCount: Int
+        let spacing: CGFloat
+        private let sections: [SliceTree]
+        private let trueRatios: [CGFloat]
+        private let sectionTerms: [SectionTerm]
+        private let prefixA: [CGFloat]
+        private let prefixB: [CGFloat]
+        private let sectionOfItem: [Int]
+        /// Minimum container width at which every section satisfies `a·W + b >= 1`, making the O(1)
+        /// prefix-sum formula exact against `SliceTree.place`'s `max(1, rawTotal)` clamp.
+        private let minLinearWidth: CGFloat
+
+        init(sections: [SliceTree], trueRatios: [CGFloat], spacing: CGFloat, itemCount: Int) {
+            self.itemCount = itemCount
+            self.spacing = spacing
+            self.sections = sections
+            self.trueRatios = trueRatios
+            let sectionCount = sections.count
+            var terms: [SectionTerm] = []
+            terms.reserveCapacity(sectionCount)
+            var pA = [CGFloat](repeating: 0, count: sectionCount + 1)
+            var pB = [CGFloat](repeating: 0, count: sectionCount + 1)
+            var itemToSection = [Int](repeating: -1, count: max(0, itemCount))
+            var termsBuf: [(a: CGFloat, b: CGFloat)] = []
+            termsBuf.reserveCapacity(32)
+            var minLinW: CGFloat = 1
+
+            for (s, tree) in sections.enumerated() {
+                let rt = SliceTree.rootTerms(
+                    nodes: tree.nodes, root: tree.root,
+                    ratios: trueRatios, spacing: spacing, termsBuf: &termsBuf
+                )
+                let a = (rt.a.isFinite && rt.a > 0) ? rt.a : 1
+                let b = rt.b.isFinite ? rt.b : 0
+                terms.append(SectionTerm(a: a, b: b))
+                pA[s + 1] = pA[s] + a
+                pB[s + 1] = pB[s] + b
+                let thresholdW = (1 - b) / max(1e-6, a)
+                if thresholdW.isFinite && thresholdW > minLinW {
+                    minLinW = thresholdW
+                }
+                let lo = max(0, tree.range.lowerBound)
+                let hi = min(itemCount, tree.range.upperBound)
+                if lo < hi {
+                    for i in lo..<hi {
+                        itemToSection[i] = s
+                    }
+                }
+            }
+
+            self.sectionTerms = terms
+            self.prefixA = pA
+            self.prefixB = pB
+            self.sectionOfItem = itemToSection
+            self.minLinearWidth = minLinW
+        }
+
+        @inline(__always)
+        private func sectionHeight(_ s: Int, safeWidth: CGFloat) -> CGFloat {
+            let t = sectionTerms[s]
+            let raw = t.a * safeWidth + t.b
+            return max(1, raw.isFinite ? raw : 1)
+        }
+
+        @inline(__always)
+        private func sectionTopY(_ s: Int, safeWidth: CGFloat) -> CGFloat {
+            guard s > 0 else { return 0 }
+            if safeWidth >= minLinearWidth {
+                return max(0, prefixA[s] * safeWidth + prefixB[s] + CGFloat(s) * spacing)
+            }
+            var y: CGFloat = 0
+            for i in 0..<s {
+                y += sectionHeight(i, safeWidth: safeWidth) + spacing
+            }
+            return y
+        }
+
+        func totalHeight(for containerWidth: CGFloat) -> CGFloat {
+            guard itemCount > 0, !sections.isEmpty, containerWidth.isFinite, containerWidth > 0 else { return 0 }
+            let safeW = max(1, containerWidth)
+            let count = sections.count
+            if safeW >= minLinearWidth {
+                return max(0, prefixA[count] * safeW + prefixB[count] + CGFloat(max(0, count - 1)) * spacing)
+            }
+            var y: CGFloat = 0
+            for i in 0..<count {
+                y += sectionHeight(i, safeWidth: safeW) + spacing
+            }
+            return max(0, y - spacing)
+        }
+
+        func frame(at index: Int, containerWidth: CGFloat) -> CGRect {
+            guard index >= 0, index < sectionOfItem.count,
+                  containerWidth.isFinite, containerWidth > 0 else { return .zero }
+            let s = sectionOfItem[index]
+            guard s >= 0, s < sections.count else { return .zero }
+            let tree = sections[s]
+            let safeW = max(1, containerWidth)
+            let y = sectionTopY(s, safeWidth: safeW)
+            let len = tree.range.count
+            var sectionFrames = [CGRect](repeating: .zero, count: len)
+            var termsBuf: [(a: CGFloat, b: CGFloat)] = []
+            termsBuf.reserveCapacity(tree.nodes.count)
+            tree.place(
+                width: safeW, x: 0, y: y, ratios: trueRatios, spacing: spacing,
+                into: &sectionFrames, offset: tree.range.lowerBound, termsBuf: &termsBuf
+            )
+            let slot = index - tree.range.lowerBound
+            return (slot >= 0 && slot < sectionFrames.count) ? sectionFrames[slot] : .zero
+        }
+
+        func indicesInBand(low: CGFloat, high: CGFloat, containerWidth: CGFloat) -> [Int] {
+            guard itemCount > 0, !sections.isEmpty, high >= low,
+                  containerWidth.isFinite, containerWidth > 0 else { return [] }
+            let safeW = max(1, containerWidth)
+            let sCount = sections.count
+            if safeW < minLinearWidth {
+                var out: [Int] = []
+                out.reserveCapacity(64)
+                var y: CGFloat = 0
+                for s in 0..<sCount {
+                    let h = sectionHeight(s, safeWidth: safeW)
+                    if y > high { break }
+                    if y + h >= low {
+                        out.append(contentsOf: sections[s].range)
+                    }
+                    y += h + spacing
+                }
+                return out
+            }
+            // Binary search for the first section whose bottom >= low.
+            var lo = 0, hi = sCount
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                let top = sectionTopY(mid, safeWidth: safeW)
+                let bot = top + sectionHeight(mid, safeWidth: safeW)
+                if bot < low {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            var out: [Int] = []
+            out.reserveCapacity(96)
+            var s = lo
+            while s < sCount {
+                let top = sectionTopY(s, safeWidth: safeW)
+                if top > high { break }
+                out.append(contentsOf: sections[s].range)
+                s += 1
+            }
+            return out
+        }
+
+        func framesForIndices(_ indices: [Int], containerWidth: CGFloat) -> [Int: CGRect] {
+            guard !indices.isEmpty, itemCount > 0, !sections.isEmpty,
+                  containerWidth.isFinite, containerWidth > 0 else { return [:] }
+            let safeW = max(1, containerWidth)
+            var seenSections = Set<Int>()
+            seenSections.reserveCapacity(min(indices.count, 32))
+            var uniqueSections: [Int] = []
+            uniqueSections.reserveCapacity(min(indices.count, 32))
+            for idx in indices {
+                guard idx >= 0, idx < sectionOfItem.count else { continue }
+                let s = sectionOfItem[idx]
+                if s >= 0, s < sections.count, seenSections.insert(s).inserted {
+                    uniqueSections.append(s)
+                }
+            }
+            guard !uniqueSections.isEmpty else { return [:] }
+
+            var topYBySection: [Int: CGFloat]? = nil
+            if safeW < minLinearWidth {
+                let maxS = uniqueSections.max() ?? 0
+                var map: [Int: CGFloat] = [:]
+                map.reserveCapacity(uniqueSections.count)
+                var y: CGFloat = 0
+                for s in 0...maxS {
+                    if seenSections.contains(s) { map[s] = y }
+                    y += sectionHeight(s, safeWidth: safeW) + spacing
+                }
+                topYBySection = map
+            }
+
+            var out: [Int: CGRect] = [:]
+            out.reserveCapacity(indices.count + 16)
+            var termsBuf: [(a: CGFloat, b: CGFloat)] = []
+            termsBuf.reserveCapacity(32)
+            var sectionFrames = [CGRect](repeating: .zero, count: 16)
+            for s in uniqueSections {
+                let tree = sections[s]
+                let len = tree.range.count
+                if sectionFrames.count < len {
+                    sectionFrames = [CGRect](repeating: .zero, count: len)
+                }
+                let y = topYBySection?[s] ?? sectionTopY(s, safeWidth: safeW)
+                tree.place(
+                    width: safeW, x: 0, y: y, ratios: trueRatios, spacing: spacing,
+                    into: &sectionFrames, offset: tree.range.lowerBound, termsBuf: &termsBuf
+                )
+                for i in 0..<len {
+                    out[tree.range.lowerBound + i] = sectionFrames[i]
+                }
+            }
+            return out
+        }
+    }
+
+    private static func resolveMosaicSections(
         containerWidth: CGFloat,
-        columns: Int? = nil,
+        columns: Int?,
         unit: CGFloat,
         spacing: CGFloat,
         aspectRatios: [CGFloat],
         pixelSizes: [CGSize],
-        sizeSeeds: [UInt64] = [],
-        sizeRoles: [Int] = [],
-        fastCacheKey: Int? = nil,
-        precomputedTrueRatios: [CGFloat]? = nil,
-        precomputedTileRoles: [Int]? = nil,
+        sizeSeeds: [UInt64],
+        sizeRoles: [Int],
+        fastCacheKey: Int?,
+        precomputedTrueRatios: [CGFloat]?,
+        precomputedTileRoles: [Int]?,
         count: Int
-    ) -> LayoutResult {
+    ) -> (sections: [SliceTree], ratios: [CGFloat]) {
         let ratios = (precomputedTrueRatios?.count == count)
             ? precomputedTrueRatios!
             : trueRatios(pixelSizes: pixelSizes, aspectRatios: aspectRatios, count: count)
@@ -208,6 +420,105 @@ extension AssetGalleryLayout {
             )
             MosaicCache.shared.store(sections, for: key, itemCount: count)
         }
+        return (sections, ratios)
+    }
+
+    /// Computes both the full Mosaic layout at `containerWidth` and a width-independent `MosaicResizePlan`
+    /// (exact counterpart to `computeMasonryWithPlan`) for O(1) live-resize height & O(visible) placement.
+    static func computeMosaicWithPlan(
+        containerWidth: CGFloat,
+        columns: Int,
+        spacing: CGFloat,
+        aspectRatios: [CGFloat],
+        pixelSizes: [CGSize],
+        sizeSeeds: [UInt64] = [],
+        sizeRoles: [Int] = [],
+        fastMosaicCacheKey: Int? = nil,
+        precomputedTrueRatios: [CGFloat]? = nil,
+        precomputedTileRoles: [Int]? = nil,
+        count: Int
+    ) -> (result: LayoutResult, plan: MosaicResizePlan) {
+        guard count > 0 else {
+            return (
+                LayoutResult(frames: [], totalHeight: 0),
+                MosaicResizePlan(sections: [], trueRatios: [], spacing: spacing, itemCount: 0)
+            )
+        }
+        let safeWidth: CGFloat
+        if !containerWidth.isFinite {
+            safeWidth = 1000
+        } else if containerWidth <= 0 {
+            return (
+                LayoutResult(frames: [], totalHeight: 0),
+                MosaicResizePlan(sections: [], trueRatios: [], spacing: spacing, itemCount: 0)
+            )
+        } else {
+            safeWidth = containerWidth
+        }
+        let colCount = max(1, columns)
+        let unit = max(40, (safeWidth - spacing * CGFloat(colCount - 1)) / CGFloat(colCount))
+        let (sections, ratios) = resolveMosaicSections(
+            containerWidth: safeWidth,
+            columns: colCount,
+            unit: unit,
+            spacing: spacing,
+            aspectRatios: aspectRatios,
+            pixelSizes: pixelSizes,
+            sizeSeeds: sizeSeeds,
+            sizeRoles: sizeRoles,
+            fastCacheKey: fastMosaicCacheKey,
+            precomputedTrueRatios: precomputedTrueRatios,
+            precomputedTileRoles: precomputedTileRoles,
+            count: count
+        )
+        let plan = MosaicResizePlan(sections: sections, trueRatios: ratios, spacing: spacing, itemCount: count)
+        var frames = [CGRect](repeating: .zero, count: count)
+        var termsBuf: [(a: CGFloat, b: CGFloat)] = []
+        termsBuf.reserveCapacity(32)
+        var y: CGFloat = 0
+        for tree in sections {
+            let h = tree.place(
+                width: safeWidth, x: 0, y: y, ratios: ratios, spacing: spacing,
+                into: &frames, termsBuf: &termsBuf
+            )
+            y += h + spacing
+        }
+        return (LayoutResult(frames: frames, totalHeight: max(0, y - spacing)), plan)
+    }
+
+    /// Mosaic: the width is cut again and again, side by side or top to bottom, until every picture has
+    /// its own slice, so tiles always fill the space with no gaps and every picture is whole (the method
+    /// behind HP's photo collages). Pictures go in sections of 5–10, each the full width; for each
+    /// section the app tries about 80 cut patterns per length and keeps the one where pictures come closest
+    /// to the size their pixel size asks for. Order is kept.
+    static func mosaicFrames(
+        containerWidth: CGFloat,
+        columns: Int? = nil,
+        unit: CGFloat,
+        spacing: CGFloat,
+        aspectRatios: [CGFloat],
+        pixelSizes: [CGSize],
+        sizeSeeds: [UInt64] = [],
+        sizeRoles: [Int] = [],
+        fastCacheKey: Int? = nil,
+        precomputedTrueRatios: [CGFloat]? = nil,
+        precomputedTileRoles: [Int]? = nil,
+        count: Int
+    ) -> LayoutResult {
+        let (sections, ratios) = resolveMosaicSections(
+            containerWidth: containerWidth,
+            columns: columns,
+            unit: unit,
+            spacing: spacing,
+            aspectRatios: aspectRatios,
+            pixelSizes: pixelSizes,
+            sizeSeeds: sizeSeeds,
+            sizeRoles: sizeRoles,
+            fastCacheKey: fastCacheKey,
+            precomputedTrueRatios: precomputedTrueRatios,
+            precomputedTileRoles: precomputedTileRoles,
+            count: count
+        )
 
         var frames = [CGRect](repeating: .zero, count: count)
         var termsBuf: [(a: CGFloat, b: CGFloat)] = []
@@ -371,6 +682,16 @@ struct SliceTree: Sendable {
         }
     }
 
+    /// Returns the width-independent root height terms `(a, b)` where `H = a·W + b`.
+    static func rootTerms(
+        nodes: [Node], root: Int, ratios: [CGFloat], spacing: CGFloat,
+        termsBuf: inout [(a: CGFloat, b: CGFloat)]
+    ) -> (a: CGFloat, b: CGFloat) {
+        fillTerms(nodes: nodes, ratios: ratios, spacing: spacing, into: &termsBuf)
+        guard root >= 0, root < termsBuf.count else { return (1, 0) }
+        return termsBuf[root]
+    }
+
     /// Lays the section out at `width` using a reusable `termsBuf`; returns its height.
     /// `frames` is indexed by picture minus `offset` (a trial layout only holds its own section).
     @discardableResult
@@ -462,20 +783,79 @@ struct SeededRandom: Sendable {
 
 /// Remembers Mosaic's chosen cuts for the last few picture sets, verified by item count so
 /// two separate stores or datasets sharing a version tuple can never collide out of bounds.
+/// Bounded by both entry count (<= 16) and total cached items (<= 120,000), and trims on macOS memory pressure.
 private final class MosaicCache: @unchecked Sendable {
     static let shared = MosaicCache()
+    private static let maxEntries = 16
+    private static let maxTotalItems = 120_000
+
     private let lock = NSLock()
     private var entries: [(key: Int, itemCount: Int, trees: [SliceTree])] = []
+    private var totalItems: Int = 0
+    private var pressureSource: DispatchSourceMemoryPressure?
+
+    private init() {
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .global(qos: .utility)
+        )
+        self.pressureSource = source
+        source.setEventHandler { [weak self] in
+            guard let self, let event = self.pressureSource?.data else { return }
+            if event.contains(.critical) {
+                self.trim(maxEntries: 0)
+            } else if event.contains(.warning) {
+                self.trim(maxEntries: 4)
+            }
+        }
+        source.resume()
+    }
+
+    deinit {
+        pressureSource?.cancel()
+    }
 
     func trees(for key: Int, itemCount: Int) -> [SliceTree]? {
         lock.lock(); defer { lock.unlock() }
-        return entries.first { $0.key == key && $0.itemCount == itemCount }?.trees
+        guard let idx = entries.firstIndex(where: { $0.key == key && $0.itemCount == itemCount }) else {
+            return nil
+        }
+        if idx > 0 {
+            let hit = entries.remove(at: idx)
+            entries.insert(hit, at: 0)
+        }
+        return entries[0].trees
     }
 
     func store(_ trees: [SliceTree], for key: Int, itemCount: Int) {
         lock.lock(); defer { lock.unlock() }
-        entries.removeAll { $0.key == key && $0.itemCount == itemCount }
+        var removedItems = 0
+        entries.removeAll { entry in
+            if entry.key == key && entry.itemCount == itemCount {
+                removedItems += entry.itemCount
+                return true
+            }
+            return false
+        }
+        totalItems = max(0, totalItems - removedItems)
         entries.insert((key, itemCount, trees), at: 0)
-        if entries.count > 16 { entries.removeLast() }
+        totalItems += itemCount
+        while entries.count > 1 && (entries.count > Self.maxEntries || totalItems > Self.maxTotalItems) {
+            let evicted = entries.removeLast()
+            totalItems = max(0, totalItems - evicted.itemCount)
+        }
+    }
+
+    private func trim(maxEntries: Int) {
+        lock.lock(); defer { lock.unlock() }
+        if maxEntries <= 0 {
+            entries.removeAll(keepingCapacity: false)
+            totalItems = 0
+            return
+        }
+        while entries.count > maxEntries {
+            let evicted = entries.removeLast()
+            totalItems = max(0, totalItems - evicted.itemCount)
+        }
     }
 }

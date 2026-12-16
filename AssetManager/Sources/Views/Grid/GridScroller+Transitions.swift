@@ -1,19 +1,21 @@
 import SwiftUI
 
 extension GridScroller {
-    /// Throttles rolling preheat updates during rapid scrollbar drags (~12/sec max instead of 275/sec)
+    /// Throttles rolling preheat updates during rapid scrollbar drags (~16/sec max instead of 275/sec)
     /// while always firing a trailing update 60ms after scrolling stops so the exact resting screen
-    /// jumps straight to the front of the decode queue.
+    /// jumps straight to the front of the decode queue. Paused while the opaque Lightbox is open so
+    /// stepping through full-res photos never triggers competing hidden-grid thumbnail decodes.
     func scheduleThrottledPreheat(offsetY: CGFloat) {
+        guard library.lightboxAssetID == nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
         dragController.preheatTrailingTask?.cancel()
-        if now - dragController.lastPreheatTime >= 0.033 {
+        if now - dragController.lastPreheatTime >= 0.06 {
             dragController.lastPreheatTime = now
             updateRollingPreheat(offsetY: offsetY)
         }
         dragController.preheatTrailingTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(30))
-            guard !Task.isCancelled else { return }
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled, library.lightboxAssetID == nil else { return }
             dragController.lastPreheatTime = ProcessInfo.processInfo.systemUptime
             updateRollingPreheat(offsetY: dragController.scrollOffsetY)
         }
@@ -85,8 +87,8 @@ extension GridScroller {
 
     /// Window or side panel resize: the cards reflow, and the grid scrolls so the top card (the
     /// first in order showing at the top edge) stays where it was, cut off by the same share if it was.
-    /// Uses O(1) closed-form math for Uniform & Masonry and shares `liveResizeBox` with `AssetGalleryLayout`
-    /// for Mosaic & Justified so live dragging never computes all N frames twice per frame.
+    /// Uses O(1) closed-form math for Uniform, Masonry & Mosaic and shares `liveResizeBox` with
+    /// `AssetGalleryLayout` for Justified so live dragging never computes all N frames twice per frame.
     func keepTopCard(fromWidth: CGFloat, toWidth: CGFloat, columns cols: Int) {
         guard fromWidth > 150, toWidth > 150, dragController.draggingID == nil, library.heroZoom == nil,
               abs(fromWidth - toWidth) > 0.25 else { return }
@@ -98,11 +100,23 @@ extension GridScroller {
         let colCount = max(1, cols)
 
         if dragController.resizeAnchor == nil {
-            let old = dragController.resolveLayout(
+            let oldLayout = dragController.resolveLayout(
                 items: items, mode: mode, columns: cols, width: fromWidth, library: library, makeActive: false
-            ).result.frames
+            )
+            let old = oldLayout.result.frames
             let top = dragController.scrollOffsetY - pad
-            guard top > 0, let i = old.firstIndex(where: { $0.maxY > top }) else { return }
+            guard top > 0, top < oldLayout.result.totalHeight else { return }
+            let bandHigh = top + max(600, dragController.gridViewport.height)
+            let band = AssetGalleryLayout.indicesInBand(
+                frames: old,
+                mode: mode,
+                columns: cols,
+                spacing: 14,
+                masonryPlan: oldLayout.masonryPlan,
+                low: top,
+                high: bandHigh
+            )
+            guard let i = band.first(where: { old[$0].maxY > top }) ?? old.firstIndex(where: { $0.maxY > top }) else { return }
             dragController.resizeAnchor = (items[i].id, (top - old[i].minY) / max(old[i].height, 1))
             dragController.resizeKeepWidth = 0
         }
@@ -130,11 +144,21 @@ extension GridScroller {
             && dragController.cachedLayout?.key.columnMemoryVersion == colMemVer)
             ? dragController.cachedLayout?.masonryPlan
             : nil
+        let cachedMosaicPlan: AssetGalleryLayout.MosaicResizePlan? = (mode == .mosaic
+            && dragController.cachedLayout?.key.listVersion == library.listVersion
+            && dragController.cachedLayout?.key.mode == .mosaic
+            && dragController.cachedLayout?.key.columns == cols
+            && dragController.cachedLayout?.key.mosaicRolesVersion == rolesVer)
+            ? dragController.cachedLayout?.mosaicPlan
+            : nil
 
         if mode == .uniform {
             anchorFrame = AssetGalleryLayout.uniformFrame(at: idx, containerWidth: toWidth, columns: colCount, spacing: 14)
             newTotalHeight = AssetGalleryLayout.uniformTotalHeight(count: items.count, containerWidth: toWidth, columns: colCount, spacing: 14)
         } else if let plan = cachedMasonryPlan, idx < plan.slots.count {
+            anchorFrame = plan.frame(at: idx, containerWidth: toWidth)
+            newTotalHeight = plan.totalHeight(for: toWidth)
+        } else if let plan = cachedMosaicPlan, idx < plan.itemCount {
             anchorFrame = plan.frame(at: idx, containerWidth: toWidth)
             newTotalHeight = plan.totalHeight(for: toWidth)
         } else {
@@ -198,6 +222,8 @@ extension GridScroller {
             keepIndices.reserveCapacity(96)
             let keepLow = target - 150
             let keepHigh = target + viewH + 150
+            let bandLow = max(0, keepLow - pad)
+            let bandHigh = max(bandLow, keepHigh - pad)
             if mode == .uniform {
                 let cw = max(40, (toWidth - 14 * CGFloat(colCount - 1)) / CGFloat(colCount))
                 let stepY = cw + 14
@@ -207,14 +233,40 @@ extension GridScroller {
                 let hi = min(items.count, (lastRow + 1) * colCount)
                 for k in lo..<hi { keepIndices.insert(k) }
             } else if let plan = cachedMasonryPlan {
-                for k in 0..<plan.slots.count {
-                    let f = plan.frame(at: k, containerWidth: toWidth)
-                    if f.maxY + pad >= keepLow && f.minY + pad <= keepHigh { keepIndices.insert(k) }
+                for colList in plan.columnIndices where !colList.isEmpty {
+                    var lo = 0, hi = colList.count
+                    while lo < hi {
+                        let mid = (lo + hi) >> 1
+                        if plan.frame(at: colList[mid], containerWidth: toWidth).maxY < bandLow {
+                            lo = mid + 1
+                        } else {
+                            hi = mid
+                        }
+                    }
+                    var k = lo
+                    while k < colList.count {
+                        let itemIdx = colList[k]
+                        let f = plan.frame(at: itemIdx, containerWidth: toWidth)
+                        if f.minY > bandHigh { break }
+                        if f.maxY >= bandLow { keepIndices.insert(itemIdx) }
+                        k += 1
+                    }
+                }
+            } else if let plan = cachedMosaicPlan {
+                for k in plan.indicesInBand(low: bandLow, high: bandHigh, containerWidth: toWidth) {
+                    keepIndices.insert(k)
                 }
             } else if let frames = fullFramesForKeep {
-                for k in 0..<frames.count {
-                    let f = frames[k]
-                    if f.maxY + pad >= keepLow && f.minY + pad <= keepHigh { keepIndices.insert(k) }
+                for k in AssetGalleryLayout.indicesInBand(
+                    frames: frames,
+                    mode: mode,
+                    columns: colCount,
+                    spacing: 14,
+                    masonryPlan: nil,
+                    low: bandLow,
+                    high: bandHigh
+                ) {
+                    keepIndices.insert(k)
                 }
             }
             dragController.resizeKeepIndices = keepIndices
@@ -227,7 +279,7 @@ extension GridScroller {
         let needsRetry = isJump || target > dragController.maxScrollOffsetY - 1
         if needsRetry {
             let settled = dragController.settledContentHeight
-            let band = AssetGalleryLayout.settledVisibleBand(
+            let band = AssetGalleryLayout.resizeSafeSettledBand(
                 liveOffsetY: target,
                 viewportHeight: viewH,
                 liveWidth: toWidth,
@@ -238,13 +290,17 @@ extension GridScroller {
                 columns: cols,
                 spacing: 14,
                 masonryPlan: cachedMasonryPlan,
-                liveFrames: fullFramesForKeep
+                mosaicPlan: cachedMosaicPlan,
+                liveFrames: fullFramesForKeep,
+                anchorIndex: nil,
+                anchorRatio: 0
             )
             let visH = max(300, band.visBot - band.visTop)
             let nextWindow = GridWindow(
                 low: max(0, band.visTop - min(visH * 0.45, 650)),
                 high: band.visBot + min(visH * 0.75, 1000),
-                basis: settled > 0 ? settled : newContentHeight
+                basis: settled > 0 ? settled : newContentHeight,
+                viewKey: library.currentViewKey
             )
             dragController.builtWindow = nextWindow
             dragController.glideFromY = dragController.scrollOffsetY
@@ -282,27 +338,51 @@ extension GridScroller {
         let cols = library.renderedGridColumns
         let oldLayout = dragController.resolveLayout(
             items: items, mode: oldMode, columns: cols, width: width, library: library, makeActive: false
-        ).result
+        )
         let newLayout = dragController.resolveLayout(
             items: items, mode: library.viewMode, columns: cols, width: width, library: library, makeActive: false
-        ).result
-        glideRearrange(old: oldLayout.frames,
-                       new: newLayout.frames,
-                       newTotalHeight: newLayout.totalHeight,
+        )
+        glideRearrange(old: oldLayout.result.frames,
+                       new: newLayout.result.frames,
+                       newTotalHeight: newLayout.result.totalHeight,
+                       oldMode: oldMode,
+                       newMode: library.viewMode,
+                       columns: cols,
+                       oldMasonryPlan: oldLayout.masonryPlan,
+                       newMasonryPlan: newLayout.masonryPlan,
                        items: items, animation: GridContent.modeSpring, fade: GridMotion.layoutFade)
     }
 
     /// A layout switch glide anchored around the top card that moves sideways least.
     /// Cards on screen both before and after glide; the rest fade via pinned copies so nothing flies
     /// across the top edge.
-    func glideRearrange(old: [CGRect], new: [CGRect], newTotalHeight: CGFloat? = nil, items: [AssetItem], animation: Animation,
+    func glideRearrange(old: [CGRect], new: [CGRect], newTotalHeight: CGFloat? = nil,
+                                oldMode: GridViewMode? = nil, newMode: GridViewMode? = nil,
+                                columns: Int = 4,
+                                oldMasonryPlan: AssetGalleryLayout.MasonryResizePlan? = nil,
+                                newMasonryPlan: AssetGalleryLayout.MasonryResizePlan? = nil,
+                                items: [AssetItem], animation: Animation,
                                 fade: Animation? = nil) {
         guard old.count == items.count, new.count == items.count else { return }
         let pad: CGFloat = 20 // the grid's top padding
         let from = dragController.scrollOffsetY
         let viewHeight = max(1, dragController.gridViewport.height)
         let top = from - pad
-        let candidates = items.indices.filter { old[$0].maxY > top && old[$0].minY < top + viewHeight * 0.4 }
+        let candidateBand: [Int]
+        if let oldMode {
+            candidateBand = AssetGalleryLayout.indicesInBand(
+                frames: old,
+                mode: oldMode,
+                columns: columns,
+                spacing: 14,
+                masonryPlan: oldMasonryPlan,
+                low: top,
+                high: top + viewHeight * 0.4
+            )
+        } else {
+            candidateBand = Array(items.indices)
+        }
+        let candidates = candidateBand.filter { old[$0].maxY > top && old[$0].minY < top + viewHeight * 0.4 }
         func cost(_ k: Int) -> CGFloat { abs(new[k].minX - old[k].minX) + 0.25 * max(0, old[k].minY - top) }
         var target = from
         if let i = candidates.min(by: { cost($0) < cost($1) }) {
@@ -322,18 +402,42 @@ extension GridScroller {
         let padX: CGFloat = 24
         let builtLow = dragController.builtWindow?.low ?? max(0, top - viewHeight)
         let builtHigh = dragController.builtWindow?.high ?? (top + viewHeight * 2)
+        let slack: CGFloat = 60
+        let relevantIndices: [Int]
+        if let oldMode, let newMode {
+            var seen = Set<Int>()
+            seen.reserveCapacity(256)
+            for idx in AssetGalleryLayout.indicesInBand(
+                frames: old, mode: oldMode, columns: columns, spacing: 14, masonryPlan: oldMasonryPlan,
+                low: from - pad - slack, high: from - pad + viewHeight + slack
+            ) { seen.insert(idx) }
+            for idx in AssetGalleryLayout.indicesInBand(
+                frames: old, mode: oldMode, columns: columns, spacing: 14, masonryPlan: oldMasonryPlan,
+                low: builtLow, high: builtHigh
+            ) { seen.insert(idx) }
+            for idx in AssetGalleryLayout.indicesInBand(
+                frames: new, mode: newMode, columns: columns, spacing: 14, masonryPlan: newMasonryPlan,
+                low: to - pad - slack, high: to - pad + viewHeight + slack
+            ) { seen.insert(idx) }
+            for idx in AssetGalleryLayout.indicesInBand(
+                frames: new, mode: newMode, columns: columns, spacing: 14, masonryPlan: newMasonryPlan,
+                low: builtLow, high: builtHigh
+            ) { seen.insert(idx) }
+            relevantIndices = seen.sorted()
+        } else {
+            relevantIndices = Array(items.indices)
+        }
         var keep = Set<String>()
         var hidden = Set<String>()
         var copies: [GhostCard] = []
         var missing: [(copy: String, item: AssetItem)] = []
         var visibleLarge: [AssetItem] = []
         let selectedIDs = library.selectedAssetIDs
-        for k in items.indices {
+        for k in relevantIndices {
             let id = items[k].id
             let oldFrame = old[k]
             let newFrame = new[k]
             let a = oldFrame.offsetBy(dx: padX, dy: pad - from), b = newFrame.offsetBy(dx: padX, dy: pad - to)
-            let slack: CGFloat = 60
             let before = a.maxY > -slack && a.minY < viewHeight + slack
             let after = b.maxY > -slack && b.minY < viewHeight + slack
             if after, ThumbnailCache.gridTier(forCard: newFrame.size, aspectRatio: items[k].aspectRatio, scale: 2) > ThumbnailCache.smallTier {
@@ -364,6 +468,7 @@ extension GridScroller {
         withTransaction(t) {
             dragController.glideHidden = hidden
             ghosts = copies
+            ghostRevision &+= 1
             ghostTarget = next
         }
         withAnimation(fade ?? animation) { ghostPhase = next }
@@ -375,6 +480,7 @@ extension GridScroller {
             withTransaction(t) {
                 dragController.glideHidden = []
                 ghosts = []
+                ghostRevision &+= 1
             }
         }
         // Copies with no picture in memory (cards never loaded, often many when shrinking) load one now
@@ -389,6 +495,7 @@ extension GridScroller {
                 t.disablesAnimations = true
                 withTransaction(t) {
                     ghosts[idx] = GhostCard(id: g.id, rect: g.rect, image: img, fadesIn: g.fadesIn, selected: g.selected)
+                    ghostRevision &+= 1
                 }
             }
         }
@@ -418,12 +525,22 @@ extension GridScroller {
                          oldTotalHeight: oldLayout.result.totalHeight,
                          new: newLayout.result.frames,
                          newTotalHeight: newLayout.result.totalHeight,
+                         mode: mode,
+                         oldColumns: from,
+                         newColumns: to,
+                         oldMasonryPlan: oldLayout.masonryPlan,
+                         newMasonryPlan: newLayout.masonryPlan,
                          items: items, change: change)
     }
 
     /// The crossfade behind column changes, scaled so the top card maps exactly onto itself.
     func crossfadeLayouts(old: [CGRect], oldTotalHeight: CGFloat,
                                   new: [CGRect], newTotalHeight: CGFloat,
+                                  mode: GridViewMode? = nil,
+                                  oldColumns: Int = 4,
+                                  newColumns: Int = 4,
+                                  oldMasonryPlan: AssetGalleryLayout.MasonryResizePlan? = nil,
+                                  newMasonryPlan: AssetGalleryLayout.MasonryResizePlan? = nil,
                                   items: [AssetItem], change: () -> Void) {
         let view = dragController.gridViewport
         var t0 = Transaction()
@@ -442,10 +559,27 @@ extension GridScroller {
         // at the very top that's the first card), its top edge kept at its height on screen. It is the
         // point the zoom happens around, so a card that jumped sideways would swing the whole grid.
         let top = scroll - padY
-        let topCandidates = items.indices.filter { old[$0].maxY > top && old[$0].minY < top + view.height * 0.4 }
-        let candidates = !topCandidates.isEmpty
-            ? topCandidates
-            : items.indices.filter { old[$0].maxY > top && old[$0].minY < top + view.height }
+        let topCandidates: [Int]
+        let candidates: [Int]
+        if let mode {
+            topCandidates = AssetGalleryLayout.indicesInBand(
+                frames: old, mode: mode, columns: oldColumns, spacing: 14, masonryPlan: oldMasonryPlan,
+                low: top, high: top + view.height * 0.4
+            ).filter { old[$0].maxY > top && old[$0].minY < top + view.height * 0.4 }
+            if !topCandidates.isEmpty {
+                candidates = topCandidates
+            } else {
+                candidates = AssetGalleryLayout.indicesInBand(
+                    frames: old, mode: mode, columns: oldColumns, spacing: 14, masonryPlan: oldMasonryPlan,
+                    low: top, high: top + view.height
+                ).filter { old[$0].maxY > top && old[$0].minY < top + view.height }
+            }
+        } else {
+            topCandidates = items.indices.filter { old[$0].maxY > top && old[$0].minY < top + view.height * 0.4 }
+            candidates = !topCandidates.isEmpty
+                ? topCandidates
+                : items.indices.filter { old[$0].maxY > top && old[$0].minY < top + view.height }
+        }
         func cost(_ k: Int) -> CGFloat { abs(new[k].minX - old[k].minX) + 0.25 * max(0, old[k].minY - top) }
         let i: Int
         if let picked = candidates.min(by: { cost($0) < cost($1) }) {
@@ -472,7 +606,8 @@ extension GridScroller {
         let nextWindow = GridWindow(
             low: max(0, landed - padAbove),
             high: landed + view.height + padBelow,
-            basis: contentHeight
+            basis: contentHeight,
+            viewKey: library.currentViewKey
         )
         dragController.builtWindow = nextWindow
         guard plan.shouldAnimate else {
@@ -494,15 +629,27 @@ extension GridScroller {
         let pivot = plan.pivot
         // The copies: every card showing now plus offscreen reach when shrinking so no edge pulls into view.
         let ghostReach = CrossfadePlan.ghostReach(scale: k, viewportHeight: view.height)
+        let oldCopyIndices: [Int]
+        if let mode {
+            oldCopyIndices = AssetGalleryLayout.indicesInBand(
+                frames: old, mode: mode, columns: oldColumns, spacing: 14, masonryPlan: oldMasonryPlan,
+                low: scroll - padY - ghostReach, high: scroll - padY + view.height + ghostReach
+            )
+        } else {
+            oldCopyIndices = Array(0..<old.count)
+        }
         var copies: [GhostCard] = []
-        for (idx, f) in old.enumerated() {
+        copies.reserveCapacity(oldCopyIndices.count)
+        let selectedIDs = library.selectedAssetIDs
+        for idx in oldCopyIndices {
+            let f = old[idx]
             let r = f.offsetBy(dx: padX, dy: padY - scroll)
             guard r.maxY > -ghostReach, r.minY < view.height + ghostReach else { continue }
             let item = items[idx]
             copies.append(GhostCard(
                 id: item.id, rect: r,
                 image: ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: 4096)?.image,
-                fadesIn: false, selected: library.selectedAssetIDs.contains(item.id)
+                fadesIn: false, selected: selectedIDs.contains(item.id)
             ))
         }
         let fade = GridCrossfade(cards: copies, scale: k, pivot: pivot,
@@ -511,11 +658,20 @@ extension GridScroller {
         // folder builds the exact same ~40-70 cards as a small folder; offscreen scroll buffer expands
         // quietly once the 0.34s crossfade ends.
         let reach = max(0, k - 1) * view.height + 60
+        let newVisibleCandidates: [Int]
+        if let mode {
+            newVisibleCandidates = AssetGalleryLayout.indicesInBand(
+                frames: new, mode: mode, columns: newColumns, spacing: 14, masonryPlan: newMasonryPlan,
+                low: landed - padY - reach, high: landed - padY + view.height + reach
+            )
+        } else {
+            newVisibleCandidates = Array(0..<new.count)
+        }
         var visibleIndices: [Int] = []
-        visibleIndices.reserveCapacity(96)
+        visibleIndices.reserveCapacity(min(96, newVisibleCandidates.count))
         var visibleLarge: [AssetItem] = []
         visibleLarge.reserveCapacity(24)
-        for idx in 0..<new.count {
+        for idx in newVisibleCandidates {
             let f = new[idx]
             let y = f.minY + padY - landed
             if f.maxY + padY - landed > -reach && y < view.height + reach {

@@ -86,7 +86,7 @@ struct LightboxOverlayContainer: View {
 
     var body: some View {
         ZStack {
-            if let activeLightbox = library.lightboxAsset {
+            if library.lightboxAssetID != nil, let activeLightbox = library.lightboxAsset {
                 LightboxView(asset: activeLightbox, library: library)
                     .transition(.opacity)
             }
@@ -118,6 +118,7 @@ final class HeroLayerHostView: NSView {
     private var currentImage: NSImage?
     private var lastFlightID: UUID?
     private var lastAppliedToken: UUID?
+    private var isIdle = true
 
     static func borderBounds(for imageBounds: CGRect) -> CGRect {
         let expand = selectionStrokeWidth / 2
@@ -227,7 +228,8 @@ final class HeroLayerHostView: NSView {
 
     /// Hides the persistent GPU layers and releases the full-res image reference between flights.
     func resetToIdle() {
-        guard lastFlightID != nil || lastAppliedToken != nil || currentImage != nil || !imageLayer.isHidden else { return }
+        guard !isIdle else { return }
+        isIdle = true
         lastFlightID = nil
         lastAppliedToken = nil
         currentImage = nil
@@ -266,6 +268,7 @@ final class HeroLayerHostView: NSView {
     }
 
     func apply(zoom: HeroZoom, image: NSImage, containerSize: CGSize, origin: CGPoint, onComplete: @escaping (UUID) -> Void) {
+        isIdle = false
         let scale = currentBackingScale
         let endGeom = Self.layerGeometry(for: zoom.rect, containerHeight: containerSize.height, origin: origin, scale: scale)
         let endBounds = endGeom.bounds

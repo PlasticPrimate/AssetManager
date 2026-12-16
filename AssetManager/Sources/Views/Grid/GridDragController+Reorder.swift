@@ -169,9 +169,11 @@ extension GridDragController {
             idx: idx,
             ids: inputs.ids,
             ratios: inputs.ratios,
+            trueRatios: resolved.trueRatios,
             sizes: resolved.sizes,
             seeds: resolved.seeds,
             roles: resolved.roles,
+            masonryPlan: resolved.masonryPlan,
             frames: resolved.result.frames,
             totalHeight: resolved.result.totalHeight,
             columns: columns,
@@ -196,28 +198,50 @@ extension GridDragController {
         let ids = items.map(\.id)
         let ratios = items.map(\.aspectRatio)
         let sizes = mode.wholePictures ? items.map(\.pixelSize) : []
+        let trueRatios = mode.wholePictures
+            ? AssetGalleryLayout.trueRatios(pixelSizes: sizes, aspectRatios: ratios, count: items.count)
+            : []
         let seeds = mode == .mosaic ? items.map(\.layoutSeed) : []
-        let layout = AssetGalleryLayout.computeFrames(
-            containerWidth: width,
-            columns: columns,
-            spacing: 14,
-            mode: mode,
-            aspectRatios: ratios,
-            pixelSizes: sizes,
-            sizeSeeds: seeds,
-            sizeRoles: sizeRoles,
-            columnHints: columnHints,
-            count: items.count
-        )
+        let layout: AssetGalleryLayout.LayoutResult
+        let masonryPlan: AssetGalleryLayout.MasonryResizePlan?
+        if mode == .masonry {
+            let built = AssetGalleryLayout.computeMasonryWithPlan(
+                containerWidth: width,
+                columns: columns,
+                spacing: 14,
+                aspectRatios: ratios,
+                columnHints: columnHints,
+                count: items.count
+            )
+            layout = built.result
+            masonryPlan = built.plan
+        } else {
+            layout = AssetGalleryLayout.computeFrames(
+                containerWidth: width,
+                columns: columns,
+                spacing: 14,
+                mode: mode,
+                aspectRatios: ratios,
+                pixelSizes: sizes,
+                sizeSeeds: seeds,
+                sizeRoles: sizeRoles,
+                columnHints: columnHints,
+                precomputedTrueRatios: trueRatios,
+                count: items.count
+            )
+            masonryPlan = nil
+        }
         guard let idx = ids.firstIndex(of: itemID), idx < layout.frames.count else { return }
         beginDragResolved(
             itemID: itemID,
             idx: idx,
             ids: ids,
             ratios: ratios,
+            trueRatios: trueRatios,
             sizes: sizes,
             seeds: seeds,
             roles: sizeRoles,
+            masonryPlan: masonryPlan,
             frames: layout.frames,
             totalHeight: layout.totalHeight,
             columns: columns,
@@ -233,9 +257,11 @@ extension GridDragController {
         idx: Int,
         ids: [String],
         ratios: [CGFloat],
+        trueRatios: [CGFloat],
         sizes: [CGSize],
         seeds: [UInt64],
         roles: [Int],
+        masonryPlan: AssetGalleryLayout.MasonryResizePlan?,
         frames: [CGRect],
         totalHeight: CGFloat,
         columns: Int,
@@ -249,14 +275,17 @@ extension GridDragController {
         hoveredStep = nil
         snapshotIDs = ids
         snapshotRatios = ratios
+        snapshotTrueRatios = trueRatios
         snapshotSizes = sizes
         snapshotSeeds = seeds
         snapshotRoles = roles
         if mode == .masonry, let first = frames.first {
             let step = first.width + 14
             snapshotHints = frames.map { Int(($0.minX / step).rounded()) }
+            snapshotMasonryPlan = masonryPlan
         } else {
             snapshotHints = []
+            snapshotMasonryPlan = nil
         }
         snapshotFrames = frames
         snapshotMaxY = totalHeight
@@ -429,6 +458,9 @@ extension GridDragController {
         if !snapshotHints.isEmpty {
             hints = order.map { $0 == srcIdx ? (column ?? snapshotHints[srcIdx]) : snapshotHints[$0] }
         }
+        let precomputedTrueRatios: [CGFloat]? = (snapshotMode.wholePictures && snapshotTrueRatios.count == order.count)
+            ? order.map { snapshotTrueRatios[$0] }
+            : nil
         let newFrames = AssetGalleryLayout.computeFrames(
             containerWidth: snapshotWidth,
             columns: snapshotColumns,
@@ -439,6 +471,7 @@ extension GridDragController {
             sizeSeeds: snapshotSeeds.count == order.count ? order.map { snapshotSeeds[$0] } : [],
             sizeRoles: snapshotRoles.count == order.count ? order.map { snapshotRoles[$0] } : [],
             columnHints: hints,
+            precomputedTrueRatios: precomputedTrueRatios,
             count: order.count
         ).frames
         return position < newFrames.count ? newFrames[position] : nil
@@ -458,29 +491,97 @@ extension GridDragController {
             let step = colWidth + 14
             let col = min(max(0, Int(((point.x + 7) / step).rounded(.down))), max(0, snapshotColumns - 1))
             column = col
-            var firstBelow: Int? = nil
-            var lastInCol: Int? = nil
-            var lastAboveAny: Int? = nil
-            for i in 0..<count where i != srcIdx {
-                let f = snapshotFrames[i]
-                if snapshotHints[i] == col {
-                    if firstBelow == nil && f.midY > point.y {
-                        firstBelow = otherOffset(i)
-                        break
+            let activePlan: AssetGalleryLayout.MasonryResizePlan? = {
+                if let p = snapshotMasonryPlan, p.columns == snapshotColumns, p.slots.count == count {
+                    return p
+                }
+                if let p = cachedLayout?.masonryPlan,
+                   cachedLayout?.key.mode == .masonry,
+                   p.columns == snapshotColumns,
+                   p.slots.count == count {
+                    return p
+                }
+                return nil
+            }()
+            if let plan = activePlan, col < plan.columnIndices.count {
+                let colList = plan.columnIndices[col]
+                // Binary search first item in `col` whose midY > point.y (strictly increasing in colList).
+                var lo = 0, hi = colList.count
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    if snapshotFrames[colList[mid]].midY <= point.y {
+                        lo = mid + 1
+                    } else {
+                        hi = mid
                     }
-                    lastInCol = otherOffset(i)
                 }
-                if f.minY <= point.y {
-                    lastAboveAny = otherOffset(i)
+                var belowIdx = lo
+                if belowIdx < colList.count && colList[belowIdx] == srcIdx {
+                    belowIdx += 1
                 }
-            }
-            if let below = firstBelow {
-                position = below
-            } else if let last = lastInCol {
-                position = last + 1
+                if belowIdx < colList.count {
+                    position = otherOffset(colList[belowIdx])
+                } else {
+                    var lastIdx: Int? = nil
+                    var k = colList.count - 1
+                    while k >= 0 {
+                        if colList[k] != srcIdx {
+                            lastIdx = colList[k]
+                            break
+                        }
+                        k -= 1
+                    }
+                    if let last = lastIdx {
+                        position = otherOffset(last) + 1
+                    } else {
+                        // Empty column (or only held srcIdx): after the last picture above pointer anywhere.
+                        var maxAboveIdx = -1
+                        for cList in plan.columnIndices where !cList.isEmpty {
+                            var cLo = 0, cHi = cList.count
+                            while cLo < cHi {
+                                let cMid = (cLo + cHi) >> 1
+                                if snapshotFrames[cList[cMid]].minY <= point.y {
+                                    cLo = cMid + 1
+                                } else {
+                                    cHi = cMid
+                                }
+                            }
+                            var cIdx = cLo - 1
+                            if cIdx >= 0 && cList[cIdx] == srcIdx {
+                                cIdx -= 1
+                            }
+                            if cIdx >= 0 && cList[cIdx] > maxAboveIdx {
+                                maxAboveIdx = cList[cIdx]
+                            }
+                        }
+                        position = (maxAboveIdx >= 0 ? otherOffset(maxAboveIdx) : -1) + 1
+                    }
+                }
             } else {
-                // Empty column: after the last picture that sits above the pointer anywhere.
-                position = (lastAboveAny ?? -1) + 1
+                var firstBelow: Int? = nil
+                var lastInCol: Int? = nil
+                var lastAboveAny: Int? = nil
+                for i in 0..<count where i != srcIdx {
+                    let f = snapshotFrames[i]
+                    if snapshotHints[i] == col {
+                        if firstBelow == nil && f.midY > point.y {
+                            firstBelow = otherOffset(i)
+                            break
+                        }
+                        lastInCol = otherOffset(i)
+                    }
+                    if f.minY <= point.y {
+                        lastAboveAny = otherOffset(i)
+                    }
+                }
+                if let below = firstBelow {
+                    position = below
+                } else if let last = lastInCol {
+                    position = last + 1
+                } else {
+                    // Empty column: after the last picture that sits above the pointer anywhere.
+                    position = (lastAboveAny ?? -1) + 1
+                }
             }
         } else {
             if point.y > snapshotMaxY {
@@ -488,7 +589,16 @@ extension GridDragController {
             } else {
                 var hit = -1
                 var bestDistSq = CGFloat.greatestFiniteMagnitude
-                for i in 0..<count where i != srcIdx {
+                let candidates = AssetGalleryLayout.indicesInBand(
+                    frames: snapshotFrames,
+                    mode: snapshotMode,
+                    columns: snapshotColumns,
+                    spacing: 14,
+                    masonryPlan: nil,
+                    low: point.y - 400,
+                    high: point.y + 400
+                )
+                for i in candidates where i != srcIdx {
                     let f = snapshotFrames[i]
                     if f.contains(point) {
                         hit = i
@@ -500,6 +610,22 @@ extension GridDragController {
                     if distSq < bestDistSq {
                         bestDistSq = distSq
                         hit = i
+                    }
+                }
+                if hit < 0 {
+                    for i in 0..<count where i != srcIdx {
+                        let f = snapshotFrames[i]
+                        if f.contains(point) {
+                            hit = i
+                            break
+                        }
+                        let dx = f.midX - point.x
+                        let dy = f.midY - point.y
+                        let distSq = dx * dx + dy * dy
+                        if distSq < bestDistSq {
+                            bestDistSq = distSq
+                            hit = i
+                        }
                     }
                 }
                 guard hit >= 0 else { return }
@@ -550,10 +676,12 @@ extension GridDragController {
         sourceIndex = nil
         snapshotIDs = []
         snapshotRatios = []
+        snapshotTrueRatios = []
         snapshotSizes = []
         snapshotSeeds = []
         snapshotRoles = []
         snapshotHints = []
+        snapshotMasonryPlan = nil
         snapshotFrames = []
         snapshotMaxY = 0
     }

@@ -1,48 +1,85 @@
 import SwiftUI
 
 /// A copy of a card that fades instead of gliding, at its place on screen (before or after).
-struct GhostCard: Identifiable {
+struct GhostCard: Identifiable, Equatable {
     let id: String
     let rect: CGRect
     let image: NSImage?
     let fadesIn: Bool
     let selected: Bool
+
+    nonisolated static func == (lhs: GhostCard, rhs: GhostCard) -> Bool {
+        lhs.id == rhs.id
+            && lhs.rect == rhs.rect
+            && lhs.image === rhs.image
+            && lhs.fadesIn == rhs.fadesIn
+            && lhs.selected == rhs.selected
+    }
+}
+
+/// Static card layer for `GhostCards`, isolated via `Equatable` so 60–120fps opacity frames never
+/// rebuild or diff `ForEach(cards)`.
+private struct GhostCardsStaticLayer: View, Equatable {
+    let cards: [GhostCard]
+    let fadesIn: Bool
+    let revision: Int?
+
+    nonisolated static func == (lhs: GhostCardsStaticLayer, rhs: GhostCardsStaticLayer) -> Bool {
+        if let lr = lhs.revision, let rr = rhs.revision {
+            return lr == rr && lhs.fadesIn == rhs.fadesIn
+        }
+        return lhs.fadesIn == rhs.fadesIn && lhs.cards == rhs.cards
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(cards) { card in
+                if card.fadesIn == fadesIn {
+                    Group {
+                        if let image = card.image {
+                            Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
+                        } else {
+                            StudioTheme.bgSurface
+                        }
+                    }
+                    .frame(width: card.rect.width, height: card.rect.height)
+                    .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                            .stroke(card.selected ? StudioTheme.accentFocus : Color.white.opacity(0.06),
+                                    lineWidth: card.selected ? 2 : 1)
+                    )
+                    .offset(x: card.rect.minX, y: card.rect.minY)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
 }
 
 /// The copies, pinned to the screen so the grid's scrolling and shifting can't move them: outgoing
 /// ones fade out where they were, incoming ones fade in where they land. When the glide ends the real
 /// cards take over at the same spots. Moving fading cards inside the grid against its shift went out
 /// of step whenever the scroll view moved late, and they slid in from above (v0.5.131).
-struct GhostCards: View, @preconcurrency Animatable {
+struct GhostCards: View, Animatable {
     let cards: [GhostCard]
     var phase: Double
     let target: Double
-    var animatableData: Double {
+    var revision: Int? = nil
+    nonisolated var animatableData: Double {
         get { phase }
         set { phase = newValue }
     }
     var body: some View {
         let t = 1 - min(1, max(0, target - phase))
         ZStack(alignment: .topLeading) {
-            ForEach(cards) { card in
-                Group {
-                    if let image = card.image {
-                        Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
-                    } else {
-                        StudioTheme.bgSurface
-                    }
-                }
-                .frame(width: card.rect.width, height: card.rect.height)
-                .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
-                .overlay(
-                    RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
-                        .stroke(card.selected ? StudioTheme.accentFocus : Color.white.opacity(0.06),
-                                lineWidth: card.selected ? 2 : 1)
-                )
-                // In quickly (no hole while it fades in), out at the glide's pace.
-                .opacity(card.fadesIn ? min(1, 1.8 * t) : 1 - t)
-                .offset(x: card.rect.minX, y: card.rect.minY)
-            }
+            GhostCardsStaticLayer(cards: cards, fadesIn: false, revision: revision)
+                .equatable()
+                .opacity(1 - t)
+            // In quickly (no hole while it fades in), out at the glide's pace.
+            GhostCardsStaticLayer(cards: cards, fadesIn: true, revision: revision)
+                .equatable()
+                .opacity(min(1, 1.8 * t))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .clipped()
@@ -50,11 +87,11 @@ struct GhostCards: View, @preconcurrency Animatable {
 }
 
 /// Draws the grid shifted down by `delta` × (target − phase); only the phase animates (see glideScroll).
-struct GlideShift: ViewModifier, @preconcurrency Animatable {
+struct GlideShift: ViewModifier, Animatable {
     var phase: Double
     let target: Double
     let delta: CGFloat
-    var animatableData: Double {
+    nonisolated var animatableData: Double {
         get { phase }
         set { phase = newValue }
     }
@@ -66,6 +103,7 @@ struct GlideShift: ViewModifier, @preconcurrency Animatable {
 /// One column change's crossfade: the copied cards (screen positions), how much the cards grow (new
 /// width ÷ old), and the point both layers scale around, on screen and in the grid's own coordinates.
 struct GridCrossfade {
+    let id = UUID()
     let cards: [GhostCard]
     let scale: CGFloat
     let pivot: CGPoint
@@ -104,18 +142,29 @@ struct CrossfadePlan: Equatable {
             )
             return CrossfadePlan(shouldAnimate: true, scale: k, pivot: pivot)
         }
-        for idx in 0..<old.count {
+        @inline(__always)
+        func cardChangedInViewport(_ idx: Int) -> Bool {
             let a = old[idx].offsetBy(dx: padX, dy: padY - oldScroll)
             let b = new[idx].offsetBy(dx: padX, dy: padY - newScroll)
             let visibleBefore = a.maxY > 0 && a.minY < viewportHeight
             let visibleAfter = b.maxY > 0 && b.minY < viewportHeight
-            guard visibleBefore || visibleAfter else { continue }
-            if abs(a.minX - b.minX) > 0.5
+            guard visibleBefore || visibleAfter else { return false }
+            return abs(a.minX - b.minX) > 0.5
                 || abs(a.minY - b.minY) > 0.5
                 || abs(a.width - b.width) > 0.5
-                || abs(a.height - b.height) > 0.5 {
-                return CrossfadePlan(shouldAnimate: true, scale: 1, pivot: .zero)
-            }
+                || abs(a.height - b.height) > 0.5
+        }
+        // Check a local window around the anchor card first so deep-scroll folders return in O(1).
+        let localStart = max(0, i - 64)
+        let localEnd = min(old.count, i + 256)
+        for idx in localStart..<localEnd where cardChangedInViewport(idx) {
+            return CrossfadePlan(shouldAnimate: true, scale: 1, pivot: .zero)
+        }
+        for idx in 0..<localStart where cardChangedInViewport(idx) {
+            return CrossfadePlan(shouldAnimate: true, scale: 1, pivot: .zero)
+        }
+        for idx in localEnd..<old.count where cardChangedInViewport(idx) {
+            return CrossfadePlan(shouldAnimate: true, scale: 1, pivot: .zero)
         }
         return CrossfadePlan(shouldAnimate: false, scale: 1, pivot: .zero)
     }
@@ -148,13 +197,13 @@ private func scaled(about p: CGPoint, by s: CGFloat) -> CGAffineTransform {
 
 /// The real grid during a crossfade: stays at 100% full opacity from frame 0 underneath the dissolving
 /// outgoing snapshot (zero brightness dip / flash), scaling from `1 ÷ growth` to `1` in lockstep.
-struct GridFadeIn: ViewModifier, @preconcurrency Animatable {
+struct GridFadeIn: ViewModifier, Animatable {
     var phase: Double
     let target: Double
     let scale: CGFloat
     let pivot: CGPoint
     let active: Bool
-    var animatableData: Double {
+    nonisolated var animatableData: Double {
         get { phase }
         set { phase = newValue }
     }
@@ -166,20 +215,19 @@ struct GridFadeIn: ViewModifier, @preconcurrency Animatable {
     }
 }
 
-/// The copy of the old grid, pinned over the screen as one solid composited sheet (opaque canvas
-/// behind the old cards so new cards never bleed through gaps): scales in lockstep and dissolves away.
-struct GhostGrid: View, @preconcurrency Animatable {
-    let fade: GridCrossfade
-    var phase: Double
-    let target: Double
-    var animatableData: Double {
-        get { phase }
-        set { phase = newValue }
+/// Static snapshot cards for `GhostGrid`, isolated via `Equatable` (O(1) UUID check) so every 60–120fps
+/// scale/dissolve frame updates only `.transformEffect` and `.opacity` with zero `ForEach` rebuilds.
+private struct GhostGridCardsLayer: View, Equatable {
+    let id: UUID
+    let cards: [GhostCard]
+
+    nonisolated static func == (lhs: GhostGridCardsLayer, rhs: GhostGridCardsLayer) -> Bool {
+        lhs.id == rhs.id
     }
+
     var body: some View {
-        let t = crossfadeProgress(phase: phase, target: target)
         ZStack(alignment: .topLeading) {
-            ForEach(fade.cards) { card in
+            ForEach(cards) { card in
                 Group {
                     if let image = card.image {
                         Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
@@ -198,11 +246,28 @@ struct GhostGrid: View, @preconcurrency Animatable {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .transformEffect(fade.scale == 1 ? .identity : scaled(about: fade.pivot, by: 1 + (fade.scale - 1) * t))
-        .background(StudioTheme.bgCanvas)
-        .compositingGroup()
-        .opacity(CrossfadePlan.outgoingOpacity(progress: t))
-        .clipped()
+    }
+}
+
+/// The copy of the old grid, pinned over the screen as one solid composited sheet (opaque canvas
+/// behind the old cards so new cards never bleed through gaps): scales in lockstep and dissolves away.
+struct GhostGrid: View, Animatable {
+    let fade: GridCrossfade
+    var phase: Double
+    let target: Double
+    nonisolated var animatableData: Double {
+        get { phase }
+        set { phase = newValue }
+    }
+    var body: some View {
+        let t = crossfadeProgress(phase: phase, target: target)
+        GhostGridCardsLayer(id: fade.id, cards: fade.cards)
+            .equatable()
+            .transformEffect(fade.scale == 1 ? .identity : scaled(about: fade.pivot, by: 1 + (fade.scale - 1) * t))
+            .background(StudioTheme.bgCanvas)
+            .compositingGroup()
+            .opacity(CrossfadePlan.outgoingOpacity(progress: t))
+            .clipped()
     }
 }
 

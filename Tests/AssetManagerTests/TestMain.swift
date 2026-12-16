@@ -1081,6 +1081,51 @@ struct AssetManagerTestMain {
                 "5,000-photo layout + 60-frame live resize stays linear & fast (layout=\(Int(tLayoutMs))ms, 60-frame resize=\(Int(tResizeMs))ms)",
                 "countsOK=\(countsOK) layoutMs=\(Int(tLayoutMs)) resizeMs=\(Int(tResizeMs))"
             )
+
+            // 9b. MosaicResizePlan exact parity with mosaicFrames + O(1)/O(log S) 60-frame live resize
+            let mosaicWithPlan = AssetGalleryLayout.computeMosaicWithPlan(
+                containerWidth: 1400, columns: 6, spacing: 14,
+                aspectRatios: ratios, pixelSizes: sizes, fastMosaicCacheKey: mosaicKey, count: n
+            )
+            let plan = mosaicWithPlan.plan
+            var parityOK = abs(plan.totalHeight(for: 1400) - mosaicWithPlan.result.totalHeight) < 0.5
+                && plan.totalHeight(for: 0) == 0
+            for testW in [CGFloat(920), CGFloat(1400), CGFloat(1800)] {
+                let fullAtW = AssetGalleryLayout.mosaicFrames(
+                    containerWidth: testW, columns: 6, unit: max(40, (testW - 14 * 5) / 6), spacing: 14,
+                    aspectRatios: ratios, pixelSizes: sizes, fastCacheKey: mosaicKey, count: n
+                )
+                if abs(plan.totalHeight(for: testW) - fullAtW.totalHeight) > 0.5 {
+                    parityOK = false
+                }
+                let sampleIndices = [0, 7, 133, 2500, n - 1]
+                let placed = plan.framesForIndices(sampleIndices, containerWidth: testW)
+                for idx in sampleIndices {
+                    let a = plan.frame(at: idx, containerWidth: testW)
+                    let b = fullAtW.frames[idx]
+                    let c = placed[idx] ?? .zero
+                    if abs(a.minX - b.minX) > 0.5 || abs(a.minY - b.minY) > 0.5
+                        || abs(a.width - b.width) > 0.5 || abs(a.height - b.height) > 0.5
+                        || abs(a.minY - c.minY) > 0.01 {
+                        parityOK = false
+                    }
+                }
+            }
+            let tMosaic0 = ProcessInfo.processInfo.systemUptime
+            var mosaicBands = 0
+            for step in 0..<60 {
+                let w = CGFloat(1400 - step * 15)
+                let liveH = plan.totalHeight(for: w) + 40
+                let liveY = plan.frame(at: n / 2, containerWidth: w).minY + 20
+                let band = plan.indicesInBand(low: liveY, high: liveY + 900, containerWidth: w)
+                if liveH > 0 && !band.isEmpty { mosaicBands += 1 }
+            }
+            let tMosaicResizeMs = (ProcessInfo.processInfo.systemUptime - tMosaic0) * 1000.0
+            TestRunner.check(
+                parityOK && mosaicBands == 60 && tMosaicResizeMs < 500.0,
+                "MosaicResizePlan matches mosaicFrames exactly and runs 60-frame 5,000-photo resize in O(log S) (\(Int(tMosaicResizeMs))ms)",
+                "parity=\(parityOK) bands=\(mosaicBands) ms=\(Int(tMosaicResizeMs))"
+            )
         }
 
         // 10. Fast window resize blank-canvas regression: 1-frame contentSize/contentOffset desync

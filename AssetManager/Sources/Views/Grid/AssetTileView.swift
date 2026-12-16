@@ -20,8 +20,8 @@ struct AssetTileView: View, Equatable {
     let previewTier: Int
     /// Passed in by `GridContent` so selecting/hovering only re-renders the 2 affected tiles.
     let isSelected: Bool
-    let isHovered: Bool
-    let hoveredStep: Int?
+    var isHovered: Bool = false
+    var hoveredStep: Int? = nil
     /// Passed in by `GridContent` so picking up/dropping a card or starting a glide only re-renders
     /// the affected tile(s) instead of invalidating all 80–200 mounted tiles.
     let isHidden: Bool
@@ -46,7 +46,7 @@ struct AssetTileView: View, Equatable {
     }
 
     init(item: AssetItem, library: LibraryStore, mosaicRole: Int? = nil,
-         previewTier: Int, isSelected: Bool, isHovered: Bool, hoveredStep: Int?,
+         previewTier: Int, isSelected: Bool, isHovered: Bool = false, hoveredStep: Int? = nil,
          isHidden: Bool = false, isInViewport: Bool, initialZone: TileLoadZone = .visible) {
         self.item = item
         self.library = library
@@ -252,6 +252,121 @@ struct AssetTileView: View, Equatable {
                 library.drag.noteDisplayedImage(img, for: item.id)
             }
         }
+    }
+}
+
+/// Observation-isolated hover chrome overlay over `AssetGalleryLayout`.
+/// Moving the pointer across cards only re-evaluates this single lightweight view instead of rebuilding
+/// `GridContent.body` and re-allocating 80–200 `BuiltTile`s on every card crossing.
+struct GridHoverOverlay: View {
+    let library: LibraryStore
+    private var dragController: GridDragController { library.drag }
+
+    var body: some View {
+        let hoveredID = dragController.hoveredID
+        let hoveredStep = dragController.hoveredStep
+        let draggingID = dragController.draggingID
+        let selectedIDs = library.selectedAssetIDs
+        let mode = library.viewMode
+        let isLiveResizing = library.isWindowLiveResizing
+
+        Group {
+            if let hoveredID,
+               draggingID == nil,
+               !isLiveResizing,
+               !dragController.hiddenIDs.contains(hoveredID),
+               !dragController.glideHidden.contains(hoveredID),
+               let cached = dragController.cachedLayout,
+               cached.key.listVersion == library.listVersion,
+               let idx = cached.indexByID[hoveredID],
+               idx < cached.result.frames.count {
+                let items = library.filteredAssets
+                if idx < items.count {
+                    let frame = cached.result.frames[idx]
+                    let item = items[idx]
+                    let isSelected = selectedIDs.contains(hoveredID)
+                    let mosaicRole: Int? = (mode == .mosaic && idx < cached.tileRoles.count)
+                        ? cached.tileRoles[idx]
+                        : nil
+
+                    if !isSelected {
+                        ZStack(alignment: .bottomLeading) {
+                            VStack {
+                                Spacer()
+                                HStack(spacing: 8) {
+                                    Text(library.displayName(for: item))
+                                        .font(StudioTheme.ui(11, weight: .medium))
+                                        .foregroundStyle(StudioTheme.textPrimary)
+                                        .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.trailing, mosaicRole != nil ? SizeStepMetrics.totalWidth : 0)
+                                .padding(.top, 18)
+                                .padding(.bottom, 7)
+                                .background(
+                                    LinearGradient(
+                                        stops: [
+                                            .init(color: Color.black.opacity(0.0), location: 0.0),
+                                            .init(color: Color.black.opacity(0.56), location: 0.52),
+                                            .init(color: Color.black.opacity(0.84), location: 1.0)
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                            }
+                        }
+                        .frame(width: frame.width, height: frame.height)
+                        .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                                .stroke(Color.white.opacity(0.16), lineWidth: 1)
+                        )
+                        .overlay(alignment: .bottomTrailing) {
+                            if let role = mosaicRole {
+                                HStack(spacing: SizeStepMetrics.spacing) {
+                                    SizeStepButton(symbol: "minus", enabled: role > 0, hovered: hoveredStep == -1)
+                                    SizeStepButton(symbol: "plus", enabled: role < 2, hovered: hoveredStep == 1)
+                                }
+                                .padding(.trailing, SizeStepMetrics.trailing)
+                                .padding(.bottom, SizeStepMetrics.bottom)
+                            }
+                        }
+                        .offset(x: frame.minX, y: frame.minY)
+                    } else if let role = mosaicRole {
+                        Color.clear
+                            .frame(width: frame.width, height: frame.height)
+                            .overlay(alignment: .bottomTrailing) {
+                                HStack(spacing: SizeStepMetrics.spacing) {
+                                    SizeStepButton(symbol: "minus", enabled: role > 0, hovered: hoveredStep == -1)
+                                    SizeStepButton(symbol: "plus", enabled: role < 2, hovered: hoveredStep == 1)
+                                }
+                                .padding(.leading, 18)
+                                .padding(.trailing, SizeStepMetrics.trailing)
+                                .padding(.top, 4)
+                                .padding(.bottom, SizeStepMetrics.bottom)
+                                .background(
+                                    LinearGradient(
+                                        stops: [
+                                            .init(color: Color.black.opacity(0.0), location: 0.0),
+                                            .init(color: Color.black.opacity(0.78), location: 0.34),
+                                            .init(color: Color.black.opacity(0.88), location: 1.0)
+                                        ],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard).inset(by: 1))
+                            .offset(x: frame.minX, y: frame.minY)
+                    }
+                }
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 

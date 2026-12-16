@@ -48,6 +48,7 @@ struct ZoomableImageScrollView: NSViewRepresentable {
         context.coordinator.scrollView = scrollView
         context.coordinator.imageView = imageView
         context.coordinator.lastAssetID = assetID
+        context.coordinator.lastAppliedImage = ObjectIdentifier(image)
         context.coordinator.isChromeless = isChromeless
         context.coordinator.startObserving(scrollView)
         return scrollView
@@ -59,33 +60,55 @@ struct ZoomableImageScrollView: NSViewRepresentable {
         context.coordinator.onToggleChromeless = onToggleChromeless
 
         if let imageView = context.coordinator.imageView {
-            if imageView.image !== image {
+            let imageID = ObjectIdentifier(image)
+            let imageChanged = context.coordinator.lastAppliedImage != imageID
+            if imageChanged || imageView.image !== image {
                 imageView.image = image
+                context.coordinator.lastAppliedImage = imageID
             }
             let targetSize = NSSize(width: max(1, contentSize.width), height: max(1, contentSize.height))
-            Self.applyLayout(to: imageView, targetSize: targetSize, rotationDegrees: rotationDegrees)
-            if !context.coordinator.isLiveMagnifying, scrollView.magnification <= 1.001 {
-                let constrained = scrollView.contentView.constrainBoundsRect(scrollView.contentView.bounds)
-                if abs(scrollView.contentView.bounds.origin.x - constrained.origin.x) > 0.25
-                    || abs(scrollView.contentView.bounds.origin.y - constrained.origin.y) > 0.25 {
-                    scrollView.contentView.scroll(to: constrained.origin)
+            let sizeChanged = abs(targetSize.width - context.coordinator.lastAppliedSize.width) > 0.01
+                || abs(targetSize.height - context.coordinator.lastAppliedSize.height) > 0.01
+            let rotationChanged = !context.coordinator.lastAppliedRotation.isFinite
+                || abs(rotationDegrees - context.coordinator.lastAppliedRotation) > 0.001
+            if sizeChanged || rotationChanged || imageChanged {
+                Self.applyLayout(to: imageView, targetSize: targetSize, rotationDegrees: rotationDegrees)
+                context.coordinator.lastAppliedSize = targetSize
+                context.coordinator.lastAppliedRotation = rotationDegrees
+                if !context.coordinator.isLiveMagnifying, scrollView.magnification <= 1.001 {
+                    let constrained = scrollView.contentView.constrainBoundsRect(scrollView.contentView.bounds)
+                    if abs(scrollView.contentView.bounds.origin.x - constrained.origin.x) > 0.25
+                        || abs(scrollView.contentView.bounds.origin.y - constrained.origin.y) > 0.25 {
+                        scrollView.contentView.scroll(to: constrained.origin)
+                    }
                 }
             }
 
             // Apply Core Image filters only when actively adjusting Quick Edit sliders (no blur-up jolt at handoff),
-            // and skip rebuilding CIFilter on zoom/resize frames when BCS parameters haven't changed.
+            // reusing one CIFilter instance instead of allocating a fresh one on every slider tick.
             let prevBCS = context.coordinator.lastFilterParams
             let bcsChanged = abs(prevBCS.0 - brightness) > 0.0005
                 || abs(prevBCS.1 - contrast) > 0.0005
                 || abs(prevBCS.2 - saturation) > 0.0005
             if bcsChanged {
                 context.coordinator.lastFilterParams = (brightness, contrast, saturation)
-                if abs(brightness) > 0.001 || abs(contrast - 1.0) > 0.001 || abs(saturation - 1.0) > 0.001,
-                   let color = CIFilter(name: "CIColorControls") {
-                    color.setValue(brightness, forKey: kCIInputBrightnessKey)
-                    color.setValue(contrast, forKey: kCIInputContrastKey)
-                    color.setValue(saturation, forKey: kCIInputSaturationKey)
-                    imageView.contentFilters = [color]
+                if abs(brightness) > 0.001 || abs(contrast - 1.0) > 0.001 || abs(saturation - 1.0) > 0.001 {
+                    let color: CIFilter?
+                    if let existing = context.coordinator.colorFilter {
+                        color = existing
+                    } else if let created = CIFilter(name: "CIColorControls") {
+                        created.name = "quickEditColor"
+                        context.coordinator.colorFilter = created
+                        color = created
+                    } else {
+                        color = nil
+                    }
+                    if let color {
+                        color.setValue(brightness, forKey: kCIInputBrightnessKey)
+                        color.setValue(contrast, forKey: kCIInputContrastKey)
+                        color.setValue(saturation, forKey: kCIInputSaturationKey)
+                        imageView.contentFilters = [color]
+                    }
                 } else if !imageView.contentFilters.isEmpty {
                     imageView.contentFilters = []
                 }
@@ -166,6 +189,10 @@ struct ZoomableImageScrollView: NSViewRepresentable {
         weak var scrollView: NSScrollView?
         var imageView: ClickableImageView?
         var lastAssetID: String = ""
+        var lastAppliedSize: NSSize = .zero
+        var lastAppliedRotation: Double = .nan
+        var lastAppliedImage: ObjectIdentifier? = nil
+        var colorFilter: CIFilter?
         var lastFilterParams: (Double, Double, Double) = (0, 1, 1)
         var isLiveMagnifying: Bool = false
         private var lastSliderSync: TimeInterval = 0

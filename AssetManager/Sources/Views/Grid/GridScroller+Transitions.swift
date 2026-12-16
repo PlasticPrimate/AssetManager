@@ -1,20 +1,20 @@
 import SwiftUI
 
 extension GridScroller {
-    /// Throttles rolling preheat updates during rapid scrollbar drags (~16/sec max instead of 275/sec)
-    /// while always firing a trailing update 60ms after scrolling stops so the exact resting screen
+    /// Throttles rolling preheat updates during rapid scrollbar drags (~30/sec max instead of 275/sec)
+    /// while always firing a trailing update 30ms after scrolling stops so the exact resting screen
     /// jumps straight to the front of the decode queue. Paused while the opaque Lightbox is open so
     /// stepping through full-res photos never triggers competing hidden-grid thumbnail decodes.
     func scheduleThrottledPreheat(offsetY: CGFloat) {
         guard library.lightboxAssetID == nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
         dragController.preheatTrailingTask?.cancel()
-        if now - dragController.lastPreheatTime >= 0.06 {
+        if now - dragController.lastPreheatTime >= 0.033 {
             dragController.lastPreheatTime = now
             updateRollingPreheat(offsetY: offsetY)
         }
         dragController.preheatTrailingTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(60))
+            try? await Task.sleep(for: .milliseconds(30))
             guard !Task.isCancelled, library.lightboxAssetID == nil else { return }
             dragController.lastPreheatTime = ProcessInfo.processInfo.systemUptime
             updateRollingPreheat(offsetY: dragController.scrollOffsetY)

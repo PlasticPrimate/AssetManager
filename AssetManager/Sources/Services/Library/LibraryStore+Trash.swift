@@ -91,18 +91,23 @@ extension LibraryStore {
     /// Live trashed assets currently present in the catalog.
     var trashedAssets: [AssetItem] {
         guard !trashedPaths.isEmpty else { return [] }
-        return allAssets.filter { trashedPaths.contains($0.id) }
+        rebuildLookupsIfNeeded()
+        var items: [AssetItem] = []
+        items.reserveCapacity(trashedPaths.count)
+        for path in trashedPaths {
+            if let item = cachedByID[path] {
+                items.append(item)
+            }
+        }
+        items.sort { $0.dateModified != $1.dateModified ? $0.dateModified > $1.dateModified : $0.id < $1.id }
+        return items
     }
 
     /// Live count of trashed assets currently present in the catalog.
     var trashedCount: Int {
         guard !trashedPaths.isEmpty else { return 0 }
         rebuildLookupsIfNeeded()
-        var count = 0
-        for path in trashedPaths where cachedByID[path] != nil {
-            count += 1
-        }
-        return count
+        return cachedTrashedCount
     }
 
     /// Live count of non-trashed assets for the sidebar `All Assets` row.
@@ -142,7 +147,9 @@ extension LibraryStore {
             return (item.id, item.url, st)
         }
         trashedPaths.formUnion(addedIDs)
-        persistTrashedPaths()
+        catalog.upsertTrashedRecords(
+            addedIDs.map { TrashedAssetRecord(path: $0, snapshot: trashedSnapshotsByPath[$0]) }
+        )
         if !inputs.isEmpty {
             let previous = trashFingerprintTask
             trashFingerprintTask = Task { @MainActor [weak self] in
@@ -160,7 +167,7 @@ extension LibraryStore {
                     guard !Task.isCancelled else { break }
                     guard self?.trashedSnapshotsByPath[id]?.contentHash == pending else { continue }
                     self?.trashedSnapshotsByPath[id] = snapshot
-                    self?.persistTrashedPaths()
+                    self?.catalog.upsertTrashedPath(id, snapshot: snapshot)
                     self?.onTrashSnapshotPersisted?(id)
                 }
             }
@@ -185,7 +192,7 @@ extension LibraryStore {
             guard let self else { return }
             self.trashedPaths.subtract(addedIDs)
             for id in addedIDs { self.trashedSnapshotsByPath.removeValue(forKey: id) }
-            self.persistTrashedPaths()
+            self.catalog.removeTrashedPaths(Array(addedIDs))
             self.showToast(
                 fresh.count == 1 ? "Restored from Trash" : "Restored \(fresh.count) items",
                 icon: "arrow.uturn.backward"
@@ -205,7 +212,7 @@ extension LibraryStore {
         guard !ids.isEmpty else { return }
         trashedPaths.subtract(ids)
         for id in ids { trashedSnapshotsByPath.removeValue(forKey: id) }
-        persistTrashedPaths()
+        catalog.removeTrashedPaths(Array(ids))
         let remaining = selectedAssetIDs.subtracting(ids)
         if remaining.isEmpty { clearSelection() } else { selectedAssetIDs = remaining }
         if let activeLB = lightboxAssetID, ids.contains(activeLB) {
@@ -221,9 +228,10 @@ extension LibraryStore {
         let items = trashedAssets
         guard !items.isEmpty else {
             if !trashedPaths.isEmpty {
+                let staleIDs = Array(trashedPaths)
                 trashedPaths.removeAll()
                 trashedSnapshotsByPath.removeAll()
-                persistTrashedPaths()
+                catalog.removeTrashedPaths(staleIDs)
             }
             return
         }
@@ -277,7 +285,7 @@ extension LibraryStore {
         for path in stale {
             trashedSnapshotsByPath.removeValue(forKey: path)
         }
-        persistTrashedPaths()
+        catalog.removeTrashedPaths(stale)
     }
 
     /// Resolves a filesystem path via POSIX `realpath`, returning `nil` if any component cannot be resolved.
@@ -549,18 +557,24 @@ extension LibraryStore {
         }.value
 
         if !outcome.removedIDs.isEmpty {
+            let removedList = Array(outcome.removedIDs)
             trashedPaths.subtract(outcome.removedIDs)
             for id in outcome.removedIDs { trashedSnapshotsByPath.removeValue(forKey: id) }
-            persistTrashedPaths()
+            catalog.removeTrashedPaths(removedList)
 
             let prevFavCount = favoritePaths.count
             favoritePaths.subtract(outcome.removedIDs)
             if favoritePaths.count != prevFavCount {
-                catalog.saveFavorites(favoritePaths)
+                catalog.removeFavorites(removedList)
             }
 
+            for id in outcome.removedIDs {
+                colorKeyByPath.removeValue(forKey: id)
+            }
+            catalog.deleteAssetColors(paths: removedList)
+
             allAssets.removeAll { outcome.removedIDs.contains($0.id) }
-            catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
+            catalog.deleteAssets(paths: removedList)
 
             let remainingSel = selectedAssetIDs.subtracting(outcome.removedIDs)
             if remainingSel.isEmpty { clearSelection() } else { selectedAssetIDs = remainingSel }

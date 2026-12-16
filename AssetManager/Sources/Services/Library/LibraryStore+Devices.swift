@@ -94,8 +94,7 @@ extension LibraryStore {
                 kind = deviceRoots.first?.kind ?? .local
             }
             let name = deviceDisplayName(for: devID, roots: sortedRoots, kind: kind)
-            let accessibleCount = sortedRoots.filter { isRootAccessible($0) }.count
-            let allOnline = accessibleCount == sortedRoots.count
+            let allOnline = sortedRoots.allSatisfy { isRootAccessible($0) }
             return StorageDevice(
                 id: devID,
                 name: name,
@@ -126,7 +125,9 @@ extension LibraryStore {
 
     func assetCount(forDevice deviceID: String) -> Int {
         rebuildLookupsIfNeeded()
-        return roots(forDevice: deviceID).reduce(0) { $0 + (cachedCountByRoot[$1.id] ?? 0) }
+        return roots.reduce(0) { sum, root in
+            effectiveDeviceID(for: root) == deviceID ? sum + (cachedCountByRoot[root.id] ?? 0) : sum
+        }
     }
 
     func assetCount(forFolder url: URL, fallback: Int = 0) -> Int {
@@ -243,12 +244,26 @@ extension LibraryStore {
         customNamesByPath[item.id] != nil
     }
 
+    /// Returns true if two asset lists differ in count or in any asset's `id` order,
+    /// short-circuiting on the first mismatch without allocating temporary `[String]` arrays.
+    nonisolated static func assetOrderChanged(from before: [AssetItem], to after: [AssetItem]) -> Bool {
+        guard before.count == after.count else { return true }
+        for idx in before.indices {
+            if before[idx].id != after[idx].id { return true }
+        }
+        return false
+    }
+
     /// Sort menu click. Choosing the active Alphabetical or Date option again flips its direction.
     func chooseSort(_ kind: SortKind) {
         // Replay the grid's fade-in only if the order on screen actually changed (not when clicking the
         // active Custom option, or switching to Custom for the first time, which keeps the current order).
-        let before = filteredAssets.map(\.id)
-        defer { if filteredAssets.map(\.id) != before { gridRevealToken += 1 } }
+        let before = filteredAssets
+        defer {
+            if Self.assetOrderChanged(from: before, to: filteredAssets) {
+                gridRevealToken += 1
+            }
+        }
         switch kind {
         case .alphabetical:
             if sortOrder.kind == .alphabetical {
@@ -280,7 +295,11 @@ extension LibraryStore {
             // Never arranged here: start from the full view's current order, so nothing jumps and
             // hidden search results aren't dropped.
             if (customOrderByView[currentViewKey] ?? []).isEmpty {
-                customOrderByView[currentViewKey] = filterAndSort(allAssets, ignoreSearch: true).map(\.id)
+                let isFilteredBySearch = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let fullView = isFilteredBySearch
+                    ? filterAndSort(allAssets, ignoreSearch: true)
+                    : before
+                customOrderByView[currentViewKey] = fullView.map(\.id)
                 persistCustomOrder()
                 markBoardChanged([.order])
             }
@@ -308,8 +327,10 @@ extension LibraryStore {
         }
 
         // Deduplicate order so a duplicate ID can never shift the visible slot iterator.
+        let existingOrder = customOrderByView[key] ?? fullViewIDs
         var seen = Set<String>()
-        var order = (customOrderByView[key] ?? fullViewIDs).filter { seen.insert($0).inserted }
+        seen.reserveCapacity(max(existingOrder.count, fullViewIDs.count))
+        var order = existingOrder.filter { seen.insert($0).inserted }
         let missing = fullViewIDs.filter { !seen.contains($0) }
         if !missing.isEmpty { order = missing + order }
 

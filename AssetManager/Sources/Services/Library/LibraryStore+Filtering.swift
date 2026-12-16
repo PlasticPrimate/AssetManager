@@ -120,11 +120,11 @@ extension LibraryStore {
     func replaceAssetURL(from oldURL: URL, to newURL: URL) {
         let oldPath = oldURL.path
         let newPath = newURL.path
-        if let idx = allAssets.firstIndex(where: { $0.url.path == oldPath }) {
+        if let idx = allAssets.firstIndex(where: { $0.id == oldPath }) {
             let old = allAssets[idx]
             // Invalidate any in-flight background scan for this root so it cannot revert the rename.
             scanGenerationByRoot[old.rootID, default: 0] += 1
-            allAssets[idx] = AssetItem(
+            let updated = AssetItem(
                 url: newURL,
                 rootID: old.rootID,
                 filename: newURL.lastPathComponent,
@@ -140,7 +140,8 @@ extension LibraryStore {
                 sourceTool: old.sourceTool,
                 metadataProbed: old.metadataProbed
             )
-            catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
+            allAssets[idx] = updated
+            catalog.renameAsset(oldPath: oldPath, newItem: updated)
         }
         if let virtualName = customNamesByPath.removeValue(forKey: oldPath) {
             customNamesByPath[newPath] = virtualName
@@ -148,15 +149,22 @@ extension LibraryStore {
         }
         if favoritePaths.remove(oldPath) != nil {
             favoritePaths.insert(newPath)
-            catalog.saveFavorites(favoritePaths)
+            catalog.removeFavorites([oldPath])
+            catalog.addFavorites([newPath])
             markBoardFavoritesChanged(forPaths: [oldPath, newPath])
         }
+        if let ck = colorKeyByPath.removeValue(forKey: oldPath) {
+            colorKeyByPath[newPath] = ck
+            catalog.renameAssetColor(oldPath: oldPath, newPath: newPath)
+        }
+        var movedCustomOrder = false
         for (viewKey, list) in customOrderByView {
             if list.contains(oldPath) {
                 customOrderByView[viewKey] = list.map { $0 == oldPath ? newPath : $0 }
+                movedCustomOrder = true
             }
         }
-        persistCustomOrder()
+        if movedCustomOrder { persistCustomOrder() }
         var movedColumns = false
         for (key, memory) in columnMemory {
             if let column = memory[oldPath] {
@@ -282,6 +290,19 @@ extension LibraryStore {
         cachedListVersion = -1
     }
 
+    static let filteredCacheMaxEntries = 16
+    static let filteredCacheMaxTotalItems = 120_000
+
+    func trimFilteredCacheLRU() {
+        while filteredCacheLRU.count > Self.filteredCacheMaxEntries {
+            filteredCacheLRU.removeLast()
+        }
+        var totalItems = filteredCacheLRU.reduce(0) { $0 + $1.items.count }
+        while filteredCacheLRU.count > 1 && totalItems > Self.filteredCacheMaxTotalItems {
+            totalItems -= filteredCacheLRU.removeLast().items.count
+        }
+    }
+
     var filteredAssets: [AssetItem] {
         // Subscribe only to inputs that can actually affect the active view/sort, so starring a photo
         // or editing a virtual folder while viewing another folder triggers zero grid rebuilds.
@@ -303,9 +324,7 @@ extension LibraryStore {
             )
             filteredCacheLRU.removeAll { $0.key == key }
             filteredCacheLRU.insert(FilteredCacheEntry(key: key, listVersion: listVersion, items: list), at: 0)
-            if filteredCacheLRU.count > 16 {
-                filteredCacheLRU.removeLast()
-            }
+            trimFilteredCacheLRU()
         }
         return list
     }
@@ -317,6 +336,13 @@ extension LibraryStore {
     func filterAndSort(_ source: [AssetItem], ignoreSearch: Bool = false) -> [AssetItem] {
         let base: [AssetItem]
         let hasTrash = !trashedPaths.isEmpty
+        // Use O(1)/O(k) cached indexes when filtering `allAssets` directly; fall back to scanning
+        // `source` for temporary caller-provided arrays (e.g. `previewMerged` during an initial scan).
+        let useIndexedLookups = source.count == allAssets.count && source.withUnsafeBufferPointer { sBuf in
+            allAssets.withUnsafeBufferPointer { aBuf in
+                sBuf.baseAddress == aBuf.baseAddress
+            }
+        }
         switch selection {
         case .allAssets:
             base = hasTrash ? source.filter { !trashedPaths.contains($0.id) } : source
@@ -324,22 +350,101 @@ extension LibraryStore {
             let cutoff = Date().addingTimeInterval(-7 * 24 * 3600)
             base = source.filter { $0.dateModified >= cutoff && (!hasTrash || !trashedPaths.contains($0.id)) }
         case .favorites:
-            base = source.filter { favoritePaths.contains($0.id) && (!hasTrash || !trashedPaths.contains($0.id)) }
+            if useIndexedLookups {
+                rebuildLookupsIfNeeded()
+                var items: [AssetItem] = []
+                items.reserveCapacity(favoritePaths.count)
+                for path in favoritePaths {
+                    if hasTrash && trashedPaths.contains(path) { continue }
+                    if let item = cachedByID[path] {
+                        items.append(item)
+                    }
+                }
+                base = items
+            } else {
+                base = source.filter { favoritePaths.contains($0.id) && (!hasTrash || !trashedPaths.contains($0.id)) }
+            }
         case .trash:
-            base = hasTrash ? source.filter { trashedPaths.contains($0.id) } : []
+            if !hasTrash {
+                base = []
+            } else if useIndexedLookups {
+                rebuildLookupsIfNeeded()
+                var items: [AssetItem] = []
+                items.reserveCapacity(trashedPaths.count)
+                for path in trashedPaths {
+                    if let item = cachedByID[path] {
+                        items.append(item)
+                    }
+                }
+                base = items
+            } else {
+                base = source.filter { trashedPaths.contains($0.id) }
+            }
         case .downloads, .settings:
             base = []
         case .libraryFolder(let folderID):
             let paths = recursiveAssetPaths(forLibraryFolder: folderID)
-            base = source.filter { paths.contains($0.id) && (!hasTrash || !trashedPaths.contains($0.id)) }
+            if useIndexedLookups {
+                rebuildLookupsIfNeeded()
+                var items: [AssetItem] = []
+                items.reserveCapacity(paths.count)
+                for path in paths {
+                    if hasTrash && trashedPaths.contains(path) { continue }
+                    if let item = cachedByID[path] {
+                        items.append(item)
+                    }
+                }
+                base = items
+            } else {
+                base = source.filter { paths.contains($0.id) && (!hasTrash || !trashedPaths.contains($0.id)) }
+            }
         case .device(let deviceID):
-            let rootIDs = Set(roots(forDevice: deviceID).map(\.id))
-            base = source.filter { rootIDs.contains($0.rootID) && (!hasTrash || !trashedPaths.contains($0.id)) }
+            let deviceRoots = roots(forDevice: deviceID)
+            if useIndexedLookups {
+                rebuildLookupsIfNeeded()
+                var items: [AssetItem] = []
+                for root in deviceRoots {
+                    guard let rootItems = cachedAssetsByRoot[root.id] else { continue }
+                    if hasTrash {
+                        for item in rootItems where !trashedPaths.contains(item.id) {
+                            items.append(item)
+                        }
+                    } else {
+                        items.append(contentsOf: rootItems)
+                    }
+                }
+                base = items
+            } else {
+                let rootIDs = Set(deviceRoots.map(\.id))
+                base = source.filter { rootIDs.contains($0.rootID) && (!hasTrash || !trashedPaths.contains($0.id)) }
+            }
         case .root(let rootID):
-            base = source.filter { $0.rootID == rootID && (!hasTrash || !trashedPaths.contains($0.id)) }
-        case .folder(let folderURL, _):
+            if useIndexedLookups {
+                rebuildLookupsIfNeeded()
+                let rootItems = cachedAssetsByRoot[rootID] ?? []
+                base = hasTrash ? rootItems.filter { !trashedPaths.contains($0.id) } : rootItems
+            } else {
+                base = source.filter { $0.rootID == rootID && (!hasTrash || !trashedPaths.contains($0.id)) }
+            }
+        case .folder(let folderURL, let rootID):
             let prefix = folderURL.path.hasSuffix("/") ? folderURL.path : folderURL.path + "/"
-            base = source.filter { $0.id.hasPrefix(prefix) && (!hasTrash || !trashedPaths.contains($0.id)) }
+            if useIndexedLookups {
+                rebuildLookupsIfNeeded()
+                let owningRootID: UUID? = {
+                    if roots.contains(where: { $0.id == rootID }) { return rootID }
+                    let norm = StorageDeviceResolver.normalizePath(folderURL.path)
+                    return roots.first(where: { StorageDeviceResolver.isPath(norm, inside: $0.path) })?.id
+                }()
+                let pool: [AssetItem]
+                if let ownerID = owningRootID {
+                    pool = cachedAssetsByRoot[ownerID] ?? []
+                } else {
+                    pool = source
+                }
+                base = pool.filter { $0.id.hasPrefix(prefix) && (!hasTrash || !trashedPaths.contains($0.id)) }
+            } else {
+                base = source.filter { $0.id.hasPrefix(prefix) && (!hasTrash || !trashedPaths.contains($0.id)) }
+            }
         }
 
         let q = ignoreSearch ? "" : searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -44,29 +44,51 @@ extension LibraryStore {
         scheduleBoardWrite(key)
     }
 
+    /// Only network/external folders can be edited concurrently by another Mac; local SSD folders
+    /// skip the 4-second periodic poll (they still sync on open/focus and write on edits).
+    nonisolated static func shouldPollBoardPeriodically(for rootKind: StorageKind?) -> Bool {
+        rootKind != .local
+    }
+
+    private static func parentDirectoryPath(of normalizedPath: String) -> String {
+        guard let slash = normalizedPath.lastIndex(of: "/") else { return "" }
+        if slash == normalizedPath.startIndex { return "/" }
+        return StorageDeviceResolver.normalizePath(String(normalizedPath[..<slash]))
+    }
+
     /// Marks `.favorites` changed in `.board/` for every real folder (owning root + direct parent folder)
     /// containing any of `paths` so favorites travel with moved folders and sync across Macs.
     func markBoardFavoritesChanged(forPaths paths: [String]) {
-        guard !paths.isEmpty else { return }
+        guard !paths.isEmpty, !roots.isEmpty else { return }
+        let normalizedRoots: [(idString: String, path: String, prefix: String)] = roots.map { root in
+            let rp = StorageDeviceResolver.normalizePath(root.path)
+            let prefix = rp == "/" ? "/" : rp + "/"
+            return (root.id.uuidString, rp, prefix)
+        }
         var keys = Set<String>()
         for rawPath in paths {
             let normalized = StorageDeviceResolver.normalizePath(rawPath)
-            let parentDir = StorageDeviceResolver.normalizePath(
-                URL(fileURLWithPath: normalized).deletingLastPathComponent().path
-            )
-            if let root = roots.first(where: {
-                let rp = StorageDeviceResolver.normalizePath($0.path)
-                return normalized == rp || StorageDeviceResolver.isPath(normalized, inside: rp)
+            let parentDir = Self.parentDirectoryPath(of: normalized)
+            if let root = normalizedRoots.first(where: {
+                normalized == $0.path || normalized.hasPrefix($0.prefix)
             }) {
-                let rootPath = StorageDeviceResolver.normalizePath(root.path)
-                keys.insert("root:\(root.id.uuidString)")
-                if parentDir != rootPath && StorageDeviceResolver.isPath(parentDir, inside: rootPath) {
+                keys.insert("root:\(root.idString)")
+                if parentDir != root.path && parentDir.hasPrefix(root.prefix) {
                     keys.insert("folder:\(parentDir)")
                 }
             }
         }
-        for key in keys {
-            markBoardChanged([.favorites], key: key)
+        var touchedKeys: [String] = []
+        touchedKeys.reserveCapacity(keys.count)
+        for key in keys where boardFolder(for: key) != nil {
+            let stamp = nextBoardStamp()
+            boardStamps[key, default: [:]][BoardKind.favorites.rawValue] = stamp
+            touchedKeys.append(key)
+        }
+        guard !touchedKeys.isEmpty else { return }
+        persistBoardStamps()
+        for key in touchedKeys {
+            scheduleBoardWrite(key)
         }
     }
 
@@ -150,17 +172,19 @@ extension LibraryStore {
     func startBoardSync() {
         boardTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard NSApp?.isActive ?? false else { return }
-                self?.syncBoard(forceRead: false)
+                guard NSApp?.isActive ?? false, let self else { return }
+                guard Self.shouldPollBoardPeriodically(for: self.boardRoot(for: self.currentViewKey)?.kind) else { return }
+                self.syncBoard(forceRead: false)
             }
         }
+        boardTimer?.tolerance = 1.5
         appActiveObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            // Force a fresh board read and check local bookmarks on app focus so folders moved in
-            // Finder while the app was in the background update right away.
+            // Check local bookmarks and poll `.board/` metadata on app focus so folders moved in
+            // Finder or edited on another Mac update right away without re-reading unchanged JSON.
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.remapRemountedVolumesAsync()
-                self.syncBoard(forceRead: true)
+                self.syncBoard(forceRead: false)
             }
         }
     }
@@ -256,8 +280,11 @@ extension LibraryStore {
                 next.insert(full(relPath))
             }
             if next != favoritePaths {
+                let added = Array(next.subtracting(favoritePaths))
+                let removed = Array(favoritePaths.subtracting(next))
                 favoritePaths = next
-                catalog.saveFavorites(favoritePaths)
+                catalog.addFavorites(added)
+                catalog.removeFavorites(removed)
                 changedOnScreen = changedOnScreen || key == currentViewKey || selection == .favorites
             }
         }

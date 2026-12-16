@@ -3292,5 +3292,70 @@ struct AssetManagerTestMain {
         } catch {
             TestRunner.check(false, "Multi-drive scan progress test setup", "\(error)")
         }
+
+        // 38. Stage 2 efficiency invariants: subfolder-scoped refresh, FSEvents non-asset filter, SMB-only 4s polling
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-subtree-\(UUID().uuidString)")
+            let rootDir = tmp.appendingPathComponent("Root", isDirectory: true)
+            let dirA = rootDir.appendingPathComponent("Alpha", isDirectory: true)
+            let dirB = rootDir.appendingPathComponent("Beta", isDirectory: true)
+            let catDir = tmp.appendingPathComponent("cat", isDirectory: true)
+            try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: catDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            let pngBuf = NSMutableData()
+            let dest = CGImageDestinationCreateWithData(pngBuf, "public.png" as CFString, 1, nil)!
+            CGImageDestinationAddImage(dest, ctx.makeImage()!, nil)
+            CGImageDestinationFinalize(dest)
+            let pngData = pngBuf as Data
+
+            try pngData.write(to: dirA.appendingPathComponent("a1.png"))
+            try pngData.write(to: dirB.appendingPathComponent("b1.png"))
+
+            let suiteName = "am.test.subtree.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suiteName)!
+            defer { defs.removePersistentDomain(forName: suiteName) }
+
+            let lib = LibraryStore(catalog: CatalogStore(directory: catDir, userDefaults: defs), startMonitoring: false)
+            let root = StorageRoot(storedID: UUID(), name: "Root", path: rootDir.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)
+            lib.roots = [root]
+            await lib.refresh(roots: [root])
+            let initialCount = lib.allAssets.count
+
+            // Add a new file in Alpha AND another in Beta, then call refresh(containing:) ONLY for Alpha:
+            // Alpha's new file must appear while Beta's untouched disk change is NOT scanned yet!
+            let a2 = dirA.appendingPathComponent("a2.png")
+            try pngData.write(to: a2)
+            try pngData.write(to: dirB.appendingPathComponent("b2.png"))
+            await lib.refresh(containing: a2)
+
+            let hasA2 = lib.allAssets.contains { $0.filename == "a2.png" }
+            let hasB1 = lib.allAssets.contains { $0.filename == "b1.png" }
+            let skippedB2 = !lib.allAssets.contains { $0.filename == "b2.png" }
+            let alphaNode = lib.subfoldersByRoot[root.id]?.first { $0.name == "Alpha" }
+
+            let fileFlag = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile)
+            let dirFlag = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir)
+            let fseventsOK = LocalFolderWatcher.shouldIgnoreFileEvent(path: "/tmp/notes.txt", flags: fileFlag)
+                && LocalFolderWatcher.shouldIgnoreFileEvent(path: "/tmp/download.part", flags: fileFlag)
+                && !LocalFolderWatcher.shouldIgnoreFileEvent(path: "/tmp/photo.png", flags: fileFlag)
+                && !LocalFolderWatcher.shouldIgnoreFileEvent(path: "/tmp/sidecar.json", flags: fileFlag)
+                && !LocalFolderWatcher.shouldIgnoreFileEvent(path: "/tmp/NewFolder.txt", flags: dirFlag)
+
+            let boardPollOK = !LibraryStore.shouldPollBoardPeriodically(for: .local)
+                && LibraryStore.shouldPollBoardPeriodically(for: .smb)
+
+            TestRunner.check(
+                initialCount == 2 && hasA2 && hasB1 && skippedB2 && alphaNode?.itemCount == 2 && fseventsOK && boardPollOK,
+                "Subfolder-scoped refresh scans only the target subfolder, FSEvents ignores non-asset noise, and 4s .board polling skips local roots",
+                "init=\(initialCount) a2=\(hasA2) b1=\(hasB1) skipB2=\(skippedB2) alphaCnt=\(alphaNode?.itemCount ?? -1) fs=\(fseventsOK) poll=\(boardPollOK)"
+            )
+        } catch {
+            TestRunner.check(false, "Subfolder refresh / Stage 2 test setup", "\(error)")
+        }
     }
 }

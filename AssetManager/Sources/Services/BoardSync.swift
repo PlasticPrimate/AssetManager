@@ -60,10 +60,8 @@ enum BoardIO {
 
     /// Reads every Mac's file in the folder. Nothing if the folder isn't there (the NAS is offline).
     static func read(folder: URL) -> [String: BoardFile] {
-        var isDir: ObjCBool = false
         let dir = folder.appendingPathComponent(folderName, isDirectory: true)
-        guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue,
-              let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return [:] }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return [:] }
         var files: [String: BoardFile] = [:]
         for name in names where name.hasSuffix(".json") && !name.hasPrefix(".") {
             guard let data = try? Data(contentsOf: dir.appendingPathComponent(name)),
@@ -89,13 +87,13 @@ enum BoardIO {
             return BoardPollResult(folderReachable: false, hasOwnFile: false, files: [:], metas: [:])
         }
         let dir = folder.appendingPathComponent(folderName, isDirectory: true)
-        var boardIsDir: ObjCBool = false
-        guard fm.fileExists(atPath: dir.path, isDirectory: &boardIsDir), boardIsDir.boolValue,
-              let urls = try? fm.contentsOfDirectory(
-                  at: dir,
-                  includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-                  options: []
-              ) else {
+        // Call `contentsOfDirectory` directly without a preceding `fileExists` stat so missing `.board/`
+        // folders fail in 1 SMB round-trip instead of 2 (while non-directory `.board` returns ENOTDIR).
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: []
+        ) else {
             return BoardPollResult(folderReachable: true, hasOwnFile: false, files: [:], metas: [:])
         }
 

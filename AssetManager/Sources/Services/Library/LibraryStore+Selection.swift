@@ -11,13 +11,33 @@ enum MarqueeSelectionMode {
 extension LibraryStore {
     // MARK: - Multi-Selection
 
-    /// Selected items in the current view's display order (O(1) for single select, O(N) for multi).
+    /// Selected items in the current view's display order (O(1) for single select, O(k log k) when layout index is cached).
     var selectedAssets: [AssetItem] {
         guard !selectedAssetIDs.isEmpty else { return [] }
         if selectedAssetIDs.count == 1, let only = selectedAsset {
             return [only]
         }
         let ids = selectedAssetIDs
+        let indexByID: [String: Int]?
+        if let cached = drag.cachedLayout, cached.key.listVersion == listVersion {
+            indexByID = cached.indexByID
+        } else if let inputs = drag.cachedInputs, inputs.listVersion == listVersion {
+            indexByID = inputs.indexByID
+        } else {
+            indexByID = nil
+        }
+        if let indexByID, ids.count * 4 < indexByID.count {
+            rebuildLookupsIfNeeded()
+            var pairs: [(index: Int, item: AssetItem)] = []
+            pairs.reserveCapacity(ids.count)
+            for id in ids {
+                if let idx = indexByID[id], let item = cachedByID[id] {
+                    pairs.append((idx, item))
+                }
+            }
+            pairs.sort { $0.index < $1.index }
+            return pairs.map(\.item)
+        }
         return filteredAssets.filter { ids.contains($0.id) }
     }
 
@@ -162,12 +182,12 @@ extension LibraryStore {
         if allFav {
             let removed = items.map(\.id)
             for p in removed { favoritePaths.remove(p) }
-            catalog.saveFavorites(favoritePaths)
+            catalog.removeFavorites(removed)
             markBoardFavoritesChanged(forPaths: removed)
             showToast("Removed \(removed.count) items from \(favTitle)", icon: "star", undoLabel: "Undo") { [weak self] in
                 guard let self else { return }
                 for p in removed { self.favoritePaths.insert(p) }
-                self.catalog.saveFavorites(self.favoritePaths)
+                self.catalog.addFavorites(removed)
                 self.markBoardFavoritesChanged(forPaths: removed)
                 self.showToast("Restored \(removed.count) items to \(favTitle)", icon: "star.fill")
             }
@@ -175,12 +195,12 @@ extension LibraryStore {
             let added = items.map(\.id).filter { !favoritePaths.contains($0) }
             guard !added.isEmpty else { return }
             for p in added { favoritePaths.insert(p) }
-            catalog.saveFavorites(favoritePaths)
+            catalog.addFavorites(added)
             markBoardFavoritesChanged(forPaths: added)
             showToast("Added \(added.count) items to \(favTitle)", icon: "star.fill", undoLabel: "Undo") { [weak self] in
                 guard let self else { return }
                 for p in added { self.favoritePaths.remove(p) }
-                self.catalog.saveFavorites(self.favoritePaths)
+                self.catalog.removeFavorites(added)
                 self.markBoardFavoritesChanged(forPaths: added)
                 self.showToast("Removed \(added.count) items from \(favTitle)", icon: "star")
             }
@@ -199,12 +219,12 @@ extension LibraryStore {
             return
         }
         for p in added { favoritePaths.insert(p) }
-        catalog.saveFavorites(favoritePaths)
+        catalog.addFavorites(added)
         markBoardFavoritesChanged(forPaths: added)
         showToast("Added \(added.count) items to \(favTitle)", icon: "star.fill", undoLabel: "Undo") { [weak self] in
             guard let self else { return }
             for p in added { self.favoritePaths.remove(p) }
-            self.catalog.saveFavorites(self.favoritePaths)
+            self.catalog.removeFavorites(added)
             self.markBoardFavoritesChanged(forPaths: added)
             self.showToast("Removed \(added.count) items from \(favTitle)", icon: "star")
         }

@@ -96,20 +96,33 @@ extension LibraryStore {
         libraryFolders.filter { $0.parentID == parentID }
     }
 
+    private func libraryFolderHierarchy() -> (byID: [UUID: LibraryFolder], childrenByParent: [UUID?: [LibraryFolder]]) {
+        var byID: [UUID: LibraryFolder] = [:]
+        byID.reserveCapacity(libraryFolders.count)
+        var childrenByParent: [UUID?: [LibraryFolder]] = [:]
+        for folder in libraryFolders {
+            byID[folder.id] = folder
+            childrenByParent[folder.parentID, default: []].append(folder)
+        }
+        return (byID, childrenByParent)
+    }
+
     func flattenedLibraryFolders() -> [(folder: LibraryFolder, depth: Int)] {
+        let (byID, childrenByParent) = libraryFolderHierarchy()
         var result: [(folder: LibraryFolder, depth: Int)] = []
+        result.reserveCapacity(libraryFolders.count)
         var visited = Set<UUID>()
 
         func appendBranch(_ folder: LibraryFolder, depth: Int) {
             guard visited.insert(folder.id).inserted else { return }
             result.append((folder, depth))
-            for child in childLibraryFolders(of: folder.id) {
+            for child in childrenByParent[folder.id] ?? [] {
                 appendBranch(child, depth: depth + 1)
             }
         }
 
         for item in topLevelLibraryItems {
-            if case .folder(let id) = item, let folder = libraryFolder(withID: id) {
+            if case .folder(let id) = item, let folder = byID[id] {
                 appendBranch(folder, depth: 0)
             }
         }
@@ -141,15 +154,16 @@ extension LibraryStore {
     }
 
     func recursiveAssetPaths(forLibraryFolder folderID: UUID) -> Set<String> {
+        let (byID, childrenByParent) = libraryFolderHierarchy()
         var paths = Set<String>()
         var visited = Set<UUID>()
 
         func collect(_ id: UUID) {
-            guard visited.insert(id).inserted, let folder = libraryFolder(withID: id) else { return }
+            guard visited.insert(id).inserted, let folder = byID[id] else { return }
             for path in folder.assetPaths {
                 paths.insert(path)
             }
-            for child in libraryFolders where child.parentID == id {
+            for child in childrenByParent[id] ?? [] {
                 collect(child.id)
             }
         }
@@ -275,21 +289,22 @@ extension LibraryStore {
     }
 
     func deleteLibraryFolder(_ folderID: UUID) {
-        guard let target = libraryFolder(withID: folderID) else { return }
+        let (byID, childrenByParent) = libraryFolderHierarchy()
+        guard let target = byID[folderID] else { return }
 
         var toDelete = Set<UUID>()
         func collect(_ id: UUID) {
             guard toDelete.insert(id).inserted else { return }
-            for child in libraryFolders where child.parentID == id {
+            for child in childrenByParent[id] ?? [] {
                 collect(child.id)
             }
         }
         collect(folderID)
 
+        let deletedKeys = Set(toDelete.map { LibrarySidebarItemID.folder($0).persistenceKey })
         let removedFolders = libraryFolders.filter { toDelete.contains($0.id) }
         let removedOrderPositions: [(key: String, index: Int)] = libraryTopLevelOrder.enumerated().compactMap { idx, key in
-            let deletedKeys = Set(toDelete.map { LibrarySidebarItemID.folder($0).persistenceKey })
-            return deletedKeys.contains(key) ? (key, idx) : nil
+            deletedKeys.contains(key) ? (key, idx) : nil
         }
         let previousSelection = selection
         let wasSelected: Bool
@@ -300,7 +315,6 @@ extension LibraryStore {
         }
 
         libraryFolders.removeAll { toDelete.contains($0.id) }
-        let deletedKeys = Set(toDelete.map { LibrarySidebarItemID.folder($0).persistenceKey })
         libraryTopLevelOrder.removeAll { deletedKeys.contains($0) }
         expandedLibraryFolderIDs.subtract(toDelete)
         if wasSelected {
@@ -359,17 +373,25 @@ extension LibraryStore {
     func removeAsset(_ assetPath: String, fromLibraryFolder folderID: UUID) {
         guard let target = libraryFolder(withID: folderID) else { return }
 
+        var indexByID: [UUID: Int] = [:]
+        indexByID.reserveCapacity(libraryFolders.count)
+        var childrenByParent: [UUID?: [UUID]] = [:]
+        for (idx, folder) in libraryFolders.enumerated() {
+            indexByID[folder.id] = idx
+            childrenByParent[folder.parentID, default: []].append(folder.id)
+        }
+
         var affectedIDs: [UUID] = []
         var visited = Set<UUID>()
         func collect(_ id: UUID) {
             guard visited.insert(id).inserted else { return }
-            if let idx = libraryFolders.firstIndex(where: { $0.id == id }),
+            if let idx = indexByID[id],
                libraryFolders[idx].assetPaths.contains(assetPath) {
                 affectedIDs.append(id)
                 libraryFolders[idx].assetPaths.removeAll { $0 == assetPath }
             }
-            for child in libraryFolders where child.parentID == id {
-                collect(child.id)
+            for childID in childrenByParent[id] ?? [] {
+                collect(childID)
             }
         }
         collect(folderID)
@@ -396,12 +418,12 @@ extension LibraryStore {
             return
         }
         favoritePaths.insert(assetPath)
-        catalog.saveFavorites(favoritePaths)
+        catalog.addFavorites([assetPath])
         markBoardFavoritesChanged(forPaths: [assetPath])
         showToast("Added to \(favTitle)", icon: "star.fill", undoLabel: "Undo") { [weak self] in
             guard let self else { return }
             self.favoritePaths.remove(assetPath)
-            self.catalog.saveFavorites(self.favoritePaths)
+            self.catalog.removeFavorites([assetPath])
             self.markBoardFavoritesChanged(forPaths: [assetPath])
             self.showToast("Removed from \(favTitle)", icon: "star")
         }

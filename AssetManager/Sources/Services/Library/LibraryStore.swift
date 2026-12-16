@@ -39,6 +39,7 @@ final class LibraryStore {
     var roots: [StorageRoot] = [] {
         didSet {
             devicesVersion &+= 1
+            rootsContentVersion &+= 1
             invalidateFilteredData()
             syncLocalFolderWatcher()
         }
@@ -50,7 +51,11 @@ final class LibraryStore {
     }
     var subfoldersByRoot: [UUID: [FolderNode]] = [:]
     var allAssets: [AssetItem] = [] {
-        didSet { invalidateFilteredData(); assetsVersion &+= 1 }
+        didSet {
+            invalidateFilteredData()
+            allAssetsContentVersion &+= 1
+            assetsVersion &+= 1
+        }
     }
     var favoritePaths: Set<String> = [] {
         didSet {
@@ -63,6 +68,7 @@ final class LibraryStore {
     var trashedPaths: Set<String> = [] {
         didSet {
             invalidateFilteredData()
+            trashedContentVersion &+= 1
             assetsVersion &+= 1
         }
     }
@@ -424,10 +430,17 @@ final class LibraryStore {
     @ObservationIgnored var cachedListVersion = -1
     @ObservationIgnored var cachedList: [AssetItem] = []
     @ObservationIgnored var assetsVersion = 0
-    @ObservationIgnored var cachedLookupVersion = -1
+    @ObservationIgnored var allAssetsContentVersion = 0
+    @ObservationIgnored var trashedContentVersion = 0
+    @ObservationIgnored var rootsContentVersion = 0
+    @ObservationIgnored var lookupAllAssetsVersion = -1
+    @ObservationIgnored var lookupCountsVersion: (Int, Int, Int) = (-1, -1, -1)
     @ObservationIgnored var cachedByID: [String: AssetItem] = [:]
+    @ObservationIgnored var cachedAssetsByRoot: [UUID: [AssetItem]] = [:]
+    @ObservationIgnored var cachedAssetsByParentFolder: [String: [AssetItem]] = [:]
     @ObservationIgnored var cachedCountByRoot: [UUID: Int] = [:]
     @ObservationIgnored var cachedCountByFolder: [String: Int] = [:]
+    @ObservationIgnored var cachedTrashedCount = 0
     @ObservationIgnored var favoriteCountVersion = 0
     @ObservationIgnored var cachedFavoriteCountKey: (Int, Int) = (-1, -1)
     @ObservationIgnored var cachedFavoriteCount = 0
@@ -443,9 +456,56 @@ final class LibraryStore {
 
     func rebuildLookupsIfNeeded() {
         _ = allAssets // keep screens that read the lookups updating when files change
-        guard cachedLookupVersion != assetsVersion else { return }
-        var byID: [String: AssetItem] = [:]
+        _ = trashedPaths
+        if lookupAllAssetsVersion != allAssetsContentVersion {
+            var byID: [String: AssetItem] = [:]
+            var byRoot: [UUID: [AssetItem]] = [:]
+            var byParent: [String: [AssetItem]] = [:]
+            byID.reserveCapacity(allAssets.count)
+            byRoot.reserveCapacity(roots.count)
+            for item in allAssets {
+                let path = item.id
+                byID[path] = item
+                byRoot[item.rootID, default: []].append(item)
+                if let slash = path.lastIndex(of: "/"), slash > path.startIndex {
+                    let parent = String(path[..<slash])
+                    byParent[parent, default: []].append(item)
+                }
+            }
+            cachedByID = byID
+            cachedAssetsByRoot = byRoot
+            cachedAssetsByParentFolder = byParent
+            lookupAllAssetsVersion = allAssetsContentVersion
+        }
+
+        let countsKey = (allAssetsContentVersion, trashedContentVersion, rootsContentVersion)
+        guard lookupCountsVersion != countsKey else { return }
+
         var counts: [UUID: Int] = [:]
+        counts.reserveCapacity(cachedAssetsByRoot.count)
+        for (rootID, items) in cachedAssetsByRoot where !items.isEmpty {
+            counts[rootID] = items.count
+        }
+
+        var trashedCountTotal = 0
+        var trashedByParent: [String: Int] = [:]
+        if !trashedPaths.isEmpty {
+            for path in trashedPaths {
+                guard let item = cachedByID[path] else { continue }
+                trashedCountTotal += 1
+                let next = (counts[item.rootID] ?? 0) - 1
+                if next > 0 {
+                    counts[item.rootID] = next
+                } else {
+                    counts.removeValue(forKey: item.rootID)
+                }
+                if let slash = path.lastIndex(of: "/"), slash > path.startIndex {
+                    let parent = String(path[..<slash])
+                    trashedByParent[parent, default: 0] += 1
+                }
+            }
+        }
+
         var rootPathByID: [UUID: String] = [:]
         var rootPrefixByID: [UUID: String] = [:]
         for root in roots {
@@ -453,44 +513,31 @@ final class LibraryStore {
             rootPathByID[root.id] = norm
             rootPrefixByID[root.id] = norm + "/"
         }
-        byID.reserveCapacity(allAssets.count)
-        // Aggregate direct parent folder counts first, then propagate up ancestor chains once per
-        // unique folder instead of allocating `depth * N` ancestor Strings on the main thread.
-        var directByParent: [String: (rootID: UUID, count: Int)] = [:]
-        for item in allAssets {
-            let path = item.id
-            byID[path] = item
-            if trashedPaths.contains(path) { continue }
-            counts[item.rootID, default: 0] += 1
-            if let slash = path.lastIndex(of: "/"), slash > path.startIndex {
-                let parent = String(path[..<slash])
-                if var existing = directByParent[parent] {
-                    existing.count += 1
-                    directByParent[parent] = existing
-                } else {
-                    directByParent[parent] = (item.rootID, 1)
-                }
-            }
-        }
+
+        // Propagate active direct parent folder counts up ancestor chains once per unique folder.
         var folderCounts: [String: Int] = [:]
-        for (parent, info) in directByParent {
-            guard let rootPath = rootPathByID[info.rootID],
-                  let rootPrefix = rootPrefixByID[info.rootID] else { continue }
+        for (parent, items) in cachedAssetsByParentFolder {
+            let activeCount = items.count - (trashedByParent[parent] ?? 0)
+            guard activeCount > 0,
+                  let rootID = items.first?.rootID,
+                  let rootPath = rootPathByID[rootID],
+                  let rootPrefix = rootPrefixByID[rootID] else { continue }
             var cursor = parent[...]
             var guardDepth = 0
             while guardDepth < 64 {
                 if cursor == rootPath[...] { break }
                 if !cursor.hasPrefix(rootPrefix) { break }
-                folderCounts[String(cursor), default: 0] += info.count
+                folderCounts[String(cursor), default: 0] += activeCount
                 guard let slash = cursor.lastIndex(of: "/"), slash > cursor.startIndex else { break }
                 cursor = cursor[..<slash]
                 guardDepth += 1
             }
         }
-        cachedByID = byID
+
         cachedCountByRoot = counts
         cachedCountByFolder = folderCounts
-        cachedLookupVersion = assetsVersion
+        cachedTrashedCount = trashedCountTotal
+        lookupCountsVersion = countsKey
     }
     var activeToast: ToastNotice?
     var orderSaveTask: Task<Void, Never>?
@@ -558,7 +605,26 @@ final class LibraryStore {
     @ObservationIgnored nonisolated(unsafe) var volumeObservers: [NSObjectProtocol] = []
     @ObservationIgnored nonisolated(unsafe) var appActiveObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) var localFolderWatcher: LocalFolderWatcher?
+    @ObservationIgnored nonisolated(unsafe) var memoryPressureSource: DispatchSourceMemoryPressure?
     @ObservationIgnored var isMonitoringEnabled = false
+
+    func handleMemoryPressure(critical: Bool) {
+        if critical {
+            filteredCacheLRU.removeAll(keepingCapacity: false)
+        } else {
+            let activeKey = FilteredCacheKey(
+                dataVersion: dataVersion,
+                viewKey: currentViewKey,
+                sortOrder: sortOrder,
+                searchQuery: ""
+            )
+            if let current = filteredCacheLRU.first(where: { $0.key == activeKey }) {
+                filteredCacheLRU = [current]
+            } else {
+                filteredCacheLRU.removeAll(keepingCapacity: false)
+            }
+        }
+    }
 
     init(catalog: CatalogStore = CatalogStore(), startMonitoring: Bool = true) {
         self.catalog = catalog
@@ -567,6 +633,16 @@ final class LibraryStore {
                 self?.showToast("Couldn't save changes to catalog", icon: "exclamationmark.triangle", isError: true)
             }
         }
+
+        let pressureSource = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        pressureSource.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let source = self.memoryPressureSource else { return }
+                self.handleMemoryPressure(critical: source.data.contains(.critical))
+            }
+        }
+        pressureSource.resume()
+        self.memoryPressureSource = pressureSource
 
         isApplyingViewSettings = true
         loadPersistedState()
@@ -591,6 +667,8 @@ final class LibraryStore {
     }
 
     deinit {
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
         boardTimer?.invalidate()
         localFolderWatcher?.stop()
         for obs in volumeObservers {

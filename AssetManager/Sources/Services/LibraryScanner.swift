@@ -11,7 +11,29 @@ enum LibraryScanner {
         let reachability: [UUID: Bool]
     }
 
-    private static let supportedExtensions: Set<String> = [
+    struct SubtreeScanOutcome: Sendable {
+        let accessible: Bool
+        let folderPath: String
+        let assets: [AssetItem]
+        let subfolders: [FolderNode]
+        let folderExists: Bool
+
+        init(
+            accessible: Bool,
+            folderPath: String,
+            assets: [AssetItem],
+            subfolders: [FolderNode],
+            folderExists: Bool = true
+        ) {
+            self.accessible = accessible
+            self.folderPath = folderPath
+            self.assets = assets
+            self.subfolders = subfolders
+            self.folderExists = folderExists
+        }
+    }
+
+    static let supportedExtensions: Set<String> = [
         "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp", "avif",
         "dng", "cr2", "cr3", "nef", "arw", "raf", "raw",
         "mp4", "mov", "m4v", "mkv", "webm",
@@ -138,6 +160,7 @@ enum LibraryScanner {
             lock.lock()
             if var s = states[rootID] {
                 s.finishedFinding = true
+                s.found = total
                 s.readTotal = total
                 states[rootID] = s
             }
@@ -185,6 +208,218 @@ enum LibraryScanner {
         let accessible: Bool
     }
 
+    /// Scans only `folderURL` and its descendants within `root` using the exact same incremental
+    /// metadata reuse, dotfile/alias/package filtering, JSON sidecar detection, and `FolderNode`
+    /// tree construction as a full root scan. Never drops cached assets if the folder or root becomes
+    /// unreachable or cancelled mid-scan (`accessible == false`).
+    static func scanSubtree(
+        folderURL: URL,
+        root: StorageRoot,
+        existingAssets: [AssetItem],
+        existingSubfolders: [FolderNode]
+    ) async -> SubtreeScanOutcome {
+        let fm = FileManager.default
+        let resolvedRootURL = root.url.resolvingSymlinksInPath()
+        let resolvedRootPath = StorageDeviceResolver.normalizePath(resolvedRootURL.path)
+        let resolvedFolderURL = folderURL.resolvingSymlinksInPath()
+        let folderPath = StorageDeviceResolver.normalizePath(resolvedFolderURL.path)
+
+        guard root.isAccessible, fm.isReadableFile(atPath: resolvedRootURL.path) else {
+            return SubtreeScanOutcome(
+                accessible: false,
+                folderPath: folderPath,
+                assets: [],
+                subfolders: existingSubfolders,
+                folderExists: true
+            )
+        }
+
+        var isDir: ObjCBool = false
+        let exists = fm.fileExists(atPath: folderPath, isDirectory: &isDir) && isDir.boolValue
+        if !exists {
+            // Re-verify root health so a sudden NAS drop is never mistaken for a deleted subfolder.
+            guard root.isAccessible, fm.isReadableFile(atPath: resolvedRootURL.path) else {
+                return SubtreeScanOutcome(
+                    accessible: false,
+                    folderPath: folderPath,
+                    assets: [],
+                    subfolders: existingSubfolders,
+                    folderExists: true
+                )
+            }
+            return SubtreeScanOutcome(
+                accessible: true,
+                folderPath: folderPath,
+                assets: [],
+                subfolders: [],
+                folderExists: false
+            )
+        }
+
+        guard fm.isReadableFile(atPath: folderPath) else {
+            return SubtreeScanOutcome(
+                accessible: false,
+                folderPath: folderPath,
+                assets: [],
+                subfolders: existingSubfolders,
+                folderExists: true
+            )
+        }
+
+        let existingByPath = Dictionary(
+            existingAssets.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        guard let scanned = await enumerateAndProbeDirectory(
+            targetURL: resolvedFolderURL,
+            targetPath: folderPath,
+            root: root,
+            resolvedRootPath: resolvedRootPath,
+            existingByPath: existingByPath,
+            aggregator: nil
+        ) else {
+            return SubtreeScanOutcome(
+                accessible: false,
+                folderPath: folderPath,
+                assets: [],
+                subfolders: existingSubfolders,
+                folderExists: true
+            )
+        }
+
+        return SubtreeScanOutcome(
+            accessible: true,
+            folderPath: folderPath,
+            assets: scanned.assets,
+            subfolders: scanned.subfolders,
+            folderExists: true
+        )
+    }
+
+    /// Splices the rebuilt child `FolderNode` tree for `folderPath` back into a root's
+    /// `existingSubfolders`, updating ancestor `itemCount` values, inserting brand-new folders in
+    /// sorted order, or removing deleted folders cleanly.
+    static func spliceSubfolders(
+        existingSubfolders: [FolderNode],
+        rootPath: String,
+        rootID: UUID,
+        folderPath: String,
+        updatedChildren: [FolderNode],
+        updatedItemCount: Int,
+        folderExists: Bool = true
+    ) -> [FolderNode] {
+        let normRoot = StorageDeviceResolver.normalizePath(rootPath)
+        let normFolder = StorageDeviceResolver.normalizePath(folderPath)
+        if normFolder == normRoot {
+            return folderExists ? updatedChildren : []
+        }
+
+        // Pass 1: locate an existing matching node in the tree and update (or remove) it in place.
+        func replaceExisting(in nodes: [FolderNode]) -> (nodes: [FolderNode], found: Bool, delta: Int) {
+            var next: [FolderNode] = []
+            next.reserveCapacity(nodes.count)
+            var found = false
+            var delta = 0
+
+            for var node in nodes {
+                let nodePath = StorageDeviceResolver.normalizePath(node.id)
+                if !found && nodePath == normFolder {
+                    found = true
+                    if folderExists {
+                        delta = updatedItemCount - node.itemCount
+                        node.itemCount = updatedItemCount
+                        node.children = updatedChildren
+                        next.append(node)
+                    } else {
+                        delta = -node.itemCount
+                    }
+                } else if !found && StorageDeviceResolver.isPath(normFolder, inside: nodePath) {
+                    let sub = replaceExisting(in: node.children)
+                    if sub.found {
+                        found = true
+                        delta = sub.delta
+                        node.children = sub.nodes
+                        node.itemCount = max(0, node.itemCount + sub.delta)
+                    }
+                    next.append(node)
+                } else {
+                    next.append(node)
+                }
+            }
+            return (next, found, delta)
+        }
+
+        let pass1 = replaceExisting(in: existingSubfolders)
+        if pass1.found {
+            return pass1.nodes
+        }
+
+        // Not present in existing tree: nothing to remove if it doesn't exist.
+        guard folderExists else { return existingSubfolders }
+
+        // Pass 2: brand-new folder (or nested chain) — insert missing nodes in sorted order.
+        let effectiveRoot: String
+        if StorageDeviceResolver.isPath(normFolder, inside: normRoot) {
+            effectiveRoot = normRoot
+        } else if !normRoot.hasPrefix("/private/"),
+                  StorageDeviceResolver.isPath(normFolder, inside: "/private" + normRoot) {
+            effectiveRoot = "/private" + normRoot
+        } else {
+            return existingSubfolders
+        }
+
+        let prefixCount = effectiveRoot == "/" ? 1 : effectiveRoot.count + 1
+        let relative = String(normFolder.dropFirst(prefixCount))
+        let components = relative.split(separator: "/").map(String.init)
+        guard !components.isEmpty else { return existingSubfolders }
+
+        func insertPath(
+            into nodes: [FolderNode],
+            basePath: String,
+            components: ArraySlice<String>
+        ) -> (nodes: [FolderNode], delta: Int) {
+            guard let head = components.first else { return (nodes, 0) }
+            let targetPath = basePath == "/" ? "/\(head)" : "\(basePath)/\(head)"
+            let remaining = components.dropFirst()
+            var next = nodes
+
+            if remaining.isEmpty {
+                let newNode = FolderNode(
+                    name: head,
+                    url: URL(fileURLWithPath: targetPath, isDirectory: true),
+                    rootID: rootID,
+                    itemCount: updatedItemCount,
+                    children: updatedChildren
+                )
+                next.append(newNode)
+                next.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                return (next, updatedItemCount)
+            }
+
+            if let idx = next.firstIndex(where: { StorageDeviceResolver.normalizePath($0.id) == targetPath }) {
+                let sub = insertPath(into: next[idx].children, basePath: targetPath, components: remaining)
+                next[idx].children = sub.nodes
+                next[idx].itemCount = max(0, next[idx].itemCount + sub.delta)
+                return (next, sub.delta)
+            } else {
+                let sub = insertPath(into: [], basePath: targetPath, components: remaining)
+                let intermediate = FolderNode(
+                    name: head,
+                    url: URL(fileURLWithPath: targetPath, isDirectory: true),
+                    rootID: rootID,
+                    itemCount: sub.delta,
+                    children: sub.nodes
+                )
+                next.append(intermediate)
+                next.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                return (next, sub.delta)
+            }
+        }
+
+        return insertPath(into: existingSubfolders, basePath: effectiveRoot, components: components[...]).nodes
+    }
+
     private static func scanSingleRoot(
         root: StorageRoot,
         existingForRoot: [AssetItem],
@@ -204,7 +439,50 @@ enum LibraryScanner {
         }
 
         let resolvedDevice = StorageDeviceResolver.resolve(path: root.path, fallbackKind: root.kind)
+        let resolvedRootURL = root.url.resolvingSymlinksInPath()
+        let rootPath = StorageDeviceResolver.normalizePath(resolvedRootURL.path)
 
+        guard fm.isReadableFile(atPath: resolvedRootURL.path) else {
+            aggregator?.markFindingFinished(rootID: root.id, total: 0)
+            return SingleRootOutcome(
+                rootID: root.id, assets: existingForRoot, subfolders: existingSubfolders,
+                resolvedDevice: resolvedDevice, accessible: false
+            )
+        }
+
+        guard let scanned = await enumerateAndProbeDirectory(
+            targetURL: resolvedRootURL,
+            targetPath: rootPath,
+            root: root,
+            resolvedRootPath: rootPath,
+            existingByPath: existingByPath,
+            aggregator: aggregator
+        ) else {
+            aggregator?.markFindingFinished(rootID: root.id, total: 0)
+            return SingleRootOutcome(
+                rootID: root.id, assets: existingForRoot, subfolders: existingSubfolders,
+                resolvedDevice: resolvedDevice, accessible: false
+            )
+        }
+
+        return SingleRootOutcome(
+            rootID: root.id,
+            assets: scanned.assets,
+            subfolders: scanned.subfolders,
+            resolvedDevice: resolvedDevice,
+            accessible: true
+        )
+    }
+
+    private static func enumerateAndProbeDirectory(
+        targetURL: URL,
+        targetPath: String,
+        root: StorageRoot,
+        resolvedRootPath: String,
+        existingByPath: [String: AssetItem],
+        aggregator: MultiRootProgressAggregator?
+    ) async -> (assets: [AssetItem], subfolders: [FolderNode])? {
+        let fm = FileManager.default
         let keys: [URLResourceKey] = [
             .isDirectoryKey,
             .isPackageKey,
@@ -216,47 +494,33 @@ enum LibraryScanner {
             .addedToDirectoryDateKey
         ]
         let keySet = Set(keys)
-        let resolvedRootURL = root.url.resolvingSymlinksInPath()
-        let rootPath = StorageDeviceResolver.normalizePath(resolvedRootURL.path)
-        let privateRootPrefix = rootPath.hasPrefix("/private/") ? nil : ("/private" + rootPath)
+        let privateTargetPrefix = targetPath.hasPrefix("/private/") ? nil : ("/private" + targetPath)
         @inline(__always) func canonicalDirPath(_ url: URL, isSymlink: Bool) -> String {
             if isSymlink {
                 return StorageDeviceResolver.normalizePath(url.resolvingSymlinksInPath().path)
             }
             var p = StorageDeviceResolver.normalizePath(url.path)
-            if let priv = privateRootPrefix, p == priv || p.hasPrefix(priv + "/") {
+            if let priv = privateTargetPrefix, p == priv || p.hasPrefix(priv + "/") {
                 p.removeFirst("/private".count)
             }
             return p
         }
 
-        guard fm.isReadableFile(atPath: resolvedRootURL.path) else {
-            aggregator?.markFindingFinished(rootID: root.id, total: 0)
-            return SingleRootOutcome(
-                rootID: root.id, assets: existingForRoot, subfolders: existingSubfolders,
-                resolvedDevice: resolvedDevice, accessible: false
-            )
-        }
-
-        var rootEnumerationDisconnected = false
+        var enumerationDisconnected = false
         guard let enumerator = fm.enumerator(
-            at: resolvedRootURL,
+            at: targetURL,
             includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles, .skipsPackageDescendants],
             errorHandler: { errURL, _ in
                 let errPath = StorageDeviceResolver.normalizePath(errURL.resolvingSymlinksInPath().path)
-                if errPath == rootPath || !root.isAccessible {
-                    rootEnumerationDisconnected = true
+                if errPath == targetPath || errPath == resolvedRootPath || !root.isAccessible {
+                    enumerationDisconnected = true
                     return false
                 }
                 return true
             }
         ) else {
-            aggregator?.markFindingFinished(rootID: root.id, total: 0)
-            return SingleRootOutcome(
-                rootID: root.id, assets: existingForRoot, subfolders: existingSubfolders,
-                resolvedDevice: resolvedDevice, accessible: false
-            )
+            return nil
         }
 
         var childDirsByParent: [String: [URL]] = [:]
@@ -272,7 +536,7 @@ enum LibraryScanner {
                     enumerator.skipDescendants()
                     continue
                 }
-                // `resolvedRootURL` is already canonical; only invoke `resolvingSymlinksInPath()`
+                // `targetURL` is already canonical; only invoke `resolvingSymlinksInPath()`
                 // if this directory itself is a symlink (avoids 1,000+ extra SMB round-trips).
                 let isSymlink = (rv?.isSymbolicLink == true)
                 let canonicalPath = canonicalDirPath(fileURL, isSymlink: isSymlink)
@@ -297,21 +561,19 @@ enum LibraryScanner {
             let modDate = rv?.contentModificationDate ?? .distantPast
             let addDate = rv?.addedToDirectoryDate ?? modDate
             candidateFiles.append((fileURL, ext, size, modDate, addDate))
-            aggregator?.reportFinding(rootID: root.id, found: candidateFiles.count)
+            if (candidateFiles.count & 63) == 0 {
+                aggregator?.reportFinding(rootID: root.id, found: candidateFiles.count)
+            }
         }
 
         // If the NAS dropped mid-enumeration or the scan was cancelled, never overwrite cached catalog rows.
-        if Task.isCancelled || rootEnumerationDisconnected || !root.isAccessible {
-            aggregator?.markFindingFinished(rootID: root.id, total: 0)
-            return SingleRootOutcome(
-                rootID: root.id, assets: existingForRoot, subfolders: existingSubfolders,
-                resolvedDevice: resolvedDevice, accessible: false
-            )
+        if Task.isCancelled || enumerationDisconnected || !root.isAccessible {
+            return nil
         }
         aggregator?.markFindingFinished(rootID: root.id, total: candidateFiles.count)
 
-        var rootAssets: [AssetItem] = []
-        rootAssets.reserveCapacity(candidateFiles.count)
+        var scannedAssets: [AssetItem] = []
+        scannedAssets.reserveCapacity(candidateFiles.count)
         var localSeen = Set<String>()
         localSeen.reserveCapacity(candidateFiles.count)
 
@@ -325,6 +587,7 @@ enum LibraryScanner {
         }
         var toProbe: [PendingProbe] = []
         var readDone = 0
+        var cachedReused = 0
 
         for entry in candidateFiles {
             let path = entry.url.path
@@ -336,9 +599,12 @@ enum LibraryScanner {
                cached.fileSize == entry.size,
                abs(cached.dateModified.timeIntervalSince(entry.modDate)) < 1.0,
                (cached.mediaType != .video || cached.pixelWidth != nil || cached.metadataProbed == true) {
-                rootAssets.append(cached)
+                scannedAssets.append(cached)
                 readDone += 1
-                aggregator?.reportReading(rootID: root.id, done: readDone, total: candidateFiles.count)
+                cachedReused += 1
+                if (readDone & 63) == 0 {
+                    aggregator?.reportReading(rootID: root.id, done: readDone, total: candidateFiles.count)
+                }
                 continue
             }
 
@@ -350,6 +616,9 @@ enum LibraryScanner {
                 modDate: entry.modDate,
                 addDate: entry.addDate
             ))
+        }
+        if cachedReused > 0 && (readDone & 63) != 0 {
+            aggregator?.reportReading(rootID: root.id, done: readDone, total: candidateFiles.count)
         }
 
         if !toProbe.isEmpty {
@@ -414,11 +683,11 @@ enum LibraryScanner {
                 }
                 return results
             }
-            rootAssets.append(contentsOf: probedItems)
+            scannedAssets.append(contentsOf: probedItems)
         }
 
         var directCountByFolder: [String: Int] = [:]
-        for item in rootAssets {
+        for item in scannedAssets {
             let p = item.id
             if let slash = p.lastIndex(of: "/"), slash > p.startIndex {
                 let parentPath = String(p[..<slash])
@@ -426,22 +695,16 @@ enum LibraryScanner {
             }
         }
 
-        var visited: Set<String> = [rootPath]
+        var visited: Set<String> = [targetPath]
         let tree = buildFolderTree(
-            parentPath: rootPath,
+            parentPath: targetPath,
             rootID: root.id,
             childDirsByParent: childDirsByParent,
             directCountByFolder: directCountByFolder,
             visited: &visited
         )
 
-        return SingleRootOutcome(
-            rootID: root.id,
-            assets: rootAssets,
-            subfolders: tree,
-            resolvedDevice: resolvedDevice,
-            accessible: true
-        )
+        return (scannedAssets, tree)
     }
 
     private static func buildFolderTree(

@@ -8,18 +8,18 @@ extension LibraryStore {
         let favTitle = builtInTitle(for: .favorites)
         if favoritePaths.contains(path) {
             favoritePaths.remove(path)
-            catalog.saveFavorites(favoritePaths)
+            catalog.removeFavorites([path])
             markBoardFavoritesChanged(forPaths: [path])
             showToast("Removed from \(favTitle)", icon: "star", undoLabel: "Undo") { [weak self] in
                 guard let self else { return }
                 self.favoritePaths.insert(path)
-                self.catalog.saveFavorites(self.favoritePaths)
+                self.catalog.addFavorites([path])
                 self.markBoardFavoritesChanged(forPaths: [path])
                 self.showToast("Restored to \(favTitle)", icon: "star.fill")
             }
         } else {
             favoritePaths.insert(path)
-            catalog.saveFavorites(favoritePaths)
+            catalog.addFavorites([path])
             markBoardFavoritesChanged(forPaths: [path])
             showToast("Added to \(favTitle)", icon: "star.fill")
         }
@@ -114,7 +114,10 @@ extension LibraryStore {
                     metadataProbed: item.metadataProbed
                 )
             }
-            catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
+            for cid in childIDs {
+                catalog.reassignRoot(from: cid, to: root.id)
+            }
+            catalog.saveSubfolders(subfoldersByRoot)
         }
 
         roots.append(root)
@@ -289,7 +292,12 @@ extension LibraryStore {
         }
         let idx: Int
         if let cached = drag.cachedLayout, cached.key.listVersion == listVersion,
-           let fastIdx = cached.indexByID[currentID], list.indices.contains(fastIdx) {
+           let fastIdx = cached.indexByID[currentID], list.indices.contains(fastIdx),
+           list[fastIdx].id == currentID {
+            idx = fastIdx
+        } else if let inputs = drag.cachedInputs, inputs.listVersion == listVersion,
+                  let fastIdx = inputs.indexByID[currentID], list.indices.contains(fastIdx),
+                  list[fastIdx].id == currentID {
             idx = fastIdx
         } else if let found = list.firstIndex(where: { $0.id == currentID }) {
             idx = found
@@ -299,170 +307,8 @@ extension LibraryStore {
             return
         }
 
-        // Reuse cached grid frames when current width/layout matches so arrow-key navigation in big folders is instant.
-        let frames: [CGRect]
-        if let cached = drag.cachedLayout,
-           cached.key.listVersion == listVersion,
-           cached.key.mode == viewMode,
-           cached.key.columns == renderedGridColumns,
-           abs(cached.key.width - gridLayoutWidth) < 0.5,
-           cached.key.columnMemoryVersion == (viewMode == .masonry ? columnMemoryVersion : 0),
-           cached.key.mosaicRolesVersion == (viewMode == .mosaic ? mosaicRolesVersion : 0),
-           cached.result.frames.count == list.count {
-            frames = cached.result.frames
-        } else {
-            frames = drag.resolveLayout(
-                items: list,
-                mode: viewMode,
-                columns: renderedGridColumns,
-                width: gridLayoutWidth,
-                library: self,
-                makeActive: false
-            ).result.frames
-        }
-        guard idx < frames.count else { return }
-
-        let current = frames[idx]
-        let target: Int
-
-        // Justified and Mosaic tiles have no columns, so there are no clean columns to follow: left/right step
-        // through the reading order, up/down go to the nearest tile under or over the card's centre.
-        if viewMode.wholePictures {
-            switch direction {
-            case .right: target = min(idx + 1, list.count - 1)
-            case .left: target = max(idx - 1, 0)
-            case .down:
-                var bestIdx = idx
-                var bestY = CGFloat.greatestFiniteMagnitude
-                for i in frames.indices {
-                    let f = frames[i]
-                    if f.minY >= current.maxY - 1 && f.minX <= current.midX && f.maxX >= current.midX && f.minY < bestY {
-                        bestY = f.minY
-                        bestIdx = i
-                    }
-                }
-                target = bestIdx
-            case .up:
-                var bestIdx = idx
-                var bestY = -CGFloat.greatestFiniteMagnitude
-                for i in frames.indices {
-                    let f = frames[i]
-                    if f.maxY <= current.minY + 1 && f.minX <= current.midX && f.maxX >= current.midX && f.maxY > bestY {
-                        bestY = f.maxY
-                        bestIdx = i
-                    }
-                }
-                target = bestIdx
-            }
-            if target != idx {
-                hoverFrozenAt = NSEvent.mouseLocation
-                if extending {
-                    selectAssetRange(to: list[target].id)
-                } else {
-                    selectSingleAsset(list[target].id)
-                }
-                keyboardNavTrigger += 1
-            }
-            return
-        }
-
-        switch direction {
-        case .down:
-            // Literally the next tile directly below in the exact same column
-            var bestIdx = idx
-            var bestY = CGFloat.greatestFiniteMagnitude
-            for i in frames.indices {
-                let f = frames[i]
-                if abs(f.minX - current.minX) < 1 && f.minY > current.minY + 1 && f.minY < bestY {
-                    bestY = f.minY
-                    bestIdx = i
-                }
-            }
-            target = bestIdx
-
-        case .up:
-            // Literally the previous tile directly above in the exact same column
-            var bestIdx = idx
-            var bestY = -CGFloat.greatestFiniteMagnitude
-            for i in frames.indices {
-                let f = frames[i]
-                if abs(f.minX - current.minX) < 1 && f.minY < current.minY - 1 && f.minY > bestY {
-                    bestY = f.minY
-                    bestIdx = i
-                }
-            }
-            target = bestIdx
-
-        case .right:
-            var nearestColX = CGFloat.greatestFiniteMagnitude
-            var leftmostX = CGFloat.greatestFiniteMagnitude
-            for f in frames {
-                if f.minX < leftmostX { leftmostX = f.minX }
-                if f.minX > current.minX + 1 && f.minX < nearestColX { nearestColX = f.minX }
-            }
-            if nearestColX < CGFloat.greatestFiniteMagnitude {
-                var bestIdx = idx
-                var bestDist = CGFloat.greatestFiniteMagnitude
-                for i in frames.indices {
-                    let f = frames[i]
-                    if abs(f.minX - nearestColX) < 1 {
-                        let d = abs(f.midY - current.midY)
-                        if d < bestDist { bestDist = d; bestIdx = i }
-                    }
-                }
-                target = bestIdx
-            } else if leftmostX < CGFloat.greatestFiniteMagnitude {
-                // Wrap from rightmost column to the next tile down in the leftmost column
-                var bestIdx = idx
-                var bestMidY = CGFloat.greatestFiniteMagnitude
-                for i in frames.indices {
-                    let f = frames[i]
-                    if abs(f.minX - leftmostX) < 1 && f.midY > current.midY && f.midY < bestMidY {
-                        bestMidY = f.midY
-                        bestIdx = i
-                    }
-                }
-                target = bestIdx
-            } else {
-                target = idx
-            }
-
-        case .left:
-            var nearestColX = -CGFloat.greatestFiniteMagnitude
-            var rightmostX = -CGFloat.greatestFiniteMagnitude
-            for f in frames {
-                if f.minX > rightmostX { rightmostX = f.minX }
-                if f.minX < current.minX - 1 && f.minX > nearestColX { nearestColX = f.minX }
-            }
-            if nearestColX > -CGFloat.greatestFiniteMagnitude {
-                var bestIdx = idx
-                var bestDist = CGFloat.greatestFiniteMagnitude
-                for i in frames.indices {
-                    let f = frames[i]
-                    if abs(f.minX - nearestColX) < 1 {
-                        let d = abs(f.midY - current.midY)
-                        if d < bestDist { bestDist = d; bestIdx = i }
-                    }
-                }
-                target = bestIdx
-            } else if rightmostX > -CGFloat.greatestFiniteMagnitude {
-                // Wrap from leftmost column to the previous tile up in the rightmost column
-                var bestIdx = idx
-                var bestMidY = -CGFloat.greatestFiniteMagnitude
-                for i in frames.indices {
-                    let f = frames[i]
-                    if abs(f.minX - rightmostX) < 1 && f.midY < current.midY && f.midY > bestMidY {
-                        bestMidY = f.midY
-                        bestIdx = i
-                    }
-                }
-                target = bestIdx
-            } else {
-                target = idx
-            }
-        }
-
-        if target != idx {
+        func commit(_ target: Int) {
+            guard target != idx else { return }
             hoverFrozenAt = NSEvent.mouseLocation
             if extending {
                 selectAssetRange(to: list[target].id)
@@ -471,13 +317,333 @@ extension LibraryStore {
             }
             keyboardNavTrigger += 1
         }
+
+        // Uniform O(1) math — never scans or allocates frames.
+        if viewMode == .uniform {
+            let cols = max(1, renderedGridColumns)
+            let target: Int
+            switch direction {
+            case .right: target = min(idx + 1, list.count - 1)
+            case .left: target = max(idx - 1, 0)
+            case .down: target = (idx + cols < list.count) ? (idx + cols) : idx
+            case .up: target = (idx - cols >= 0) ? (idx - cols) : idx
+            }
+            commit(target)
+            return
+        }
+
+        // Justified & Mosaic left/right follow reading order in O(1) without touching frames.
+        if viewMode.wholePictures {
+            switch direction {
+            case .right:
+                commit(min(idx + 1, list.count - 1))
+                return
+            case .left:
+                commit(max(idx - 1, 0))
+                return
+            case .up, .down:
+                break
+            }
+        }
+
+        // Reuse cached grid layout when current width/layout matches so arrow-key navigation in big folders is instant.
+        let resolvedLayout: GridDragController.CachedGridLayout
+        if let cached = drag.cachedLayout,
+           cached.key.listVersion == listVersion,
+           cached.key.mode == viewMode,
+           cached.key.columns == renderedGridColumns,
+           abs(cached.key.width - gridLayoutWidth) < 0.5,
+           cached.key.columnMemoryVersion == (viewMode == .masonry ? columnMemoryVersion : 0),
+           cached.key.mosaicRolesVersion == (viewMode == .mosaic ? mosaicRolesVersion : 0),
+           cached.result.frames.count == list.count {
+            resolvedLayout = cached
+        } else {
+            resolvedLayout = drag.resolveLayout(
+                items: list,
+                mode: viewMode,
+                columns: renderedGridColumns,
+                width: gridLayoutWidth,
+                library: self,
+                makeActive: false
+            )
+        }
+        let frames = resolvedLayout.result.frames
+        let totalHeight = resolvedLayout.result.totalHeight
+        guard idx < frames.count else { return }
+
+        let current = frames[idx]
+
+        // Justified and Mosaic tiles have no columns: up/down search only a local Y band via `indicesInBand`
+        // (widening only if no overlapping neighbor lies in the immediate band).
+        if viewMode.wholePictures {
+            let bandStep = max(current.height * 4, 800)
+            var target = idx
+            switch direction {
+            case .down:
+                let maxYLimit = max(totalHeight, current.maxY)
+                if current.maxY + 1 < maxYLimit {
+                    var span = bandStep
+                    while true {
+                        let high = min(maxYLimit, current.maxY + span)
+                        let candidates = AssetGalleryLayout.indicesInBand(
+                            frames: frames,
+                            mode: viewMode,
+                            columns: renderedGridColumns,
+                            low: current.maxY - 2,
+                            high: high
+                        )
+                        var bestIdx = idx
+                        var bestY = CGFloat.greatestFiniteMagnitude
+                        for i in candidates {
+                            let f = frames[i]
+                            if f.minY >= current.maxY - 1 && f.minX <= current.midX && f.maxX >= current.midX && f.minY < bestY {
+                                bestY = f.minY
+                                bestIdx = i
+                            }
+                        }
+                        if bestIdx != idx || high >= maxYLimit {
+                            target = bestIdx
+                            break
+                        }
+                        span *= 4
+                    }
+                }
+            case .up:
+                if current.minY > 1 {
+                    var span = bandStep
+                    while true {
+                        let low = max(0, current.minY - span)
+                        let candidates = AssetGalleryLayout.indicesInBand(
+                            frames: frames,
+                            mode: viewMode,
+                            columns: renderedGridColumns,
+                            low: low,
+                            high: current.minY + 2
+                        )
+                        var bestIdx = idx
+                        var bestY = -CGFloat.greatestFiniteMagnitude
+                        for i in candidates {
+                            let f = frames[i]
+                            if f.maxY <= current.minY + 1 && f.minX <= current.midX && f.maxX >= current.midX && f.maxY > bestY {
+                                bestY = f.maxY
+                                bestIdx = i
+                            }
+                        }
+                        if bestIdx != idx || low <= 0 {
+                            target = bestIdx
+                            break
+                        }
+                        span *= 4
+                    }
+                }
+            case .left, .right:
+                break
+            }
+            commit(target)
+            return
+        }
+
+        // Masonry O(1)/O(log N) navigation via `MasonryResizePlan` per-column sorted index arrays.
+        if let plan = resolvedLayout.masonryPlan, plan.slots.count == frames.count {
+            let slot = plan.slots[idx]
+            let colIndices = plan.columnIndices
+            let target: Int
+
+            func nearestByMidY(in colList: [Int], targetMidY: CGFloat) -> Int {
+                var lo = 0, hi = colList.count
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    if frames[colList[mid]].midY < targetMidY { lo = mid + 1 } else { hi = mid }
+                }
+                if lo == 0 { return colList[0] }
+                if lo >= colList.count { return colList[colList.count - 1] }
+                let prevIdx = colList[lo - 1]
+                let currIdx = colList[lo]
+                let dPrev = abs(frames[prevIdx].midY - targetMidY)
+                let dCurr = abs(frames[currIdx].midY - targetMidY)
+                if dPrev < dCurr { return prevIdx }
+                if dCurr < dPrev { return currIdx }
+                return min(prevIdx, currIdx)
+            }
+
+            switch direction {
+            case .down:
+                let colList = colIndices[slot.col]
+                let nextPos = slot.countAbove + 1
+                target = nextPos < colList.count ? colList[nextPos] : idx
+
+            case .up:
+                let colList = colIndices[slot.col]
+                let prevPos = slot.countAbove - 1
+                target = prevPos >= 0 ? colList[prevPos] : idx
+
+            case .right:
+                if let nextCol = ((slot.col + 1)..<colIndices.count).first(where: { !colIndices[$0].isEmpty }) {
+                    target = nearestByMidY(in: colIndices[nextCol], targetMidY: current.midY)
+                } else if let firstCol = colIndices.indices.first(where: { !colIndices[$0].isEmpty }) {
+                    let colList = colIndices[firstCol]
+                    var lo = 0, hi = colList.count
+                    while lo < hi {
+                        let mid = (lo + hi) >> 1
+                        if frames[colList[mid]].midY <= current.midY { lo = mid + 1 } else { hi = mid }
+                    }
+                    target = lo < colList.count ? colList[lo] : idx
+                } else {
+                    target = idx
+                }
+
+            case .left:
+                if let prevCol = (0..<slot.col).reversed().first(where: { !colIndices[$0].isEmpty }) {
+                    target = nearestByMidY(in: colIndices[prevCol], targetMidY: current.midY)
+                } else if let lastCol = colIndices.indices.reversed().first(where: { !colIndices[$0].isEmpty }) {
+                    let colList = colIndices[lastCol]
+                    var lo = 0, hi = colList.count
+                    while lo < hi {
+                        let mid = (lo + hi) >> 1
+                        if frames[colList[mid]].midY < current.midY { lo = mid + 1 } else { hi = mid }
+                    }
+                    target = lo > 0 ? colList[lo - 1] : idx
+                } else {
+                    target = idx
+                }
+            }
+            commit(target)
+            return
+        }
+
+        // Band-scoped fallback if MasonryResizePlan is unavailable.
+        let bandPad = max(current.height * 4, 800)
+        let maxYLimit = max(totalHeight, current.maxY)
+        let localCandidates = AssetGalleryLayout.indicesInBand(
+            frames: frames,
+            mode: viewMode,
+            columns: renderedGridColumns,
+            masonryPlan: resolvedLayout.masonryPlan,
+            low: max(0, current.minY - bandPad),
+            high: min(maxYLimit, current.maxY + bandPad)
+        )
+        let searchSets: [[Int]] = localCandidates.count < frames.count
+            ? [localCandidates, Array(frames.indices)]
+            : [localCandidates]
+
+        var target = idx
+        for candidates in searchSets {
+            switch direction {
+            case .down:
+                var bestIdx = idx
+                var bestY = CGFloat.greatestFiniteMagnitude
+                for i in candidates {
+                    let f = frames[i]
+                    if abs(f.minX - current.minX) < 1 && f.minY > current.minY + 1 && f.minY < bestY {
+                        bestY = f.minY
+                        bestIdx = i
+                    }
+                }
+                target = bestIdx
+
+            case .up:
+                var bestIdx = idx
+                var bestY = -CGFloat.greatestFiniteMagnitude
+                for i in candidates {
+                    let f = frames[i]
+                    if abs(f.minX - current.minX) < 1 && f.minY < current.minY - 1 && f.minY > bestY {
+                        bestY = f.minY
+                        bestIdx = i
+                    }
+                }
+                target = bestIdx
+
+            case .right:
+                var nearestColX = CGFloat.greatestFiniteMagnitude
+                var leftmostX = CGFloat.greatestFiniteMagnitude
+                for i in candidates {
+                    let f = frames[i]
+                    if f.minX < leftmostX { leftmostX = f.minX }
+                    if f.minX > current.minX + 1 && f.minX < nearestColX { nearestColX = f.minX }
+                }
+                if nearestColX < CGFloat.greatestFiniteMagnitude {
+                    var bestIdx = idx
+                    var bestDist = CGFloat.greatestFiniteMagnitude
+                    for i in candidates {
+                        let f = frames[i]
+                        if abs(f.minX - nearestColX) < 1 {
+                            let d = abs(f.midY - current.midY)
+                            if d < bestDist { bestDist = d; bestIdx = i }
+                        }
+                    }
+                    target = bestIdx
+                } else if leftmostX < CGFloat.greatestFiniteMagnitude {
+                    var bestIdx = idx
+                    var bestMidY = CGFloat.greatestFiniteMagnitude
+                    for i in candidates {
+                        let f = frames[i]
+                        if abs(f.minX - leftmostX) < 1 && f.midY > current.midY && f.midY < bestMidY {
+                            bestMidY = f.midY
+                            bestIdx = i
+                        }
+                    }
+                    target = bestIdx
+                }
+
+            case .left:
+                var nearestColX = -CGFloat.greatestFiniteMagnitude
+                var rightmostX = -CGFloat.greatestFiniteMagnitude
+                for i in candidates {
+                    let f = frames[i]
+                    if f.minX > rightmostX { rightmostX = f.minX }
+                    if f.minX < current.minX - 1 && f.minX > nearestColX { nearestColX = f.minX }
+                }
+                if nearestColX > -CGFloat.greatestFiniteMagnitude {
+                    var bestIdx = idx
+                    var bestDist = CGFloat.greatestFiniteMagnitude
+                    for i in candidates {
+                        let f = frames[i]
+                        if abs(f.minX - nearestColX) < 1 {
+                            let d = abs(f.midY - current.midY)
+                            if d < bestDist { bestDist = d; bestIdx = i }
+                        }
+                    }
+                    target = bestIdx
+                } else if rightmostX > -CGFloat.greatestFiniteMagnitude {
+                    var bestIdx = idx
+                    var bestMidY = -CGFloat.greatestFiniteMagnitude
+                    for i in candidates {
+                        let f = frames[i]
+                        if abs(f.minX - rightmostX) < 1 && f.midY < current.midY && f.midY > bestMidY {
+                            bestMidY = f.midY
+                            bestIdx = i
+                        }
+                    }
+                    target = bestIdx
+                }
+            }
+            if target != idx { break }
+        }
+
+        commit(target)
     }
 
     func stepLightbox(by offset: Int) {
         endHeroZoomNow()
         let list = filteredAssets
         guard let currentID = lightboxAssetID else { return }
-        if let idx = list.firstIndex(where: { $0.id == currentID }) {
+        let currentIdx: Int?
+        if let cached = drag.cachedLayout,
+           cached.key.listVersion == listVersion,
+           let fastIdx = cached.indexByID[currentID],
+           list.indices.contains(fastIdx),
+           list[fastIdx].id == currentID {
+            currentIdx = fastIdx
+        } else if let inputs = drag.cachedInputs,
+                  inputs.listVersion == listVersion,
+                  let fastIdx = inputs.indexByID[currentID],
+                  list.indices.contains(fastIdx),
+                  list[fastIdx].id == currentID {
+            currentIdx = fastIdx
+        } else {
+            currentIdx = list.firstIndex(where: { $0.id == currentID })
+        }
+        if let idx = currentIdx {
             let next = idx + offset
             guard list.indices.contains(next) else { return }
             lightboxAssetID = list[next].id

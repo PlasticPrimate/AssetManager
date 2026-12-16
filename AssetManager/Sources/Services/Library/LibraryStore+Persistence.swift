@@ -2,6 +2,31 @@ import AppKit
 import Foundation
 import SwiftUI
 
+private final class PendingVolumeBatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var volumePaths: Set<String> = []
+    private var hadUnknownVolume = false
+
+    func record(_ volumePath: String?) {
+        lock.lock()
+        if let volumePath, !volumePath.isEmpty {
+            volumePaths.insert(volumePath)
+        } else {
+            hadUnknownVolume = true
+        }
+        lock.unlock()
+    }
+
+    func drain() -> (volumePaths: Set<String>, hadUnknownVolume: Bool) {
+        lock.lock()
+        let result = (volumePaths, hadUnknownVolume)
+        volumePaths.removeAll()
+        hadUnknownVolume = false
+        lock.unlock()
+        return result
+    }
+}
+
 extension LibraryStore {
     // MARK: - Persistence & Volume Monitoring
 
@@ -96,8 +121,12 @@ extension LibraryStore {
         roots = kept
         for cid in absorbedChildIDs { subfoldersByRoot.removeValue(forKey: cid) }
         var seen = Set<String>()
+        var droppedDuplicate = false
         allAssets = allAssets.compactMap { item in
-            guard seen.insert(item.id).inserted else { return nil }
+            guard seen.insert(item.id).inserted else {
+                droppedDuplicate = true
+                return nil
+            }
             guard let newRootID = remapToParent[item.rootID] else { return item }
             return AssetItem(
                 url: item.url,
@@ -113,11 +142,20 @@ extension LibraryStore {
                 durationSeconds: item.durationSeconds,
                 sourceURL: item.sourceURL,
                 sourceTool: item.sourceTool,
-                metadataProbed: item.metadataProbed
+                metadataProbed: item.metadataProbed,
+                cachedPath: item.id
             )
         }
-        persistRoots()
-        catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
+        if droppedDuplicate {
+            persistRoots()
+            catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
+        } else {
+            for (oldID, newID) in remapToParent {
+                catalog.reassignRoot(from: oldID, to: newID)
+            }
+            persistRoots()
+            catalog.saveSubfolders(subfoldersByRoot)
+        }
     }
 
     /// Checks all source roots off the main thread:
@@ -251,9 +289,10 @@ extension LibraryStore {
         }
         func rebaseFolderNodes(_ nodes: [FolderNode]) -> [FolderNode] {
             nodes.map { node in
-                FolderNode(
+                let newPath = rebase(node.id)
+                return FolderNode(
                     name: node.name,
-                    url: URL(fileURLWithPath: rebase(node.url.path), isDirectory: true),
+                    url: newPath == node.id ? node.url : URL(fileURLWithPath: newPath, isDirectory: true),
                     rootID: node.rootID,
                     itemCount: node.itemCount,
                     children: rebaseFolderNodes(node.children)
@@ -262,8 +301,8 @@ extension LibraryStore {
         }
 
         allAssets = allAssets.map { item in
-            let newPath = rebase(item.url.path)
-            guard newPath != item.url.path else { return item }
+            let newPath = rebase(item.id)
+            guard newPath != item.id else { return item }
             return AssetItem(
                 url: URL(fileURLWithPath: newPath),
                 rootID: item.rootID,
@@ -278,7 +317,8 @@ extension LibraryStore {
                 durationSeconds: item.durationSeconds,
                 sourceURL: item.sourceURL,
                 sourceTool: item.sourceTool,
-                metadataProbed: item.metadataProbed
+                metadataProbed: item.metadataProbed,
+                cachedPath: newPath
             )
         }
         subfoldersByRoot = subfoldersByRoot.mapValues(rebaseFolderNodes)
@@ -348,19 +388,43 @@ extension LibraryStore {
         isUpdatingSelectionSet = false
         if let lb = lightboxAssetID { lightboxAssetID = rebase(lb) }
 
-        persistRoots()
-        catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
-        catalog.saveFavorites(favoritePaths)
-        catalog.saveTrashedPaths(trashedPaths, snapshots: trashedSnapshotsByPath)
-        catalog.replaceAssetColors(colorKeyByPath)
-        persistLibrarySidebar()
-        persistCustomOrder()
-        persistCustomNames()
-        persistColumnMemory()
-        persistMosaicRoles()
-        persistViewSettings()
-        persistBoardStamps()
-        persistUIState()
+        orderSaveTask?.cancel()
+        orderSaveTask = nil
+        let uiState = PersistedUIState(
+            sortOrder: sortOrder.rawValue,
+            sidebarWidth: Double(sidebarWidth),
+            inspectorWidth: Double(inspectorWidth),
+            customDeviceNames: customDeviceNames,
+            collapsedDeviceIDs: Array(collapsedDeviceIDs),
+            expandedFolderPaths: Array(expandedFolderPaths),
+            expandedLibraryFolderIDs: expandedLibraryFolderIDs.map(\.uuidString),
+            isSidebarLibraryExpanded: isSidebarLibraryExpanded,
+            isSidebarSourcesExpanded: isSidebarSourcesExpanded
+        )
+        let sidebar = PersistedLibrarySidebar(
+            folders: libraryFolders,
+            topLevelOrder: libraryTopLevelOrder,
+            builtInCustomNames: builtInCustomNames,
+            hiddenBuiltIns: Array(hiddenBuiltIns)
+        )
+        let snapshot = CatalogSnapshot(
+            roots: roots,
+            assets: allAssets,
+            subfolders: subfoldersByRoot,
+            favorites: favoritePaths,
+            trashedPaths: trashedPaths,
+            trashedSnapshots: trashedSnapshotsByPath,
+            assetColors: colorKeyByPath,
+            customOrderByView: customOrderByView,
+            columnMemory: columnMemory,
+            mosaicRoles: mosaicRoles,
+            customNamesByPath: customNamesByPath,
+            viewSettings: viewSettings,
+            boardStamps: boardStamps,
+            librarySidebar: sidebar,
+            uiState: uiState
+        )
+        catalog.applyVolumeRemapSnapshot(snapshot)
     }
 
     /// Flushes debounced saves and waits for pending SQLite transactions before app termination.
@@ -487,22 +551,29 @@ extension LibraryStore {
 
         // Detect moved/renamed subfolders: every removed asset from `oldDir` moved into `newDir`
         // and no live assets remain directly inside `oldDir`.
-        func parentDir(_ path: String) -> String {
-            StorageDeviceResolver.normalizePath(URL(fileURLWithPath: path).deletingLastPathComponent().path)
+        // Pure string slicing avoids 50k `CFURL` allocations on `@MainActor`.
+        @inline(__always) func parentDirectoryPath(of rawPath: String) -> String {
+            var path = rawPath[...]
+            while path.count > 1 && path.hasSuffix("/") {
+                path = path.dropLast()
+            }
+            guard let slash = path.lastIndex(of: "/") else { return "" }
+            if slash == path.startIndex { return "/" }
+            return String(path[..<slash])
         }
         var liveDirs = Set<String>()
         for item in liveAssets {
-            liveDirs.insert(parentDir(item.id))
+            liveDirs.insert(parentDirectoryPath(of: item.id))
         }
         var removedCountByDir: [String: Int] = [:]
         for item in removed {
-            removedCountByDir[parentDir(item.id), default: 0] += 1
+            removedCountByDir[parentDirectoryPath(of: item.id), default: 0] += 1
         }
         var targetDirsByOldDir: [String: Set<String>] = [:]
         var matchedCountByDir: [String: Int] = [:]
         for move in fileMoves {
-            let oldDir = parentDir(move.oldPath)
-            let newDir = parentDir(move.newPath)
+            let oldDir = parentDirectoryPath(of: move.oldPath)
+            let newDir = parentDirectoryPath(of: move.newPath)
             guard oldDir != newDir else { continue }
             targetDirsByOldDir[oldDir, default: []].insert(newDir)
             matchedCountByDir[oldDir, default: 0] += 1
@@ -535,20 +606,24 @@ extension LibraryStore {
         }
 
         // 1. Favorites
-        var favChanged = false
+        var removedFavPaths: [String] = []
+        var addedFavPaths: [String] = []
         var touchedFavPaths: [String] = []
         var nextFavorites = favoritePaths
         for move in detected.fileMoves {
             if nextFavorites.remove(move.oldPath) != nil {
                 nextFavorites.insert(move.newPath)
+                removedFavPaths.append(move.oldPath)
+                addedFavPaths.append(move.newPath)
                 touchedFavPaths.append(move.oldPath)
                 touchedFavPaths.append(move.newPath)
-                favChanged = true
             }
         }
+        let favChanged = !removedFavPaths.isEmpty
         if favChanged {
             favoritePaths = nextFavorites
-            catalog.saveFavorites(favoritePaths)
+            catalog.removeFavorites(removedFavPaths)
+            catalog.addFavorites(addedFavPaths)
         }
 
         // 2. Virtual Library Folders
@@ -571,15 +646,20 @@ extension LibraryStore {
         }
         if libFoldersChanged { persistLibrarySidebar() }
 
-        // 3. Color keys (avoid redundant re-extraction)
-        var colorChanged = false
+        // 3. Color keys (avoid redundant re-extraction and avoid rewriting all 50k rows)
+        var removedColorPaths: [String] = []
+        var addedColors: [String: UInt32] = [:]
         for move in detected.fileMoves {
             if let key = colorKeyByPath.removeValue(forKey: move.oldPath) {
                 colorKeyByPath[move.newPath] = key
-                colorChanged = true
+                removedColorPaths.append(move.oldPath)
+                addedColors[move.newPath] = key
             }
         }
-        if colorChanged { catalog.replaceAssetColors(colorKeyByPath) }
+        if !removedColorPaths.isEmpty {
+            catalog.deleteAssetColors(paths: removedColorPaths)
+            catalog.upsertAssetColors(addedColors)
+        }
 
         // 4. Custom display names
         var namesChanged = false
@@ -713,7 +793,7 @@ extension LibraryStore {
     func setupLocalFolderWatcher() {
         guard isMonitoringEnabled else { return }
         if localFolderWatcher == nil {
-            localFolderWatcher = LocalFolderWatcher { [weak self] changedRootIDs, rootMoved in
+            localFolderWatcher = LocalFolderWatcher(onDetailedChanges: { [weak self] changedRootIDs, changedFoldersByRoot, rootMoved in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if rootMoved {
@@ -721,9 +801,37 @@ extension LibraryStore {
                     }
                     let targets = self.roots.filter { changedRootIDs.contains($0.id) && $0.kind == .local }
                     guard !targets.isEmpty else { return }
-                    await self.refresh(roots: targets)
+                    if rootMoved {
+                        await self.refresh(roots: targets)
+                        return
+                    }
+                    var fullRootTargets: [StorageRoot] = []
+                    var folderTargets: [(root: StorageRoot, folders: [String])] = []
+                    for root in targets {
+                        if let folders = changedFoldersByRoot[root.id], !folders.isEmpty, folders.count <= 4 {
+                            // Prune redundant nested subfolders when an ancestor folder is also queued.
+                            let sorted = folders.sorted { $0.count < $1.count }
+                            var minimal: [String] = []
+                            for f in sorted {
+                                if !minimal.contains(where: { StorageDeviceResolver.isPath(f, inside: $0) }) {
+                                    minimal.append(f)
+                                }
+                            }
+                            folderTargets.append((root, minimal))
+                        } else {
+                            fullRootTargets.append(root)
+                        }
+                    }
+                    if !fullRootTargets.isEmpty {
+                        await self.refresh(roots: fullRootTargets)
+                    }
+                    for entry in folderTargets {
+                        for folder in entry.folders {
+                            await self.refresh(folderPath: folder, in: entry.root)
+                        }
+                    }
                 }
-            }
+            })
         }
         syncLocalFolderWatcher()
     }
@@ -736,24 +844,99 @@ extension LibraryStore {
         watcher.update(roots: localTargets)
     }
 
+    /// Evaluates off the main thread which roots are actually impacted by mounted/unmounted volume
+    /// events so unrelated USB sticks or `.dmg` mounts never trigger a full-library rescan.
+    nonisolated static func affectedRootIDsForVolumeEvent(
+        roots: [StorageRoot],
+        cachedReachability: [UUID: Bool],
+        eventVolumePaths: Set<String>,
+        hadUnknownVolume: Bool
+    ) -> (affectedIDs: Set<UUID>, needsRemap: Bool, liveReachability: [UUID: Bool]) {
+        var affectedIDs = Set<UUID>()
+        var needsRemap = false
+        var liveReachability: [UUID: Bool] = [:]
+
+        for root in roots {
+            let normPath = StorageDeviceResolver.normalizePath(root.path)
+            let onEventVolume = eventVolumePaths.contains { volPath in
+                normPath == volPath || StorageDeviceResolver.isPath(normPath, inside: volPath)
+            }
+            let wasReachable = cachedReachability[root.id] ?? true
+            let isOfflineRemote = root.kind != .local && !wasReachable
+
+            if onEventVolume || isOfflineRemote || (hadUnknownVolume && root.kind != .local) {
+                affectedIDs.insert(root.id)
+                if root.kind != .local {
+                    needsRemap = true
+                }
+                continue
+            }
+
+            // Also detect accessibility flips (e.g. a share that unmounted/mounted under a different path).
+            let nowAccessible = root.isAccessible
+            liveReachability[root.id] = nowAccessible
+            if nowAccessible != wasReachable {
+                affectedIDs.insert(root.id)
+                if root.kind != .local {
+                    needsRemap = true
+                }
+            }
+        }
+
+        return (affectedIDs, needsRemap, liveReachability)
+    }
+
     func setupVolumeMonitoring() {
         let nc = NSWorkspace.shared.notificationCenter
-        let scheduleDebouncedRefresh: @Sendable () -> Void = { [weak self] in
+        let batch = PendingVolumeBatch()
+
+        let scheduleDebouncedRefresh: @Sendable (_ volumePath: String?) -> Void = { [weak self] volumePath in
+            batch.record(volumePath)
             Task { @MainActor in
                 guard let self else { return }
                 self.volumeRefreshTask?.cancel()
                 self.volumeRefreshTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(600))
                     guard !Task.isCancelled, let self else { return }
-                    await self.refreshAll()
+                    let drained = batch.drain()
+
+                    let snapshotRoots = self.roots
+                    let cachedReachability = self.rootReachability
+                    guard !snapshotRoots.isEmpty else { return }
+
+                    let check = await Task.detached(priority: .userInitiated) {
+                        Self.affectedRootIDsForVolumeEvent(
+                            roots: snapshotRoots,
+                            cachedReachability: cachedReachability,
+                            eventVolumePaths: drained.volumePaths,
+                            hadUnknownVolume: drained.hadUnknownVolume
+                        )
+                    }.value
+                    guard !Task.isCancelled else { return }
+
+                    for (id, online) in check.liveReachability where self.rootReachability[id] != online {
+                        self.rootReachability[id] = online
+                    }
+                    guard !check.affectedIDs.isEmpty else { return }
+
+                    if check.needsRemap {
+                        await self.remapRemountedVolumesAsync()
+                    }
+                    let affectedRoots = self.roots.filter { check.affectedIDs.contains($0.id) }
+                    guard !affectedRoots.isEmpty else { return }
+                    await self.refresh(roots: affectedRoots)
                 }
             }
         }
-        let mountObs = nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { _ in
-            scheduleDebouncedRefresh()
+        let mountObs = nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { notification in
+            let volPath = (notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL)
+                .map { StorageDeviceResolver.normalizePath($0.path) }
+            scheduleDebouncedRefresh(volPath)
         }
-        let unmountObs = nc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { _ in
-            scheduleDebouncedRefresh()
+        let unmountObs = nc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { notification in
+            let volPath = (notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL)
+                .map { StorageDeviceResolver.normalizePath($0.path) }
+            scheduleDebouncedRefresh(volPath)
         }
         volumeObservers = [mountObs, unmountObs]
     }

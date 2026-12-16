@@ -136,9 +136,11 @@ extension LibraryStore {
                 pixelWidth: old.pixelWidth,
                 pixelHeight: old.pixelHeight,
                 durationSeconds: old.durationSeconds,
+                pageCount: old.pageCount,
                 sourceURL: old.sourceURL,
                 sourceTool: old.sourceTool,
-                metadataProbed: old.metadataProbed
+                metadataProbed: old.metadataProbed,
+                cachedPath: newPath
             )
             allAssets[idx] = updated
             catalog.renameAsset(oldPath: oldPath, newItem: updated)

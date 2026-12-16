@@ -1,4 +1,5 @@
 import AppKit
+import PDFKit
 import SwiftUI
 
 struct InspectorView: View {
@@ -6,6 +7,7 @@ struct InspectorView: View {
 
     @ViewState private var previewImage: NSImage?
     @ViewState private var palette: [Color] = []
+    @ViewState private var pdfMeta: (pageCount: Int, widthPt: CGFloat, heightPt: CGFloat, title: String?, author: String?)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -165,7 +167,22 @@ struct InspectorView: View {
                                 .tracking(0.9)
                                 .foregroundStyle(StudioTheme.textMuted)
 
-                            metaRow("Dimensions", asset.dimensionsText)
+                            if asset.isPDF {
+                                if let pages = pdfMeta?.pageCount ?? asset.pageCount, pages > 0 {
+                                    metaRow("Pages", "\(pages)")
+                                }
+                                if let meta = pdfMeta, meta.widthPt > 0, meta.heightPt > 0 {
+                                    metaRow("Page Size", Self.formattedPDFPageSize(widthPt: meta.widthPt, heightPt: meta.heightPt))
+                                }
+                                if let title = pdfMeta?.title, !title.isEmpty {
+                                    metaRow("Title", title)
+                                }
+                                if let author = pdfMeta?.author, !author.isEmpty {
+                                    metaRow("Author", author)
+                                }
+                            } else {
+                                metaRow("Dimensions", asset.dimensionsText)
+                            }
                             metaRow("File Size", asset.formattedSize)
                             metaRow("Format", asset.fileExtension.uppercased())
                             metaRow("Modified", asset.dateModified.formatted(date: .abbreviated, time: .shortened))
@@ -202,13 +219,20 @@ struct InspectorView: View {
                     .padding(.bottom, 24)
                 }
                 .task(id: asset.id) {
-                    // Clear stale thumbnail/palette immediately so the previous asset never lingers under the new name.
+                    // Clear stale thumbnail/palette/PDF metadata immediately so the previous asset never lingers under the new name.
                     previewImage = ThumbnailCache.shared.syncPreviewImage(for: asset)
                         ?? ThumbnailCache.shared.cachedMicroThumbnail(for: asset)
                     palette = []
+                    pdfMeta = nil
                     // Debounce rapid arrow-key navigation so holding a key doesn't queue competing viewer-lane decodes & palettes.
                     try? await Task.sleep(for: .milliseconds(45))
                     guard !Task.isCancelled else { return }
+                    let pdfTask: Task<(pageCount: Int, widthPt: CGFloat, heightPt: CGFloat, title: String?, author: String?)?, Never>? = asset.isPDF
+                        ? Task.detached(priority: .utility) { [url = asset.url] in
+                            Self.readPDFMetadata(from: url)
+                        }
+                        : nil
+                    defer { pdfTask?.cancel() }
                     let loaded = await ThumbnailCache.shared.thumbnail(
                         for: asset,
                         maxPixelSize: CGFloat(ThumbnailCache.smallTier),
@@ -217,6 +241,11 @@ struct InspectorView: View {
                     guard !Task.isCancelled else { return }
                     if let loaded {
                         previewImage = loaded
+                    }
+                    if let pdfTask {
+                        let meta = await pdfTask.value
+                        guard !Task.isCancelled else { return }
+                        pdfMeta = meta
                     }
                     let colors = await ThumbnailCache.shared.dominantPalette(for: asset)
                     guard !Task.isCancelled else { return }
@@ -249,6 +278,74 @@ struct InspectorView: View {
 
     private func inspectorAction(_ title: String, action: @escaping () -> Void) -> some View {
         InspectorCompactActionButton(title: title, action: action)
+    }
+
+    nonisolated static func readPDFMetadata(
+        from url: URL
+    ) -> (pageCount: Int, widthPt: CGFloat, heightPt: CGFloat, title: String?, author: String?)? {
+        guard let doc = PDFDocument(url: url), !doc.isLocked else { return nil }
+        let pageCount = doc.pageCount
+        guard pageCount > 0 else { return nil }
+        var widthPt: CGFloat = 0
+        var heightPt: CGFloat = 0
+        if let page = doc.page(at: 0) {
+            let box = page.bounds(for: .cropBox)
+            let rotation = ((page.rotation % 360) + 360) % 360
+            let rawW = (rotation == 90 || rotation == 270) ? box.height : box.width
+            let rawH = (rotation == 90 || rotation == 270) ? box.width : box.height
+            if rawW.isFinite && rawH.isFinite && abs(rawW) > 0 && abs(rawH) > 0 && abs(rawW) < 1_000_000 && abs(rawH) < 1_000_000 {
+                widthPt = abs(rawW)
+                heightPt = abs(rawH)
+            }
+        }
+        let attrs = doc.documentAttributes
+        let rawTitle = (attrs?[PDFDocumentAttribute.titleAttribute] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawAuthor = (attrs?[PDFDocumentAttribute.authorAttribute] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (rawTitle?.isEmpty == false) ? rawTitle : nil
+        let author = (rawAuthor?.isEmpty == false) ? rawAuthor : nil
+        return (pageCount: pageCount, widthPt: widthPt, heightPt: heightPt, title: title, author: author)
+    }
+
+    nonisolated static func formattedPDFPageSize(widthPt: CGFloat, heightPt: CGFloat) -> String {
+        guard widthPt.isFinite, heightPt.isFinite,
+              widthPt > 0, heightPt > 0,
+              widthPt < 1_000_000, heightPt < 1_000_000 else { return "—" }
+        let w = Int(widthPt.rounded())
+        let h = Int(heightPt.rounded())
+        guard w > 0, h > 0 else { return "—" }
+
+        let minPt = min(widthPt, heightPt)
+        let maxPt = max(widthPt, heightPt)
+        let isLandscape = widthPt > heightPt
+
+        let isoMatches: [(name: String, shortPt: CGFloat, longPt: CGFloat, shortIn: String, longIn: String)] = [
+            ("A5", 419.5, 595.3, "5.8", "8.3"),
+            ("A4", 595.3, 841.9, "8.3", "11.7"),
+            ("A3", 841.9, 1190.6, "11.7", "16.5")
+        ]
+        for iso in isoMatches {
+            if abs(minPt - iso.shortPt) <= 3.0 && abs(maxPt - iso.longPt) <= 3.0 {
+                let dims = isLandscape ? "\(iso.longIn) × \(iso.shortIn)" : "\(iso.shortIn) × \(iso.longIn)"
+                return "\(dims) in (\(iso.name))"
+            }
+        }
+
+        let wIn = widthPt / 72.0
+        let hIn = heightPt / 72.0
+        let wHalf = (wIn * 2.0).rounded() / 2.0
+        let hHalf = (hIn * 2.0).rounded() / 2.0
+        if wIn >= 3.0, hIn >= 3.0, wIn <= 48.0, hIn <= 48.0,
+           abs(widthPt - wHalf * 72.0) <= 2.0,
+           abs(heightPt - hHalf * 72.0) <= 2.0 {
+            let fmt: (CGFloat) -> String = { v in
+                v.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(v))" : String(format: "%.1f", v)
+            }
+            return "\(fmt(wHalf)) × \(fmt(hHalf)) in"
+        }
+
+        return "\(w) × \(h) pt"
     }
 
     /// Formats a SwiftUI `Color` as uppercase `#RRGGBB` in sRGB for click-to-copy swatches.

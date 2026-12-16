@@ -1,0 +1,1273 @@
+import AppKit
+import PDFKit
+import SwiftUI
+
+// MARK: - Models
+
+enum PDFReaderViewMode: String, CaseIterable, Identifiable, Sendable {
+    case continuous
+    case singlePage
+    case twoUp
+    case twoUpContinuous
+
+    var id: String { rawValue }
+    var isTwoUp: Bool { self == .twoUp || self == .twoUpContinuous }
+
+    var label: String {
+        switch self {
+        case .continuous: "Continuous Scroll"
+        case .singlePage: "Single Page"
+        case .twoUp: "Two Pages"
+        case .twoUpContinuous: "Two Pages Continuous"
+        }
+    }
+
+    var pdfDisplayMode: PDFDisplayMode {
+        switch self {
+        case .continuous: .singlePageContinuous
+        case .singlePage: .singlePage
+        case .twoUp: .twoUp
+        case .twoUpContinuous: .twoUpContinuous
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .continuous: "rectangle.split.1x2"
+        case .singlePage: "doc"
+        case .twoUp: "book"
+        case .twoUpContinuous: "rectangle.split.2x1"
+        }
+    }
+}
+
+enum PDFSidebarTab: String, CaseIterable, Identifiable, Sendable {
+    case thumbnails
+    case outline
+
+    var id: String { rawValue }
+    var label: String { self == .thumbnails ? "Pages" : "Contents" }
+}
+
+struct PDFOutlineItem: Identifiable {
+    let id: String
+    let label: String
+    let depth: Int
+    let pageIndex: Int?
+    let destination: PDFDestination?
+}
+
+private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+// MARK: - Controller
+
+@MainActor
+@Observable
+final class PDFReaderController {
+    var document: PDFDocument?
+    var documentURL: URL?
+    var assetID: String?
+    var isLoading: Bool = false
+    var loadFailed: Bool = false
+    var isLockedDocument: Bool = false
+    var currentPageIndex: Int = 0
+    var pageCount: Int = 0
+    var viewMode: PDFReaderViewMode = .continuous { didSet { applyDisplaySettingsIfNeeded() } }
+    var displaysAsBook: Bool = true { didSet { applyDisplaySettingsIfNeeded() } }
+    var isSidebarVisible: Bool = false
+    var sidebarTab: PDFSidebarTab = .thumbnails
+    var isSearchVisible: Bool = false
+    var searchQuery: String = ""
+    var searchMatches: [PDFSelection] = []
+    var currentMatchIndex: Int = 0
+    var hasTextSelection: Bool = false
+    var isViewModeMenuOpen: Bool = false
+    var isPageJumpEditing: Bool = false
+    var documentTitle: String?
+    var documentAuthor: String?
+    var currentPageSizePoints: CGSize = .zero
+    var outlineItems: [PDFOutlineItem] = []
+
+    var thumbnailRevision: Int = 0
+    var searchFocusTrigger: Int = 0
+    var hasOutline: Bool { !outlineItems.isEmpty }
+
+    @ObservationIgnored let viewModeFrameBox = StudioDropdownFrameBox()
+    @ObservationIgnored var onRelativeZoomChanged: ((Double) -> Void)?
+    @ObservationIgnored weak var pdfView: AssetPDFView?
+
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var baseScaleFactor: CGFloat = 1.0
+    @ObservationIgnored private var isProgrammaticZoomUpdate: Bool = false
+    @ObservationIgnored private var lastReportedRelativeZoom: Double = 1.0
+    @ObservationIgnored private let thumbnailCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 120
+        return cache
+    }()
+
+    // MARK: Lifecycle
+
+    func load(url: URL, assetID: String) {
+        if self.assetID == assetID, self.documentURL == url, (document != nil || isLoading), !loadFailed {
+            return
+        }
+        loadTask?.cancel(); loadTask = nil
+        searchTask?.cancel(); searchTask = nil
+        clearDocumentState()
+        self.documentURL = url
+        self.assetID = assetID
+        self.isLoading = true
+        self.loadFailed = false
+        self.isLockedDocument = false
+
+        loadTask = Task { [weak self] in
+            let boxed = await Task.detached(priority: .userInitiated) {
+                UncheckedSendableBox(value: PDFDocument(url: url))
+            }.value
+            guard let self, !Task.isCancelled, self.assetID == assetID else { return }
+            guard let doc = boxed.value else {
+                self.isLoading = false
+                self.loadFailed = true
+                return
+            }
+            if doc.isLocked {
+                self.isLoading = false
+                self.isLockedDocument = true
+                self.loadFailed = true
+                return
+            }
+            guard doc.pageCount > 0 else {
+                self.isLoading = false
+                self.loadFailed = true
+                return
+            }
+            self.document = doc
+            self.pageCount = doc.pageCount
+            self.currentPageIndex = 0
+            self.documentTitle = Self.trimmedAttribute(doc, key: .titleAttribute)
+            self.documentAuthor = Self.trimmedAttribute(doc, key: .authorAttribute)
+            self.currentPageSizePoints = Self.rotatedPageSize(for: doc.page(at: 0))
+            self.outlineItems = Self.flattenOutline(doc.outlineRoot, in: doc)
+            if self.sidebarTab == .outline && self.outlineItems.isEmpty { self.sidebarTab = .thumbnails }
+            self.baseScaleFactor = 1.0
+            self.lastReportedRelativeZoom = 1.0
+            self.isLoading = false
+            self.loadFailed = false
+        }
+    }
+
+    func reset() {
+        loadTask?.cancel(); loadTask = nil
+        searchTask?.cancel(); searchTask = nil
+        clearDocumentState()
+        documentURL = nil
+        assetID = nil
+        isLoading = false
+        loadFailed = false
+        isLockedDocument = false
+    }
+
+    private func clearDocumentState() {
+        thumbnailCache.removeAllObjects()
+        performProgrammaticZoom {
+            pdfView?.highlightedSelections = nil
+            pdfView?.clearSelection()
+            pdfView?.autoScales = true
+            pdfView?.document = nil
+        }
+        document = nil
+        currentPageIndex = 0
+        pageCount = 0
+        isSearchVisible = false
+        searchQuery = ""
+        searchMatches = []
+        currentMatchIndex = 0
+        hasTextSelection = false
+        isViewModeMenuOpen = false
+        isPageJumpEditing = false
+        documentTitle = nil
+        documentAuthor = nil
+        currentPageSizePoints = .zero
+        outlineItems = []
+        baseScaleFactor = 1.0
+        lastReportedRelativeZoom = 1.0
+    }
+
+    // MARK: Navigation & Rotation
+
+    func goToPage(_ index: Int) {
+        guard let document, pageCount > 0 else { return }
+        let clamped = max(0, min(pageCount - 1, index))
+        guard let page = document.page(at: clamped) else { return }
+        currentPageIndex = clamped
+        currentPageSizePoints = Self.rotatedPageSize(for: page)
+        pdfView?.go(to: page)
+    }
+
+    func goToOutlineItem(_ item: PDFOutlineItem) {
+        if let destination = item.destination, let pdfView {
+            pdfView.go(to: destination)
+            if let page = destination.page, let document {
+                let idx = document.index(for: page)
+                if idx != NSNotFound && idx >= 0 && idx < pageCount {
+                    currentPageIndex = idx
+                    currentPageSizePoints = Self.rotatedPageSize(for: page)
+                }
+            }
+        } else if let index = item.pageIndex {
+            goToPage(index)
+        }
+    }
+
+    func nextPage() {
+        guard pageCount > 0 else { return }
+        goToPage(currentPageIndex + 1)
+    }
+
+    func previousPage() {
+        guard pageCount > 0 else { return }
+        goToPage(currentPageIndex - 1)
+    }
+
+    func rotateCurrentPage(by degrees: Int) {
+        guard let pdfView,
+              let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) else { return }
+        page.rotation = ((page.rotation + degrees) % 360 + 360) % 360
+        pdfView.layoutDocumentView()
+        currentPageSizePoints = Self.rotatedPageSize(for: page)
+        thumbnailCache.removeAllObjects()
+        thumbnailRevision &+= 1
+        refreshBaseScaleIfAutoScaling()
+    }
+
+    // MARK: Zoom
+
+    func zoomToFitPage() {
+        guard let pdfView, document != nil else { return }
+        performProgrammaticZoom {
+            pdfView.autoScales = true
+            if let fit = validFitScale(in: pdfView) {
+                baseScaleFactor = fit
+                pdfView.scaleFactor = fit
+            }
+        }
+        lastReportedRelativeZoom = 1.0
+        onRelativeZoomChanged?(1.0)
+    }
+
+    func zoomToFitWidth() {
+        guard let pdfView,
+              let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) else { return }
+        if let fit = validFitScale(in: pdfView) { baseScaleFactor = fit }
+        let pageWidth = max(1, Self.rotatedPageSize(for: page).width)
+        let visibleWidth = max(100, pdfView.bounds.width - 32)
+        let targetScale = max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, visibleWidth / pageWidth))
+        performProgrammaticZoom {
+            pdfView.autoScales = false
+            pdfView.scaleFactor = targetScale
+        }
+        let relative = max(0.5, min(12.0, Double(targetScale / max(0.05, baseScaleFactor))))
+        lastReportedRelativeZoom = relative
+        onRelativeZoomChanged?(relative)
+    }
+
+    func setRelativeZoom(_ scale: Double) {
+        guard let pdfView, document != nil else { return }
+        if pdfView.autoScales || baseScaleFactor <= 0.05, let fit = validFitScale(in: pdfView) {
+            baseScaleFactor = fit
+        }
+        if abs(scale - 1.0) < 0.005 {
+            guard !pdfView.autoScales || abs(pdfView.scaleFactor - baseScaleFactor) > 0.005 else {
+                lastReportedRelativeZoom = 1.0
+                return
+            }
+            performProgrammaticZoom {
+                pdfView.autoScales = true
+                if let fit = validFitScale(in: pdfView) { baseScaleFactor = fit }
+            }
+            lastReportedRelativeZoom = 1.0
+        } else {
+            let clamped = max(0.25, min(12.0, scale))
+            let target = max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, baseScaleFactor * CGFloat(clamped)))
+            guard pdfView.autoScales || abs(pdfView.scaleFactor - target) > 0.004 else {
+                lastReportedRelativeZoom = clamped
+                return
+            }
+            performProgrammaticZoom {
+                pdfView.autoScales = false
+                pdfView.scaleFactor = target
+            }
+            lastReportedRelativeZoom = clamped
+        }
+    }
+
+    // MARK: Search
+
+    func openSearch() {
+        isViewModeMenuOpen = false
+        isSearchVisible = true
+        searchFocusTrigger &+= 1
+    }
+
+    func closeSearch() {
+        searchTask?.cancel(); searchTask = nil
+        isSearchVisible = false
+        searchMatches = []
+        currentMatchIndex = 0
+        pdfView?.highlightedSelections = nil
+        focusPDFViewIfNeeded()
+    }
+
+    func updateSearchQuery(_ query: String) {
+        searchQuery = query
+        searchTask?.cancel(); searchTask = nil
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let document else {
+            searchMatches = []
+            currentMatchIndex = 0
+            pdfView?.highlightedSelections = nil
+            return
+        }
+        let expectedAssetID = assetID
+        searchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard let self, !Task.isCancelled, self.assetID == expectedAssetID else { return }
+
+            var matches: [PDFSelection] = []
+            var cursor: PDFSelection?
+            let highlightColor = NSColor(StudioTheme.accentOffline).withAlphaComponent(0.32)
+            var chunkStart = CFAbsoluteTimeGetCurrent()
+
+            while matches.count < 1000 {
+                guard !Task.isCancelled, self.assetID == expectedAssetID else { return }
+                guard let next = document.findString(trimmed, fromSelection: cursor, withOptions: [.caseInsensitive]) else {
+                    break
+                }
+                if let prev = cursor, Self.isSameSelection(prev, next, in: document) { break }
+                next.color = highlightColor
+                matches.append(next)
+                cursor = next
+                if CFAbsoluteTimeGetCurrent() - chunkStart >= 0.012 {
+                    await Task.yield()
+                    chunkStart = CFAbsoluteTimeGetCurrent()
+                }
+            }
+            guard !Task.isCancelled, self.assetID == expectedAssetID, self.searchQuery == query else { return }
+            self.searchMatches = matches
+            self.currentMatchIndex = 0
+            self.pdfView?.highlightedSelections = matches.isEmpty ? nil : matches
+            if let first = matches.first {
+                self.pdfView?.setCurrentSelection(first, animate: true)
+                self.pdfView?.go(to: first)
+            } else {
+                self.pdfView?.clearSelection()
+            }
+        }
+    }
+
+    func stepSearchMatch(by delta: Int) {
+        guard !searchMatches.isEmpty else { return }
+        let count = searchMatches.count
+        currentMatchIndex = ((currentMatchIndex + delta) % count + count) % count
+        let match = searchMatches[currentMatchIndex]
+        pdfView?.setCurrentSelection(match, animate: true)
+        pdfView?.go(to: match)
+    }
+
+    // MARK: Actions & Input Focus
+
+    func copySelectedText() -> Bool {
+        guard let selected = pdfView?.currentSelection?.string, !selected.isEmpty else { return false }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(selected, forType: .string)
+        return true
+    }
+
+    func openInPreview() {
+        guard let documentURL else { return }
+        NSWorkspace.shared.open(documentURL)
+    }
+
+    func printDocument() {
+        guard let pdfView, document != nil else { return }
+        let printInfo = (NSPrintInfo.shared.copy() as? NSPrintInfo) ?? NSPrintInfo.shared
+        pdfView.print(with: printInfo, autoRotate: true)
+    }
+
+    func isPDFInputFocused() -> Bool {
+        if isPageJumpEditing { return true }
+        return NSApp.keyWindow?.firstResponder is NSTextView
+    }
+
+    func focusPDFViewIfNeeded() {
+        guard let pdfView, let window = pdfView.window else { return }
+        if window.firstResponder !== pdfView {
+            window.makeFirstResponder(pdfView)
+        }
+    }
+
+    // MARK: Coordinator & Thumbnail Bridges
+
+    fileprivate func handlePageChanged(in pdfView: AssetPDFView) {
+        guard let document, let page = pdfView.currentPage else { return }
+        let index = document.index(for: page)
+        if index != NSNotFound && index >= 0 && index < pageCount {
+            if currentPageIndex != index { currentPageIndex = index }
+            currentPageSizePoints = Self.rotatedPageSize(for: page)
+        }
+    }
+
+    fileprivate func handleScaleChanged(in pdfView: AssetPDFView) {
+        guard !isProgrammaticZoomUpdate,
+              let document,
+              pdfView.document === document else { return }
+        if pdfView.autoScales {
+            if let fit = validFitScale(in: pdfView) { baseScaleFactor = fit }
+            return
+        }
+        if baseScaleFactor <= 0.05, let fit = validFitScale(in: pdfView) { baseScaleFactor = fit }
+        let relative = max(0.5, min(12.0, Double(pdfView.scaleFactor / max(0.05, baseScaleFactor))))
+        if abs(relative - lastReportedRelativeZoom) > 0.005 {
+            lastReportedRelativeZoom = relative
+            onRelativeZoomChanged?(relative)
+        }
+    }
+
+    fileprivate func handleSelectionChanged(in pdfView: AssetPDFView) {
+        let hasText = !(pdfView.currentSelection?.string?.isEmpty ?? true)
+        if hasTextSelection != hasText { hasTextSelection = hasText }
+    }
+
+    fileprivate func handleLayoutScaleUpdate(in pdfView: AssetPDFView) {
+        guard pdfView.bounds.width > 20, pdfView.bounds.height > 20,
+              let fit = validFitScale(in: pdfView) else { return }
+        if pdfView.autoScales || baseScaleFactor <= 0.05 { baseScaleFactor = fit }
+    }
+
+    fileprivate func shouldApplyExternalZoom(_ zoomScale: Double) -> Bool {
+        abs(zoomScale - lastReportedRelativeZoom) > 0.005
+    }
+
+    fileprivate func applyDisplaySettingsIfNeeded() {
+        guard let pdfView else { return }
+        var changed = false
+        if pdfView.displayMode != viewMode.pdfDisplayMode {
+            pdfView.displayMode = viewMode.pdfDisplayMode
+            changed = true
+        }
+        if pdfView.displaysAsBook != displaysAsBook {
+            pdfView.displaysAsBook = displaysAsBook
+            changed = true
+        }
+        if changed { refreshBaseScaleIfAutoScaling() }
+    }
+
+    fileprivate func refreshBaseScaleIfAutoScaling() {
+        guard let pdfView, pdfView.bounds.width > 20, pdfView.bounds.height > 20,
+              pdfView.autoScales, let fit = validFitScale(in: pdfView) else { return }
+        baseScaleFactor = fit
+    }
+
+    fileprivate func cachedThumbnail(for pageIndex: Int) -> NSImage? {
+        thumbnailCache.object(forKey: thumbnailCacheKey(for: pageIndex))
+    }
+
+    fileprivate func pageAspectRatio(for pageIndex: Int) -> CGFloat {
+        let size = Self.rotatedPageSize(for: document?.page(at: pageIndex))
+        guard size.width > 1, size.height > 1 else { return 0.77 }
+        return max(0.35, min(2.4, size.width / size.height))
+    }
+
+    fileprivate func renderAndCacheThumbnail(for pageIndex: Int, pixelWidth: CGFloat = 300) -> NSImage? {
+        let key = thumbnailCacheKey(for: pageIndex)
+        if let cached = thumbnailCache.object(forKey: key) { return cached }
+        guard let page = document?.page(at: pageIndex) else { return nil }
+        let targetSize = NSSize(width: pixelWidth, height: max(40, pixelWidth / pageAspectRatio(for: pageIndex)))
+        let image = page.thumbnail(of: targetSize, for: .cropBox)
+        thumbnailCache.setObject(image, forKey: key)
+        return image
+    }
+
+    private func validFitScale(in pdfView: AssetPDFView) -> CGFloat? {
+        let fit = pdfView.scaleFactorForSizeToFit
+        return (fit.isFinite && fit > 0.05) ? fit : nil
+    }
+
+    private func thumbnailCacheKey(for pageIndex: Int) -> NSString {
+        let rot = document?.page(at: pageIndex)?.rotation ?? 0
+        return "\(assetID ?? ""):\(pageIndex):\(rot)" as NSString
+    }
+
+    private func performProgrammaticZoom(_ block: () -> Void) {
+        isProgrammaticZoomUpdate = true
+        defer { isProgrammaticZoomUpdate = false }
+        block()
+    }
+
+    // MARK: Static Helpers
+
+    static func rotatedPageSize(for page: PDFPage?) -> CGSize {
+        guard let page else { return .zero }
+        let box = page.bounds(for: .cropBox)
+        return (abs(page.rotation) % 180) != 0
+            ? CGSize(width: box.height, height: box.width)
+            : CGSize(width: box.width, height: box.height)
+    }
+
+    private static func trimmedAttribute(_ doc: PDFDocument, key: PDFDocumentAttribute) -> String? {
+        let attrs = doc.documentAttributes
+        let raw = (attrs?[key] as? String) ?? (attrs?[key.rawValue] as? String)
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func flattenOutline(_ root: PDFOutline?, in doc: PDFDocument) -> [PDFOutlineItem] {
+        guard let root else { return [] }
+        var items: [PDFOutlineItem] = []
+        var visited: Set<ObjectIdentifier> = [ObjectIdentifier(root)]
+
+        func walk(parent: PDFOutline, depth: Int, prefix: String) {
+            guard depth <= 4, items.count < 1500 else { return }
+            for idx in 0..<parent.numberOfChildren {
+                guard items.count < 1500, let child = parent.child(at: idx) else { continue }
+                guard visited.insert(ObjectIdentifier(child)).inserted else { continue }
+                let path = prefix.isEmpty ? "\(idx)" : "\(prefix).\(idx)"
+                let label = child.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let dest = child.destination ?? (child.action as? PDFActionGoTo)?.destination
+                let pageIndex: Int? = dest?.page.flatMap { page in
+                    let i = doc.index(for: page)
+                    return (i != NSNotFound && i >= 0 && i < doc.pageCount) ? i : nil
+                }
+                if !label.isEmpty {
+                    items.append(PDFOutlineItem(id: path, label: label, depth: depth, pageIndex: pageIndex, destination: dest))
+                    walk(parent: child, depth: depth + 1, prefix: path)
+                } else {
+                    walk(parent: child, depth: depth, prefix: path)
+                }
+            }
+        }
+        walk(parent: root, depth: 0, prefix: "")
+        return items
+    }
+
+    private static func isSameSelection(_ a: PDFSelection, _ b: PDFSelection, in doc: PDFDocument) -> Bool {
+        guard let pageA = a.pages.first, let pageB = b.pages.first,
+              doc.index(for: pageA) == doc.index(for: pageB) else { return false }
+        let rA = a.bounds(for: pageA), rB = b.bounds(for: pageB)
+        return abs(rA.minX - rB.minX) < 0.5 && abs(rA.minY - rB.minY) < 0.5
+            && abs(rA.width - rB.width) < 0.5 && abs(rA.height - rB.height) < 0.5
+    }
+}
+
+// MARK: - AppKit PDFView Subclass & Representable
+
+@MainActor
+final class AssetPDFView: PDFView {
+    var onStepAsset: ((Int) -> Void)?
+    var onEscape: (() -> Void)?
+    var isSearchOpen: (() -> Bool)?
+    var onCloseSearch: (() -> Void)?
+    var onLayoutScaleUpdated: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configureStudioDark()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureStudioDark()
+    }
+
+    private func configureStudioDark() {
+        backgroundColor = NSColor(StudioTheme.bgDarkroom)
+        displayDirection = .vertical
+        displaysPageBreaks = true
+        pageBreakMargins = NSEdgeInsets(top: 10, left: 16, bottom: 10, right: 16)
+        interpolationQuality = .high
+        autoScales = true
+        minScaleFactor = 0.05
+        maxScaleFactor = 20.0
+    }
+
+    override func layout() {
+        super.layout()
+        onLayoutScaleUpdated?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let semanticMods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+        if event.keyCode == 53 && semanticMods.isEmpty {
+            if isSearchOpen?() == true {
+                onCloseSearch?()
+                return
+            }
+            if let onEscape {
+                onEscape()
+                return
+            }
+        }
+
+        // Unmodified Left / Right switch assets in the folder (not swallowed by PDFView),
+        // unless an NSTextView field editor inside a PDF form currently owns input.
+        if semanticMods.isEmpty && !(window?.firstResponder is NSTextView) {
+            if event.keyCode == 123 { onStepAsset?(-1); return }
+            if event.keyCode == 124 { onStepAsset?(1); return }
+        }
+
+        // Up / Down / Page Up / Page Down / Home / End navigate PDF pages natively.
+        super.keyDown(with: event)
+    }
+}
+
+struct PDFViewRepresentable: NSViewRepresentable {
+    let controller: PDFReaderController
+    let zoomScale: Double
+    let onStepAsset: (Int) -> Void
+    let onEscape: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(controller: controller) }
+
+    func makeNSView(context: Context) -> AssetPDFView {
+        let view = AssetPDFView()
+        view.displayMode = controller.viewMode.pdfDisplayMode
+        view.displaysAsBook = controller.displaysAsBook
+        view.onStepAsset = onStepAsset
+        view.onEscape = onEscape
+        view.isSearchOpen = { [weak controller] in controller?.isSearchVisible ?? false }
+        view.onCloseSearch = { [weak controller] in controller?.closeSearch() }
+        view.onLayoutScaleUpdated = { [weak controller, weak view] in
+            guard let controller, let view else { return }
+            controller.handleLayoutScaleUpdate(in: view)
+        }
+        controller.pdfView = view
+        context.coordinator.attach(to: view)
+
+        if let doc = controller.document {
+            view.document = doc
+            context.coordinator.lastDocumentID = ObjectIdentifier(doc)
+            view.autoScales = true
+            controller.handleLayoutScaleUpdate(in: view)
+            controller.handlePageChanged(in: view)
+            DispatchQueue.main.async { [weak controller] in
+                guard let controller, !controller.isSearchVisible, !controller.isPageJumpEditing else { return }
+                controller.focusPDFViewIfNeeded()
+            }
+        }
+        context.coordinator.lastAppliedZoom = zoomScale
+        return view
+    }
+
+    func updateNSView(_ pdfView: AssetPDFView, context: Context) {
+        context.coordinator.controller = controller
+        if controller.pdfView !== pdfView { controller.pdfView = pdfView }
+        pdfView.onStepAsset = onStepAsset
+        pdfView.onEscape = onEscape
+
+        let currentDocID = controller.document.map(ObjectIdentifier.init)
+        if context.coordinator.lastDocumentID != currentDocID {
+            context.coordinator.lastDocumentID = currentDocID
+            pdfView.highlightedSelections = nil
+            pdfView.clearSelection()
+            pdfView.document = controller.document
+            pdfView.displayMode = controller.viewMode.pdfDisplayMode
+            pdfView.displaysAsBook = controller.displaysAsBook
+            pdfView.autoScales = true
+            controller.handleLayoutScaleUpdate(in: pdfView)
+            controller.handlePageChanged(in: pdfView)
+            context.coordinator.lastAppliedZoom = 1.0
+            DispatchQueue.main.async { [weak controller] in
+                guard let controller, !controller.isSearchVisible, !controller.isPageJumpEditing else { return }
+                controller.focusPDFViewIfNeeded()
+            }
+        } else {
+            controller.applyDisplaySettingsIfNeeded()
+        }
+
+        if abs(zoomScale - context.coordinator.lastAppliedZoom) > 0.002 {
+            context.coordinator.lastAppliedZoom = zoomScale
+            if controller.shouldApplyExternalZoom(zoomScale) {
+                controller.setRelativeZoom(zoomScale)
+            }
+        }
+    }
+
+    static func dismantleNSView(_ nsView: AssetPDFView, coordinator: Coordinator) {
+        coordinator.detach()
+        nsView.onStepAsset = nil
+        nsView.onEscape = nil
+        nsView.isSearchOpen = nil
+        nsView.onCloseSearch = nil
+        nsView.onLayoutScaleUpdated = nil
+        if coordinator.controller?.pdfView === nsView {
+            coordinator.controller?.pdfView = nil
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        weak var controller: PDFReaderController?
+        var lastDocumentID: ObjectIdentifier?
+        var lastAppliedZoom: Double = 1.0
+        nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+
+        init(controller: PDFReaderController) { self.controller = controller }
+
+        func attach(to pdfView: AssetPDFView) {
+            removeObservers()
+            observe(.PDFViewPageChanged, on: pdfView) { [weak self] view in
+                self?.controller?.handlePageChanged(in: view)
+            }
+            observe(.PDFViewScaleChanged, on: pdfView) { [weak self] view in
+                self?.controller?.handleScaleChanged(in: view)
+            }
+            observe(.PDFViewSelectionChanged, on: pdfView) { [weak self] view in
+                self?.controller?.handleSelectionChanged(in: view)
+            }
+        }
+
+        private func observe(
+            _ name: Notification.Name,
+            on pdfView: AssetPDFView,
+            handler: @escaping @MainActor (AssetPDFView) -> Void
+        ) {
+            let token = NotificationCenter.default.addObserver(forName: name, object: pdfView, queue: .main) { [weak pdfView] _ in
+                MainActor.assumeIsolated {
+                    guard let pdfView else { return }
+                    handler(pdfView)
+                }
+            }
+            observers.append(token)
+        }
+
+        func detach() {
+            removeObservers()
+        }
+
+        private func removeObservers() {
+            observers.forEach { NotificationCenter.default.removeObserver($0) }
+            observers.removeAll()
+        }
+
+        deinit { observers.forEach { NotificationCenter.default.removeObserver($0) } }
+    }
+}
+
+// MARK: - Main Stage & Sidebar
+
+struct LightboxPDFStageView: View {
+    @Bindable var controller: PDFReaderController
+    let zoomScale: Double
+    let isChromeless: Bool
+    var onStepAsset: (Int) -> Void = { _ in }
+    var onEscape: () -> Void = {}
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if !isChromeless && controller.isSidebarVisible {
+                PDFSidebarView(controller: controller)
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+            }
+
+            ZStack(alignment: .top) {
+                StudioTheme.bgDarkroom
+
+                if controller.document != nil {
+                    PDFViewRepresentable(
+                        controller: controller,
+                        zoomScale: zoomScale,
+                        onStepAsset: onStepAsset,
+                        onEscape: onEscape
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+
+                if controller.isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(StudioTheme.textSecondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if controller.loadFailed {
+                    VStack(spacing: 12) {
+                        Image(systemName: "doc.text.fill")
+                            .font(.system(size: 24, weight: .light))
+                            .foregroundStyle(StudioTheme.textMuted)
+                        Text(controller.isLockedDocument ? "This PDF is password-protected" : "Unable to open this PDF")
+                            .font(StudioTheme.ui(13, weight: .medium))
+                            .foregroundStyle(StudioTheme.textSecondary)
+                        Button("Open in Preview") { controller.openInPreview() }
+                            .buttonStyle(.plain)
+                            .font(StudioTheme.ui(12, weight: .medium))
+                            .foregroundStyle(StudioTheme.bgCanvas)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+
+                if !isChromeless && controller.isSearchVisible {
+                    LightboxPDFSearchBar(controller: controller)
+                        .padding(.top, 12)
+                        .transition(.opacity.combined(with: .offset(y: -6)))
+                        .zIndex(4)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .animation(.easeOut(duration: 0.16), value: controller.isSidebarVisible)
+        .animation(.easeOut(duration: 0.14), value: controller.isSearchVisible)
+    }
+}
+
+private struct PDFSidebarView: View {
+    @Bindable var controller: PDFReaderController
+
+    @ViewBuilder
+    private func sidebarTabButton(_ tab: PDFSidebarTab) -> some View {
+        let isDisabled = tab == .outline && !controller.hasOutline
+        let isSelected = controller.sidebarTab == tab
+        let labelColor: Color = isDisabled
+            ? StudioTheme.textMuted
+            : (isSelected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+        Button {
+            guard !isDisabled else { return }
+            controller.sidebarTab = tab
+        } label: {
+            Text(tab.label)
+                .font(StudioTheme.ui(11.5, weight: isSelected ? .medium : .regular))
+                .foregroundStyle(labelColor)
+                .frame(maxWidth: .infinity)
+                .frame(height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(isSelected ? StudioTheme.bgChip : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.45 : 1)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 2) {
+                ForEach(PDFSidebarTab.allCases) { tab in
+                    sidebarTabButton(tab)
+                }
+            }
+            .padding(2)
+            .background(
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                    .fill(StudioTheme.bgCanvas)
+                    .overlay(RoundedRectangle(cornerRadius: StudioTheme.radiusControl).stroke(StudioTheme.borderHairline, lineWidth: 1))
+            )
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
+            Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
+
+            if controller.sidebarTab == .thumbnails {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 10) {
+                            ForEach(0..<controller.pageCount, id: \.self) { index in
+                                PDFThumbnailRow(
+                                    controller: controller,
+                                    pageIndex: index,
+                                    isCurrent: controller.currentPageIndex == index
+                                )
+                                .id(index)
+                            }
+                        }
+                        .padding(12)
+                    }
+                    .onChange(of: controller.currentPageIndex) { _, newIndex in
+                        withAnimation(.easeOut(duration: 0.16)) { proxy.scrollTo(newIndex, anchor: .center) }
+                    }
+                }
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(controller.outlineItems) { item in
+                            PDFOutlineRow(item: item, isCurrent: item.pageIndex == controller.currentPageIndex) {
+                                controller.goToOutlineItem(item)
+                            }
+                        }
+                    }
+                    .padding(8)
+                }
+            }
+        }
+        .frame(width: 210)
+        .frame(maxHeight: .infinity)
+        .background(StudioTheme.bgSidebar)
+        .overlay(alignment: .trailing) { Rectangle().fill(StudioTheme.borderHairline).frame(width: 1) }
+    }
+}
+
+private struct PDFThumbnailRow: View {
+    let controller: PDFReaderController
+    let pageIndex: Int
+    let isCurrent: Bool
+
+    @ViewState private var thumbnail: NSImage?
+    @ViewState private var isHovered: Bool = false
+
+    private let thumbWidth: CGFloat = 150
+
+    var body: some View {
+        let thumbHeight = max(60, min(250, round(thumbWidth / controller.pageAspectRatio(for: pageIndex))))
+
+        Button { controller.goToPage(pageIndex) } label: {
+            VStack(spacing: 5) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4).fill(StudioTheme.bgSurface)
+                    if let image = thumbnail ?? controller.cachedThumbnail(for: pageIndex) {
+                        Image(nsImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: thumbWidth, height: thumbHeight)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                }
+                .frame(width: thumbWidth, height: thumbHeight)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4).stroke(
+                        isCurrent ? StudioTheme.accentFocus : (isHovered ? StudioTheme.borderStrong : StudioTheme.borderHairline),
+                        lineWidth: isCurrent ? 2 : 1
+                    )
+                )
+
+                Text("\(pageIndex + 1)")
+                    .font(StudioTheme.mono(10.5, weight: isCurrent ? .medium : .regular))
+                    .monospacedDigit()
+                    .foregroundStyle(isCurrent ? StudioTheme.textPrimary : StudioTheme.textMuted)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .task(id: "\(controller.assetID ?? ""):\(pageIndex):\(controller.thumbnailRevision)") {
+            if let cached = controller.cachedThumbnail(for: pageIndex) {
+                thumbnail = cached
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+            guard !Task.isCancelled else { return }
+            thumbnail = controller.renderAndCacheThumbnail(for: pageIndex, pixelWidth: thumbWidth * 2)
+        }
+    }
+}
+
+private struct PDFOutlineRow: View {
+    let item: PDFOutlineItem
+    let isCurrent: Bool
+    let action: () -> Void
+
+    @ViewState private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Text(item.label)
+                    .font(StudioTheme.ui(12, weight: isCurrent ? .medium : .regular))
+                    .foregroundStyle(isCurrent || isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                if let pageIndex = item.pageIndex {
+                    Text("\(pageIndex + 1)")
+                        .font(StudioTheme.mono(10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(StudioTheme.textMuted)
+                }
+            }
+            .padding(.leading, 8 + CGFloat(item.depth) * 12)
+            .padding(.trailing, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                    .fill(isCurrent ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+// MARK: - Floating Search Bar
+
+struct LightboxPDFSearchBar: View {
+    @Bindable var controller: PDFReaderController
+    @FocusState private var isSearchFocused: Bool
+
+    var body: some View {
+        let queryBinding = Binding<String>(
+            get: { controller.searchQuery },
+            set: { controller.updateSearchQuery($0) }
+        )
+        let hasQuery = !controller.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasMatches = !controller.searchMatches.isEmpty
+
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(StudioTheme.textMuted)
+
+            TextField("Find in PDF…", text: queryBinding)
+                .textFieldStyle(.plain)
+                .font(StudioTheme.ui(12.5))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .frame(width: 196)
+                .focused($isSearchFocused)
+                .onSubmit { controller.stepSearchMatch(by: 1) }
+                .onKeyPress(.escape) {
+                    controller.closeSearch()
+                    return .handled
+                }
+                .onKeyPress(keys: [.return], phases: .down) { press in
+                    guard press.modifiers.contains(.shift) else { return .ignored }
+                    controller.stepSearchMatch(by: -1)
+                    return .handled
+                }
+
+            if hasQuery {
+                Text(hasMatches ? "\(controller.currentMatchIndex + 1) / \(controller.searchMatches.count)" : "0 / 0")
+                    .font(StudioTheme.mono(11))
+                    .monospacedDigit()
+                    .foregroundStyle(hasMatches ? StudioTheme.textSecondary : StudioTheme.textMuted)
+                    .fixedSize()
+            }
+
+            Rectangle().fill(StudioTheme.borderHairline).frame(width: 1, height: 14)
+
+            HStack(spacing: 2) {
+                searchIconButton("chevron.up", disabled: !hasMatches) { controller.stepSearchMatch(by: -1) }
+                searchIconButton("chevron.down", disabled: !hasMatches) { controller.stepSearchMatch(by: 1) }
+                searchIconButton("xmark", disabled: false) { controller.closeSearch() }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
+                .fill(StudioTheme.bgSurface)
+                .overlay(RoundedRectangle(cornerRadius: StudioTheme.radiusMenu).stroke(StudioTheme.borderStrong, lineWidth: 1))
+                .shadow(color: .black.opacity(0.45), radius: 16, y: 8)
+        )
+        .onAppear { isSearchFocused = true }
+        .onChange(of: controller.searchFocusTrigger) { _, _ in isSearchFocused = true }
+    }
+
+    private func searchIconButton(_ systemName: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(disabled ? StudioTheme.textMuted.opacity(0.5) : StudioTheme.textSecondary)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+    }
+}
+
+// MARK: - Top Bar Controls & View Mode Dropdown
+
+struct LightboxPDFTopControls: View {
+    @Bindable var controller: PDFReaderController
+
+    var body: some View {
+        HStack(spacing: 8) {
+            StudioToolbarIconButton(isActive: controller.isSidebarVisible) {
+                withAnimation(.easeOut(duration: 0.16)) { controller.isSidebarVisible.toggle() }
+            } icon: {
+                Image(systemName: "sidebar.left").font(.system(size: 13, weight: .regular))
+            }
+            .studioTooltip("Toggle Pages & Contents", alignment: .trailing)
+
+            if controller.pageCount > 0 {
+                PDFPageJumpPill(controller: controller)
+            }
+
+            StudioToolbarIconButton(isActive: controller.isSearchVisible) {
+                controller.isSearchVisible ? controller.closeSearch() : controller.openSearch()
+            } icon: {
+                Image(systemName: "magnifyingglass").font(.system(size: 12.5, weight: .regular))
+            }
+            .studioTooltip("Find in PDF", shortcut: "⌘F", alignment: .trailing)
+
+            StudioToolbarIconButton(isActive: false) {
+                controller.rotateCurrentPage(by: 90)
+            } icon: {
+                Image(systemName: "rotate.right").font(.system(size: 12.5, weight: .regular))
+            }
+            .disabled(controller.document == nil)
+            .opacity(controller.document == nil ? 0.45 : 1)
+            .studioTooltip("Rotate Page", alignment: .trailing)
+
+            StudioToolbarIconButton(isActive: controller.isViewModeMenuOpen) {
+                withAnimation(StudioDropdownMotion.animation) { controller.isViewModeMenuOpen.toggle() }
+            } icon: {
+                Image(systemName: controller.viewMode.iconName).font(.system(size: 12.5, weight: .regular))
+            }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { controller.viewModeFrameBox.frame = $0 }
+            .studioTooltip("PDF View Options", alignment: .trailing)
+        }
+    }
+}
+
+private struct PDFPageJumpPill: View {
+    @Bindable var controller: PDFReaderController
+    @ViewState private var inputText: String = ""
+    @ViewState private var hasReceivedFocus: Bool = false
+    @ViewState private var isHovered: Bool = false
+    @FocusState private var isFieldFocused: Bool
+
+    var body: some View {
+        if controller.isPageJumpEditing {
+            HStack(spacing: 4) {
+                TextField("", text: $inputText)
+                    .textFieldStyle(.plain)
+                    .font(StudioTheme.mono(11, weight: .medium))
+                    .foregroundStyle(StudioTheme.textPrimary)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 34)
+                    .focused($isFieldFocused)
+                    .onSubmit { commitPageJump() }
+                    .onKeyPress(.escape) {
+                        cancelPageJump()
+                        return .handled
+                    }
+                Text("/ \(controller.pageCount)")
+                    .font(StudioTheme.mono(11))
+                    .monospacedDigit()
+                    .foregroundStyle(StudioTheme.textMuted)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                    .fill(StudioTheme.bgSurface)
+                    .overlay(RoundedRectangle(cornerRadius: StudioTheme.radiusControl).stroke(StudioTheme.borderStrong, lineWidth: 1))
+            )
+            .onAppear {
+                hasReceivedFocus = false
+                inputText = "\(controller.currentPageIndex + 1)"
+                DispatchQueue.main.async { isFieldFocused = true }
+            }
+            .onChange(of: isFieldFocused) { _, focused in
+                if focused { hasReceivedFocus = true } else if hasReceivedFocus { cancelPageJump() }
+            }
+        } else {
+            Button { controller.isPageJumpEditing = true } label: {
+                Text("\(controller.currentPageIndex + 1) / \(controller.pageCount)")
+                    .font(StudioTheme.mono(11))
+                    .monospacedDigit()
+                    .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                            .fill(isHovered ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
+                            .overlay(RoundedRectangle(cornerRadius: StudioTheme.radiusControl).stroke(StudioTheme.borderHairline, lineWidth: 1))
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { isHovered = $0 }
+            .studioTooltip("Jump to Page", alignment: .trailing)
+        }
+    }
+
+    private func commitPageJump() {
+        if let target = Int(inputText.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            controller.goToPage(target - 1)
+        }
+        cancelPageJump()
+    }
+
+    private func cancelPageJump() {
+        hasReceivedFocus = false
+        isFieldFocused = false
+        controller.isPageJumpEditing = false
+    }
+}
+
+struct LightboxPDFViewModeOverlay: View {
+    @Bindable var controller: PDFReaderController
+
+    var body: some View {
+        StudioDropdownOverlay(
+            isOpen: controller.isViewModeMenuOpen,
+            alignment: .trailing,
+            menuWidth: 214,
+            frameBox: controller.viewModeFrameBox,
+            onDismiss: { controller.isViewModeMenuOpen = false }
+        ) {
+            ForEach(PDFReaderViewMode.allCases) { mode in
+                StudioDropdownRow(title: mode.label, isSelected: controller.viewMode == mode) {
+                    controller.viewMode = mode
+                }
+            }
+
+            dropdownDivider
+
+            StudioDropdownRow(
+                title: "Cover Page",
+                subtitle: controller.viewMode.isTwoUp ? nil : "Two-page view",
+                isSelected: controller.displaysAsBook && controller.viewMode.isTwoUp
+            ) {
+                guard controller.viewMode.isTwoUp else { return }
+                controller.displaysAsBook.toggle()
+            }
+            .disabled(!controller.viewMode.isTwoUp)
+            .opacity(controller.viewMode.isTwoUp ? 1 : 0.45)
+
+            StudioDropdownRow(title: "Fit Page", isSelected: false) {
+                closeMenu()
+                controller.zoomToFitPage()
+            }
+
+            StudioDropdownRow(title: "Fit Width", isSelected: false) {
+                closeMenu()
+                controller.zoomToFitWidth()
+            }
+
+            dropdownDivider
+
+            StudioDropdownRow(title: "Open in Preview", isSelected: false) {
+                closeMenu()
+                controller.openInPreview()
+            }
+
+            StudioDropdownRow(title: "Print…", isSelected: false) {
+                closeMenu()
+                controller.printDocument()
+            }
+        }
+    }
+
+    private var dropdownDivider: some View {
+        Rectangle()
+            .fill(StudioTheme.borderHairline)
+            .frame(height: 1)
+            .padding(.vertical, 3)
+            .padding(.horizontal, 6)
+    }
+
+    private func closeMenu() {
+        withAnimation(StudioDropdownMotion.animation) {
+            controller.isViewModeMenuOpen = false
+        }
+    }
+}

@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import ImageIO
+import PDFKit
 
 /// Background file-system scanner for local folders, external drives, and ZimaOS SMB shares.
 enum LibraryScanner {
@@ -35,7 +36,8 @@ enum LibraryScanner {
 
     static let supportedExtensions: Set<String> = [
         "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp", "avif",
-        "dng", "cr2", "cr3", "nef", "arw", "raf", "raw",
+        "jxl", "exr", "hdr", "ico", "icns",
+        "dng", "cr2", "cr3", "nef", "arw", "raf", "raw", "orf", "rw2", "pef", "srw", "crw",
         "mp4", "mov", "m4v", "mkv", "webm",
         "psd", "psb", "ai", "svg", "pdf", "fig", "sketch", "blend", "usdz"
     ]
@@ -598,7 +600,8 @@ enum LibraryScanner {
                cached.rootID == root.id,
                cached.fileSize == entry.size,
                abs(cached.dateModified.timeIntervalSince(entry.modDate)) < 1.0,
-               (cached.mediaType != .video || cached.pixelWidth != nil || cached.metadataProbed == true) {
+               (cached.mediaType != .video || cached.pixelWidth != nil || cached.metadataProbed == true),
+               (!cached.isPDF || cached.pixelWidth != nil || cached.metadataProbed == true) {
                 scannedAssets.append(cached)
                 readDone += 1
                 cachedReused += 1
@@ -637,6 +640,7 @@ enum LibraryScanner {
                         var w: Int?
                         var h: Int?
                         var duration: Double?
+                        var pageCount: Int?
                         var probed: Bool? = nil
                         if mediaType == .image, let dims = readImageDimensions(url: entry.url) {
                             w = dims.width
@@ -647,6 +651,13 @@ enum LibraryScanner {
                                 w = meta.width
                                 h = meta.height
                                 duration = meta.duration
+                            }
+                        } else if entry.ext == "pdf" || entry.ext == "ai" {
+                            probed = true
+                            if let pdfMeta = readPDFMetadata(url: entry.url) {
+                                w = pdfMeta.width
+                                h = pdfMeta.height
+                                pageCount = pdfMeta.pageCount
                             }
                         }
                         let sidecar = readSourceSidecar(for: entry.url, knownJSONPaths: jsonPaths)
@@ -662,6 +673,7 @@ enum LibraryScanner {
                             pixelWidth: w,
                             pixelHeight: h,
                             durationSeconds: duration,
+                            pageCount: pageCount,
                             sourceURL: sidecar?.url,
                             sourceTool: sidecar?.tool,
                             metadataProbed: probed,
@@ -764,6 +776,23 @@ enum LibraryScanner {
             durSeconds = nil
         }
         return (w, h, durSeconds)
+    }
+
+    private static func readPDFMetadata(url: URL) -> (width: Int, height: Int, pageCount: Int)? {
+        guard let doc = PDFDocument(url: url), !doc.isLocked else { return nil }
+        let pages = doc.pageCount
+        guard pages > 0, let firstPage = doc.page(at: 0) else { return nil }
+        let box = firstPage.bounds(for: .cropBox)
+        let rot = abs(firstPage.rotation) % 180
+        let rawW = abs(rot == 90 ? box.height : box.width)
+        let rawH = abs(rot == 90 ? box.width : box.height)
+        guard rawW.isFinite, rawH.isFinite,
+              rawW > 0, rawH > 0,
+              rawW < 1_000_000, rawH < 1_000_000 else { return nil }
+        let w = Int(rawW.rounded())
+        let h = Int(rawH.rounded())
+        guard w > 0, h > 0 else { return nil }
+        return (w, h, pages)
     }
 
     private static func readImageDimensions(url: URL) -> (width: Int, height: Int)? {

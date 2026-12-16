@@ -517,7 +517,8 @@ final class CatalogStore: @unchecked Sendable {
             duration REAL,
             source_url TEXT,
             source_tool TEXT,
-            metadata_probed INTEGER
+            metadata_probed INTEGER,
+            page_count INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_assets_root_id ON assets(root_id);
         CREATE TABLE IF NOT EXISTS favorites (
@@ -542,6 +543,7 @@ final class CatalogStore: @unchecked Sendable {
         // Safe additive column migrations for existing catalogs.
         sqlite3_exec(handle, "ALTER TABLE roots ADD COLUMN bookmark_data BLOB;", nil, nil, nil)
         sqlite3_exec(handle, "ALTER TABLE trashed_paths ADD COLUMN snapshot_json TEXT;", nil, nil, nil)
+        sqlite3_exec(handle, "ALTER TABLE assets ADD COLUMN page_count INTEGER;", nil, nil, nil)
 
         // Fast O(1) header/schema integrity probe on launch instead of full-DB PRAGMA quick_check(1),
         // which scans every B-tree page synchronously before the window can appear.
@@ -734,8 +736,8 @@ final class CatalogStore: @unchecked Sendable {
         INSERT OR REPLACE INTO assets(
             path, root_id, filename, file_ext, media_type, file_size,
             date_modified, date_added, pixel_width, pixel_height, duration,
-            source_url, source_tool, metadata_probed
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            source_url, source_tool, metadata_probed, page_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
@@ -766,6 +768,7 @@ final class CatalogStore: @unchecked Sendable {
             if let srcURL = item.sourceURL { sqlite3_bind_text(stmt, 12, srcURL, -1, sqliteTransient) } else { sqlite3_bind_null(stmt, 12) }
             if let srcTool = item.sourceTool { sqlite3_bind_text(stmt, 13, srcTool, -1, sqliteTransient) } else { sqlite3_bind_null(stmt, 13) }
             if let probed = item.metadataProbed { sqlite3_bind_int64(stmt, 14, probed ? 1 : 0) } else { sqlite3_bind_null(stmt, 14) }
+            if let pages = item.pageCount { sqlite3_bind_int64(stmt, 15, Int64(pages)) } else { sqlite3_bind_null(stmt, 15) }
 
             let stepResult = sqlite3_step(stmt)
             guard stepResult == SQLITE_DONE else {
@@ -975,7 +978,7 @@ final class CatalogStore: @unchecked Sendable {
             let sql = """
             SELECT path, root_id, filename, file_ext, media_type, file_size,
                    date_modified, date_added, pixel_width, pixel_height, duration,
-                   source_url, source_tool, metadata_probed
+                   source_url, source_tool, metadata_probed, page_count
             FROM assets;
             """
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
@@ -1004,6 +1007,7 @@ final class CatalogStore: @unchecked Sendable {
                     let srcURL = columnString(stmt, 11)
                     let srcTool = columnString(stmt, 12)
                     let probed: Bool? = sqlite3_column_type(stmt, 13) == SQLITE_NULL ? nil : (sqlite3_column_int64(stmt, 13) != 0)
+                    let pageCount: Int? = sqlite3_column_type(stmt, 14) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(stmt, 14))
                     snap.assets.append(AssetItem(
                         url: URL(fileURLWithPath: path),
                         rootID: rootID,
@@ -1016,6 +1020,7 @@ final class CatalogStore: @unchecked Sendable {
                         pixelWidth: pw,
                         pixelHeight: ph,
                         durationSeconds: dur,
+                        pageCount: pageCount,
                         sourceURL: srcURL,
                         sourceTool: srcTool,
                         metadataProbed: probed,

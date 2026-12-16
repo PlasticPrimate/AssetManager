@@ -32,6 +32,8 @@ struct LightboxView: View {
     @ViewState var isOpeningChromeReady: Bool = false
     @ViewState var isTopBarContentVisible: Bool = false
     @ViewState var preloadTask: Task<Void, Never>?
+    @ViewState var pdfController = PDFReaderController()
+    @ViewState var lastReportedPDFZoom: Double?
 
     init(asset: AssetItem, library: LibraryStore) {
         self.asset = asset
@@ -127,7 +129,9 @@ struct LightboxView: View {
                                             library.stepLightbox(by: 1)
                                         }
                                     }
-                                    .padding(.horizontal, 18)
+                                    .padding(.leading, asset.isPDF && pdfController.isSidebarVisible ? 228 : 18)
+                                    .padding(.trailing, 18)
+                                    .animation(.easeOut(duration: 0.16), value: pdfController.isSidebarVisible)
                                     .opacity(hideChevrons ? 0 : 1)
                                     .animation(
                                         isClosingViewer
@@ -207,6 +211,11 @@ struct LightboxView: View {
                 }
                 .background(isHeroOpening ? Color.clear : StudioTheme.bgDarkroom)
                 .animation(nil, value: isHeroOpening)
+            }
+
+            if asset.isPDF && !isChromeless {
+                LightboxPDFViewModeOverlay(controller: pdfController)
+                    .zIndex(25)
             }
 
             // Quiet X button in the exact top-right slot where Info sat during Total Full Screen
@@ -300,112 +309,134 @@ struct LightboxView: View {
             }
             defer { spinnerTask.cancel() }
 
-            if asset.mediaType == .video {
+            if asset.isPDF {
                 fullImage = nil
-                videoUnsupported = false
-                previewImage = ThumbnailCache.shared.syncPreviewImage(for: asset)
+                previewImage = nil
                 loadedAssetID = targetID
-
-                let avAsset = AVURLAsset(url: asset.url)
-                let playable = (try? await avAsset.load(.isPlayable)) ?? false
-                guard !Task.isCancelled, library.lightboxAssetID == targetID else { return }
-
-                if playable {
-                    let item = AVPlayerItem(asset: avAsset)
-                    let avPlayer = AVPlayer(playerItem: item)
-                    player = avPlayer
-                    avPlayer.play()
-                } else {
-                    videoUnsupported = true
-                    if previewImage == nil {
-                        previewImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier), lane: .viewer)?.nsImage
+                library.activeLightboxImage = nil
+                if isEditBarVisible { isEditBarVisible = false }
+                lastReportedPDFZoom = nil
+                pdfController.onRelativeZoomChanged = { rel in
+                    let clamped = min(12.0, max(0.5, rel))
+                    lastReportedPDFZoom = clamped
+                    if abs(zoomScale - clamped) > 0.001 {
+                        zoomScale = clamped
                     }
                 }
-            } else if asset.mediaType == .image {
-                // 1. Synchronous 0ms hit if already preloaded in RAM (avoid redundant @ViewState writes if init adopted it)
-                if let hot = ThumbnailCache.shared.syncFullImage(for: asset) {
-                    if previewImage != nil { previewImage = nil }
-                    if fullImage !== hot { fullImage = hot }
-                    if loadedAssetID != targetID { loadedAssetID = targetID }
-                    library.activeLightboxImage = (assetID: targetID, image: hot)
-                } else {
-                    // 2. Synchronous RAM preview first, then local disk cache fallback
-                    let ramThumb = ThumbnailCache.shared.syncPreviewImage(for: asset)
-                    if let ramThumb {
-                        if fullImage != nil { fullImage = nil }
-                        if previewImage !== ramThumb { previewImage = ramThumb }
-                        if loadedAssetID != targetID { loadedAssetID = targetID }
-                        library.activeLightboxImage = (assetID: targetID, image: ramThumb)
-                    } else {
-                        let diskThumb = await ThumbnailCache.shared.cachedPreview(for: asset)?.nsImage
-                        guard !Task.isCancelled else { return }
-                        fullImage = nil
-                        previewImage = diskThumb
-                        loadedAssetID = targetID
-                        if let diskThumb {
-                            library.activeLightboxImage = (assetID: targetID, image: diskThumb)
-                        }
-                    }
-
-                    // 2b. If we're currently showing a 560px grid preview, check local SSD for an already-saved
-                    // crisp 1,600px preview in parallel (~8ms) so the photo sharpens instantly while the NAS
-                    // streams the 3,200px original.
-                    let needsLargePreviewUpgrade = ThumbnailCache.shared.cachedExactGridThumbnail(
-                        for: asset, tier: ThumbnailCache.largeTier
-                    ) == nil
-                    let largeSSDTask: Task<Void, Never>? = needsLargePreviewUpgrade ? Task { @MainActor in
-                        guard let crisp = await ThumbnailCache.shared.thumbnail(
-                            for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier),
-                            lane: .viewer, generate: false, highPriority: true
-                        )?.nsImage, !Task.isCancelled, loadedAssetID == targetID, fullImage == nil else { return }
-                        var t = Transaction()
-                        t.disablesAnimations = true
-                        withTransaction(t) {
-                            previewImage = crisp
-                        }
-                        library.activeLightboxImage = (assetID: targetID, image: crisp)
-                        library.upgradeHeroZoomImage(for: targetID, image: crisp)
-                    } : nil
-                    defer { largeSSDTask?.cancel() }
-
-                    // 3. Eagerly decode 3,200px full-res off main thread and swap immediately without animation
-                    // (decoupled from HeroZoom so full-res display can never stall behind zoom state).
-                    let decoded = await ThumbnailCache.shared.fullImage(for: asset)?.nsImage
-                    largeSSDTask?.cancel()
-                    guard !Task.isCancelled else { return }
-                    if let decoded {
-                        var t = Transaction()
-                        t.disablesAnimations = true
-                        withTransaction(t) {
-                            fullImage = decoded
-                        }
-                        library.activeLightboxImage = (assetID: targetID, image: decoded)
-                        library.upgradeHeroZoomImage(for: targetID, image: decoded)
-                    } else if previewImage == nil {
-                        let fallback = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier), lane: .viewer)?.nsImage
-                        fullImage = fallback
-                        if let fallback {
-                            library.activeLightboxImage = (assetID: targetID, image: fallback)
-                        }
-                    }
-                }
+                registerActivePDFHooks()
+                pdfController.load(url: asset.url, assetID: targetID)
             } else {
-                if let ramThumb = ThumbnailCache.shared.syncPreviewImage(for: asset) {
-                    previewImage = ramThumb
+                pdfController.onRelativeZoomChanged = nil
+                pdfController.reset()
+                clearActivePDFHooks()
+
+                if asset.mediaType == .video {
+                    fullImage = nil
+                    videoUnsupported = false
+                    previewImage = ThumbnailCache.shared.syncPreviewImage(for: asset)
+                    loadedAssetID = targetID
+
+                    let avAsset = AVURLAsset(url: asset.url)
+                    let playable = (try? await avAsset.load(.isPlayable)) ?? false
+                    guard !Task.isCancelled, library.lightboxAssetID == targetID else { return }
+
+                    if playable {
+                        let item = AVPlayerItem(asset: avAsset)
+                        let avPlayer = AVPlayer(playerItem: item)
+                        player = avPlayer
+                        avPlayer.play()
+                    } else {
+                        videoUnsupported = true
+                        if previewImage == nil {
+                            previewImage = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier), lane: .viewer)?.nsImage
+                        }
+                    }
+                } else if asset.mediaType == .image {
+                    // 1. Synchronous 0ms hit if already preloaded in RAM (avoid redundant @ViewState writes if init adopted it)
+                    if let hot = ThumbnailCache.shared.syncFullImage(for: asset) {
+                        if previewImage != nil { previewImage = nil }
+                        if fullImage !== hot { fullImage = hot }
+                        if loadedAssetID != targetID { loadedAssetID = targetID }
+                        library.activeLightboxImage = (assetID: targetID, image: hot)
+                    } else {
+                        // 2. Synchronous RAM preview first, then local disk cache fallback
+                        let ramThumb = ThumbnailCache.shared.syncPreviewImage(for: asset)
+                        if let ramThumb {
+                            if fullImage != nil { fullImage = nil }
+                            if previewImage !== ramThumb { previewImage = ramThumb }
+                            if loadedAssetID != targetID { loadedAssetID = targetID }
+                            library.activeLightboxImage = (assetID: targetID, image: ramThumb)
+                        } else {
+                            let diskThumb = await ThumbnailCache.shared.cachedPreview(for: asset)?.nsImage
+                            guard !Task.isCancelled else { return }
+                            fullImage = nil
+                            previewImage = diskThumb
+                            loadedAssetID = targetID
+                            if let diskThumb {
+                                library.activeLightboxImage = (assetID: targetID, image: diskThumb)
+                            }
+                        }
+
+                        // 2b. If we're currently showing a 560px grid preview, check local SSD for an already-saved
+                        // crisp 1,600px preview in parallel (~8ms) so the photo sharpens instantly while the NAS
+                        // streams the 3,200px original.
+                        let needsLargePreviewUpgrade = ThumbnailCache.shared.cachedExactGridThumbnail(
+                            for: asset, tier: ThumbnailCache.largeTier
+                        ) == nil
+                        let largeSSDTask: Task<Void, Never>? = needsLargePreviewUpgrade ? Task { @MainActor in
+                            guard let crisp = await ThumbnailCache.shared.thumbnail(
+                                for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier),
+                                lane: .viewer, generate: false, highPriority: true
+                            )?.nsImage, !Task.isCancelled, loadedAssetID == targetID, fullImage == nil else { return }
+                            var t = Transaction()
+                            t.disablesAnimations = true
+                            withTransaction(t) {
+                                previewImage = crisp
+                            }
+                            library.activeLightboxImage = (assetID: targetID, image: crisp)
+                            library.upgradeHeroZoomImage(for: targetID, image: crisp)
+                        } : nil
+                        defer { largeSSDTask?.cancel() }
+
+                        // 3. Eagerly decode 3,200px full-res off main thread and swap immediately without animation
+                        // (decoupled from HeroZoom so full-res display can never stall behind zoom state).
+                        let decoded = await ThumbnailCache.shared.fullImage(for: asset)?.nsImage
+                        largeSSDTask?.cancel()
+                        guard !Task.isCancelled else { return }
+                        if let decoded {
+                            var t = Transaction()
+                            t.disablesAnimations = true
+                            withTransaction(t) {
+                                fullImage = decoded
+                            }
+                            library.activeLightboxImage = (assetID: targetID, image: decoded)
+                            library.upgradeHeroZoomImage(for: targetID, image: decoded)
+                        } else if previewImage == nil {
+                            let fallback = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier), lane: .viewer)?.nsImage
+                            fullImage = fallback
+                            if let fallback {
+                                library.activeLightboxImage = (assetID: targetID, image: fallback)
+                            }
+                        }
+                    }
                 } else {
-                    previewImage = await ThumbnailCache.shared.cachedPreview(for: asset)?.nsImage
-                }
-                fullImage = nil
-                loadedAssetID = targetID
-                let rendered = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier), lane: .viewer)?.nsImage
-                guard !Task.isCancelled else { return }
-                var t = Transaction()
-                t.disablesAnimations = true
-                withTransaction(t) {
-                    fullImage = rendered
-                }
-                if let rendered {
-                    library.activeLightboxImage = (assetID: targetID, image: rendered)
+                    if let ramThumb = ThumbnailCache.shared.syncPreviewImage(for: asset) {
+                        previewImage = ramThumb
+                    } else {
+                        previewImage = await ThumbnailCache.shared.cachedPreview(for: asset)?.nsImage
+                    }
+                    fullImage = nil
+                    loadedAssetID = targetID
+                    let rendered = await ThumbnailCache.shared.thumbnail(for: asset, maxPixelSize: CGFloat(ThumbnailCache.largeTier), lane: .viewer)?.nsImage
+                    guard !Task.isCancelled else { return }
+                    var t = Transaction()
+                    t.disablesAnimations = true
+                    withTransaction(t) {
+                        fullImage = rendered
+                    }
+                    if let rendered {
+                        library.activeLightboxImage = (assetID: targetID, image: rendered)
+                    }
                 }
             }
 
@@ -421,6 +452,15 @@ struct LightboxView: View {
             }
             preloadNeighbors()
         }
+        .onChange(of: zoomScale) { _, newScale in
+            guard asset.isPDF else { return }
+            if let reported = lastReportedPDFZoom, abs(reported - newScale) < 0.001 {
+                lastReportedPDFZoom = nil
+                return
+            }
+            lastReportedPDFZoom = nil
+            pdfController.setRelativeZoom(newScale)
+        }
         .onDisappear {
             // Only clear stage frame if no replacement Lightbox is already active (prevents rapid close->open race).
             if library.lightboxAssetID == nil {
@@ -428,6 +468,11 @@ struct LightboxView: View {
                 library.activeLightboxImage = nil
                 library.isLightboxCropping = false
             }
+            if library.lightboxAssetID == nil || library.lightboxAsset?.isPDF != true {
+                clearActivePDFHooks()
+            }
+            pdfController.onRelativeZoomChanged = nil
+            pdfController.reset()
             preloadTask?.cancel()
             preloadTask = nil
             player?.pause()
@@ -441,7 +486,14 @@ struct LightboxView: View {
             // Reliable window-wide shortcuts for Lightbox (both normal and Total Full Screen)
             Group {
                 Button("") {
-                    if isCropping {
+                    if asset.isPDF && pdfController.isPageJumpEditing {
+                        pdfController.isPageJumpEditing = false
+                        pdfController.focusPDFViewIfNeeded()
+                    } else if asset.isPDF && pdfController.isSearchVisible {
+                        pdfController.closeSearch()
+                    } else if asset.isPDF && pdfController.isViewModeMenuOpen {
+                        pdfController.isViewModeMenuOpen = false
+                    } else if isCropping {
                         guard !isSavingCrop else { return }
                         isCropping = false
                         cropRect = CropGeometry.full
@@ -459,25 +511,29 @@ struct LightboxView: View {
                 }
                 .keyboardShortcut(.escape, modifiers: [])
 
-                Button("") {
-                    guard isCropping, !isSavingCrop else { return }
-                    saveCroppedCopy()
+                if isCropping {
+                    Button("") {
+                        guard isCropping, !isSavingCrop else { return }
+                        saveCroppedCopy()
+                    }
+                    .keyboardShortcut(.return, modifiers: [])
                 }
-                .keyboardShortcut(.return, modifiers: [])
 
-                Button("") {
-                    guard !isCropping else { return }
-                    library.endHeroZoomNow()
-                    library.stepLightbox(by: -1)
-                }
-                .keyboardShortcut(.leftArrow, modifiers: [])
+                if !asset.isPDF {
+                    Button("") {
+                        guard !isCropping else { return }
+                        library.endHeroZoomNow()
+                        library.stepLightbox(by: -1)
+                    }
+                    .keyboardShortcut(.leftArrow, modifiers: [])
 
-                Button("") {
-                    guard !isCropping else { return }
-                    library.endHeroZoomNow()
-                    library.stepLightbox(by: 1)
+                    Button("") {
+                        guard !isCropping else { return }
+                        library.endHeroZoomNow()
+                        library.stepLightbox(by: 1)
+                    }
+                    .keyboardShortcut(.rightArrow, modifiers: [])
                 }
-                .keyboardShortcut(.rightArrow, modifiers: [])
 
                 Button("") {
                     guard asset.mediaType != .video, !isCropping else { return }
@@ -509,8 +565,54 @@ struct LightboxView: View {
         }
     }
 
+    private func registerActivePDFHooks() {
+        let controller = pdfController
+        library.activePDFCopySelectedText = {
+            controller.copySelectedText()
+        }
+        library.activePDFOpenSearch = {
+            if isChromeless {
+                setChromeless(false)
+            }
+            controller.openSearch()
+        }
+        library.activePDFDismissSearch = {
+            if controller.isPageJumpEditing {
+                controller.isPageJumpEditing = false
+                controller.focusPDFViewIfNeeded()
+                return true
+            }
+            if controller.isSearchVisible {
+                controller.closeSearch()
+                return true
+            }
+            if controller.isViewModeMenuOpen {
+                controller.isViewModeMenuOpen = false
+                return true
+            }
+            return false
+        }
+        library.activePDFHasInputFocus = {
+            controller.isPDFInputFocused()
+        }
+    }
+
+    private func clearActivePDFHooks() {
+        library.activePDFCopySelectedText = nil
+        library.activePDFOpenSearch = nil
+        library.activePDFDismissSearch = nil
+        library.activePDFHasInputFocus = nil
+    }
+
     func setChromeless(_ active: Bool) {
         library.endHeroZoomNow()
+        if active {
+            pdfController.isViewModeMenuOpen = false
+            pdfController.isPageJumpEditing = false
+            if pdfController.isSearchVisible {
+                pdfController.closeSearch()
+            }
+        }
         var t = Transaction()
         t.disablesAnimations = true
         withTransaction(t) {
@@ -579,7 +681,7 @@ struct LightboxView: View {
 
             // Right Controls: Identical bare icons & spacing to the canvas top bar
             HStack(spacing: 8) {
-                if asset.mediaType == .image {
+                if asset.mediaType == .image || asset.isPDF {
                     HStack(spacing: 7) {
                         if isSlidingZoom || abs(zoomScale - 1.0) > 0.015 {
                             Button {
@@ -620,7 +722,11 @@ struct LightboxView: View {
                     }
                     .padding(.trailing, 8)
                     .animation(.easeOut(duration: 0.12), value: isSlidingZoom || abs(zoomScale - 1.0) > 0.015)
+                }
 
+                if asset.isPDF {
+                    LightboxPDFTopControls(controller: pdfController)
+                } else if asset.mediaType == .image {
                     toolbarIconButton(
                         "slider.horizontal.3",
                         isActive: isEditBarVisible,
@@ -766,7 +872,33 @@ struct LightboxView: View {
         let availW = max(100, size.width - padH * 2)
         let availH = max(100, size.height - padV * 2)
 
-        switch asset.mediaType {
+        if asset.isPDF {
+            LightboxPDFStageView(
+                controller: pdfController,
+                zoomScale: zoomScale,
+                isChromeless: isChromeless,
+                onStepAsset: { delta in
+                    library.endHeroZoomNow()
+                    library.stepLightbox(by: delta)
+                },
+                onEscape: {
+                    if pdfController.isPageJumpEditing {
+                        pdfController.isPageJumpEditing = false
+                        pdfController.focusPDFViewIfNeeded()
+                    } else if pdfController.isSearchVisible {
+                        pdfController.closeSearch()
+                    } else if pdfController.isViewModeMenuOpen {
+                        pdfController.isViewModeMenuOpen = false
+                    } else if isChromeless {
+                        setChromeless(false)
+                    } else {
+                        library.closeLightbox()
+                    }
+                }
+            )
+            .frame(width: size.width, height: size.height)
+        } else {
+            switch asset.mediaType {
         case .video:
             if let player {
                 StudioVideoPlayerView(player: player)
@@ -863,6 +995,7 @@ struct LightboxView: View {
                     .tint(StudioTheme.textSecondary)
             } else {
                 Color.clear
+            }
             }
         }
     }

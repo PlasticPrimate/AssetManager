@@ -120,6 +120,12 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                 }
                 return true
             }
+            // Let Esc dismiss in-PDF Page Jump / Find / View Mode even while a text field has focus.
+            if event.keyCode == 53,
+               library.lightboxAsset?.isPDF == true,
+               library.activePDFDismissSearch?() == true {
+                return true
+            }
             // Never hijack keystrokes while typing in Search or Download Center text fields
             if NSApp.keyWindow?.firstResponder is NSTextView {
                 return false
@@ -128,6 +134,12 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
 
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let isInLightbox = library.lightboxAsset != nil
+            if isInLightbox && (library.activePDFHasInputFocus?() == true) {
+                if event.keyCode == 53, library.activePDFDismissSearch?() == true {
+                    return true
+                }
+                return false
+            }
 
             // ⌘A — Select all items in current grid view
             if !isInLightbox, mods == .command, event.charactersIgnoringModifiers?.lowercased() == "a" {
@@ -149,9 +161,12 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                 return false
             }
 
-            // ⌘C — Copy selected asset path(s)
+            // ⌘C — Copy selected PDF text if any, otherwise copy selected asset path(s)
             if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "c" {
                 if let lb = library.lightboxAsset {
+                    if lb.isPDF, library.activePDFCopySelectedText?() == true {
+                        return true
+                    }
                     library.copyPath(lb)
                     return true
                 }
@@ -203,7 +218,9 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
             // Space — Quick Look toggle (open Lightbox from grid, close from Lightbox for non-video/non-crop)
             if event.keyCode == 49 {
                 if isInLightbox {
-                    if library.lightboxAsset?.mediaType != .video && !library.isLightboxCropping {
+                    if library.lightboxAsset?.mediaType != .video
+                        && !library.isLightboxCropping
+                        && library.activePDFHasInputFocus?() != true {
                         library.closeLightbox()
                         return true
                     }
@@ -220,7 +237,23 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                 }
             }
 
-            // Grid-only navigation (Lightbox handles its own ← / →)
+            // PDF Lightbox ← / → always step to previous/next file in the folder (text fields already exited above).
+            if isInLightbox && library.lightboxAsset?.isPDF == true {
+                switch event.keyCode {
+                case 123: // Left Arrow
+                    library.endHeroZoomNow()
+                    library.stepLightbox(by: -1)
+                    return true
+                case 124: // Right Arrow
+                    library.endHeroZoomNow()
+                    library.stepLightbox(by: 1)
+                    return true
+                default:
+                    return false
+                }
+            }
+
+            // Grid-only navigation (non-PDF Lightbox handles its own ← / →)
             guard !isInLightbox else { return false }
 
             switch event.keyCode {

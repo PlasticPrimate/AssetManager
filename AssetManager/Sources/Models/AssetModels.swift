@@ -633,7 +633,9 @@ enum AssetMediaType: String, Codable, Sendable {
     static func detect(from url: URL) -> AssetMediaType {
         let ext = url.pathExtension.lowercased()
         switch ext {
-        case "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp", "avif", "dng", "cr2", "cr3", "nef", "arw", "raf", "raw":
+        case "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp", "avif",
+             "jxl", "exr", "hdr", "ico", "icns",
+             "dng", "cr2", "cr3", "nef", "arw", "raf", "raw", "orf", "rw2", "pef", "srw", "crw":
             return .image
         case "mp4", "mov", "m4v", "mkv", "webm", "avi":
             return .video
@@ -659,10 +661,11 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
     var pixelWidth: Int?
     var pixelHeight: Int?
     var durationSeconds: Double?
+    var pageCount: Int? = nil
     var sourceURL: String?
     var sourceTool: String?
-    /// True once metadata (like video dimensions) has been probed, so unreadable/audio-only videos
-    /// aren't re-read over the NAS on every refresh unless their size or modified date changes.
+    /// True once metadata (like video dimensions or PDF page count) has been probed, so unreadable
+    /// files aren't re-read over the NAS on every refresh unless their size or modified date changes.
     var metadataProbed: Bool? = nil
 
     init(
@@ -677,6 +680,7 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
         pixelWidth: Int?,
         pixelHeight: Int?,
         durationSeconds: Double?,
+        pageCount: Int? = nil,
         sourceURL: String?,
         sourceTool: String?,
         metadataProbed: Bool? = nil,
@@ -694,6 +698,7 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
         self.durationSeconds = durationSeconds
+        self.pageCount = pageCount
         self.sourceURL = sourceURL
         self.sourceTool = sourceTool
         self.metadataProbed = metadataProbed
@@ -702,7 +707,7 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case url, rootID, filename, fileExtension, mediaType, fileSize,
              dateModified, dateAdded, pixelWidth, pixelHeight, durationSeconds,
-             sourceURL, sourceTool, metadataProbed
+             pageCount, sourceURL, sourceTool, metadataProbed
     }
 
     init(from decoder: Decoder) throws {
@@ -720,9 +725,17 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
         self.pixelWidth = try c.decodeIfPresent(Int.self, forKey: .pixelWidth)
         self.pixelHeight = try c.decodeIfPresent(Int.self, forKey: .pixelHeight)
         self.durationSeconds = try c.decodeIfPresent(Double.self, forKey: .durationSeconds)
+        self.pageCount = try c.decodeIfPresent(Int.self, forKey: .pageCount)
         self.sourceURL = try c.decodeIfPresent(String.self, forKey: .sourceURL)
         self.sourceTool = try c.decodeIfPresent(String.self, forKey: .sourceTool)
         self.metadataProbed = try c.decodeIfPresent(Bool.self, forKey: .metadataProbed)
+    }
+
+    var isPDF: Bool { fileExtension.lowercased() == "pdf" }
+
+    var isPDFCompatible: Bool {
+        let e = fileExtension.lowercased()
+        return e == "pdf" || e == "ai"
     }
 
     var aspectRatio: CGFloat {
@@ -756,7 +769,7 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
 
     var dimensionsText: String {
         if let w = pixelWidth, let h = pixelHeight, w > 0, h > 0 {
-            return "\(w) × \(h)"
+            return isPDF ? "\(w) × \(h) pt" : "\(w) × \(h)"
         }
         return fileExtension.uppercased()
     }
@@ -777,8 +790,18 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
         if mediaType == .video, let dur = formattedDuration {
             return dur
         }
+        if isPDF {
+            if let pages = pageCount, pages > 1 {
+                return "PDF · \(pages)"
+            }
+            return "PDF"
+        }
         let ext = fileExtension.uppercased()
-        if ["RAW", "DNG", "CR3", "ARW", "NEF", "PSD", "TIF", "TIFF", "PDF", "SVG", "MP4", "MOV", "GIF", "WEBP"].contains(ext) {
+        if [
+            "RAW", "DNG", "CR2", "CR3", "ARW", "NEF", "RAF", "ORF", "RW2", "PEF", "SRW", "CRW",
+            "JXL", "EXR", "HDR", "ICO", "ICNS",
+            "PSD", "AI", "TIF", "TIFF", "PDF", "SVG", "MP4", "MOV", "GIF", "WEBP"
+        ].contains(ext) {
             return ext == "TIFF" ? "TIF" : ext
         }
         return nil

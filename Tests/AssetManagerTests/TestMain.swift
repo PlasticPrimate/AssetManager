@@ -1,4 +1,6 @@
 import AppKit
+import CoreText
+import PDFKit
 import SwiftUI
 import Foundation
 
@@ -31,6 +33,7 @@ struct AssetManagerTestMain {
         await runLayoutAndResizeTests()
         await runDataSafetyAndScannerTests()
         await runViewerAndHeroZoomTests()
+        await runFormatAndPDFReaderTests()
         await runLoaderCacheAndBoardSyncTests()
 
         print("\nSummary: \(TestRunner.passed) passed, \(TestRunner.failed) failed")
@@ -727,6 +730,241 @@ struct AssetManagerTestMain {
             )
         } catch {
             TestRunner.check(false, "HeroZoom upgrade test setup", "\(error)")
+        }
+    }
+
+    // MARK: - Formats & Preview-Style PDF Reader Tests (v0.5.300)
+
+    private static func writeSyntheticPDF(
+        to url: URL,
+        pages: [(width: CGFloat, height: CGFloat, text: String, rotation: Int)],
+        title: String? = nil,
+        author: String? = nil
+    ) -> Bool {
+        var aux: [CFString: Any] = [:]
+        if let title { aux[kCGPDFContextTitle] = title }
+        if let author { aux[kCGPDFContextAuthor] = author }
+        guard let consumer = CGDataConsumer(url: url as CFURL) else { return false }
+        var defaultBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let ctx = CGContext(consumer: consumer, mediaBox: &defaultBox, aux as CFDictionary) else { return false }
+        for page in pages {
+            var box = CGRect(x: 0, y: 0, width: page.width, height: page.height)
+            let pageInfo: [CFString: Any] = [kCGPDFContextMediaBox: Data(bytes: &box, count: MemoryLayout<CGRect>.size)]
+            ctx.beginPDFPage(pageInfo as CFDictionary)
+            ctx.setFillColor(CGColor(red: 0.15, green: 0.35, blue: 0.75, alpha: 1))
+            ctx.fill(CGRect(x: 36, y: 36, width: min(120, page.width - 72), height: 48))
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 24),
+                .foregroundColor: NSColor.black
+            ]
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: page.text, attributes: attrs))
+            ctx.textPosition = CGPoint(x: 48, y: page.height - 100)
+            CTLineDraw(line, ctx)
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+
+        let needsRotation = pages.contains { $0.rotation != 0 }
+        if needsRotation, let doc = PDFDocument(url: url) {
+            for (i, spec) in pages.enumerated() where spec.rotation != 0 {
+                doc.page(at: i)?.rotation = spec.rotation
+            }
+            return doc.write(to: url)
+        }
+        return true
+    }
+
+    static func runFormatAndPDFReaderTests() async {
+        print("\n[Formats & Preview-Style PDF Reader]")
+
+        // 1. New native image extensions + PDF/AI media detection, badges, and dimensions
+        do {
+            let newImageExts = ["jxl", "exr", "hdr", "ico", "icns", "orf", "rw2", "pef", "srw", "crw"]
+            let allDetectedImage = newImageExts.allSatisfy {
+                AssetMediaType.detect(from: URL(fileURLWithPath: "/tmp/f.\($0)")) == .image
+                    && LibraryScanner.supportedExtensions.contains($0)
+            }
+            let docExtsOK = AssetMediaType.detect(from: URL(fileURLWithPath: "/tmp/a.pdf")) == .design
+                && AssetMediaType.detect(from: URL(fileURLWithPath: "/tmp/b.ai")) == .design
+                && LibraryScanner.supportedExtensions.contains("pdf")
+                && LibraryScanner.supportedExtensions.contains("ai")
+
+            let now = Date()
+            let rid = UUID()
+            let multiPDF = AssetItem(
+                url: URL(fileURLWithPath: "/tmp/spec.pdf"), rootID: rid, filename: "spec.pdf",
+                fileExtension: "pdf", mediaType: .design, fileSize: 2048,
+                dateModified: now, dateAdded: now, pixelWidth: 612, pixelHeight: 792,
+                durationSeconds: nil, pageCount: 12, sourceURL: nil, sourceTool: nil
+            )
+            let singlePDF = AssetItem(
+                url: URL(fileURLWithPath: "/tmp/one.pdf"), rootID: rid, filename: "one.pdf",
+                fileExtension: "pdf", mediaType: .design, fileSize: 1024,
+                dateModified: now, dateAdded: now, pixelWidth: 612, pixelHeight: 792,
+                durationSeconds: nil, pageCount: 1, sourceURL: nil, sourceTool: nil
+            )
+            let aiDoc = AssetItem(
+                url: URL(fileURLWithPath: "/tmp/logo.ai"), rootID: rid, filename: "logo.ai",
+                fileExtension: "ai", mediaType: .design, fileSize: 1024,
+                dateModified: now, dateAdded: now, pixelWidth: 800, pixelHeight: 600,
+                durationSeconds: nil, pageCount: 1, sourceURL: nil, sourceTool: nil
+            )
+            let jxlItem = AssetItem(
+                url: URL(fileURLWithPath: "/tmp/photo.jxl"), rootID: rid, filename: "photo.jxl",
+                fileExtension: "jxl", mediaType: .image, fileSize: 1024,
+                dateModified: now, dateAdded: now, pixelWidth: 1200, pixelHeight: 800,
+                durationSeconds: nil, sourceURL: nil, sourceTool: nil
+            )
+            let badgesOK = multiPDF.badgeText == "PDF · 12"
+                && singlePDF.badgeText == "PDF"
+                && aiDoc.badgeText == "AI"
+                && jxlItem.badgeText == "JXL"
+                && multiPDF.isPDF && multiPDF.isPDFCompatible
+                && !aiDoc.isPDF && aiDoc.isPDFCompatible
+                && multiPDF.dimensionsText == "612 × 792 pt"
+
+            let pageSizeOK = InspectorView.formattedPDFPageSize(widthPt: 612, heightPt: 792).contains("8.5 × 11")
+                && InspectorView.formattedPDFPageSize(widthPt: 595.3, heightPt: 841.9).contains("A4")
+                && InspectorView.formattedPDFPageSize(widthPt: .infinity, heightPt: 792) == "—"
+                && InspectorView.formattedPDFPageSize(widthPt: .nan, heightPt: 792) == "—"
+
+            TestRunner.check(
+                allDetectedImage && docExtsOK && badgesOK && pageSizeOK,
+                "Native pro/modern image formats and PDF/AI detection, badges, and point/page dimensions work cleanly",
+                "img=\(allDetectedImage) doc=\(docExtsOK) badges=\(badgesOK) pageSize=\(pageSizeOK) multi=\(multiPDF.badgeText ?? "nil") dims=\(multiPDF.dimensionsText)"
+            )
+        }
+
+        // 2. Scanner probes multi-page & rotated PDF metadata, CatalogStore migrates/persists page_count,
+        //    and ThumbnailCache renders crisp white-paper rotated PDF thumbnails
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-pdf-\(UUID().uuidString)")
+            let rootDir = tmp.appendingPathComponent("Library", isDirectory: true)
+            let catDir = tmp.appendingPathComponent("Catalog", isDirectory: true)
+            try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: catDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+
+            let multiURL = rootDir.appendingPathComponent("BrandBook.pdf")
+            let rotatedURL = rootDir.appendingPathComponent("LandscapeRotated.pdf")
+            let wroteMulti = writeSyntheticPDF(
+                to: multiURL,
+                pages: [
+                    (612, 792, "Hello AssetManager Alpha", 0),
+                    (792, 612, "Second Page Target", 0),
+                    (612, 792, "Third Page Alpha", 0)
+                ],
+                title: "Design Spec",
+                author: "Studio"
+            )
+            let wroteRot = writeSyntheticPDF(
+                to: rotatedURL,
+                pages: [(400, 800, "Rotated Page", 90)]
+            )
+            for ext in ["jxl", "exr", "ico", "orf"] {
+                try Data("stub".utf8).write(to: rootDir.appendingPathComponent("sample.\(ext)"))
+            }
+
+            let root = StorageRoot(storedID: UUID(), name: "PDFRoot", path: rootDir.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)
+            let scanned = await LibraryScanner.scanRoots([root], existingAssets: [], existingSubfolders: [:])
+            let byName = Dictionary(uniqueKeysWithValues: scanned.assets.map { ($0.filename, $0) })
+            let multiItem = byName["BrandBook.pdf"]
+            let rotItem = byName["LandscapeRotated.pdf"]
+
+            let scanOK = wroteMulti && wroteRot
+                && scanned.assets.count == 6
+                && multiItem?.pageCount == 3
+                && multiItem?.pixelWidth == 612 && multiItem?.pixelHeight == 792
+                && rotItem?.pageCount == 1
+                && rotItem?.pixelWidth == 800 && rotItem?.pixelHeight == 400
+                && byName["sample.jxl"]?.mediaType == .image
+                && byName["sample.exr"]?.mediaType == .image
+                && byName["sample.ico"]?.mediaType == .image
+                && byName["sample.orf"]?.mediaType == .image
+
+            // CatalogStore round-trip of page_count
+            let suiteName = "am.test.pdf.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suiteName)!
+            defer { defs.removePersistentDomain(forName: suiteName) }
+            let cat = CatalogStore(directory: catDir, userDefaults: defs)
+            cat.saveAssets(scanned.assets, forRootIDs: [root.id], subfolders: scanned.subfolders)
+            cat.flush()
+            let reloaded = CatalogStore(directory: catDir, userDefaults: defs).loadSnapshot().assets
+            let reloadedMulti = reloaded.first { $0.filename == "BrandBook.pdf" }
+            let reloadedRot = reloaded.first { $0.filename == "LandscapeRotated.pdf" }
+            let sqliteOK = reloadedMulti?.pageCount == 3 && reloadedRot?.pageCount == 1
+
+            // PDFKit white-paper thumbnail rendering respects page rotation aspect ratio
+            let uprightThumb = ThumbnailCache.generatePDFThumbnail(url: multiURL, maxPixelSize: 320)
+            let rotatedThumb = ThumbnailCache.generatePDFThumbnail(url: rotatedURL, maxPixelSize: 320)
+            let uprightSize = uprightThumb?.cgImage(forProposedRect: nil, context: nil, hints: nil).map { ($0.width, $0.height) }
+            let rotatedSize = rotatedThumb?.cgImage(forProposedRect: nil, context: nil, hints: nil).map { ($0.width, $0.height) }
+            let thumbOK = (uprightSize.map { $0.1 > $0.0 } ?? false)
+                && (rotatedSize.map { $0.0 > $0.1 && abs(Double($0.0) / Double(max(1, $0.1)) - 2.0) < 0.08 } ?? false)
+
+            TestRunner.check(
+                scanOK && sqliteOK && thumbOK,
+                "Scanner probes rotated/multi-page PDF metadata, SQLite persists page_count, and PDF thumbnails match rotated aspect",
+                "scan=\(scanOK) sqlite=\(sqliteOK) thumb=\(thumbOK) up=\(String(describing: uprightSize)) rot=\(String(describing: rotatedSize))"
+            )
+
+            // 3. PDFReaderController loads off-main, navigates pages, rotates strictly in-memory (NAS-safe), and finds text
+            let originalBytes = try Data(contentsOf: multiURL)
+            let controller = PDFReaderController()
+            let pdfView = AssetPDFView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+            controller.pdfView = pdfView
+            controller.load(url: multiURL, assetID: multiURL.path)
+            for _ in 0..<40 where controller.isLoading {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            if let doc = controller.document {
+                pdfView.document = doc
+            }
+
+            let loadedOK = !controller.isLoading && !controller.loadFailed
+                && controller.pageCount == 3
+                && controller.currentPageIndex == 0
+                && controller.documentTitle == "Design Spec"
+                && controller.documentAuthor == "Studio"
+
+            controller.nextPage()
+            let atPage2 = controller.currentPageIndex == 1
+            controller.goToPage(99)
+            let clampedToLast = controller.currentPageIndex == 2
+            controller.previousPage()
+            let backToPage2 = controller.currentPageIndex == 1
+            controller.goToPage(0)
+
+            let sizeBeforeRot = controller.currentPageSizePoints
+            controller.rotateCurrentPage(by: 90)
+            let sizeAfterRot = controller.currentPageSizePoints
+            let diskBytesAfterRot = try Data(contentsOf: multiURL)
+            let rotateInMemoryOK = abs(sizeBeforeRot.width - 612) < 1
+                && abs(sizeAfterRot.width - 792) < 1
+                && abs(sizeAfterRot.height - 612) < 1
+                && diskBytesAfterRot == originalBytes
+
+            controller.openSearch()
+            controller.updateSearchQuery("Alpha")
+            for _ in 0..<30 where controller.searchMatches.count < 2 {
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+            let foundMatches = controller.searchMatches.count == 2
+            let idx0 = controller.currentMatchIndex
+            controller.stepSearchMatch(by: 1)
+            let idx1 = controller.currentMatchIndex
+            controller.stepSearchMatch(by: 1)
+            let wrapped = controller.currentMatchIndex == 0
+            controller.closeSearch()
+            let searchClosed = !controller.isSearchVisible && controller.searchMatches.isEmpty
+
+            TestRunner.check(
+                loadedOK && atPage2 && clampedToLast && backToPage2 && rotateInMemoryOK && foundMatches && idx0 == 0 && idx1 == 1 && wrapped && searchClosed,
+                "PDFReaderController loads off-main, navigates & clamps pages, rotates strictly in-memory (NAS-safe), and searches/wraps matches",
+                "load=\(loadedOK) nav=\(atPage2 && clampedToLast && backToPage2) rot=\(rotateInMemoryOK) search=\(foundMatches) idx=\(idx0)->\(idx1) wrap=\(wrapped) close=\(searchClosed)"
+            )
+        } catch {
+            TestRunner.check(false, "Formats & PDF Reader test setup", "\(error)")
         }
     }
 

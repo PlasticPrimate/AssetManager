@@ -240,7 +240,7 @@ extension LibraryStore {
         selectedAssetID = item.id
         let itemID = item.id
 
-        if let alreadyFull = ThumbnailCache.shared.syncFullImage(for: item) {
+        if !item.isPDF, let alreadyFull = ThumbnailCache.shared.syncFullImage(for: item) {
             finishOpenLightboxZooming(item, cardImage: cardImage, resolvedFull: alreadyFull)
             return
         }
@@ -267,8 +267,8 @@ extension LibraryStore {
 
     private func finishOpenLightboxZooming(_ item: AssetItem, cardImage: NSImage?, resolvedFull: NSImage?) {
         let itemID = item.id
-        let alreadyFull = resolvedFull ?? ThumbnailCache.shared.syncFullImage(for: item)
-        if HeroZoom.isAllowed, item.mediaType != .video,
+        let alreadyFull = item.isPDF ? nil : (resolvedFull ?? ThumbnailCache.shared.syncFullImage(for: item))
+        if HeroZoom.isAllowed, item.mediaType != .video, !item.isPDF,
            let image = alreadyFull
                ?? ThumbnailCache.shared.syncPreviewImage(for: item)
                ?? cardImage
@@ -368,7 +368,7 @@ extension LibraryStore {
         }
         var launchedCloseFlight = false
         if HeroZoom.isAllowed, !lightboxBlocksZoomBack,
-           let asset = lightboxAsset, asset.mediaType != .video {
+           let asset = lightboxAsset, asset.mediaType != .video, !asset.isPDF {
             if let to = TileFrames.visibleFrame(for: id) {
                 let closeTitle = displayName(for: asset)
                 if heroZoom?.assetID == id {

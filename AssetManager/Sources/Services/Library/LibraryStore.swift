@@ -293,6 +293,11 @@ final class LibraryStore {
     @ObservationIgnored var lightboxBlocksZoomBack = false
     /// True while Lightbox crop overlay is open so Space doesn't accidentally dismiss the viewer.
     @ObservationIgnored var isLightboxCropping = false
+    /// Active PDF reader hooks registered by `LightboxView` while displaying a PDF.
+    @ObservationIgnored var activePDFCopySelectedText: (@MainActor () -> Bool)?
+    @ObservationIgnored var activePDFOpenSearch: (@MainActor () -> Void)?
+    @ObservationIgnored var activePDFDismissSearch: (@MainActor () -> Bool)?
+    @ObservationIgnored var activePDFHasInputFocus: (@MainActor () -> Bool)?
     var isSidebarVisible: Bool = true
     /// In macOS full screen the traffic lights only show in macOS's slide-down bar, so the room kept
     /// for them at the top left is given back to the interface. Set as the transition starts.
@@ -585,6 +590,10 @@ final class LibraryStore {
     }
 
     func requestSearchFocus() {
+        if lightboxAsset?.isPDF == true {
+            activePDFOpenSearch?()
+            return
+        }
         if lightboxAssetID != nil {
             endHeroZoomNow()
             lightboxAssetID = nil

@@ -109,9 +109,11 @@ extension LibraryStore {
                     pixelWidth: item.pixelWidth,
                     pixelHeight: item.pixelHeight,
                     durationSeconds: item.durationSeconds,
+                    pageCount: item.pageCount,
                     sourceURL: item.sourceURL,
                     sourceTool: item.sourceTool,
-                    metadataProbed: item.metadataProbed
+                    metadataProbed: item.metadataProbed,
+                    cachedPath: item.id
                 )
             }
             for cid in childIDs {

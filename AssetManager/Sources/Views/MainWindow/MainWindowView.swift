@@ -460,7 +460,8 @@ private struct TrashTopBarActions: View {
         let selected = library.selectedAssetIDs.isEmpty ? [] : library.selectedAssets.filter { library.isTrashed($0) }
         let restoreLabel = selected.isEmpty ? "Restore All" : "Restore (\(selected.count))"
 
-        let isBusy = isEmptying || library.isRestoringAllTrash
+        let emptyingNow = isEmptying || library.isEmptyingTrash
+        let isBusy = emptyingNow || library.isRestoringAllTrash
 
         HStack(spacing: 8) {
             TrashToolbarButton(title: restoreLabel, isDestructive: false, isDisabled: isBusy) {
@@ -471,7 +472,7 @@ private struct TrashTopBarActions: View {
                 }
             }
 
-            TrashToolbarButton(title: isEmptying ? "Emptying…" : "Empty Trash…", isDestructive: true, isDisabled: isBusy) {
+            TrashToolbarButton(title: emptyingNow ? "Emptying…" : "Empty Trash…", isDestructive: true, isDisabled: isBusy) {
                 confirmAndEmptyTrash(library.trashedAssets)
             }
         }

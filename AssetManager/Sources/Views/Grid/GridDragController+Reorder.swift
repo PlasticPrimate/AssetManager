@@ -19,6 +19,11 @@ extension GridDragController {
         edgeLink = link
     }
 
+    func resumeEdgeScrollingIfNeeded() {
+        guard edgeLink == nil, draggingID != nil, settleTarget == nil, !isOutsideWindow else { return }
+        startEdgeScrolling()
+    }
+
     func stopEdgeScrolling() {
         edgeLink?.invalidate()
         edgeLink = nil

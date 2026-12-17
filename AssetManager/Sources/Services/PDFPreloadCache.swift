@@ -111,25 +111,29 @@ final class PDFPreloadCache {
     /// Checks out a `PDFDocument` for an active reader window:
     /// - The first reader claims the warm `entry.document` at 0ms.
     /// - Any concurrent reader opening the same PDF receives its own distinct `PDFDocument` built
-    ///   from shared immutable bytes (or URL), preventing cross-window PDFKit mutation/crashes.
-    func checkoutDocument(for entry: PDFPreloadedEntry, readerID: UUID) -> PDFDocument {
+    ///   from shared immutable bytes (or URL), failing closed (`nil`) if reopening fails rather than
+    ///   sharing another window's mutable `PDFDocument`.
+    func checkoutDocument(for entry: PDFPreloadedEntry, readerID: UUID) -> PDFDocument? {
         let id = entry.assetID
-        activeReadersByAssetID[id, default: []].insert(readerID)
-        if let data = entry.sourceData {
-            activeSourceDataByAssetID[id] = data
-        }
         if warmDocumentOwnerByAssetID[id] == nil || warmDocumentOwnerByAssetID[id] == readerID {
+            activeReadersByAssetID[id, default: []].insert(readerID)
+            if let data = entry.sourceData {
+                activeSourceDataByAssetID[id] = data
+            }
             warmDocumentOwnerByAssetID[id] = readerID
             return entry.document
         }
         let bytes = activeSourceDataByAssetID[id] ?? entry.sourceData
         if let bytes, let fresh = PDFDocument(data: bytes) {
+            activeReadersByAssetID[id, default: []].insert(readerID)
+            activeSourceDataByAssetID[id] = bytes
             return fresh
         }
         if let fresh = PDFDocument(url: entry.url) {
+            activeReadersByAssetID[id, default: []].insert(readerID)
             return fresh
         }
-        return entry.document
+        return nil
     }
 
     /// Upgrades immutable source bytes for an active PDF while keeping all other active windows'

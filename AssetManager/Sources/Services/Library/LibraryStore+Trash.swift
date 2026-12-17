@@ -216,6 +216,10 @@ extension LibraryStore {
 
     /// Restores specific items from Trash back to their original views.
     func restoreFromTrash(_ items: [AssetItem]) {
+        guard !core.isEmptyingTrash else {
+            showToast("Empty Trash is in progress", icon: "trash")
+            return
+        }
         let ids = Set(items.map(\.id)).intersection(trashedPaths)
         guard !ids.isEmpty else { return }
         trashedPaths.subtract(ids)
@@ -247,6 +251,10 @@ extension LibraryStore {
     }
 
     func restoreAllTrash() {
+        guard !core.isEmptyingTrash else {
+            showToast("Empty Trash is in progress", icon: "trash")
+            return
+        }
         let items = trashedAssets
         guard !items.isEmpty else {
             if !trashedPaths.isEmpty {
@@ -263,7 +271,7 @@ extension LibraryStore {
     /// Plays the gentle lift-and-fade animation in Trash before restoring all items, so the
     /// grid lifts and dissolves cleanly into the "Trash is empty" view instead of snapping.
     func restoreAllTrashAnimated() {
-        guard !isRestoringAllTrash else { return }
+        guard !isRestoringAllTrash, !core.isEmptyingTrash else { return }
         guard !trashedAssets.isEmpty else {
             restoreAllTrash()
             return

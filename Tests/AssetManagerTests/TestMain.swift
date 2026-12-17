@@ -5724,5 +5724,101 @@ struct AssetManagerTestMain {
         } catch {
             TestRunner.check(false, "Cross-window drag coordinator test setup", "\(error)")
         }
+
+        // 43. Astra diff-review regression guards: Trash lock during Empty, PDF fail-closed checkout, synced sort invalidation, edge-scroll resume
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-astra-guards-\(UUID().uuidString)")
+            let rootDir = tmp.appendingPathComponent("Root", isDirectory: true)
+            let catDir = tmp.appendingPathComponent("cat", isDirectory: true)
+            try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: catDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let suiteName = "am.test.astraguards.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suiteName)!
+            defer { defs.removePersistentDomain(forName: suiteName) }
+
+            let core = LibraryCore(catalog: CatalogStore(directory: catDir, userDefaults: defs), startMonitoring: false)
+            let root = StorageRoot(storedID: UUID(), name: "Root", path: rootDir.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)
+            let makeAsset: (String) -> AssetItem = { name in
+                let url = rootDir.appendingPathComponent(name)
+                try? Data("x".utf8).write(to: url)
+                return AssetItem(
+                    url: url, rootID: root.id, filename: name, fileExtension: "png",
+                    mediaType: .image, fileSize: 100, dateModified: Date(), dateAdded: Date(),
+                    pixelWidth: 400, pixelHeight: 400,
+                    durationSeconds: nil, sourceURL: nil, sourceTool: nil
+                )
+            }
+            let a = makeAsset("a.png")
+            let b = makeAsset("b.png")
+            let c = makeAsset("c.png")
+            core.roots = [root]
+            core.allAssets = [a, b, c]
+
+            let win1 = LibraryStore(core: core, launchRequest: WindowLaunchRequest(selection: .root(root.id)))
+            let win2 = LibraryStore(core: core, launchRequest: WindowLaunchRequest(selection: .root(root.id)))
+
+            // (a) Trash restore must be blocked while another window is actively emptying Trash
+            win1.moveToTrash([a])
+            core.isEmptyingTrash = true
+            win2.restoreFromTrash([a])
+            win2.restoreAllTrash()
+            let blockedDuringEmpty = core.trashedPaths.contains(a.id)
+            core.isEmptyingTrash = false
+            win2.restoreFromTrash([a])
+            let restoredAfterEmpty = !core.trashedPaths.contains(a.id)
+
+            // (b) Incoming .board sort setting must immediately invalidate cached filteredAssets
+            win1.sortOrder = .nameAsc
+            let beforeNames = win1.filteredAssets.map(\.filename)
+            var peerBoard = BoardFile()
+            peerBoard.settings = Stamped(
+                stamp: BoardStamp(at: Date().timeIntervalSince1970 + 100, by: "mac-peer.json"),
+                value: BoardSettings(mode: GridViewMode.masonry.rawValue, sort: AssetSortOrder.nameDesc.rawValue)
+            )
+            win1.hasLocalViewSettingsOverride = false
+            win1.mergeBoard(["mac-peer.json": peerBoard], hasOwnFile: true, key: win1.currentViewKey, folder: rootDir)
+            let afterNames = win1.filteredAssets.map(\.filename)
+            let boardSortApplied = (beforeNames == ["a.png", "b.png", "c.png"]) && (afterNames == ["c.png", "b.png", "a.png"])
+
+            // (c) PDF checkout must fail closed (nil / loadFailed) rather than returning Window 1's live PDFDocument
+            let pdfURL = tmp.appendingPathComponent("vanish.pdf")
+            var box = CGRect(x: 0, y: 0, width: 200, height: 300)
+            if let ctx = CGContext(pdfURL as CFURL, mediaBox: &box, nil) {
+                ctx.beginPDFPage(nil)
+                ctx.endPDFPage()
+                ctx.closePDF()
+            }
+            let pdfCache = PDFPreloadCache(maxEntries: 3)
+            _ = await pdfCache.loadDocument(url: pdfURL, assetID: pdfURL.path, loadBytesIntoMemory: false)
+            let r1 = PDFReaderController()
+            let r2 = PDFReaderController()
+            r1.load(url: pdfURL, assetID: pdfURL.path, animateSidebarOpen: false, preloadCache: pdfCache)
+            try? FileManager.default.removeItem(at: pdfURL)
+            r2.load(url: pdfURL, assetID: pdfURL.path, animateSidebarOpen: false, preloadCache: pdfCache)
+            let pdfFailClosed = (r1.document != nil) && (r2.document == nil) && r2.loadFailed && (pdfCache.activeReaderCount(for: pdfURL.path) == 1)
+            r1.reset()
+            r2.reset()
+
+            // (d) Edge scrolling resumes when a drag re-enters its original window
+            let hostWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: true)
+            win1.hostWindow = hostWin
+            win1.drag.beginDrag(itemID: a.id, draggedIDs: [a.id], library: win1, image: nil, grab: .zero)
+            win1.drag.isOutsideWindow = true
+            win1.drag.stopEdgeScrolling()
+            let stoppedOutside = win1.drag.edgeLink == nil
+            win1.drag.isOutsideWindow = false
+            win1.drag.resumeEdgeScrollingIfNeeded()
+            let resumedInside = win1.drag.edgeLink != nil
+            win1.drag.endDrag()
+
+            TestRunner.check(
+                blockedDuringEmpty && restoredAfterEmpty && boardSortApplied && pdfFailClosed && stoppedOutside && resumedInside,
+                "Astra diff-review guards: Trash restore blocked during Empty, synced .board sort invalidates cache, PDF checkout fails closed, and drag edge-scroll resumes on re-entry",
+                "block=\(blockedDuringEmpty) rest=\(restoredAfterEmpty) sort=\(boardSortApplied) pdf=\(pdfFailClosed) stop=\(stoppedOutside) res=\(resumedInside)"
+            )
+        } catch {
+            TestRunner.check(false, "Astra diff-review guards test setup", "\(error)")
+        }
     }
 }

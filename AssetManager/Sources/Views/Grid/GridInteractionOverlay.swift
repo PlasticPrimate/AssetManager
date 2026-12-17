@@ -782,6 +782,8 @@ struct GridInteractionOverlay: NSViewRepresentable {
                     if isOutsideWindow {
                         library.drag.clearTarget()
                         library.drag.stopEdgeScrolling()
+                    } else {
+                        library.drag.resumeEdgeScrollingIfNeeded()
                     }
                 }
             }

@@ -195,7 +195,11 @@ final class PDFReaderController {
         animateSidebarOpen: Bool,
         preloadCache: PDFPreloadCache
     ) {
-        let isolatedDoc = preloadCache.checkoutDocument(for: entry, readerID: readerID)
+        guard let isolatedDoc = preloadCache.checkoutDocument(for: entry, readerID: readerID) else {
+            self.isLoading = false
+            self.loadFailed = true
+            return
+        }
         let activeBytes = preloadCache.activeSourceData(for: entry.assetID) ?? entry.sourceData
         self.activePreloadCache = preloadCache
         self.document = isolatedDoc

@@ -116,8 +116,11 @@ final class ActiveDragCoordinator {
             }
             payload.sourceDragController?.clearTarget()
             payload.sourceDragController?.stopEdgeScrolling()
-        } else if hoveredExternalWindowID != nil {
-            hoveredExternalWindowID = nil
+        } else {
+            if hoveredExternalWindowID != nil {
+                hoveredExternalWindowID = nil
+            }
+            payload.sourceDragController?.resumeEdgeScrollingIfNeeded()
         }
     }
 

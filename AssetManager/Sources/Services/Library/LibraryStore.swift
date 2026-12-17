@@ -106,6 +106,7 @@ final class LibraryStore {
         get { core.isRestoringAllTrash }
         set { core.isRestoringAllTrash = newValue }
     }
+    var isEmptyingTrash: Bool { core.isEmptyingTrash }
     var nasReadOnly: Bool {
         get { core.nasReadOnly }
         set { core.nasReadOnly = newValue }
@@ -430,6 +431,7 @@ final class LibraryStore {
         let targetSort = saved.flatMap { AssetSortOrder(rawValue: $0.sort) } ?? .dateNewest
         let targetMode = saved.flatMap { GridViewMode(rawValue: $0.mode) }
         let targetStep = saved?.gridSizeStep.map { min(max($0.rounded(), 1), 7) }
+        let previousSort = sortOrder
         isApplyingViewSettings = true
         var quiet = Transaction()
         quiet.disablesAnimations = true
@@ -439,6 +441,9 @@ final class LibraryStore {
             if let targetStep { gridSizeStep = targetStep }
         }
         isApplyingViewSettings = false
+        if sortOrder != previousSort {
+            resolveFilteredListVersion()
+        }
         if sortOrder.kind == .color {
             warmColorSortKeys()
         }

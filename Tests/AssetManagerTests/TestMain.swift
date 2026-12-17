@@ -2329,7 +2329,7 @@ struct AssetManagerTestMain {
                     rot90StripOK = s90.rotation == 90 && t90.b > 180 && t90.r < 60
                 }
 
-                // Verify finite worker termination under tight byte budgets (no endless re-render oscillation!)
+                // Verify finite worker termination under tight byte budgets with parallel workers (no oscillation!)
                 for _ in 0..<80 {
                     if !tightCache.workerStatsForTesting.isRunning { break }
                     try? await Task.sleep(for: .milliseconds(25))
@@ -2337,11 +2337,29 @@ struct AssetManagerTestMain {
                 let settledWorker1 = tightCache.workerStatsForTesting
                 try? await Task.sleep(for: .milliseconds(100))
                 let settledWorker2 = tightCache.workerStatsForTesting
+                let multiWorkerActiveOK = settledWorker2.activePoolLimit >= 2 || ProcessInfo.processInfo.activeProcessorCount < 6
                 let noEndlessLoopOK = !settledWorker2.isRunning
                     && settledWorker1.fullRenders == settledWorker2.fullRenders
                     && settledWorker1.previewRenders == settledWorker2.previewRenders
                     && settledWorker2.fullRenders <= 14
                     && settledWorker2.previewRenders <= 14
+
+                // Verify URL-backed cache stays 1-worker and upgrades cleanly to multi-worker when sourceData arrives,
+                // and priority sidebar requests populate on the shared pool without spawning extra documents.
+                let urlOnlyCache = PDFPageCache(
+                    url: asymURL, sourceData: nil, pageCount: 12,
+                    initialFullLongEdgePx: 1200, maxFullBytes: 12 * 1024 * 1024, maxPreviewBytes: 4 * 1024 * 1024
+                )
+                let urlSingleWorkerOK = urlOnlyCache.workerStatsForTesting.activePoolLimit == 1
+                urlOnlyCache.requestPriorityPreview(pageIndex: 11)
+                urlOnlyCache.upgradeSourceData(asymData)
+                let upgradedMultiWorkerOK = urlOnlyCache.workerStatsForTesting.activePoolLimit == settledWorker2.activePoolLimit
+                for _ in 0..<60 {
+                    if urlOnlyCache.bestPreviewImage(pageIndex: 11, rotation: 0) != nil { break }
+                    try? await Task.sleep(for: .milliseconds(20))
+                }
+                let prioritySidebarReadyOK = urlOnlyCache.bestPreviewImage(pageIndex: 11, rotation: 0) != nil
+                urlOnlyCache.cancel()
 
                 // Verify memory pressure trimming drops distant pages cleanly while keeping active page
                 tightCache.trimForMemoryPressure(aggressive: true)
@@ -2379,10 +2397,12 @@ struct AssetManagerTestMain {
                     && afterReadingDraws.cachedStrips > 0
                     && afterDeepZoomDraws.vector > afterReadingDraws.vector
 
+                let slotPopulatedOK = fastCtrl.thumbnailSlot(for: 0)?.image != nil
+
                 TestRunner.check(
-                    byteBudgetHeld && scaleGatingOK && stripsAlignedOK && rot90StripOK && noEndlessLoopOK && pressureTrimOK && fastAndVectorPathsOK,
-                    "Isolated PDFPageCache honors byte budgets & finite termination, clamps asymmetric rotated edge strips accurately, and switches cleanly between cached blit and live vector zoom",
-                    "budget=\(byteBudgetHeld)(full=\(tightStats.fullCount)/\(tightStats.fullBytes)) gate=\(scaleGatingOK) strips=\(stripsAlignedOK) rot90=\(rot90StripOK) finite=\(noEndlessLoopOK)(\(settledWorker2)) trim=\(pressureTrimOK) draw=\(afterReadingDraws)->\(afterDeepZoomDraws)"
+                    byteBudgetHeld && scaleGatingOK && stripsAlignedOK && rot90StripOK && noEndlessLoopOK && multiWorkerActiveOK && urlSingleWorkerOK && upgradedMultiWorkerOK && prioritySidebarReadyOK && slotPopulatedOK && pressureTrimOK && fastAndVectorPathsOK,
+                    "Isolated multi-worker PDFPageCache honors byte budgets & finite termination, upgrades URL->RAM pool, populates per-page sidebar slots, clamps rotated edge strips, and switches cleanly between cached blit and live vector zoom",
+                    "budget=\(byteBudgetHeld)(full=\(tightStats.fullCount)/\(tightStats.fullBytes)) gate=\(scaleGatingOK) strips=\(stripsAlignedOK) rot90=\(rot90StripOK) finite=\(noEndlessLoopOK)(\(settledWorker2)) pool=\(multiWorkerActiveOK)/\(urlSingleWorkerOK)/\(upgradedMultiWorkerOK)/\(prioritySidebarReadyOK) slot=\(slotPopulatedOK) trim=\(pressureTrimOK) draw=\(afterReadingDraws)->\(afterDeepZoomDraws)"
                 )
 
                 // 14. Zoom-to-scroll stability invariants:

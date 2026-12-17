@@ -49,6 +49,15 @@ private struct UncheckedSendableBox<Value>: @unchecked Sendable {
     let value: Value
 }
 
+/// Per-page observation-isolated thumbnail slot so background preloading updates ONLY the single
+/// sidebar row whose page just finished rendering (eliminating global `thumbnailRevision` storms).
+@MainActor
+@Observable
+final class PDFThumbnailSlot {
+    var image: NSImage?
+    init(image: NSImage? = nil) { self.image = image }
+}
+
 // MARK: - Controller
 
 @MainActor
@@ -96,9 +105,11 @@ final class PDFReaderController {
     @ObservationIgnored private var firstPageReadyTask: Task<Void, Never>?
     @ObservationIgnored private var sidebarWarmTask: Task<Void, Never>?
     @ObservationIgnored private var thumbnailBumpTask: Task<Void, Never>?
+    @ObservationIgnored private var sourceDataUpgradeTask: Task<Void, Never>?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var sidebarSettleTask: Task<Void, Never>?
     @ObservationIgnored private(set) var pageCache: PDFPageCache?
+    @ObservationIgnored private var thumbnailSlots: [PDFThumbnailSlot] = []
     @ObservationIgnored private var suppressFitScaleUntil: CFAbsoluteTime = 0
     @ObservationIgnored private var sidebarScaleLockedFactor: CGFloat?
     @ObservationIgnored private var sidebarScaleAnchorAtTop: Bool = true
@@ -190,6 +201,9 @@ final class PDFReaderController {
         self.currentPageSizePoints = entry.firstPageSizePoints
         self.outlineItems = entry.outlineItems
         if self.sidebarTab == .outline && self.outlineItems.isEmpty { self.sidebarTab = .thumbnails }
+        self.thumbnailSlots = (0..<entry.pageCount).map { idx in
+            PDFThumbnailSlot(image: entry.thumbnails[idx])
+        }
         for (pageIndex, thumb) in entry.thumbnails {
             self.thumbnailCache.setObject(thumb, forKey: self.thumbnailCacheKey(for: pageIndex))
         }
@@ -206,12 +220,13 @@ final class PDFReaderController {
         self.isLoading = false
         self.loadFailed = false
 
-        // Start our isolated, byte-budgeted background page cache (192 MiB full + 32 MiB previews +
-        // 1px Display P3 edge strips) on its own private PDFDocument sharing immutable file bytes.
-        // This warms visible & upcoming full pages, all sidebar thumbnails, and scroll-jump previews
-        // in one serial worker without ever touching PDFView's live PDFDocument off-main.
+        // Start our isolated, byte-budgeted multi-worker background page cache (192 MiB full +
+        // 32 MiB previews + 1px Display P3 edge strips) on independent PDFDocument instances sharing
+        // immutable file bytes. Compact 300px sidebar thumbnails are downscaled off-main and routed
+        // straight into per-page `PDFThumbnailSlot`s (zero MainActor CGContext work, zero global blasts).
         sidebarWarmTask?.cancel(); sidebarWarmTask = nil
         thumbnailBumpTask?.cancel(); thumbnailBumpTask = nil
+        sourceDataUpgradeTask?.cancel(); sourceDataUpgradeTask = nil
         pageCache?.cancel(); pageCache = nil
 
         let expectedID = entry.assetID
@@ -228,39 +243,22 @@ final class PDFReaderController {
                 cacheWorker.seedPreview(pageIndex: pageIndex, image: cg, rotation: rot)
             }
         }
-        cacheWorker.setOnPageReady { [weak self, weak preloadCache] pageIndex, cgImage, isFull in
+        cacheWorker.setOnPageReady { [weak self, weak preloadCache] pageIndex, sidebarCG, isFull in
             guard let self, self.assetID == expectedID else { return }
             let key = self.thumbnailCacheKey(for: pageIndex)
             if !isFull || self.thumbnailCache.object(forKey: key) == nil {
-                let thumbImg: NSImage
-                if max(cgImage.width, cgImage.height) > 480 {
-                    // Keep sidebar NSCache compact (~300px) when a full-res image finishes before preview.
-                    let scale = PDFPreloadCache.sidebarThumbPixelWidth / CGFloat(max(cgImage.width, cgImage.height))
-                    let w = max(1, Int((CGFloat(cgImage.width) * scale).rounded()))
-                    let h = max(1, Int((CGFloat(cgImage.height) * scale).rounded()))
-                    if let ctx = CGContext(
-                        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                        space: PDFPageRenderer.colorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-                    ) {
-                        ctx.interpolationQuality = .high
-                        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
-                        if let small = ctx.makeImage() {
-                            thumbImg = NSImage(cgImage: small, size: NSSize(width: small.width, height: small.height))
-                        } else {
-                            thumbImg = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-                        }
-                    } else {
-                        thumbImg = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-                    }
-                } else {
-                    thumbImg = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-                }
-                let cost = max(1, Int(thumbImg.size.width * thumbImg.size.height) * 4)
+                let thumbImg = NSImage(
+                    cgImage: sidebarCG,
+                    size: NSSize(width: sidebarCG.width, height: sidebarCG.height)
+                )
+                let cost = max(1, sidebarCG.bytesPerRow * sidebarCG.height)
                 self.thumbnailCache.setObject(thumbImg, forKey: key, cost: cost)
+                if pageIndex >= 0 && pageIndex < self.thumbnailSlots.count {
+                    self.thumbnailSlots[pageIndex].image = thumbImg
+                }
                 if pageIndex < PDFPreloadCache.defaultSidebarWarmCount {
                     preloadCache?.storeThumbnail(thumbImg, for: expectedID, pageIndex: pageIndex)
                 }
-                self.scheduleSidebarThumbnailBump(expectedID: expectedID)
             }
             self.pdfView?.handleBackgroundPageReady(pageIndex: pageIndex)
         }
@@ -269,16 +267,53 @@ final class PDFReaderController {
             pdfView.attachPageCache(cacheWorker, for: entry.document)
         }
         cacheWorker.start()
+
+        // If this entry came from a speculative grid preload (`sourceData == nil`), quietly read its
+        // bytes once off-main (<= 128 MiB) and upgrade `cacheWorker` to the 3-worker in-memory pool.
+        if entry.sourceData == nil {
+            let fileURL = entry.url
+            let maxBytes = PDFPageCache.maxActiveFileBytes
+            sourceDataUpgradeTask = Task { [weak self, weak cacheWorker, weak preloadCache, weak entry] in
+                let loaded = await Task.detached(priority: .userInitiated) { () -> Data? in
+                    guard let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                          size > 0, size <= maxBytes else { return nil }
+                    return try? Data(contentsOf: fileURL)
+                }.value
+                guard let self, !Task.isCancelled, self.assetID == expectedID, let loaded else { return }
+                entry?.sourceData = loaded
+                preloadCache?.trimSourceDataExcept(assetID: expectedID)
+                cacheWorker?.upgradeSourceData(loaded)
+            }
+        }
     }
 
-    private func scheduleSidebarThumbnailBump(expectedID: String) {
-        guard thumbnailBumpTask == nil else { return }
-        thumbnailBumpTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(55))
-            guard let self, !Task.isCancelled, self.assetID == expectedID else { return }
-            self.thumbnailBumpTask = nil
-            self.thumbnailRevision &+= 1
+    func thumbnailSlot(for pageIndex: Int) -> PDFThumbnailSlot? {
+        guard pageIndex >= 0 && pageIndex < thumbnailSlots.count else { return nil }
+        return thumbnailSlots[pageIndex]
+    }
+
+    /// Routes an on-demand sidebar thumbnail request into the shared isolated `PDFPageCache` worker
+    /// pool (zero duplicate `PDFDocument` spawns when scrolling quickly through a long sidebar).
+    func requestSidebarThumbnail(for pageIndex: Int) {
+        guard pageIndex >= 0 && pageIndex < pageCount else { return }
+        if let cached = cachedThumbnail(for: pageIndex) {
+            if pageIndex < thumbnailSlots.count && thumbnailSlots[pageIndex].image == nil {
+                thumbnailSlots[pageIndex].image = cached
+            }
+            return
         }
+        if let page = document?.page(at: pageIndex) {
+            let rot = ((page.rotation % 360) + 360) % 360
+            if let ready = pageCache?.sidebarImage(pageIndex: pageIndex, rotation: rot) {
+                let cost = max(1, Int(ready.size.width * ready.size.height) * 4)
+                thumbnailCache.setObject(ready, forKey: thumbnailCacheKey(for: pageIndex), cost: cost)
+                if pageIndex < thumbnailSlots.count {
+                    thumbnailSlots[pageIndex].image = ready
+                }
+                return
+            }
+        }
+        pageCache?.requestPriorityPreview(pageIndex: pageIndex)
     }
 
     private func computeTargetFullLongEdgePx(in pdfView: AssetPDFView?) -> Int {
@@ -396,9 +431,11 @@ final class PDFReaderController {
         firstPageReadyTask?.cancel(); firstPageReadyTask = nil
         sidebarWarmTask?.cancel(); sidebarWarmTask = nil
         thumbnailBumpTask?.cancel(); thumbnailBumpTask = nil
+        sourceDataUpgradeTask?.cancel(); sourceDataUpgradeTask = nil
         searchTask?.cancel(); searchTask = nil
         sidebarSettleTask?.cancel(); sidebarSettleTask = nil
         pageCache?.cancel(); pageCache = nil
+        thumbnailSlots.removeAll(keepingCapacity: false)
         pdfView?.detachPageCache()
         suppressFitScaleUntil = 0
         sidebarScaleLockedFactor = nil
@@ -419,7 +456,9 @@ final class PDFReaderController {
         firstPageReadyTask?.cancel(); firstPageReadyTask = nil
         sidebarWarmTask?.cancel(); sidebarWarmTask = nil
         thumbnailBumpTask?.cancel(); thumbnailBumpTask = nil
+        sourceDataUpgradeTask?.cancel(); sourceDataUpgradeTask = nil
         pageCache?.cancel(); pageCache = nil
+        thumbnailSlots.removeAll(keepingCapacity: false)
         isFirstPageReady = false
         thumbnailCache.removeAllObjects()
         performProgrammaticZoom {
@@ -561,7 +600,11 @@ final class PDFReaderController {
         if pageIdx >= 0 && pageIdx < pageCount {
             pageCache?.invalidatePage(pageIdx, newRotation: page.rotation)
             if let rotatedThumb = Self.renderPageToWhitePaper(page, maxPixelSize: PDFPreloadCache.sidebarThumbPixelWidth) {
-                thumbnailCache.setObject(rotatedThumb, forKey: thumbnailCacheKey(for: pageIdx))
+                let cost = max(1, Int(rotatedThumb.size.width * rotatedThumb.size.height) * 4)
+                thumbnailCache.setObject(rotatedThumb, forKey: thumbnailCacheKey(for: pageIdx), cost: cost)
+                if pageIdx < thumbnailSlots.count {
+                    thumbnailSlots[pageIdx].image = rotatedThumb
+                }
             }
         }
         // Evict mutated in-memory PDFDocument from preload cache so re-opening starts fresh/unrotated.
@@ -1835,19 +1878,38 @@ final class AssetPDFView: PDFView {
         return l
     }
 
+    /// Cached ObjC class pointers for zero-allocation 120fps layer inspection (~5x faster than `String(describing:)`).
+    private static let pdfPageLayerClass: AnyClass? = NSClassFromString("PDFPageLayer")
+    private static let pdfPageLayerTileClass: AnyClass? = NSClassFromString("PDFPageLayerTile")
+
+    @inline(__always)
+    private static func isPDFPageLayer(_ layer: CALayer) -> Bool {
+        if let cls = pdfPageLayerClass { return layer.isKind(of: cls) }
+        return String(describing: type(of: layer)) == "PDFPageLayer"
+    }
+
+    @inline(__always)
+    private static func isPDFTileLayer(_ layer: CALayer) -> Bool {
+        if let cls = pdfPageLayerTileClass { return layer.isKind(of: cls) }
+        return String(describing: type(of: layer)).contains("Tile")
+    }
+
     /// Read-only discovery of PDFKit's `PDFPageLayer`s (never mutates or adds sublayers to them).
     private func findPDFPageLayers() -> [CALayer] {
         guard let root = layer else { return [] }
         let curtain = transitionCurtainLayer
         let scrollHost = scrollPreviewLayer
         var out: [CALayer] = []
+        out.reserveCapacity(8)
         func walk(_ l: CALayer) {
             if l === curtain || l === scrollHost { return }
-            if String(describing: type(of: l)) == "PDFPageLayer" {
+            if Self.isPDFPageLayer(l) {
                 out.append(l)
                 return
             }
-            for sub in l.sublayers ?? [] { walk(sub) }
+            if let subs = l.sublayers {
+                for sub in subs { walk(sub) }
+            }
         }
         walk(root)
         return out
@@ -2409,11 +2471,13 @@ final class AssetPDFView: PDFView {
             var totalTiles = 0
             var readyTiles = 0
             func walkTiles(_ l: CALayer) {
-                if String(describing: type(of: l)).contains("Tile") {
+                if Self.isPDFTileLayer(l) {
                     totalTiles += 1
                     if l.contents != nil { readyTiles += 1 }
                 }
-                for sub in l.sublayers ?? [] { walkTiles(sub) }
+                if let subs = l.sublayers {
+                    for sub in subs { walkTiles(sub) }
+                }
             }
             walkTiles(matched.layer)
             if totalTiles == 0 || readyTiles < totalTiles {
@@ -2516,11 +2580,13 @@ final class AssetPDFView: PDFView {
         var totalTiles = 0
         var readyTiles = 0
         func walk(_ l: CALayer) {
-            if String(describing: type(of: l)).contains("Tile") {
+            if Self.isPDFTileLayer(l) {
                 totalTiles += 1
                 if l.contents != nil { readyTiles += 1 }
             }
-            for sub in l.sublayers ?? [] { walk(sub) }
+            if let subs = l.sublayers {
+                for sub in subs { walk(sub) }
+            }
         }
         walk(pageLayer)
         return totalTiles > 0 && readyTiles >= totalTiles
@@ -2529,18 +2595,34 @@ final class AssetPDFView: PDFView {
     /// Synchronously places or repositions lightweight pre-rendered page artwork over any visible
     /// page whose native PDFKit tiles are not yet populated, gliding in lockstep with every scroll
     /// frame and peeling off milliseconds later once native tiles finish.
+    /// Steady-state ready frames perform ZERO CATransactions and ZERO heap-allocating reflections.
     func syncScrollPreviews() {
         guard bounds.width > 10, bounds.height > 10,
               !isShowingTransitionCover,
-              document != nil else {
+              let doc = document else {
             if !scrollPreviewEntries.isEmpty { clearScrollPreviews() }
             return
         }
 
         let cache = drawStateLock.withLock { $0.pageCache }
-        let targets = collectIntersectingPages(preferredPages: [], neighborPadding: 0)
-        if let firstIdx = targets.first?.index, let cache {
-            let dir = firstIdx == lastScrollFocusPage ? nil : (firstIdx > lastScrollFocusPage ? 1 : -1)
+        // Fast path on 120fps scroll ticks: use PDFKit's already-computed `visiblePages` directly
+        // instead of scanning neighbor indices on every pixel scrolled.
+        let visible = visiblePages
+        var targets: [(index: Int, page: PDFPage, approxRect: CGRect)] = []
+        targets.reserveCapacity(max(2, visible.count))
+        for page in visible {
+            let idx = doc.index(for: page)
+            guard idx != NSNotFound && idx >= 0 && idx < doc.pageCount else { continue }
+            let rect = convert(page.bounds(for: .cropBox), from: page)
+            guard rect.width > 2, rect.height > 2 else { continue }
+            targets.append((idx, page, rect))
+        }
+        if targets.isEmpty {
+            targets = collectIntersectingPages(preferredPages: [], neighborPadding: 0)
+        }
+
+        if let firstIdx = targets.first?.index, let cache, firstIdx != lastScrollFocusPage {
+            let dir = firstIdx > lastScrollFocusPage ? 1 : -1
             lastScrollFocusPage = firstIdx
             cache.updateFocus(pageIndex: firstIdx, scrollDirection: dir)
         }
@@ -2551,11 +2633,8 @@ final class AssetPDFView: PDFView {
 
         let pageLayers = findPDFPageLayers()
         let backing = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        var needed: [(index: Int, rect: CGRect, image: CGImage)] = []
         var neededIndices = Set<Int>()
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        if let host = scrollPreviewLayer { host.frame = bounds }
 
         for target in targets {
             let matched = matchingPageLayer(for: target.approxRect, in: pageLayers)
@@ -2568,21 +2647,33 @@ final class AssetPDFView: PDFView {
             }
             let rect = matched?.rect ?? target.approxRect
             guard rect.width > 2, rect.height > 2 else { continue }
+            needed.append((target.index, rect, hit.image))
+            neededIndices.insert(target.index)
+        }
+
+        // Fast steady-state exit: all visible pages have ready native tiles & no active previews -> 0 CATransactions!
+        if needed.isEmpty && scrollPreviewEntries.isEmpty {
+            return
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let host = scrollPreviewLayer { host.frame = bounds }
+
+        for item in needed {
             guard let host = ensureScrollPreviewLayer() else { continue }
             host.frame = bounds
-
-            let sublayer = scrollPreviewEntries[target.index] ?? makeCurtainPageLayer()
+            let sublayer = scrollPreviewEntries[item.index] ?? makeCurtainPageLayer()
             if sublayer.superlayer !== host { host.addSublayer(sublayer) }
             configureCurtainPageLayer(
                 sublayer,
-                image: hit.image,
+                image: item.image,
                 rotationDelta: 0,
-                rect: rect,
+                rect: item.rect,
                 backing: backing,
                 isFlipped: host.isGeometryFlipped
             )
-            scrollPreviewEntries[target.index] = sublayer
-            neededIndices.insert(target.index)
+            scrollPreviewEntries[item.index] = sublayer
         }
 
         for (idx, layer) in scrollPreviewEntries where !neededIndices.contains(idx) {
@@ -3004,6 +3095,7 @@ struct PDFSidebarView: View {
     @Bindable var controller: PDFReaderController
     let library: LibraryStore
     var deferThumbRender: Bool = false
+    @ViewState private var sidebarScrollTask: Task<Void, Never>?
 
     @ViewBuilder
     private func sidebarTabButton(_ tab: PDFSidebarTab) -> some View {
@@ -3061,6 +3153,7 @@ struct PDFSidebarView: View {
                             ForEach(0..<controller.pageCount, id: \.self) { index in
                                 PDFThumbnailRow(
                                     controller: controller,
+                                    slot: controller.thumbnailSlot(for: index),
                                     pageIndex: index,
                                     isCurrent: controller.currentPageIndex == index,
                                     deferRender: deferThumbRender
@@ -3071,7 +3164,18 @@ struct PDFSidebarView: View {
                         .padding(12)
                     }
                     .onChange(of: controller.currentPageIndex) { _, newIndex in
-                        withAnimation(.easeOut(duration: 0.16)) { proxy.scrollTo(newIndex, anchor: .center) }
+                        // Debounce sidebar auto-scroll so flick-scrolling past 40 pages queues 1 smooth
+                        // scroll at settle instead of 40 overlapping SwiftUI animations.
+                        sidebarScrollTask?.cancel()
+                        sidebarScrollTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(70))
+                            guard !Task.isCancelled else { return }
+                            withAnimation(.easeOut(duration: 0.14)) { proxy.scrollTo(newIndex, anchor: .center) }
+                        }
+                    }
+                    .onDisappear {
+                        sidebarScrollTask?.cancel()
+                        sidebarScrollTask = nil
                     }
                 }
             case .outline:
@@ -3096,23 +3200,24 @@ struct PDFSidebarView: View {
 
 private struct PDFThumbnailRow: View {
     let controller: PDFReaderController
+    let slot: PDFThumbnailSlot?
     let pageIndex: Int
     let isCurrent: Bool
     var deferRender: Bool = false
 
-    @ViewState private var thumbnail: NSImage?
     @ViewState private var isHovered: Bool = false
 
     private let thumbWidth: CGFloat = 150
 
     var body: some View {
         let thumbHeight = max(60, min(250, round(thumbWidth / controller.pageAspectRatio(for: pageIndex))))
+        let image = slot?.image ?? controller.cachedThumbnail(for: pageIndex)
 
         Button { controller.goToPage(pageIndex) } label: {
             VStack(spacing: 4) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 4).fill(StudioTheme.bgSurface)
-                    if let image = controller.cachedThumbnail(for: pageIndex) ?? thumbnail {
+                    if let image {
                         Image(nsImage: image)
                             .resizable()
                             .aspectRatio(contentMode: .fill)
@@ -3138,18 +3243,9 @@ private struct PDFThumbnailRow: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .task(id: "\(controller.assetID ?? ""):\(pageIndex):\(controller.thumbnailRevision)|\(deferRender)") {
-            if let cached = controller.cachedThumbnail(for: pageIndex) {
-                thumbnail = cached
-                return
-            }
-            thumbnail = nil
-            guard !deferRender else { return }
-            try? await Task.sleep(for: .milliseconds(20))
-            guard !Task.isCancelled else { return }
-            let rendered = await controller.renderAndCacheThumbnailAsync(for: pageIndex, pixelWidth: thumbWidth * 2)
-            guard !Task.isCancelled else { return }
-            thumbnail = rendered
+        .task(id: "\(controller.assetID ?? ""):\(pageIndex)|\(deferRender)") {
+            guard !deferRender, image == nil else { return }
+            controller.requestSidebarThumbnail(for: pageIndex)
         }
     }
 }

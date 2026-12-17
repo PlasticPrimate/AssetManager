@@ -44,7 +44,7 @@ struct InspectorView: View {
                                 .foregroundStyle(StudioTheme.textSecondary)
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 28)
+                        .padding(.vertical, 24)
                         .background(StudioTheme.bgDarkroom, in: RoundedRectangle(cornerRadius: 6))
                         .overlay(
                             RoundedRectangle(cornerRadius: 6)
@@ -161,7 +161,7 @@ struct InspectorView: View {
                         }
 
                         // Properties Table
-                        VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 8) {
                             Text("PROPERTIES")
                                 .font(StudioTheme.eyebrow(10))
                                 .tracking(0.9)
@@ -427,7 +427,7 @@ private struct InspectorCompactActionButton: View {
                 .font(StudioTheme.ui(11.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
+                .frame(height: StudioTheme.controlHeight)
                 .background(
                     RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .fill(isHovered ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)

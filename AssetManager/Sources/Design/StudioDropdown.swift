@@ -113,7 +113,7 @@ struct StudioDropdownRow: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, subtitle == nil ? 7 : 6)
+            .padding(.vertical, StudioTheme.menuRowPadding)
             .background(
                 RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                     .fill(isSelected ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
@@ -155,7 +155,7 @@ struct StudioDropdownOverlay<MenuContent: View>: View {
                 GeometryReader { geo in
                     let origin = geo.frame(in: .global).origin
                     let trigger = frameBox.frame
-                    let top = max(8, trigger.maxY - origin.y + 6)
+                    let top = max(8, trigger.maxY - origin.y + StudioTheme.menuGap)
                     let left: CGFloat = {
                         if alignment == .trailing {
                             let ideal = (trigger.maxX - origin.x) - menuWidth

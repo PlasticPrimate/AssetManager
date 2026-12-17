@@ -441,7 +441,7 @@ private struct MainToolbarMenusOverlay: View {
                         menu()
                             .transition(MainWindowView.sortMenuTransition)
                     }
-                    .padding(.top, max(0, frame.maxY - origin.y + 6))
+                    .padding(.top, max(0, frame.maxY - origin.y + StudioTheme.menuGap))
                     .padding(.trailing, max(8, geo.size.width - (frame.maxX - origin.x)))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 }

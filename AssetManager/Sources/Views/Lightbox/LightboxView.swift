@@ -729,7 +729,8 @@ struct LightboxView: View {
 
             // File Path Breadcrumb
             let path = displayPath
-            HStack(spacing: 6) {
+            // Same gap around "/" as the main top-bar trail (no hover cushion here, so the bare text gap).
+            HStack(spacing: BreadcrumbCrumb.textGap) {
                 Text(path.folder)
                     .font(StudioTheme.mono(11.5))
                     .foregroundStyle(StudioTheme.textMuted)

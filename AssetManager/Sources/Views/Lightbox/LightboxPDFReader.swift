@@ -1321,7 +1321,7 @@ private struct PDFOutlineRow: View {
             }
             .padding(.leading, 8 + CGFloat(item.depth) * 12)
             .padding(.trailing, 8)
-            .padding(.vertical, 6)
+            .padding(.vertical, 4)
             .background(
                 RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                     .fill(isCurrent ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
@@ -1386,7 +1386,7 @@ struct LightboxPDFSearchBar: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
                 .fill(StudioTheme.bgSurface)
@@ -1633,7 +1633,7 @@ private struct PDFMenuSwitchRow: View {
                 .controlSize(.mini)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.vertical, StudioTheme.menuRowPadding)
         .background(
             RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                 .fill(isHovered ? StudioTheme.bgSurfaceHover : Color.clear)

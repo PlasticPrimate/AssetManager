@@ -35,7 +35,7 @@ struct SettingsView: View {
                     .zIndex(5)
 
                 ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 28) {
+                    VStack(alignment: .leading, spacing: 24) {
                         previewCacheSection
                         downloadsSection
                         trashSection
@@ -46,8 +46,8 @@ struct SettingsView: View {
                                 .foregroundStyle(StudioTheme.accentError)
                         }
                     }
-                    .padding(.horizontal, 36)
-                    .padding(.vertical, 28)
+                    .padding(.horizontal, 32)
+                    .padding(.vertical, 24)
                     .frame(maxWidth: StudioTheme.pageMaxWidth, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .center)
                 }

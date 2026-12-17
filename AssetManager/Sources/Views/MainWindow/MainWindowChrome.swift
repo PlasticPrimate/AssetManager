@@ -433,7 +433,7 @@ struct ToolbarMenuRow<Icon: View, Trailing: View>: View {
                 trailing()
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            .padding(.vertical, StudioTheme.menuRowPadding)
             .background(
                 RoundedRectangle(cornerRadius: 6)
                     .fill(isActive ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))

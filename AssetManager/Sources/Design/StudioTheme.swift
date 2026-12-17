@@ -43,6 +43,8 @@ enum StudioTheme {
     static let pageMaxWidth: CGFloat  = 780  // Settings and Downloads content column (shared layout)
     static let cardRowInset: CGFloat  = 18   // text inset inside Settings / Downloads cards
     static let menuInset: CGFloat     = 4    // gap between a floating menu's edge and its rows (Layout, Sort, dropdowns)
+    static let menuRowPadding: CGFloat = 8   // top/bottom padding of every menu row, one- or two-line (owner, spacing audit)
+    static let menuGap: CGFloat       = 4    // gap between a button and the menu it opens (owner, spacing audit)
     // Pills and badges come in two sizes only (spacing audit, stage 2).
     static let pillSmall   = EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8) // counts and file badges
     static let pillRegular = EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8) // chips, tabs, tooltips, crop-bar options

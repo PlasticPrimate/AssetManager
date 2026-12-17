@@ -99,8 +99,7 @@ struct AssetTileView: View, Equatable {
                 Text(badge)
                     .font(StudioTheme.mono(10, weight: .medium))
                     .foregroundStyle(StudioTheme.textPrimary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
+                    .padding(StudioTheme.pillSmall)
                     .background(
                         RoundedRectangle(cornerRadius: 4)
                             .fill(Color.black.opacity(0.72))
@@ -125,10 +124,10 @@ struct AssetTileView: View, Equatable {
                             .truncationMode(.middle)
                         Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 8)
                     .padding(.trailing, showsSizeButtons ? SizeStepMetrics.totalWidth : 0)
                     .padding(.top, 18)
-                    .padding(.bottom, 7)
+                    .padding(.bottom, 8)
                     .background(
                         LinearGradient(
                             stops: [
@@ -315,10 +314,10 @@ struct GridHoverOverlay: View {
                                         .truncationMode(.middle)
                                     Spacer(minLength: 0)
                                 }
-                                .padding(.horizontal, 10)
+                                .padding(.horizontal, 8)
                                 .padding(.trailing, mosaicRole != nil ? SizeStepMetrics.totalWidth : 0)
                                 .padding(.top, 18)
-                                .padding(.bottom, 7)
+                                .padding(.bottom, 8)
                                 .background(
                                     LinearGradient(
                                         stops: [

@@ -201,7 +201,7 @@ struct AssetGridContainer: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 360)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 switch kind {
                 case .offlineRoot(let root):
                     EmptyStatePrimaryButton(title: "Refresh") {
@@ -235,7 +235,7 @@ struct AssetGridContainer: View {
                     EmptyView()
                 }
             }
-            .padding(.top, 6)
+            .padding(.top, 8)
         }
         .padding(.horizontal, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -308,8 +308,8 @@ private struct EmptyStatePrimaryButton: View {
             Text(title)
                 .font(StudioTheme.ui(12.5, weight: .medium))
                 .foregroundStyle(StudioTheme.bgCanvas)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
+                .padding(.horizontal, 12)
+                .frame(height: StudioTheme.controlHeight)
                 .background(
                     StudioTheme.textPrimary.opacity(isHovered ? 0.90 : 1.0),
                     in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
@@ -331,8 +331,8 @@ private struct EmptyStateSecondaryButton: View {
             Text(title)
                 .font(StudioTheme.ui(12.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
+                .padding(.horizontal, 12)
+                .frame(height: StudioTheme.controlHeight)
                 .background(
                     RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .fill(isHovered ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)

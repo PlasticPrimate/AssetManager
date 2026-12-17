@@ -36,7 +36,7 @@ struct StudioDropdownTrigger: View {
                 onToggle()
             }
         } label: {
-            HStack(spacing: width != nil ? 0 : 6) {
+            HStack(spacing: width != nil ? 0 : 8) {
                 Text(label)
                     .font(useMono ? StudioTheme.mono(11, weight: .medium) : StudioTheme.ui(12.5))
                     .foregroundStyle(isDisabled ? StudioTheme.textMuted : StudioTheme.textPrimary)
@@ -44,7 +44,7 @@ struct StudioDropdownTrigger: View {
                     .fixedSize(horizontal: true, vertical: false)
 
                 if width != nil {
-                    Spacer(minLength: 6)
+                    Spacer(minLength: 8)
                 }
 
                 Image(systemName: "chevron.down")
@@ -52,7 +52,7 @@ struct StudioDropdownTrigger: View {
                     .foregroundStyle(isDisabled ? StudioTheme.textMuted : (isOpen ? StudioTheme.textPrimary : StudioTheme.textMuted))
                     .rotationEffect(.degrees(isOpen && !isDisabled ? 180 : 0))
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .frame(width: width, height: height)
             .background(
                 RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
@@ -87,8 +87,8 @@ struct StudioDropdownRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(StudioTheme.ui(12.5, weight: isSelected ? .medium : .regular))
                         .foregroundStyle(isSelected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
@@ -105,7 +105,7 @@ struct StudioDropdownRow: View {
                         .foregroundStyle(StudioTheme.textPrimary)
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .padding(.vertical, subtitle == nil ? 7 : 6)
             .background(
                 RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
@@ -162,7 +162,7 @@ struct StudioDropdownOverlay<MenuContent: View>: View {
                     VStack(spacing: 2) {
                         content()
                     }
-                    .padding(5)
+                    .padding(StudioTheme.menuInset)
                     .frame(width: menuWidth)
                     .background(
                         RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)

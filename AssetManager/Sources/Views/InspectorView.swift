@@ -23,15 +23,15 @@ struct InspectorView: View {
                     .foregroundStyle(StudioTheme.textMuted)
             }
             .padding(.horizontal, StudioTheme.panelInset)
-            .padding(.top, 18)
-            .padding(.bottom, 14)
+            .padding(.top, 16)
+            .padding(.bottom, 16)
 
             if library.lightboxAsset == nil && library.selectedAssetIDs.count > 1 {
                 let items = library.selectedAssets
                 let totalBytes = items.reduce(Int64(0)) { $0 + $1.fileSize }
                 let allFav = !items.isEmpty && items.allSatisfy { library.isFavorite($0) }
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 16) {
                         VStack(spacing: 8) {
                             Image(systemName: "square.stack.3d.up")
                                 .font(.system(size: 26, weight: .light))
@@ -79,7 +79,7 @@ struct InspectorView: View {
                 }
             } else if let asset = library.lightboxAsset ?? library.selectedAsset {
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 16) {
                         // Preview Thumbnail
                         Group {
                             if let previewImage {
@@ -104,8 +104,8 @@ struct InspectorView: View {
                         }
 
                         // Filename & Storage Path
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
                                 Text(library.displayName(for: asset))
                                     .font(StudioTheme.ui(13.5, weight: .medium))
                                     .foregroundStyle(StudioTheme.textPrimary)
@@ -132,7 +132,7 @@ struct InspectorView: View {
                                     .truncationMode(.middle)
                             }
 
-                            HStack(spacing: 6) {
+                            HStack(spacing: 8) {
                                 let root = library.roots.first(where: { $0.id == asset.rootID })
                                 let dotColor: Color = {
                                     guard let root else { return StudioTheme.textSecondary }
@@ -202,7 +202,7 @@ struct InspectorView: View {
                                     .tracking(0.9)
                                     .foregroundStyle(StudioTheme.textMuted)
 
-                                HStack(spacing: 6) {
+                                HStack(spacing: 8) {
                                     ForEach(Array(palette.enumerated()), id: \.offset) { _, color in
                                         let hex = Self.hexString(for: color)
                                         PaletteSwatchButton(color: color, hex: hex) {
@@ -384,7 +384,7 @@ private struct InspectorListActionButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 Image(systemName: icon)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
@@ -393,7 +393,7 @@ private struct InspectorListActionButton: View {
                 Spacer()
             }
             .foregroundStyle(StudioTheme.textPrimary)
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: StudioTheme.radiusControl)

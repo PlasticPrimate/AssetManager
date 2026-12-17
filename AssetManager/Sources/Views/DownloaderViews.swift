@@ -259,8 +259,8 @@ struct DownloadCenterView: View {
                     .help("Download (↵)")
                 }
                 .padding(.leading, StudioTheme.cardRowInset)
-                .padding(.trailing, 10)
-                .padding(.vertical, 10)
+                .padding(.trailing, 8)
+                .padding(.vertical, 8)
 
                 Rectangle()
                     .fill(Self.rowBorder)
@@ -274,7 +274,7 @@ struct DownloadCenterView: View {
                             showOptions.toggle()
                         }
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 8) {
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 9, weight: .semibold))
                                 .rotationEffect(.degrees(showOptions ? 90 : 0))
@@ -284,7 +284,7 @@ struct DownloadCenterView: View {
                         }
                         .foregroundStyle(showOptions ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                         .padding(.horizontal, StudioTheme.cardRowInset)
-                        .padding(.vertical, 9)
+                        .padding(.vertical, 8)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -309,7 +309,7 @@ struct DownloadCenterView: View {
                 .fill(Self.rowBorder)
                 .frame(height: 1)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 // Optional manual engine override (neither selected = automatic detection)
                 HStack(spacing: 2) {
                     ForEach([DownloadEngine.ytDlp, DownloadEngine.galleryDl]) { eng in
@@ -388,7 +388,7 @@ struct DownloadCenterView: View {
                     .frame(width: 1, height: 14)
                     .padding(.horizontal, 2)
 
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Text("Limit")
                         .font(StudioTheme.ui(11.5))
                         .foregroundStyle(StudioTheme.textSecondary)
@@ -426,7 +426,7 @@ struct DownloadCenterView: View {
                 )
             }
             .padding(.horizontal, StudioTheme.cardRowInset)
-            .padding(.vertical, 11)
+            .padding(.vertical, 12)
             .background {
                 Color.clear
                     .contentShape(Rectangle())
@@ -438,7 +438,7 @@ struct DownloadCenterView: View {
     // MARK: - Tool Installer Banner (Shown Only When Missing Tools)
 
     private var toolInstallerBanner: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             toolStatusPill("yt-dlp", installed: downloads.ytDlpPath != nil)
             toolStatusPill("gallery-dl", installed: downloads.galleryDlPath != nil)
             toolStatusPill("ffmpeg", installed: downloads.ffmpegPath != nil)
@@ -453,7 +453,7 @@ struct DownloadCenterView: View {
             Spacer()
 
             if downloads.isInstallingTools {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text(downloads.toolInstallStatus ?? "Installing…")
                         .font(StudioTheme.mono(11))
@@ -466,8 +466,8 @@ struct DownloadCenterView: View {
                 .buttonStyle(.plain)
                 .font(StudioTheme.ui(12, weight: .medium))
                 .foregroundStyle(StudioTheme.bgDarkroom)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .frame(height: StudioTheme.controlHeight)
                 .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
             }
         }
@@ -492,7 +492,7 @@ struct DownloadCenterView: View {
                 Spacer()
 
                 if !downloads.jobs.isEmpty {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         HStack(spacing: 4) {
                             ForEach(DownloadFilter.allCases) { tab in
                                 let isSelected = filter == tab
@@ -502,7 +502,7 @@ struct DownloadCenterView: View {
                                         filter = tab
                                     }
                                 } label: {
-                                    HStack(spacing: 5) {
+                                    HStack(spacing: 4) {
                                         Text(tab.rawValue)
                                             .font(StudioTheme.ui(12, weight: isSelected ? .medium : .regular))
                                             .foregroundStyle(isSelected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
@@ -512,8 +512,7 @@ struct DownloadCenterView: View {
                                                 .foregroundStyle(isSelected ? StudioTheme.textSecondary : StudioTheme.textMuted)
                                         }
                                     }
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
+                                    .padding(StudioTheme.pillRegular)
                                     .background(
                                         RoundedRectangle(cornerRadius: 6)
                                             .fill(isSelected ? Color(hex: 0x1B1B22) : Color.clear)
@@ -563,7 +562,7 @@ struct DownloadCenterView: View {
     private func transferRow(_ job: DownloadJob, isLast: Bool) -> some View {
         let isActive = job.status == .downloading || job.status == .movingToDestination || job.status == .queued
 
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 14) {
                 // Quiet 6px status dot (matches Sidebar sources)
                 Circle()
@@ -571,14 +570,14 @@ struct DownloadCenterView: View {
                     .frame(width: 6, height: 6)
 
                 // Title + single-line metadata
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(job.title)
                         .font(StudioTheme.ui(13, weight: .medium))
                         .foregroundStyle(StudioTheme.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.middle)
 
-                    HStack(spacing: 6) {
+                    HStack(spacing: 4) {
                         Text("→ \(job.destinationFolder.lastPathComponent)")
                             .font(StudioTheme.mono(11))
                             .foregroundStyle(StudioTheme.textMuted)
@@ -597,7 +596,7 @@ struct DownloadCenterView: View {
                     }
                 }
 
-                Spacer(minLength: 10)
+                Spacer(minLength: 12)
 
                 // Tabular progress percentage when active
                 if let total = job.totalFiles, total > 0, job.status == .downloading {
@@ -611,7 +610,7 @@ struct DownloadCenterView: View {
                 }
 
                 // Contextual actions
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     if job.status == .completed {
                         rowActionButton("Reveal") {
                             NSWorkspace.shared.open(job.destinationFolder)
@@ -702,7 +701,7 @@ struct DownloadCenterView: View {
             }
         }
         .padding(.horizontal, StudioTheme.cardRowInset)
-        .padding(.vertical, 14)
+        .padding(.vertical, 16)
         .overlay(alignment: .bottom) {
             ZStack(alignment: .leading) {
                 if !isLast {
@@ -769,7 +768,7 @@ struct DownloadCenterView: View {
             Text(title)
                 .font(StudioTheme.ui(12, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
-                .padding(.horizontal, 11)
+                .padding(.horizontal, 12)
                 .frame(height: StudioTheme.controlHeight)
                 .background(
                     RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
@@ -789,7 +788,7 @@ struct DownloadCenterView: View {
             unfocusInputs()
             isOn.wrappedValue.toggle()
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 4)
                         .fill(isOn.wrappedValue ? StudioTheme.textPrimary : StudioTheme.bgDarkroom)
@@ -815,7 +814,7 @@ struct DownloadCenterView: View {
     }
 
     private func toolStatusPill(_ name: String, installed: Bool) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             Circle()
                 .fill(installed ? StudioTheme.accentOnline : StudioTheme.accentOffline)
                 .frame(width: 6, height: 6)
@@ -823,8 +822,7 @@ struct DownloadCenterView: View {
                 .font(StudioTheme.mono(10.5, weight: .medium))
                 .foregroundStyle(installed ? StudioTheme.textPrimary : StudioTheme.textSecondary)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(StudioTheme.pillRegular)
         .background(StudioTheme.bgDarkroom, in: RoundedRectangle(cornerRadius: 6))
     }
 

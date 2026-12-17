@@ -153,7 +153,7 @@ struct LightboxView: View {
                                             library.stepLightbox(by: 1)
                                         }
                                     }
-                                    .padding(.horizontal, 18)
+                                    .padding(.horizontal, 16)
                                     .opacity(hideChevrons ? 0 : 1)
                                     .animation(
                                         isClosingViewer
@@ -863,7 +863,7 @@ struct LightboxView: View {
             || abs(saturation - 1.0) > 0.001
             || Int(rotationDegrees.rounded()) % 360 != 0
 
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             HStack(spacing: 12) {
                 adjustSlider("Brightness", value: $brightness, defaultValue: 0.0, range: -0.4...0.4)
                 adjustSlider("Contrast", value: $contrast, defaultValue: 1.0, range: 0.5...1.6)
@@ -912,7 +912,7 @@ struct LightboxView: View {
 
     func adjustSlider(_ label: String, value: Binding<Double>, defaultValue: Double, range: ClosedRange<Double>) -> some View {
         let isChanged = abs(value.wrappedValue - defaultValue) > 0.001
-        return HStack(spacing: 6) {
+        return HStack(spacing: 8) {
             Text(label)
                 .font(StudioTheme.ui(11.5, weight: isChanged ? .medium : .regular))
                 .foregroundStyle(isChanged ? StudioTheme.textPrimary : StudioTheme.textSecondary)
@@ -970,7 +970,7 @@ struct LightboxView: View {
                     .frame(width: availW, height: availH)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             } else if videoUnsupported {
-                VStack(spacing: 14) {
+                VStack(spacing: 12) {
                     if let thumb = (loadedAssetID == asset.id ? previewImage : nil) ?? ThumbnailCache.shared.syncPreviewImage(for: asset) {
                         Image(nsImage: thumb)
                             .resizable()
@@ -991,8 +991,8 @@ struct LightboxView: View {
                     .buttonStyle(.plain)
                     .font(StudioTheme.ui(12, weight: .medium))
                     .foregroundStyle(StudioTheme.bgCanvas)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
+                    .padding(.horizontal, 12)
+                    .frame(height: StudioTheme.controlHeight)
                     .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
                 }
             } else if showDelayedSpinner {

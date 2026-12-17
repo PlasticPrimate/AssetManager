@@ -916,8 +916,8 @@ struct LightboxPDFStageView: View {
                         .buttonStyle(.plain)
                         .font(StudioTheme.ui(12, weight: .medium))
                         .foregroundStyle(StudioTheme.bgCanvas)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
+                        .padding(.horizontal, 12)
+                        .frame(height: StudioTheme.controlHeight)
                         .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -985,7 +985,7 @@ struct PDFSidebarView: View {
                     .overlay(RoundedRectangle(cornerRadius: StudioTheme.radiusControl).stroke(StudioTheme.borderHairline, lineWidth: 1))
             )
             .padding(.horizontal, 12)
-            .padding(.bottom, 10)
+            .padding(.bottom, 12)
 
             Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
 
@@ -993,7 +993,7 @@ struct PDFSidebarView: View {
             case .thumbnails:
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 10) {
+                        LazyVStack(spacing: 12) {
                             ForEach(0..<controller.pageCount, id: \.self) { index in
                                 PDFThumbnailRow(
                                     controller: controller,
@@ -1058,7 +1058,7 @@ private struct PDFSidebarFilesList: View, Equatable {
 
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 10) {
+                LazyVStack(spacing: 12) {
                     ForEach(visibleSlice) { item in
                         PDFSidebarFileRow(
                             item: item,
@@ -1115,7 +1115,7 @@ private struct PDFSidebarFileRow: View, Equatable {
         let thumbHeight = max(64, min(140, round(thumbWidth / max(0.55, item.aspectRatio))))
 
         Button(action: action) {
-            VStack(spacing: 5) {
+            VStack(spacing: 4) {
                 ZStack(alignment: .bottomTrailing) {
                     RoundedRectangle(cornerRadius: 4).fill(StudioTheme.bgSurface)
                     if let image = thumb {
@@ -1129,10 +1129,10 @@ private struct PDFSidebarFileRow: View, Equatable {
                         Text(badge)
                             .font(StudioTheme.mono(9, weight: .medium))
                             .foregroundStyle(StudioTheme.textPrimary)
-                            .padding(.horizontal, 5)
+                            .padding(.horizontal, 4)
                             .padding(.vertical, 2)
                             .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 3))
-                            .padding(5)
+                            .padding(4)
                     }
                 }
                 .frame(width: thumbWidth, height: thumbHeight)
@@ -1185,7 +1185,7 @@ private struct PDFThumbnailRow: View {
         let thumbHeight = max(60, min(250, round(thumbWidth / controller.pageAspectRatio(for: pageIndex))))
 
         Button { controller.goToPage(pageIndex) } label: {
-            VStack(spacing: 5) {
+            VStack(spacing: 4) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 4).fill(StudioTheme.bgSurface)
                     if let image = thumbnail ?? controller.cachedThumbnail(for: pageIndex) {
@@ -1235,7 +1235,7 @@ private struct PDFOutlineRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Text(item.label)
                     .font(StudioTheme.ui(12, weight: isCurrent ? .medium : .regular))
                     .foregroundStyle(isCurrent || isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
@@ -1530,8 +1530,8 @@ struct LightboxPDFViewModeOverlay: View {
         Rectangle()
             .fill(StudioTheme.borderHairline)
             .frame(height: 1)
-            .padding(.vertical, 3)
-            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .padding(.horizontal, 8)
     }
 
     private func closeMenu() {
@@ -1547,7 +1547,7 @@ private struct PDFMenuSwitchRow: View {
     @ViewState private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Text(title)
                 .font(StudioTheme.ui(12.5, weight: .regular))
                 .foregroundStyle(isHovered || isOn ? StudioTheme.textPrimary : StudioTheme.textSecondary)
@@ -1557,7 +1557,7 @@ private struct PDFMenuSwitchRow: View {
                 .labelsHidden()
                 .controlSize(.mini)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: StudioTheme.radiusControl)

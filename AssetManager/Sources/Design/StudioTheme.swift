@@ -42,6 +42,10 @@ enum StudioTheme {
     static let panelInset: CGFloat    = 20   // text inset from the edge of the sidebar and Inspector
     static let pageMaxWidth: CGFloat  = 780  // Settings and Downloads content column (shared layout)
     static let cardRowInset: CGFloat  = 18   // text inset inside Settings / Downloads cards
+    static let menuInset: CGFloat     = 4    // gap between a floating menu's edge and its rows (Layout, Sort, dropdowns)
+    // Pills and badges come in two sizes only (spacing audit, stage 2).
+    static let pillSmall   = EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8) // counts and file badges
+    static let pillRegular = EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8) // chips, tabs, tooltips, crop-bar options
 
     // Typography helpers (macOS native SF Pro + SF Mono tabular figures)
     // Scale: UI 13.5 (titles) · 12.5 (rows/controls) · 11.5 (secondary/small buttons) · 11 (scrim/tooltips)

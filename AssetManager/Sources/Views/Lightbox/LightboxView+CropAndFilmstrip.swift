@@ -29,7 +29,7 @@ extension LightboxView {
             || cropAspectPreset == .threeTwo
             || cropAspectPreset == .sixteenNine
 
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             HStack(spacing: 2) {
                 ForEach(CropAspectPreset.allCases) { preset in
                     CropBarOptionButton(

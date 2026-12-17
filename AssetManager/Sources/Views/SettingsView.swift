@@ -124,7 +124,7 @@ struct SettingsView: View {
                 Spacer().frame(width: library.topBarLeadingClearance)
             }
 
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 Text("Settings")
                     .font(StudioTheme.ui(13.5, weight: .medium))
                     .foregroundStyle(StudioTheme.textPrimary)
@@ -136,15 +136,14 @@ struct SettingsView: View {
                 Button {
                     restoreDefaults()
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Image(systemName: "arrow.counterclockwise")
                             .font(.system(size: 11, weight: .medium))
                         Text(isRestoring ? "Restoring…" : "Restore defaults")
                             .font(StudioTheme.ui(12))
                     }
                     .foregroundStyle(StudioTheme.textSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    .padding(StudioTheme.pillRegular)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -179,9 +178,9 @@ struct SettingsView: View {
 
             VStack(spacing: 0) {
                 // Row 1: Cache size + live usage meter in one compact block
-                VStack(alignment: .leading, spacing: 11) {
+                VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .center, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 4) {
                             Text("Cache size")
                                 .font(StudioTheme.ui(13, weight: .medium))
                                 .foregroundStyle(StudioTheme.textPrimary)
@@ -248,13 +247,13 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.horizontal, StudioTheme.cardRowInset)
-                .padding(.vertical, 15)
+                .padding(.vertical, 16)
 
                 rowDivider
 
                 // Row 2: Cache location
                 HStack(alignment: .center, spacing: 20) {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("Location")
                             .font(StudioTheme.ui(13, weight: .medium))
                             .foregroundStyle(StudioTheme.textPrimary)
@@ -281,7 +280,7 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.horizontal, StudioTheme.cardRowInset)
-                .padding(.vertical, 15)
+                .padding(.vertical, 16)
             }
             .background(Self.cardFill, in: RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
             .overlay(
@@ -333,7 +332,7 @@ struct SettingsView: View {
             VStack(spacing: 0) {
                 // Row 1: Browser login cookies
                 HStack(alignment: .center, spacing: 20) {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("Browser login")
                             .font(StudioTheme.ui(13, weight: .medium))
                             .foregroundStyle(StudioTheme.textPrimary)
@@ -357,13 +356,13 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.horizontal, StudioTheme.cardRowInset)
-                .padding(.vertical, 15)
+                .padding(.vertical, 16)
 
                 rowDivider
 
                 // Row 2: Downloader tools updater
                 HStack(alignment: .center, spacing: 20) {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("Downloader tools")
                             .font(StudioTheme.ui(13, weight: .medium))
                             .foregroundStyle(StudioTheme.textPrimary)
@@ -387,7 +386,7 @@ struct SettingsView: View {
                     .disabled(downloads.isInstallingTools || downloads.activeJobCount > 0)
                 }
                 .padding(.horizontal, StudioTheme.cardRowInset)
-                .padding(.vertical, 15)
+                .padding(.vertical, 16)
             }
             .background(Self.cardFill, in: RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
             .overlay(
@@ -407,7 +406,7 @@ struct SettingsView: View {
 
             VStack(spacing: 0) {
                 HStack(alignment: .center, spacing: 20) {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("NAS read-only")
                             .font(StudioTheme.ui(13, weight: .medium))
                             .foregroundStyle(StudioTheme.textPrimary)
@@ -425,7 +424,7 @@ struct SettingsView: View {
                         .controlSize(.small)
                 }
                 .padding(.horizontal, StudioTheme.cardRowInset)
-                .padding(.vertical, 15)
+                .padding(.vertical, 16)
             }
             .background(Self.cardFill, in: RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
             .overlay(
@@ -514,7 +513,7 @@ private struct T3SettingsButtonStyle: ButtonStyle {
         configuration.label
             .font(StudioTheme.ui(12, weight: .medium))
             .foregroundStyle(isEnabled ? StudioTheme.textPrimary : StudioTheme.textMuted)
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 12)
             .frame(height: StudioTheme.controlHeight)
             .background(
                 RoundedRectangle(cornerRadius: StudioTheme.radiusControl)

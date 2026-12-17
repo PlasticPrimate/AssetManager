@@ -40,6 +40,7 @@ The Figma source is at https://www.figma.com/design/ma6nSyZ6tA7BBXMHOi1scX. It d
 ## Spacing (`StudioTheme.swift`, owner-approved v0.5.291)
 - Use the named values, never a new one-off number: every regular button, field and dropdown is `controlHeight` 30pt tall (so controls in one row always match); sidebar and Inspector text sits `panelInset` 20pt from the panel edge; Settings and Downloads share one `pageMaxWidth` 780pt column with text `cardRowInset` 18pt inside cards.
 - New spacing goes on a 4pt scale (4, 8, 12, 16, 20, 24, 32; 2 for hairline nudges). The grid's 14pt gap is a fixed exception tied to the resize math.
+- **Pills come in two sizes:** `pillSmall` 8×2 (counts, file badges) and `pillRegular` 8×4 (chips, tabs, tooltips, crop-bar options). Floating menus keep their rows `menuInset` 4pt from the edge; regular text buttons use 12pt side padding and `controlHeight`.
 - **Sidebar footer:** Trash, Downloads and Settings are bare ~18pt outline icons, 45pt centre to centre (owner's reference, v0.5.292), with the toolbar's box only while that page is open and a 6pt dot for Trash items or running downloads.
 - **The rest of the sidebar is the owner's v0.5.290 version, restored on purpose in v0.5.296** after trying a 6pt title gap, an always-on Library arrow column and raised icons. Don't re-apply those without asking.
 - **Top-bar trail:** every name (clickable or current) carries the same 5pt hover cushion, so the gaps around `/` are always 7pt and the first name never moves (`BreadcrumbCrumb`, locked by a test).

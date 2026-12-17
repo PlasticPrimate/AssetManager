@@ -155,7 +155,7 @@ struct StudioTooltipModifier: ViewModifier {
             }
             .overlay(alignment: alignment == .leading ? .bottomLeading : .bottomTrailing) {
                 if isVisible {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Text(title)
                             .font(StudioTheme.ui(11, weight: .medium))
                             .foregroundStyle(StudioTheme.textPrimary)
@@ -163,14 +163,13 @@ struct StudioTooltipModifier: ViewModifier {
                             Text(shortcut)
                                 .font(StudioTheme.mono(10, weight: .medium))
                                 .foregroundStyle(StudioTheme.textSecondary)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 2)
                                 .background(StudioTheme.bgChip, in: RoundedRectangle(cornerRadius: 4))
                         }
                     }
                     .fixedSize()
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
+                    .padding(StudioTheme.pillRegular)
                     .background(
                         RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                             .fill(StudioTheme.bgSurface.opacity(0.98))
@@ -201,7 +200,7 @@ struct StudioToastPill: View {
     let onDismiss: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             if let icon = toast.icon {
                 Image(systemName: icon)
                     .font(.system(size: 12, weight: .medium))
@@ -228,7 +227,7 @@ struct StudioToastPill: View {
                 .contentShape(Rectangle())
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .background(
             Capsule()
@@ -376,7 +375,7 @@ struct LayoutMenuView: View {
 struct ToolbarMenuPanel: ViewModifier {
     func body(content: Content) -> some View {
         content
-            .padding(5)
+            .padding(StudioTheme.menuInset)
             .frame(width: 188)
             .background(
                 RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
@@ -423,7 +422,7 @@ struct ToolbarMenuRow<Icon: View, Trailing: View>: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 icon()
                     .frame(width: 18)
                     .foregroundStyle(isActive ? StudioTheme.textPrimary : StudioTheme.textSecondary)
@@ -433,7 +432,7 @@ struct ToolbarMenuRow<Icon: View, Trailing: View>: View {
                 Spacer(minLength: 8)
                 trailing()
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .padding(.vertical, 7)
             .background(
                 RoundedRectangle(cornerRadius: 6)

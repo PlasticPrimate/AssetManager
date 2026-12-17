@@ -12,7 +12,7 @@ struct RenameAssetSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             Text("Rename Asset")
                 .font(StudioTheme.ui(13.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
@@ -28,7 +28,7 @@ struct RenameAssetSheet: View {
                 .font(StudioTheme.ui(12.5))
                 .foregroundStyle(StudioTheme.textPrimary)
                 .focused($isFocused)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(
                     RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
@@ -87,7 +87,7 @@ struct RenameDeviceSheet: View {
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             Text("Rename Device")
                 .font(StudioTheme.ui(13.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
@@ -101,7 +101,7 @@ struct RenameDeviceSheet: View {
                 .font(StudioTheme.ui(12.5))
                 .foregroundStyle(StudioTheme.textPrimary)
                 .focused($isFocused)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(
                     RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
@@ -202,7 +202,7 @@ struct LibraryFolderEditorSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             Text(sheetTitle)
                 .font(StudioTheme.ui(13.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
@@ -216,7 +216,7 @@ struct LibraryFolderEditorSheet: View {
                 .font(StudioTheme.ui(12.5))
                 .foregroundStyle(StudioTheme.textPrimary)
                 .focused($isFocused)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(
                     RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
@@ -294,8 +294,8 @@ private struct StudioSheetPrimaryButton: View {
             Text(title)
                 .font(StudioTheme.ui(12.5, weight: .medium))
                 .foregroundStyle(isDisabled ? StudioTheme.textMuted : StudioTheme.bgCanvas)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .frame(height: StudioTheme.controlHeight)
                 .background(
                     isDisabled
                         ? StudioTheme.bgChip
@@ -321,7 +321,7 @@ private struct StudioSheetSecondaryButton: View {
                 .font(StudioTheme.ui(12.5, weight: .medium))
                 .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .frame(height: StudioTheme.controlHeight)
                 .background(
                     RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .fill(isHovered ? StudioTheme.bgSurfaceHover : Color.clear)

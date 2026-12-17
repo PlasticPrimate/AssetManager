@@ -720,8 +720,7 @@ struct CropBarOptionButton: View {
             Text(title)
                 .font(StudioTheme.ui(11.5, weight: isActive ? .medium : .regular))
                 .foregroundStyle(isActive ? StudioTheme.textPrimary : (isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
+                .padding(StudioTheme.pillRegular)
                 .background {
                     RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .fill(isActive ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
@@ -798,8 +797,7 @@ struct CropBarTextButton: View {
                         ? StudioTheme.textMuted.opacity(0.45)
                         : (isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                 )
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
+                .padding(StudioTheme.pillRegular)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -819,8 +817,8 @@ struct CropBarPrimaryButton: View {
             Text(title)
                 .font(StudioTheme.ui(11.5, weight: .medium))
                 .foregroundStyle(isDisabled ? StudioTheme.textMuted : StudioTheme.bgCanvas)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
                 .background(
                     isDisabled
                         ? StudioTheme.bgChip
@@ -840,7 +838,7 @@ struct LightboxToolBarContainerModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
                     .fill(StudioTheme.bgSurface)

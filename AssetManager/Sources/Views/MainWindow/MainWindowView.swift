@@ -259,8 +259,7 @@ private struct MainTopToolbarView: View {
                 Text("\(library.filteredAssets.count)")
                     .font(StudioTheme.mono(10.5))
                     .foregroundStyle(StudioTheme.textMuted)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
+                    .padding(StudioTheme.pillSmall)
                     .background(StudioTheme.bgSurface, in: Capsule())
             }
             // Pull back by the first name's cushion so its text sits on the bar's 16pt margin.
@@ -468,7 +467,7 @@ private struct MainToastOverlay: View {
                         onUndo: { library.triggerToastUndo() },
                         onDismiss: { library.dismissToast() }
                     )
-                    .padding(.bottom, library.lightboxAssetID == nil ? 22 : 84)
+                    .padding(.bottom, library.lightboxAssetID == nil ? 24 : 84)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -489,7 +488,7 @@ private struct TrashTopBarActions: View {
 
         let isBusy = isEmptying || library.isRestoringAllTrash
 
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             TrashToolbarButton(title: restoreLabel, isDestructive: false, isDisabled: isBusy) {
                 if selected.isEmpty {
                     library.restoreAllTrashAnimated()
@@ -502,7 +501,7 @@ private struct TrashTopBarActions: View {
                 confirmAndEmptyTrash(library.trashedAssets)
             }
         }
-        .padding(.trailing, 6)
+        .padding(.trailing, 8)
     }
 
     private func confirmAndEmptyTrash(_ items: [AssetItem]) {
@@ -597,8 +596,8 @@ private struct TrashToolbarButton: View {
                             ? (isHovered ? StudioTheme.accentError : StudioTheme.accentError.opacity(0.9))
                             : (isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary))
                 )
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
                 .background(
                     RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .fill(isHovered && !isDisabled ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)

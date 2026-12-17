@@ -26,6 +26,7 @@
 - **Grid:** "Smoothness rules" and "Only cards near the screen are built"
 - **Picture loading:** "Picture copies and loading"
 - **Persistence & sync:** catalog SQLite, volume remounts, and `.board` sync
+- **PDF reader:** "Preview-style PDF Reader" (isolated background `PDFDocument`, app-owned curtain, cached edge strips)
 - **Traffic lights / Sliders / Viewer zoom:** see their named sections
 
 ## Hygiene & hooks

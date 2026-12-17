@@ -19,6 +19,7 @@ AssetManager browses pictures and videos **where they already are**, on the Mac 
 | `Services/ThumbnailCache*.swift` | Two-tier local preview cache (560 / 1,600 px, PNG for transparent assets, JPEG for opaque), split by topic: core state and lookups (`ThumbnailCache.swift`), `+Prefetch`, `+Disk` (keys, save/load, legacy cleanup), `+Generation` (per-format decoders), `+Palette`, and helper types in `ThumbnailCacheSupport.swift`. |
 | `Services/MicroThumbnailStore.swift` | Packed local SQLite cache of ~80 px micro-thumbnails derived from local 560 px previews. |
 | `Services/PreviewLoader.swift` | Runs slow NAS reads a few at a time in lanes with shared keys and priority promotion. |
+| `Services/PDF*.swift` | Shared Display P3 rasterizer (`PDFPageRenderer`), intent-based LRU preloader (`PDFPreloadCache`), and isolated byte-budgeted background page & edge-strip cache (`PDFPageCache`). |
 | `Services/DownloadManager.swift` | `gallery-dl` / `yt-dlp` downloads. Stages locally, copies safely with unique names; never overwrites. |
 | `Views/MainWindow/` | `MainWindowView`, `MainWindowChrome` (menus/toasts/divider), `MainWindowSheets`, and `KeyboardNavigationMonitor`. |
 | `Views/Grid/` | Grid subsystem split into focused files: `GridDragController` (+ `+Reorder`), `AssetGridContainer`, `GridScroller` (+ `+Transitions`), `GridMotion`, `AssetGalleryLayout`, `AssetTileView`, `GridInteractionOverlay`. |

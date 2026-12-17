@@ -96,6 +96,7 @@ final class PDFReaderController {
     @ObservationIgnored private var suppressFitScaleUntil: CFAbsoluteTime = 0
     @ObservationIgnored private var baseScaleFactor: CGFloat = 1.0
     @ObservationIgnored private var isFittedToPage: Bool = true
+    @ObservationIgnored private(set) var hasRotatedPage: Bool = false
     @ObservationIgnored private var pendingInitialScrollToTop: Bool = false
     @ObservationIgnored private var isProgrammaticZoomUpdate: Bool = false
     @ObservationIgnored private var lastReportedRelativeZoom: Double = 1.0
@@ -241,6 +242,7 @@ final class PDFReaderController {
         outlineItems = []
         baseScaleFactor = 1.0
         isFittedToPage = true
+        hasRotatedPage = false
         pendingInitialScrollToTop = false
         lastReportedRelativeZoom = 1.0
     }
@@ -285,6 +287,7 @@ final class PDFReaderController {
         guard let pdfView,
               let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) else { return }
         page.rotation = ((page.rotation + degrees) % 360 + 360) % 360
+        hasRotatedPage = true
         pdfView.layoutDocumentView()
         currentPageSizePoints = Self.rotatedPageSize(for: page)
         thumbnailCache.removeAllObjects()
@@ -479,6 +482,81 @@ final class PDFReaderController {
         if window.firstResponder !== pdfView {
             window.makeFirstResponder(pdfView)
         }
+    }
+
+    /// Snapshot of the current PDF page's live on-screen rectangle (global top-down window coords) and
+    /// white-paper image for HeroZoom close. Returns `nil` when zoomed in, rotated, in Two Pages mode,
+    /// or scrolled partway off a page so close falls back cleanly to a gentle fade (matching photos).
+    func heroCloseSnapshot(
+        fallbackCover: NSImage?,
+        stageFrame: CGRect?,
+        pageSizeFallback: CGSize?
+    ) -> (rect: CGRect, image: NSImage)? {
+        guard !pageLayout.isTwoUp, !hasRotatedPage, isFittedToPage else { return nil }
+
+        if let pdfView, let document, let page = pdfView.currentPage ?? document.page(at: currentPageIndex) {
+            let pageRect = pdfView.convert(page.bounds(for: .cropBox), from: page)
+            // If the user scrolled partway down a page in Continuous mode, fade out instead of flying a cropped page.
+            guard pageRect.width > 10, pageRect.height > 10,
+                  pageRect.minX >= -2, pageRect.maxX <= pdfView.bounds.width + 2,
+                  pageRect.minY >= -2, pageRect.maxY <= pdfView.bounds.height + 2 else {
+                return nil
+            }
+            let globalRect: CGRect
+            if let content = pdfView.window?.contentView {
+                let r = pdfView.convert(pageRect, to: nil)
+                globalRect = CGRect(x: r.minX, y: content.bounds.height - r.maxY, width: r.width, height: r.height)
+            } else if let stage = stageFrame {
+                globalRect = CGRect(
+                    x: stage.minX + pageRect.minX,
+                    y: stage.minY + (pdfView.bounds.height - pageRect.maxY),
+                    width: pageRect.width,
+                    height: pageRect.height
+                )
+            } else {
+                return nil
+            }
+            let pageIdx = document.index(for: page)
+            let backing = pdfView.window?.backingScaleFactor ?? 2.0
+            let maxPx = min(1400, max(560, max(globalRect.width, globalRect.height) * backing))
+            let image: NSImage? = (pageIdx == 0 ? fallbackCover : nil)
+                ?? Self.renderPageToWhitePaper(page, maxPixelSize: maxPx)
+                ?? fallbackCover
+            guard let image else { return nil }
+            return (globalRect, image)
+        }
+
+        // Closing while a slow NAS PDF is still loading: shrink the on-screen cover placeholder back to the card.
+        if document == nil, !loadFailed, let stage = stageFrame, let cover = fallbackCover {
+            let rect = HeroZoom.pdfFittedRect(in: stage, pageSize: pageSizeFallback ?? cover.size)
+            return (rect, cover)
+        }
+        return nil
+    }
+
+    static func renderPageToWhitePaper(_ page: PDFPage, maxPixelSize: CGFloat) -> NSImage? {
+        let size = rotatedPageSize(for: page)
+        guard maxPixelSize.isFinite, maxPixelSize > 0,
+              size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
+        let scale = maxPixelSize / max(size.width, size.height)
+        let dstW = max(1, Int((size.width * scale).rounded()))
+        let dstH = max(1, Int((size.height * scale).rounded()))
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: dstW, height: dstH, bitsPerComponent: 8, bytesPerRow: 0,
+            space: colorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.setShouldAntialias(true)
+        ctx.setShouldSmoothFonts(true)
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: dstW, height: dstH))
+        ctx.saveGState()
+        ctx.scaleBy(x: CGFloat(dstW) / size.width, y: CGFloat(dstH) / size.height)
+        page.draw(with: .cropBox, to: ctx)
+        ctx.restoreGState()
+        guard let out = ctx.makeImage() else { return nil }
+        return NSImage(cgImage: out, size: NSSize(width: dstW, height: dstH))
     }
 
     // MARK: Coordinator & Thumbnail Bridges
@@ -787,7 +865,7 @@ final class AssetPDFView: PDFView {
     // exactly where Continuous does. Both rules derive from the live
     // display mode and geometry on every layout/scroll — nothing is stored, so nothing can go stale.
 
-    static let continuousPageBreakMargins = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
+    nonisolated static let continuousPageBreakMargins = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
 
     static func isContinuous(_ mode: PDFDisplayMode) -> Bool {
         mode == .singlePageContinuous || mode == .twoUpContinuous
@@ -813,12 +891,14 @@ final class AssetPDFView: PDFView {
     }
 
     private weak var observedClipView: NSClipView?
+    private var isPinningTop = false
 
     /// PDFKit centers a document shorter than the view (Single Page / Two Pages when zoomed out, or a
     /// short PDF in Continuous); pin it to the top instead so Page 1 lands at the same spot in every
     /// mode. Vertical scrolling is impossible in that state, so this never fights the user.
     func pinShortDocumentToTop() {
-        guard let docView = documentView,
+        guard !isPinningTop,
+              let docView = documentView,
               let scrollView = docView.enclosingScrollView else { return }
         let clip = scrollView.contentView
         observeClipBounds(clip)
@@ -826,6 +906,8 @@ final class AssetPDFView: PDFView {
         guard docFrame.height < clip.bounds.height - 0.5 else { return }
         let targetY = clip.isFlipped ? docFrame.minY : docFrame.maxY - clip.bounds.height
         guard abs(clip.bounds.origin.y - targetY) > 0.25 else { return }
+        isPinningTop = true
+        defer { isPinningTop = false }
         clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: targetY))
         scrollView.reflectScrolledClipView(clip)
     }
@@ -1016,6 +1098,9 @@ struct LightboxPDFStageView: View {
     @Bindable var controller: PDFReaderController
     let zoomScale: Double
     let isChromeless: Bool
+    var coverImage: NSImage? = nil
+    var fallbackPageSize: CGSize? = nil
+    var showDelayedSpinner: Bool = false
     var onStepAsset: (Int) -> Void = { _ in }
     var onEscape: () -> Void = {}
 
@@ -1031,9 +1116,25 @@ struct LightboxPDFStageView: View {
                     onEscape: onEscape
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !controller.loadFailed, let cover = coverImage {
+                // Hold the exact Page-1 cover in place while a large/NAS PDF loads off-main so
+                // HeroZoom hands off with zero black flash and swaps seamlessly into PDFView.
+                GeometryReader { geo in
+                    let rect = HeroZoom.pdfFittedRect(
+                        in: CGRect(origin: .zero, size: geo.size),
+                        pageSize: fallbackPageSize ?? cover.size
+                    )
+                    Image(nsImage: cover)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: rect.width, height: rect.height)
+                        .clipped()
+                        .position(x: rect.midX, y: rect.midY)
+                }
+                .allowsHitTesting(false)
             }
 
-            if controller.isLoading {
+            if controller.isLoading && (coverImage == nil || showDelayedSpinner) && controller.document == nil {
                 ProgressView()
                     .controlSize(.small)
                     .tint(StudioTheme.textSecondary)
@@ -1073,6 +1174,7 @@ struct PDFSidebarView: View {
     @Bindable var controller: PDFReaderController
     let library: LibraryStore
     let activeAssetID: String
+    var deferThumbRender: Bool = false
     let onSelectAsset: (AssetItem) -> Void
 
     private var visibleTabs: [PDFSidebarTab] {
@@ -1132,7 +1234,8 @@ struct PDFSidebarView: View {
                                 PDFThumbnailRow(
                                     controller: controller,
                                     pageIndex: index,
-                                    isCurrent: controller.currentPageIndex == index
+                                    isCurrent: controller.currentPageIndex == index,
+                                    deferRender: deferThumbRender
                                 )
                                 .id(index)
                             }
@@ -1309,6 +1412,7 @@ private struct PDFThumbnailRow: View {
     let controller: PDFReaderController
     let pageIndex: Int
     let isCurrent: Bool
+    var deferRender: Bool = false
 
     @ViewState private var thumbnail: NSImage?
     @ViewState private var isHovered: Bool = false
@@ -1348,11 +1452,12 @@ private struct PDFThumbnailRow: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .task(id: "\(controller.assetID ?? ""):\(pageIndex):\(controller.thumbnailRevision)") {
+        .task(id: "\(controller.assetID ?? ""):\(pageIndex):\(controller.thumbnailRevision)|\(deferRender)") {
             if let cached = controller.cachedThumbnail(for: pageIndex) {
                 thumbnail = cached
                 return
             }
+            guard !deferRender else { return }
             try? await Task.sleep(for: .milliseconds(20))
             guard !Task.isCancelled else { return }
             thumbnail = controller.renderAndCacheThumbnail(for: pageIndex, pixelWidth: thumbWidth * 2)

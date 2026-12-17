@@ -654,6 +654,7 @@ enum LibraryScanner {
                                 h = dims.height
                             }
                         } else if mediaType == .image, AnimatedImage.candidateExtensions.contains(entry.ext) {
+                            probed = true
                             if let anim = readAnimatableImageMetadata(url: entry.url) {
                                 w = anim.width
                                 h = anim.height
@@ -815,8 +816,9 @@ enum LibraryScanner {
     }
 
     /// GIF/WebP entries from catalogs made before animation support (no frame count yet).
+    /// Skips files already marked `metadataProbed == true` so unreadable/corrupt files don't re-probe every scan.
     nonisolated static func needsAnimationProbe(_ item: AssetItem) -> Bool {
-        item.mediaType == .image && item.frameCount == nil
+        item.mediaType == .image && item.frameCount == nil && item.metadataProbed != true
             && AnimatedImage.reprobeExtensions.contains(item.fileExtension.lowercased())
     }
 

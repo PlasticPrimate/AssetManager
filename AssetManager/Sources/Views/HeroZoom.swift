@@ -153,6 +153,24 @@ struct HeroZoom: Equatable {
         return CGRect(x: x, y: y, width: w, height: h)
     }
 
+    /// Exact screen rectangle where `AssetPDFView` places Page 1 at Fit Page (Single Page / Continuous):
+    /// matches `PDFReaderController.fitPageScale` (`128pt` horizontal / `48pt` vertical clearance) and
+    /// PDFKit's `14 * scale` top page-break margin so PDF HeroZoom lands at 0.0px alignment.
+    static func pdfFittedRect(in stage: CGRect, pageSize: CGSize) -> CGRect {
+        let pw = (pageSize.width.isFinite && pageSize.width > 1) ? pageSize.width : 612
+        let ph = (pageSize.height.isFinite && pageSize.height > 1) ? pageSize.height : 792
+        let availW = max(120, stage.width - 128)
+        let availH = max(120, stage.height - 48)
+        let rawScale = min(availW / pw, availH / ph)
+        let scale = max(0.05, min(20.0, rawScale.isFinite ? rawScale : 1.0))
+        let w = ((pw * scale) * 2).rounded() / 2
+        let h = ((ph * scale) * 2).rounded() / 2
+        let topGap = ((AssetPDFView.continuousPageBreakMargins.top * scale) * 2).rounded() / 2
+        let x = ((stage.midX - w / 2) * 2).rounded() / 2
+        let y = ((stage.minY + topGap) * 2).rounded() / 2
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
     static func == (a: HeroZoom, b: HeroZoom) -> Bool {
         a.flightID == b.flightID && a.token == b.token && a.rect == b.rect
             && a.cornerRadius == b.cornerRadius && a.isAnimated == b.isAnimated
@@ -184,6 +202,8 @@ struct PendingHeroOpen {
     let aspect: CGFloat
     let image: NSImage
     let from: CGRect
+    /// Non-nil for PDFs: rotated page-0 dimensions in PDF points so `beginHeroOpen` targets `pdfFittedRect`.
+    var pdfPageSize: CGSize? = nil
 }
 
 /// Reads a card's on-screen window frame from the single grid interaction view at open/close,
@@ -268,14 +288,22 @@ extension LibraryStore {
     private func finishOpenLightboxZooming(_ item: AssetItem, cardImage: NSImage?, resolvedFull: NSImage?) {
         let itemID = item.id
         let alreadyFull = item.isPDF ? nil : (resolvedFull ?? ThumbnailCache.shared.syncFullImage(for: item))
-        if HeroZoom.isAllowed, item.mediaType != .video, !item.isPDF,
+        if HeroZoom.isAllowed, item.mediaType != .video,
            let image = alreadyFull
                ?? ThumbnailCache.shared.syncPreviewImage(for: item)
                ?? cardImage
                ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item),
            let from = TileFrames.visibleFrame(for: itemID) {
             let aspect = HeroZoom.aspectRatio(for: item, fallbackImage: image)
-            let pending = PendingHeroOpen(assetID: itemID, aspect: aspect, image: image, from: from)
+            let pdfPageSize: CGSize? = item.isPDF ? {
+                if let w = item.pixelWidth, let h = item.pixelHeight, w > 0, h > 0 {
+                    return CGSize(width: CGFloat(w), height: CGFloat(h))
+                }
+                return image.size
+            }() : nil
+            let pending = PendingHeroOpen(
+                assetID: itemID, aspect: aspect, image: image, from: from, pdfPageSize: pdfPageSize
+            )
             pendingHeroOpen = pending
             // Mount `heroZoom` stationary at `from` while `LightboxView` finishes its Frame-0 layout pass
             // (`topBar`, `MarkFreeZoomSlider`, `filmstripView`), then launch the GPU spring on Tick 1 via
@@ -344,7 +372,12 @@ extension LibraryStore {
         guard stage.width >= 100, stage.height >= 100,
               let pending = pendingHeroOpen, pending.assetID == lightboxAssetID else { return }
         pendingHeroOpen = nil
-        let to = HeroZoom.fittedRect(in: stage, aspect: pending.aspect, chromeless: false)
+        let to: CGRect
+        if let pdfPageSize = pending.pdfPageSize {
+            to = HeroZoom.pdfFittedRect(in: stage, pageSize: pdfPageSize)
+        } else {
+            to = HeroZoom.fittedRect(in: stage, aspect: pending.aspect, chromeless: false)
+        }
         flyHero(assetID: pending.assetID, image: pending.image, from: pending.from, to: to, corner: 0,
                 cardRect: pending.from, isOpening: true)
     }
@@ -368,7 +401,7 @@ extension LibraryStore {
         }
         var launchedCloseFlight = false
         if HeroZoom.isAllowed, !lightboxBlocksZoomBack,
-           let asset = lightboxAsset, asset.mediaType != .video, !asset.isPDF {
+           let asset = lightboxAsset, asset.mediaType != .video {
             if let to = TileFrames.visibleFrame(for: id) {
                 let closeTitle = displayName(for: asset)
                 if heroZoom?.assetID == id {
@@ -376,6 +409,12 @@ extension LibraryStore {
                     flyHero(assetID: id, image: zoom.image, from: .zero, to: to, corner: StudioTheme.radiusCard,
                             cardRect: to, titleText: closeTitle, isOpening: false)
                     launchedCloseFlight = true
+                } else if asset.isPDF {
+                    if let snapshot = activePDFCloseSnapshot?() {
+                        flyHero(assetID: id, image: snapshot.image, from: snapshot.rect, to: to,
+                                corner: StudioTheme.radiusCard, cardRect: to, titleText: closeTitle, isOpening: false)
+                        launchedCloseFlight = true
+                    }
                 } else if let stage = lightboxStageFrame,
                           let image = resolvedCloseImage(for: asset) {
                     let aspect = HeroZoom.aspectRatio(for: asset, fallbackImage: image)

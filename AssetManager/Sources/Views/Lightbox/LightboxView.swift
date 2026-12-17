@@ -51,12 +51,17 @@ struct LightboxView: View {
             }
         } else if asset.isPDF {
             let ctrl = PDFReaderController()
-            // If the normal Library sidebar is already open, start the PDF sidebar already open on Frame 0
-            // (zero expand slide); only play the expand animation when opening from a collapsed normal sidebar.
-            if (asset.pageCount ?? 0) > 1 && library.isSidebarVisible {
+            // Start the PDF sidebar already open on Frame 0 for multi-page PDFs so `stage` immediately
+            // has its final width and HeroZoom lands on the exact Page 1 rect (zero post-open jump).
+            if (asset.pageCount ?? 0) > 1 {
                 ctrl.isSidebarVisible = true
             }
             _pdfController = SwiftUI.State(initialValue: ctrl)
+            if let cover = ThumbnailCache.shared.syncPreviewImage(for: asset)
+                ?? ThumbnailCache.shared.cachedMicroThumbnail(for: asset) {
+                _previewImage = SwiftUI.State(initialValue: cover)
+                _loadedAssetID = SwiftUI.State(initialValue: asset.id)
+            }
         }
     }
 
@@ -104,11 +109,17 @@ struct LightboxView: View {
                         controller: pdfController,
                         library: library,
                         activeAssetID: asset.id,
+                        deferThumbRender: isHeroOpening,
                         onSelectAsset: { item in
                             library.endHeroZoomNow()
                             library.selectedAssetID = item.id
                             library.lightboxAssetID = item.id
                         }
+                    )
+                    .opacity(isClosingViewer ? 0 : (isTopBarContentVisible ? 1 : 0))
+                    .animation(
+                        HeroZoom.ChromeTiming.topBarDissolve(showing: !isClosingViewer),
+                        value: isClosingViewer
                     )
                     .zIndex(6)
                     .transition(.move(edge: .leading))
@@ -237,7 +248,8 @@ struct LightboxView: View {
                     .animation(nil, value: isHeroOpening)
                 }
             }
-            .background(asset.isPDF ? StudioTheme.bgCanvas : Color.clear)
+            .background(asset.isPDF && !isHeroOpening ? StudioTheme.bgCanvas : Color.clear)
+            .animation(nil, value: isHeroOpening)
 
             if asset.isPDF && !isChromeless {
                 LightboxPDFViewModeOverlay(controller: pdfController)
@@ -367,9 +379,15 @@ struct LightboxView: View {
 
             if asset.isPDF {
                 fullImage = nil
-                previewImage = nil
+                let ramCover = ThumbnailCache.shared.syncPreviewImage(for: asset)
+                    ?? ThumbnailCache.shared.cachedMicroThumbnail(for: asset)
+                if previewImage !== ramCover { previewImage = ramCover }
                 loadedAssetID = targetID
-                library.activeLightboxImage = nil
+                if let ramCover {
+                    library.activeLightboxImage = (assetID: targetID, image: ramCover)
+                } else {
+                    library.activeLightboxImage = nil
+                }
                 if isEditBarVisible { isEditBarVisible = false }
                 lastReportedPDFZoom = nil
                 pdfController.onRelativeZoomChanged = { rel in
@@ -384,7 +402,7 @@ struct LightboxView: View {
                     url: asset.url,
                     assetID: targetID,
                     expectedPageCount: asset.pageCount,
-                    animateSidebarOpen: !library.isSidebarVisible
+                    animateSidebarOpen: !isHeroOpening && !library.isSidebarVisible
                 )
             } else {
                 pdfController.onRelativeZoomChanged = nil
@@ -657,6 +675,24 @@ struct LightboxView: View {
         library.activePDFToggleSidebar = {
             controller.toggleSidebar()
         }
+        let currentAsset = asset
+        let lib = library
+        library.activePDFCloseSnapshot = {
+            let cover = (lib.activeLightboxImage?.assetID == currentAsset.id ? lib.activeLightboxImage?.image : nil)
+                ?? ThumbnailCache.shared.syncPreviewImage(for: currentAsset)
+                ?? ThumbnailCache.shared.cachedMicroThumbnail(for: currentAsset)
+            let pageSize: CGSize? = {
+                if let w = currentAsset.pixelWidth, let h = currentAsset.pixelHeight, w > 0, h > 0 {
+                    return CGSize(width: CGFloat(w), height: CGFloat(h))
+                }
+                return nil
+            }()
+            return controller.heroCloseSnapshot(
+                fallbackCover: cover,
+                stageFrame: lib.lightboxStageFrame,
+                pageSizeFallback: pageSize
+            )
+        }
     }
 
     private func clearActivePDFHooks() {
@@ -665,6 +701,7 @@ struct LightboxView: View {
         library.activePDFDismissSearch = nil
         library.activePDFHasInputFocus = nil
         library.activePDFToggleSidebar = nil
+        library.activePDFCloseSnapshot = nil
     }
 
     func setChromeless(_ active: Bool) {
@@ -952,10 +989,22 @@ struct LightboxView: View {
         let availH = max(100, size.height - padV * 2)
 
         if asset.isPDF {
+            let pdfCover = (loadedAssetID == asset.id ? previewImage : nil)
+                ?? ThumbnailCache.shared.syncPreviewImage(for: asset)
+                ?? ThumbnailCache.shared.cachedMicroThumbnail(for: asset)
+            let pdfFallbackSize: CGSize? = {
+                if let w = asset.pixelWidth, let h = asset.pixelHeight, w > 0, h > 0 {
+                    return CGSize(width: CGFloat(w), height: CGFloat(h))
+                }
+                return nil
+            }()
             LightboxPDFStageView(
                 controller: pdfController,
                 zoomScale: zoomScale,
                 isChromeless: isChromeless,
+                coverImage: pdfCover,
+                fallbackPageSize: pdfFallbackSize,
+                showDelayedSpinner: showDelayedSpinner,
                 onStepAsset: { delta in
                     library.endHeroZoomNow()
                     library.stepLightbox(by: delta)

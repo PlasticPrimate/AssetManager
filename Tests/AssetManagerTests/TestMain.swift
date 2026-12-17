@@ -882,10 +882,18 @@ struct AssetManagerTestMain {
             legacyOK = legacyOK && CatalogStore(directory: oldDir, userDefaults: defs).loadSnapshot().assets
                 .first { $0.filename == "loop.gif" }?.frameCount == 4
 
+            let corruptGIFURL = gifURL.deletingLastPathComponent().appendingPathComponent("broken.gif")
+            try? Data("NOT A REAL GIF".utf8).write(to: corruptGIFURL)
+            let corruptScan = await LibraryScanner.scanRoots([root], existingAssets: [], existingSubfolders: [:])
+            let corruptItem = corruptScan.assets.first { $0.filename == "broken.gif" }
+            let corruptGuarded = corruptItem?.metadataProbed == true
+                && corruptItem?.frameCount == nil
+                && corruptItem.map { !LibraryScanner.needsAnimationProbe($0) } == true
+
             TestRunner.check(
-                scanOK && persistOK && legacyOK,
-                "Scanner flags animated files (badge, length), catalog persists frame_count, and old catalogs open and re-probe GIFs once",
-                "scan=\(scanOK) persist=\(persistOK) legacy=\(legacyOK) gifBadge=\(gif?.badgeText ?? "nil") dur=\(gif?.durationSeconds ?? -1)"
+                scanOK && persistOK && legacyOK && corruptGuarded,
+                "Scanner flags animated files (badge, length), catalog persists frame_count, old catalogs re-probe GIFs once, and corrupt GIFs never re-probe",
+                "scan=\(scanOK) persist=\(persistOK) legacy=\(legacyOK) corrupt=\(corruptGuarded) gifBadge=\(gif?.badgeText ?? "nil") dur=\(gif?.durationSeconds ?? -1)"
             )
         }
 
@@ -1547,6 +1555,119 @@ struct AssetManagerTestMain {
                 "PDFReaderController loads off-main, auto-opens sidebar for multi-page PDFs, navigates & clamps pages, rotates strictly in-memory (NAS-safe), and searches/wraps matches",
                 "load=\(loadedOK) page1=\(page1PositionLog) sidebar=\(sidebarAutoOK) nav=\(atPage2 && clampedToLast && backToPage2) rot=\(rotateInMemoryOK) search=\(foundMatches) idx=\(idx0)->\(idx1) wrap=\(wrapped) close=\(searchClosed)"
             )
+
+            // 4. PDF HeroZoom open & close: exact Page-1 geometry match (portrait + landscape) and close fallbacks
+            do {
+                final class PDFHeroStubGrid: NSView, GridCardFrameProviding {
+                    override var isFlipped: Bool { true }
+                    var gridViewportInWindow: CGRect? = CGRect(x: 0, y: 48, width: 1200, height: 800)
+                    func cardFrameInGrid(for id: String) -> CGRect? { CGRect(x: 40, y: 100, width: 180, height: 230) }
+                }
+
+                // Compare HeroZoom.pdfFittedRect against real AssetPDFView Page 1 rect (portrait + landscape)
+                func pdfGeometryMatches(url: URL, stage: CGRect) async -> (ok: Bool, detail: String) {
+                    let ctrl = PDFReaderController()
+                    let view = AssetPDFView(frame: NSRect(origin: .zero, size: stage.size))
+                    ctrl.pdfView = view
+                    ctrl.load(url: url, assetID: url.path)
+                    for _ in 0..<40 where ctrl.isLoading { try? await Task.sleep(for: .milliseconds(20)) }
+                    guard let doc = ctrl.document, let p0 = doc.page(at: 0) else { return (false, "load failed") }
+                    view.document = doc
+                    ctrl.zoomToFitPage()
+                    view.layoutSubtreeIfNeeded()
+                    let liveAppKit = view.convert(p0.bounds(for: .cropBox), from: p0)
+                    let liveGlobal = CGRect(
+                        x: stage.minX + liveAppKit.minX,
+                        y: stage.minY + (view.bounds.height - liveAppKit.maxY),
+                        width: liveAppKit.width,
+                        height: liveAppKit.height
+                    )
+                    let pageSize = PDFReaderController.rotatedPageSize(for: p0)
+                    let predicted = HeroZoom.pdfFittedRect(in: stage, pageSize: pageSize)
+                    let dx = abs(predicted.minX - liveGlobal.minX)
+                    let dy = abs(predicted.minY - liveGlobal.minY)
+                    let dw = abs(predicted.width - liveGlobal.width)
+                    let dh = abs(predicted.height - liveGlobal.height)
+                    let ok = dx <= 1.0 && dy <= 1.0 && dw <= 1.0 && dh <= 1.0
+                    return (ok, String(format: "pred=%@ live=%@ d=(%.2f,%.2f,%.2f,%.2f)", "\(predicted)", "\(liveGlobal)", dx, dy, dw, dh))
+                }
+
+                let stage = CGRect(x: 240, y: 48, width: 960, height: 700)
+                let portraitMatch = await pdfGeometryMatches(url: multiURL, stage: stage)
+                let landscapeMatch = await pdfGeometryMatches(url: rotatedURL, stage: stage)
+
+                // End-to-end LibraryStore open + close flight for a PDF
+                let heroCatDir = tmp.appendingPathComponent("pdf-hero-cat")
+                try FileManager.default.createDirectory(at: heroCatDir, withIntermediateDirectories: true)
+                let heroSuite = "am.test.pdfhero.\(UUID().uuidString)"
+                let heroDefs = UserDefaults(suiteName: heroSuite)!
+                defer { heroDefs.removePersistentDomain(forName: heroSuite) }
+                let lib = LibraryStore(catalog: CatalogStore(directory: heroCatDir, userDefaults: heroDefs), startMonitoring: false)
+                let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 848), styleMask: [.titled], backing: .buffered, defer: false)
+                win.isReleasedWhenClosed = false
+                let stub = PDFHeroStubGrid(frame: NSRect(x: 0, y: 0, width: 1200, height: 848))
+                win.contentView = stub
+                TileFrames.registerGrid(stub)
+
+                let pdfItem = AssetItem(
+                    url: multiURL, rootID: root.id, filename: "BrandBook.pdf", fileExtension: "pdf",
+                    mediaType: .design, fileSize: 100, dateModified: Date(), dateAdded: Date(),
+                    pixelWidth: 612, pixelHeight: 792, durationSeconds: nil, pageCount: 3,
+                    sourceURL: nil, sourceTool: nil
+                )
+                lib.allAssets = [pdfItem]
+                let coverImg = ThumbnailCache.generatePDFThumbnail(url: multiURL, maxPixelSize: 320)!
+                lib.openLightboxZooming(pdfItem, cardImage: coverImg)
+                let openMounted = lib.heroZoom?.assetID == pdfItem.id && lib.pendingHeroOpen?.pdfPageSize == CGSize(width: 612, height: 792)
+                lib.beginHeroOpen(stage: stage)
+                let expectedTo = HeroZoom.pdfFittedRect(in: stage, pageSize: CGSize(width: 612, height: 792))
+                let openLaunched = lib.heroZoom?.isOpening == true && lib.heroZoom?.isAnimated == true && lib.heroZoom?.rect == expectedTo
+                lib.endHeroZoomNow()
+
+                // Close snapshots: Fit Page on Page 1 & Page 2 succeed; zoomed, Two Pages, and rotated fall back to nil (fade)
+                let closeCtrl = PDFReaderController()
+                let closeView = AssetPDFView(frame: NSRect(origin: .zero, size: stage.size))
+                closeCtrl.pdfView = closeView
+                closeCtrl.load(url: multiURL, assetID: pdfItem.id)
+                for _ in 0..<40 where closeCtrl.isLoading { try? await Task.sleep(for: .milliseconds(20)) }
+                closeView.document = closeCtrl.document
+                closeCtrl.zoomToFitPage()
+                closeView.layoutSubtreeIfNeeded()
+
+                let snapP1 = closeCtrl.heroCloseSnapshot(fallbackCover: coverImg, stageFrame: stage, pageSizeFallback: CGSize(width: 612, height: 792))
+                closeCtrl.goToPage(1)
+                closeView.layoutSubtreeIfNeeded()
+                let snapP2 = closeCtrl.heroCloseSnapshot(fallbackCover: coverImg, stageFrame: stage, pageSizeFallback: CGSize(width: 612, height: 792))
+                closeCtrl.setRelativeZoom(1.6)
+                let snapZoomed = closeCtrl.heroCloseSnapshot(fallbackCover: coverImg, stageFrame: stage, pageSizeFallback: CGSize(width: 612, height: 792))
+                closeCtrl.zoomToFitPage()
+                closeCtrl.pageLayout = .twoPages
+                let snapTwoUp = closeCtrl.heroCloseSnapshot(fallbackCover: coverImg, stageFrame: stage, pageSizeFallback: CGSize(width: 612, height: 792))
+                closeCtrl.pageLayout = .singlePage
+                closeCtrl.zoomToFitPage()
+                closeCtrl.rotateCurrentPage(by: 90)
+                let snapRotated = closeCtrl.heroCloseSnapshot(fallbackCover: coverImg, stageFrame: stage, pageSizeFallback: CGSize(width: 612, height: 792))
+
+                // Close via LibraryStore launches animated close flight when snapshot is available
+                lib.lightboxAssetID = pdfItem.id
+                lib.lightboxStageFrame = stage
+                lib.activePDFCloseSnapshot = { snapP1 }
+                lib.closeLightbox()
+                let closeLaunched = lib.lightboxAssetID == nil && lib.heroZoom?.isOpening == false && lib.heroZoom?.isAnimated == true
+                lib.endHeroZoomNow()
+                // And fades cleanly (no flight) when snapshot is nil (e.g. zoomed / Two Pages / rotated)
+                lib.lightboxAssetID = pdfItem.id
+                lib.activePDFCloseSnapshot = { nil }
+                lib.closeLightbox()
+                let closeFallbackOK = lib.lightboxAssetID == nil && lib.heroZoom == nil
+
+                let snapshotsOK = snapP1 != nil && snapP2 != nil && snapZoomed == nil && snapTwoUp == nil && snapRotated == nil
+                TestRunner.check(
+                    portraitMatch.ok && landscapeMatch.ok && openMounted && openLaunched && snapshotsOK && closeLaunched && closeFallbackOK,
+                    "PDF HeroZoom matches live Page-1 geometry (portrait + landscape), opens/closes smoothly, and falls back to fade when zoomed, Two Pages, or rotated",
+                    "portrait=\(portraitMatch.ok)(\(portraitMatch.detail)) landscape=\(landscapeMatch.ok)(\(landscapeMatch.detail)) open=\(openMounted)/\(openLaunched) snaps=\(snapshotsOK) close=\(closeLaunched)/\(closeFallbackOK)"
+                )
+            }
         } catch {
             TestRunner.check(false, "Formats & PDF Reader test setup", "\(error)")
         }

@@ -489,10 +489,12 @@ struct GridAnimatedFrameView: View {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
-            .overlay(
-                RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
-                    .stroke(isSelected ? StudioTheme.accentFocus : Color.white.opacity(0.16), lineWidth: isSelected ? 2 : 1)
-            )
+            .overlay {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                        .stroke(StudioTheme.accentFocus, lineWidth: 2)
+                }
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import CoreText
+import IOSurface
 import PDFKit
 import SwiftUI
 import Foundation
@@ -2130,6 +2131,115 @@ struct AssetManagerTestMain {
                     zoomOutCurtainUp && zoomOutLocked && zoomOutAligned && zoomOutCleared && zoomInLocked && zoomInAligned && zoomInCleared,
                     "PDF zoom-slider drag glides smoothly via GPU curtain with zero mid-drag tile rebuilds, aligns on zoom-out and zoom-in release, and clears cleanly",
                     "outUp=\(zoomOutCurtainUp) outLock=\(zoomOutLocked) outAlign=\(zoomOutAligned)(p=\(zoomOutPreviewFrame.midY) s=\(zoomOutSettledRect.midY)) outClr=\(zoomOutCleared) inLock=\(zoomInLocked) inAlign=\(zoomInAligned)(p=\(zoomInPreviewFrame.midY) s=\(zoomInSettledRect.midY)) inClr=\(zoomInCleared)"
+                )
+
+                // 12. Option A stability invariants:
+                //     (a) Trackpad pinch near 100% (99.4% / 100.8%) never silently snaps back to Fit Page on layout,
+                //     (b) Tiny slider drag (1.0018x & 1.2018x) commits instead of reverting on release,
+                //     (c) Two Pages Continuous ON/OFF keeps identical horizontal alignment at Fit Page,
+                //     (d) Clamp-to-edge tile padding replaces white tile borders with dark artwork color on dark
+                //         full-bleed PDFs while keeping white text PDFs white.
+                sixCtrl.pageLayout = .singlePage
+                sixCtrl.continuousScroll = true
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                // Restore Page 0 back to 0° (Test #10 rotated it to 270°) so all 6 pages are uniform portrait A4.
+                if (sixCtrl.document?.page(at: 0)?.rotation ?? 0) != 0 {
+                    sixCtrl.rotateCurrentPage(by: 90)
+                    for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                }
+                sixCtrl.zoomToFitPage()
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                let fitRef = sixView.scaleFactor
+
+                // (a) Simulated pinch to 100.8% + 99.4% followed by layout pass must preserve exact pinched scale
+                sixView.scaleFactor = fitRef * 1.008
+                sixCtrl.handleScaleChanged(in: sixView)
+                sixCtrl.handleLayoutScaleUpdate(in: sixView)
+                let pinchUpHeld = abs(sixView.scaleFactor - fitRef * 1.008) < 0.0005
+
+                sixView.scaleFactor = fitRef * 0.994
+                sixCtrl.handleScaleChanged(in: sixView)
+                sixCtrl.handleLayoutScaleUpdate(in: sixView)
+                let pinchDownHeld = abs(sixView.scaleFactor - fitRef * 0.994) < 0.0005
+
+                // (b) Tiny slider drags (1.0018x from Fit and 1.2018x from 1.20x) commit instead of reverting
+                sixCtrl.zoomToFitPage()
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                sixCtrl.beginLiveZoomDrag()
+                sixCtrl.updateLiveZoomDrag(relativeScale: 1.0018)
+                sixCtrl.finishLiveZoomDrag(finalRelativeScale: 1.0018)
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                let tinyNearFitCommitted = abs(sixView.scaleFactor - fitRef * 1.0018) < 0.0005
+                sixCtrl.setRelativeZoom(1.20)
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                sixCtrl.beginLiveZoomDrag()
+                sixCtrl.updateLiveZoomDrag(relativeScale: 1.2018)
+                sixCtrl.finishLiveZoomDrag(finalRelativeScale: 1.2018)
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                let tinyDragCommitted = tinyNearFitCommitted && abs(sixView.scaleFactor - fitRef * 1.2018) < 0.0005
+
+                // (c) Two Pages Continuous ON/OFF keeps identical horizontal X at Fit Page
+                sixCtrl.pageLayout = .twoPages
+                sixCtrl.continuousScroll = true
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                sixCtrl.zoomToFitPage()
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                let twoContX = sixView.convert(sixCtrl.document!.page(at: 0)!.bounds(for: .cropBox), from: sixCtrl.document!.page(at: 0)!).minX
+                sixCtrl.continuousScroll = false
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                let twoNonContX = sixView.convert(sixCtrl.document!.page(at: 0)!.bounds(for: .cropBox), from: sixCtrl.document!.page(at: 0)!).minX
+                let twoUpContAligned = abs(twoContX - twoNonContX) <= 0.5
+
+                // (d) Clamp-to-edge tile padding on dark full-bleed PDF vs white text PDF
+                sixCtrl.pageLayout = .singlePage
+                sixCtrl.continuousScroll = true
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                sixCtrl.zoomToFitPage()
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                try? await Task.sleep(for: .milliseconds(120))
+                func sampleLeftTileBorderRed(in view: AssetPDFView) -> Int? {
+                    guard let root = view.layer else { return nil }
+                    var found: Int?
+                    func walk(_ l: CALayer) {
+                        guard found == nil else { return }
+                        if String(describing: type(of: l)) == "PDFPageLayerTile",
+                           l.frame.minX < 1, l.frame.minY < 1,
+                           let obj = l.contents {
+                            let surf = obj as! IOSurface
+                            IOSurfaceLock(surf, .readOnly, nil)
+                            let h = IOSurfaceGetHeight(surf)
+                            let bpr = IOSurfaceGetBytesPerRow(surf)
+                            let base = IOSurfaceGetBaseAddress(surf).assumingMemoryBound(to: UInt8.self)
+                            let p = base + (h / 2) * bpr
+                            found = Int(p[2])
+                            IOSurfaceUnlock(surf, .readOnly, nil)
+                            return
+                        }
+                        for s in l.sublayers ?? [] { walk(s) }
+                    }
+                    walk(root)
+                    return found
+                }
+                let darkTilePad = sampleLeftTileBorderRed(in: sixView)
+                let darkTileClamped = (darkTilePad ?? 255) < 80
+
+                // Verify white text PDF stays white in tile border
+                let whiteWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+                whiteWin.isReleasedWhenClosed = false
+                let whiteView = AssetPDFView(frame: NSRect(x: 0, y: 0, width: 800, height: 700))
+                whiteWin.contentView = whiteView
+                whiteView.document = PDFDocument(url: multiURL)
+                whiteView.scaleFactor = 0.85
+                whiteView.layoutSubtreeIfNeeded()
+                whiteView.layer?.layoutIfNeeded()
+                try? await Task.sleep(for: .milliseconds(160))
+                let whiteTilePad = sampleLeftTileBorderRed(in: whiteView)
+                let whiteTilePreserved = (whiteTilePad ?? 0) > 240
+
+                TestRunner.check(
+                    pinchUpHeld && pinchDownHeld && tinyDragCommitted && twoUpContAligned && darkTileClamped && whiteTilePreserved,
+                    "PDF zoom preserves near-100% pinch & tiny slider drags, keeps Two Pages centered across Continuous toggle, and clamps dark tile padding without affecting white text PDFs",
+                    "pinch=\(pinchUpHeld)/\(pinchDownHeld) tiny=\(tinyDragCommitted) twoX=\(twoUpContAligned)(\(String(format: "%.2f", twoContX))/\(String(format: "%.2f", twoNonContX))) darkPad=\(String(describing: darkTilePad)) whitePad=\(String(describing: whiteTilePad))"
                 )
             }
         } catch {

@@ -524,7 +524,7 @@ final class PDFReaderController {
         }
         guard let startFactor = liveZoomDragStartFactor, startFactor > 0.05 else { return }
         let clamped = max(0.25, min(12.0, scale))
-        let targetScale: CGFloat = abs(clamped - 1.0) < 0.005
+        let targetScale: CGFloat = abs(clamped - 1.0) < 0.0005
             ? (fitPageScale(in: pdfView) ?? baseScaleFactor)
             : max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, baseScaleFactor * CGFloat(clamped)))
         let ratio = targetScale / startFactor
@@ -543,7 +543,7 @@ final class PDFReaderController {
         if isFittedToPage || baseScaleFactor <= 0.05, let fit = fitPageScale(in: pdfView) {
             baseScaleFactor = fit
         }
-        let isFit = abs(scale - 1.0) < 0.005
+        let isFit = abs(scale - 1.0) < 0.0005
         let clamped = isFit ? 1.0 : max(0.25, min(12.0, scale))
         let targetScale: CGFloat
         if isFit {
@@ -557,7 +557,7 @@ final class PDFReaderController {
         }
         lastReportedRelativeZoom = clamped
 
-        guard abs(pdfView.scaleFactor - targetScale) > 0.002 else {
+        guard abs(pdfView.scaleFactor - targetScale) > 0.0002 else {
             pdfView.clearLiveZoomScale()
             return
         }
@@ -594,7 +594,7 @@ final class PDFReaderController {
         if isFittedToPage || baseScaleFactor <= 0.05, let fit = fitPageScale(in: pdfView) {
             baseScaleFactor = fit
         }
-        let isFit = abs(scale - 1.0) < 0.005
+        let isFit = abs(scale - 1.0) < 0.0005
         let clamped = isFit ? 1.0 : max(0.25, min(12.0, scale))
         let target: CGFloat
         if isFit {
@@ -606,7 +606,7 @@ final class PDFReaderController {
             isFittedToPage = false
             target = max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, baseScaleFactor * CGFloat(clamped)))
         }
-        guard abs(pdfView.scaleFactor - target) > 0.004 else {
+        guard abs(pdfView.scaleFactor - target) > 0.0002 else {
             lastReportedRelativeZoom = clamped
             return
         }
@@ -807,14 +807,16 @@ final class PDFReaderController {
         }
     }
 
-    fileprivate func handleScaleChanged(in pdfView: AssetPDFView) {
+    func handleScaleChanged(in pdfView: AssetPDFView) {
         guard !isProgrammaticZoomUpdate,
               let document,
               pdfView.document === document else { return }
         if baseScaleFactor <= 0.05, let fit = fitPageScale(in: pdfView) { baseScaleFactor = fit }
         let relative = max(0.5, min(12.0, Double(pdfView.scaleFactor / max(0.05, baseScaleFactor))))
-        isFittedToPage = abs(relative - 1.0) < 0.01
-        if abs(relative - lastReportedRelativeZoom) > 0.005 {
+        // Never silently re-enter Fit Page from a manual trackpad pinch near 100% (e.g. 99.4% or 100.8%),
+        // or the next layout pass snaps scaleFactor back behind the user's back while the toolbar stays stale.
+        isFittedToPage = false
+        if abs(relative - lastReportedRelativeZoom) > 0.002 {
             lastReportedRelativeZoom = relative
             onRelativeZoomChanged?(relative)
         }
@@ -1064,7 +1066,7 @@ final class PDFReaderController {
             pdfView.layoutDocumentView()
             if onFirstSpread {
                 scrollToTopOfFirstPage(in: pdfView)
-                if isOnlyContinuousToggle {
+                if isOnlyContinuousToggle && !isFittedToPage {
                     keepFirstPageScreenX(firstPageXBefore, in: pdfView)
                 } else {
                     centerDocumentHorizontally(in: pdfView)
@@ -1074,7 +1076,7 @@ final class PDFReaderController {
                 if let anchorPage {
                     pdfView.go(to: anchorPage)
                 }
-                if !isOnlyContinuousToggle {
+                if !isOnlyContinuousToggle || isFittedToPage {
                     centerDocumentHorizontally(in: pdfView)
                 }
             }
@@ -1235,6 +1237,109 @@ final class AssetPDFView: PDFView {
         autoScales = false
         minScaleFactor = 0.05
         maxScaleFactor = 20.0
+    }
+
+    /// Standard clamp-to-edge tile padding inside Apple's public `PDFView.draw(_:to:)` hook:
+    /// PDFKit fills its 1,026×1,026 tile IOSurfaces with opaque white outside the page bounds; at
+    /// fractional zoom scales Core Animation's bilinear filter pulls those white border pixels into
+    /// dark full-bleed page edges. Extending the page's own outermost 1px edge by 2px into the hidden
+    /// tile padding keeps full-bleed dark covers clean across all 4 rotations while leaving white/text
+    /// pages and interior pixels 100% untouched.
+    nonisolated override func draw(_ page: PDFPage, to context: CGContext) {
+        page.draw(with: .cropBox, to: context)
+        if Thread.isMainThread {
+            guard MainActor.assumeIsolated({ NSPrintOperation.current == nil }) else { return }
+        }
+
+        let t = context.ctm
+        guard abs(t.b) < 1e-4, abs(t.c) < 1e-4, t.a > 0.05, t.d > 0.05 else { return }
+
+        let effSize = PDFPageRenderer.rotatedPageSize(for: page)
+        guard effSize.width > 1, effSize.height > 1 else { return }
+
+        let pagePxW = effSize.width * t.a
+        let pagePxH = effSize.height * t.d
+        let clipPx = context.boundingBoxOfClipPath.applying(t)
+        let cs = PDFPageRenderer.colorSpace
+        let inv = t.inverted()
+
+        // Left & right hidden tile padding (extends 2px vertically at top/bottom to cover corners too).
+        let yStart = max(0.0, floor(clipPx.minY - t.ty))
+        let yEnd = min(ceil(pagePxH), ceil(clipPx.maxY - t.ty))
+        let stripH = Int(yEnd - yStart)
+        if stripH >= 1 && stripH <= 2400 {
+            let pageLeftInTile = t.tx
+            let pageRightInTile = t.tx + pagePxW
+            for isRight in [false, true] {
+                let edgeInTile = isRight ? pageRightInTile : pageLeftInTile
+                if edgeInTile < clipPx.minX - 2 || edgeInTile > clipPx.maxX + 2 { continue }
+                guard let b = CGContext(
+                    data: nil, width: 1, height: stripH, bitsPerComponent: 8, bytesPerRow: 4,
+                    space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                ) else { continue }
+                b.setFillColor(
+                    CGColor(colorSpace: cs, components: [1, 1, 1, 1]) ?? CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+                )
+                b.fill(CGRect(x: 0, y: 0, width: 1, height: stripH))
+                b.interpolationQuality = .high
+                b.setShouldAntialias(true)
+                let samplePxX = isRight ? max(0.0, floor(pagePxW) - 1.0) : 0.0
+                b.translateBy(x: -samplePxX, y: -yStart)
+                b.scaleBy(x: t.a, y: t.d)
+                page.draw(with: .cropBox, to: b)
+                guard let stripImg = b.makeImage() else { continue }
+
+                context.saveGState()
+                context.concatenate(inv)
+                context.interpolationQuality = .none
+                context.setShouldAntialias(false)
+                let padRect = isRight
+                    ? CGRect(x: pageRightInTile, y: t.ty + yStart, width: 2.0, height: CGFloat(stripH))
+                    : CGRect(x: pageLeftInTile - 2.0, y: t.ty + yStart, width: 2.0, height: CGFloat(stripH))
+                context.draw(stripImg, in: padRect)
+                context.restoreGState()
+            }
+        }
+
+        // Bottom & top hidden tile padding.
+        let xStart = max(0.0, floor(clipPx.minX - t.tx))
+        let xEnd = min(ceil(pagePxW), ceil(clipPx.maxX - t.tx))
+        let stripW = Int(xEnd - xStart)
+        if stripW >= 1 && stripW <= 2400 {
+            let pageBotInTile = t.ty
+            let pageTopInTile = t.ty + pagePxH
+            for isTop in [false, true] {
+                let edgeInTile = isTop ? pageTopInTile : pageBotInTile
+                if edgeInTile < clipPx.minY - 2 || edgeInTile > clipPx.maxY + 2 { continue }
+                guard let b = CGContext(
+                    data: nil, width: stripW, height: 1, bitsPerComponent: 8, bytesPerRow: stripW * 4,
+                    space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                ) else { continue }
+                b.setFillColor(
+                    CGColor(colorSpace: cs, components: [1, 1, 1, 1]) ?? CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+                )
+                b.fill(CGRect(x: 0, y: 0, width: stripW, height: 1))
+                b.interpolationQuality = .high
+                b.setShouldAntialias(true)
+                let samplePxY = isTop ? max(0.0, floor(pagePxH) - 1.0) : 0.0
+                b.translateBy(x: -xStart, y: -samplePxY)
+                b.scaleBy(x: t.a, y: t.d)
+                page.draw(with: .cropBox, to: b)
+                guard let stripImg = b.makeImage() else { continue }
+
+                context.saveGState()
+                context.concatenate(inv)
+                context.interpolationQuality = .none
+                context.setShouldAntialias(false)
+                let padLeft = xStart == 0 ? (t.tx - 2.0) : (t.tx + xStart)
+                let padWidth = CGFloat(stripW) + (xStart == 0 ? 2.0 : 0.0) + (xEnd >= ceil(pagePxW) ? 2.0 : 0.0)
+                let padRect = isTop
+                    ? CGRect(x: padLeft, y: pageTopInTile, width: padWidth, height: 2.0)
+                    : CGRect(x: padLeft, y: pageBotInTile - 2.0, width: padWidth, height: 2.0)
+                context.draw(stripImg, in: padRect)
+                context.restoreGState()
+            }
+        }
     }
 
     // MARK: App-Owned Opaque Darkroom Transition Curtain
@@ -1448,7 +1553,9 @@ final class AssetPDFView: PDFView {
             if delta == 0 {
                 let targetMax = max(1, min(2400, max(targetPixelWidth, targetPixelHeight)))
                 let cachedMax = max(effW, effH)
-                if cachedMax >= Int(Double(targetMax) * 0.85) && cachedMax <= Int(Double(targetMax) * 2.5) {
+                // Require an exact-resolution match (±2px) so zoom releases never stretch an older-scale
+                // curtain bitmap across a scale change while same-scale toggles still hit RAM in 0ms.
+                if abs(cachedMax - targetMax) <= 2 {
                     return (cached.image, 0)
                 }
             } else if preferFastRotationReuse {

@@ -30,7 +30,6 @@ struct DragStackFanSpec: Sendable, Equatable {
 /// Called identically by `LiftedTile`, `draggingSession(_:movedTo:)`, `DropAbsorbGhost`, and offline tests.
 enum SidebarDragGeometry {
     static let tokenLongEdge: CGFloat = 64
-    static let tokenPointerOffset = CGPoint(x: 14, y: 20)
     static let sidebarOuterLead: CGFloat = 24
     static let sidebarInnerFinish: CGFloat = 16
 
@@ -120,20 +119,24 @@ enum SidebarDragGeometry {
         let fileW = liftSize.width + (compactSize.width - liftSize.width) * pPrime
         let fileH = liftSize.height + (compactSize.height - liftSize.height) * pPrime
         let anchor = UnitPoint(
+            x: grabAnchor.x + (0.5 - grabAnchor.x) * max(pPrime, s),
+            y: grabAnchor.y + (0.5 - grabAnchor.y) * max(pPrime, s)
+        )
+        let fileAnchor = UnitPoint(
             x: grabAnchor.x + (0.5 - grabAnchor.x) * pPrime,
             y: grabAnchor.y + (0.5 - grabAnchor.y) * pPrime
         )
         let fileRect = CGRect(
-            x: pointer.x - anchor.x * fileW,
-            y: pointer.y - anchor.y * fileH,
+            x: pointer.x - fileAnchor.x * fileW,
+            y: pointer.y - fileAnchor.y * fileH,
             width: fileW,
             height: fileH
         )
 
         let token = tokenMetrics(for: compactSize)
         let tokenRect = CGRect(
-            x: pointer.x + tokenPointerOffset.x,
-            y: pointer.y + tokenPointerOffset.y,
+            x: pointer.x - token.size.width * 0.5,
+            y: pointer.y - token.size.height * 0.5,
             width: token.size.width,
             height: token.size.height
         )
@@ -162,8 +165,8 @@ enum SidebarDragGeometry {
     }
 
     /// Computes the AppKit screen-space (y-up) frame for the lead `NSDraggingItem` when leaving
-    /// the window. Exits from the sidebar (`s >= 0.5`) preserve the exact offset token rect so the
-    /// handoff across the left/top edge is pixel-identical; grid exits stay centered at compact size.
+    /// the window. Exits from the sidebar (`s >= 0.5`) preserve the exact centered 64pt token rect
+    /// so the handoff across the left/top edge is pixel-identical; grid exits stay centered at compact size.
     static func externalDraggingFrame(
         screenPoint: NSPoint,
         sidebarProgress s: CGFloat,
@@ -179,8 +182,8 @@ enum SidebarDragGeometry {
             let totalW = token.size.width + padX * 2
             let totalH = token.size.height + padY * 2
             return NSRect(
-                x: screenPoint.x + tokenPointerOffset.x - padX,
-                y: screenPoint.y - tokenPointerOffset.y - token.size.height - padY,
+                x: screenPoint.x - totalW * 0.5,
+                y: screenPoint.y - totalH * 0.5,
                 width: totalW,
                 height: totalH
             )

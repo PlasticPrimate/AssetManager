@@ -5840,7 +5840,7 @@ struct AssetManagerTestMain {
                 && abs(atOuter.rect.width - liftSize.width) < 0.01
                 && abs(atOuter.rect.height - liftSize.height) < 0.01
 
-            // 2. At edge - 16: exact 64pt token rect at pointer + (14, 20), s == 1
+            // 2. At edge - 16: exact 64pt token rect centered under the pointer, s == 1
             let innerPt = CGPoint(x: edge - 16, y: 400)
             let atInner = SidebarDragGeometry.resolve(
                 pointer: innerPt,
@@ -5853,8 +5853,8 @@ struct AssetManagerTestMain {
                 && abs(atInner.effectStrength) < 0.0001
                 && abs(atInner.rect.width - expectedTokenW) < 0.01
                 && abs(atInner.rect.height - expectedTokenH) < 0.01
-                && abs(atInner.rect.minX - (innerPt.x + 14)) < 0.01
-                && abs(atInner.rect.minY - (innerPt.y + 20)) < 0.01
+                && abs(atInner.rect.midX - innerPt.x) < 0.01
+                && abs(atInner.rect.midY - innerPt.y) < 0.01
 
             // 3. Strictly monotonic shrink across the 40pt ramp (never jumps back)
             var monotonic = true
@@ -5893,10 +5893,12 @@ struct AssetManagerTestMain {
                 compactSize: compactSize, compactCanvasSize: compactCanvas, isMulti: true
             )
             let k = 64.0 / 144.0
-            let exitMatchOK = abs(sidebarExitFrame.minX - (screenPt.x + 14 - padMulti.width * k)) < 0.01
-                && abs(sidebarExitFrame.minY - (screenPt.y - 20 - 64 - padMulti.height * k)) < 0.01
-                && abs(sidebarExitFrame.width - (expectedTokenW + padMulti.width * 2 * k)) < 0.01
-                && abs(sidebarExitFrame.height - (expectedTokenH + padMulti.height * 2 * k)) < 0.01
+            let expectedExitW = expectedTokenW + padMulti.width * 2 * k
+            let expectedExitH = expectedTokenH + padMulti.height * 2 * k
+            let exitMatchOK = abs(sidebarExitFrame.midX - screenPt.x) < 0.01
+                && abs(sidebarExitFrame.midY - screenPt.y) < 0.01
+                && abs(sidebarExitFrame.width - expectedExitW) < 0.01
+                && abs(sidebarExitFrame.height - expectedExitH) < 0.01
             let gridExitFrame = SidebarDragGeometry.externalDraggingFrame(
                 screenPoint: screenPt, sidebarProgress: 0.0,
                 compactSize: compactSize, compactCanvasSize: compactCanvas, isMulti: true
@@ -5918,7 +5920,7 @@ struct AssetManagerTestMain {
 
             TestRunner.check(
                 outerOK && innerOK && monotonic && pickupClampOK && exitMatchOK && gridExitOK && receiptOK,
-                "Sidebar drag geometry shrinks monotonically to 64pt offset token, matches left-edge external handoff, clamps near-divider pickup, and classifies drop receipts",
+                "Sidebar drag geometry shrinks monotonically to 64pt centered token under mouse, matches left-edge external handoff, clamps near-divider pickup, and classifies drop receipts",
                 "outer=\(outerOK) inner=\(innerOK) mono=\(monotonic) clamp=\(pickupClampOK) exit=\(exitMatchOK) gridExit=\(gridExitOK) receipt=\(receiptOK)"
             )
         }

@@ -1668,27 +1668,56 @@ struct AssetManagerTestMain {
                     "portrait=\(portraitMatch.ok)(\(portraitMatch.detail)) landscape=\(landscapeMatch.ok)(\(landscapeMatch.detail)) open=\(openMounted)/\(openLaunched) snaps=\(snapshotsOK) close=\(closeLaunched)/\(closeFallbackOK)"
                 )
 
-                // 5. Toggling Continuous Scroll freezes current pixels in a cover layer while PDFKit rebuilds tiles, then clears automatically
+                // 5. Toggling Continuous Scroll freezes REAL Core Graphics page artwork (never blank white!)
+                //    right-side up while PDFKit rebuilds tiles, then clears automatically once ready.
+                let coloredPDFURL = tmp.appendingPathComponent("ColoredCover.pdf")
+                do {
+                    var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+                    let pdfData = NSMutableData()
+                    if let consumer = CGDataConsumer(data: pdfData as CFMutableData),
+                       let ctx = CGContext(consumer: consumer, mediaBox: &box, nil) {
+                        for _ in 0..<3 {
+                            ctx.beginPDFPage(nil)
+                            // Bottom half blue, top half crimson (in PDF bottom-up coords)
+                            ctx.setFillColor(CGColor(red: 0.1, green: 0.25, blue: 0.85, alpha: 1))
+                            ctx.fill(CGRect(x: 0, y: 0, width: 612, height: 396))
+                            ctx.setFillColor(CGColor(red: 0.82, green: 0.15, blue: 0.12, alpha: 1))
+                            ctx.fill(CGRect(x: 0, y: 396, width: 612, height: 396))
+                            ctx.endPDFPage()
+                        }
+                        ctx.closePDF()
+                        try? (pdfData as Data).write(to: coloredPDFURL)
+                    }
+                }
                 let flashWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
                 flashWin.isReleasedWhenClosed = false
                 let flashView = AssetPDFView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
                 flashWin.contentView = flashView
                 let flashCtrl = PDFReaderController()
                 flashCtrl.pdfView = flashView
-                flashCtrl.load(url: multiURL, assetID: multiURL.path)
+                flashCtrl.load(url: coloredPDFURL, assetID: coloredPDFURL.path)
                 for _ in 0..<40 where flashCtrl.isLoading { try? await Task.sleep(for: .milliseconds(20)) }
                 flashView.document = flashCtrl.document
                 flashCtrl.zoomToFitPage()
                 flashCtrl.continuousScroll = false
-                flashCtrl.goToPage(1)
                 flashView.layoutSubtreeIfNeeded()
                 try? await Task.sleep(for: .milliseconds(100))
 
-                // Toggle Continuous ON: cover must be installed synchronously (preventing 0ms empty-tile black flash),
+                // Toggle Continuous ON: cover must hold real crimson-top / blue-bottom artwork (NOT white!),
                 // then clear automatically once PDFKit finishes populating the new tiles.
                 flashCtrl.continuousScroll = true
                 let coverInstalledSync = flashView.isShowingTransitionCover
-                for _ in 0..<40 where flashView.isShowingTransitionCover {
+                var artworkOK = false
+                if let snap = flashView.transitionCoverSnapshot {
+                    let rep = NSBitmapImageRep(cgImage: snap)
+                    // NSBitmapImageRep y=0 is TOP of image: top quarter of page should be crimson, lower quarter blue.
+                    let topColor = rep.colorAt(x: rep.pixelsWide / 2, y: Int(Double(rep.pixelsHigh) * 0.25))?.usingColorSpace(.sRGB)
+                    let botColor = rep.colorAt(x: rep.pixelsWide / 2, y: Int(Double(rep.pixelsHigh) * 0.75))?.usingColorSpace(.sRGB)
+                    let topIsRed = (topColor?.redComponent ?? 0) > 0.65 && (topColor?.blueComponent ?? 1) < 0.30
+                    let botIsBlue = (botColor?.blueComponent ?? 0) > 0.65 && (botColor?.redComponent ?? 1) < 0.30
+                    artworkOK = topIsRed && botIsBlue
+                }
+                for _ in 0..<50 where flashView.isShowingTransitionCover {
                     try? await Task.sleep(for: .milliseconds(20))
                 }
                 let coverClearedAuto = !flashView.isShowingTransitionCover && flashView.hasReadyPDFTiles()
@@ -1696,15 +1725,15 @@ struct AssetManagerTestMain {
                 // Toggle Continuous OFF too
                 flashCtrl.continuousScroll = false
                 let offInstalledSync = flashView.isShowingTransitionCover
-                for _ in 0..<40 where flashView.isShowingTransitionCover {
+                for _ in 0..<50 where flashView.isShowingTransitionCover {
                     try? await Task.sleep(for: .milliseconds(20))
                 }
                 let offClearedAuto = !flashView.isShowingTransitionCover && flashView.hasReadyPDFTiles()
 
                 TestRunner.check(
-                    coverInstalledSync && coverClearedAuto && offInstalledSync && offClearedAuto,
-                    "PDF Continuous Scroll toggle holds a freeze-frame cover while PDFKit rebuilds tiles (no black flash) and clears automatically once ready",
-                    "onInst=\(coverInstalledSync) onClr=\(coverClearedAuto) offInst=\(offInstalledSync) offClr=\(offClearedAuto) ready=\(flashView.hasReadyPDFTiles())"
+                    coverInstalledSync && artworkOK && coverClearedAuto && offInstalledSync && offClearedAuto,
+                    "PDF Continuous Scroll toggle holds real right-side-up Core Graphics page artwork (never blank white) while PDFKit rebuilds tiles and clears once ready",
+                    "onInst=\(coverInstalledSync) art=\(artworkOK) onClr=\(coverClearedAuto) offInst=\(offInstalledSync) offClr=\(offClearedAuto) ready=\(flashView.hasReadyPDFTiles())"
                 )
             }
         } catch {

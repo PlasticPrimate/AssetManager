@@ -887,12 +887,61 @@ final class AssetPDFView: PDFView {
     }()
     private var transitionCoverTask: Task<Void, Never>?
     private(set) var isShowingTransitionCover: Bool = false
+    /// Small cache of Core Graphics page bitmaps so repeated Continuous Scroll toggles reuse the
+    /// exact page artwork in <1ms instead of re-rasterizing a heavy cover PDF on every click.
+    private var cachedPageSnapshots: [String: CGImage] = [:]
+    private weak var cachedSnapshotDocument: PDFDocument?
+
+    /// Exposes the active freeze-frame image for offline pixel verification in `TestMain`.
+    private(set) var transitionCoverSnapshot: CGImage?
+
+    private func cachedPageBitmap(for page: PDFPage, pixelWidth: Int, pixelHeight: Int) -> CGImage? {
+        if cachedSnapshotDocument !== document {
+            cachedPageSnapshots.removeAll(keepingCapacity: false)
+            cachedSnapshotDocument = document
+        }
+        let maxDim = 2400
+        let scaleDown = max(pixelWidth, pixelHeight) > maxDim
+            ? CGFloat(maxDim) / CGFloat(max(pixelWidth, pixelHeight))
+            : 1.0
+        let w = max(1, Int((CGFloat(pixelWidth) * scaleDown).rounded()))
+        let h = max(1, Int((CGFloat(pixelHeight) * scaleDown).rounded()))
+        let key = "\(ObjectIdentifier(page).hashValue):\(page.rotation):\(w)x\(h)"
+        if let hit = cachedPageSnapshots[key] { return hit }
+
+        let size = PDFReaderController.rotatedPageSize(for: page)
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
+              let ctx = CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+              ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.setShouldAntialias(true)
+        ctx.setShouldSmoothFonts(true)
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.saveGState()
+        ctx.scaleBy(x: CGFloat(w) / size.width, y: CGFloat(h) / size.height)
+        page.draw(with: .cropBox, to: ctx)
+        ctx.restoreGState()
+        guard let img = ctx.makeImage() else { return nil }
+        if cachedPageSnapshots.count >= 4 { cachedPageSnapshots.removeAll(keepingCapacity: true) }
+        cachedPageSnapshots[key] = img
+        return img
+    }
 
     func installDisplayModeCover() {
         // Keep an already-visible cover during rapid consecutive clicks so we never snapshot a half-drawn frame.
         guard !isShowingTransitionCover,
               bounds.width > 10, bounds.height > 10,
               let root = layer else { return }
+        let pages = visiblePages
+        guard !pages.isEmpty else { return }
+
+        // Render visible pages directly through Core Graphics (`PDFPage.draw`) onto `bgDarkroom` instead
+        // of `CALayer.render(in:)`: macOS PDFKit backs `PDFPageLayerTile` with Metal/IOSurface textures
+        // that `CALayer.render(in:)` cannot read back, which otherwise painted a solid white page flash!
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         let pw = max(1, Int((bounds.width * scale).rounded()))
         let ph = max(1, Int((bounds.height * scale).rounded()))
@@ -900,12 +949,26 @@ final class AssetPDFView: PDFView {
               let ctx = CGContext(
                 data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0,
                 space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
               ) else { return }
-        transitionCoverLayer.isHidden = true
+        ctx.interpolationQuality = .high
         ctx.scaleBy(x: scale, y: scale)
-        root.render(in: ctx)
-        guard let snapshot = ctx.makeImage() else { return }
+        ctx.setFillColor(NSColor(StudioTheme.bgDarkroom).cgColor)
+        ctx.fill(bounds)
+
+        var drewAnyPage = false
+        for page in pages {
+            let rect = convert(page.bounds(for: .cropBox), from: page)
+            guard rect.width > 1, rect.height > 1, rect.intersects(bounds) else { continue }
+            let pagePxW = max(1, Int((rect.width * scale).rounded()))
+            let pagePxH = max(1, Int((rect.height * scale).rounded()))
+            if let pageCG = cachedPageBitmap(for: page, pixelWidth: pagePxW, pixelHeight: pagePxH) {
+                ctx.draw(pageCG, in: rect)
+                drewAnyPage = true
+            }
+        }
+        guard drewAnyPage, let snapshot = ctx.makeImage() else { return }
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if transitionCoverLayer.superlayer !== root {
@@ -917,6 +980,7 @@ final class AssetPDFView: PDFView {
         transitionCoverLayer.contents = snapshot
         transitionCoverLayer.isHidden = false
         CATransaction.commit()
+        transitionCoverSnapshot = snapshot
         isShowingTransitionCover = true
     }
 
@@ -943,8 +1007,9 @@ final class AssetPDFView: PDFView {
         guard isShowingTransitionCover else { return }
         transitionCoverTask?.cancel()
         transitionCoverTask = Task { @MainActor [weak self] in
-            // Wait one vsync first so PDFKit's async relayout/tile swap has begun (never drop on stale 0ms tiles).
-            try? await Task.sleep(for: .milliseconds(20))
+            // Wait ~3 frames first so PDFKit's async relayout/tile swap has begun and settled;
+            // the cover is pixel-identical Core Graphics artwork so holding 50ms is invisible.
+            try? await Task.sleep(for: .milliseconds(50))
             for _ in 0..<30 {
                 guard let self, !Task.isCancelled else { return }
                 if self.hasReadyPDFTiles() {
@@ -962,6 +1027,7 @@ final class AssetPDFView: PDFView {
         transitionCoverTask = nil
         guard isShowingTransitionCover || !transitionCoverLayer.isHidden || transitionCoverLayer.contents != nil else { return }
         isShowingTransitionCover = false
+        transitionCoverSnapshot = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         transitionCoverLayer.isHidden = true

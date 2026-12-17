@@ -40,47 +40,7 @@ extension ThumbnailCache {
               let page = doc.page(at: 0) else {
             return nil
         }
-        let box = page.bounds(for: .cropBox)
-        let rot = abs(page.rotation) % 180
-        let effW = abs(rot == 90 ? box.height : box.width)
-        let effH = abs(rot == 90 ? box.width : box.height)
-        guard maxPixelSize.isFinite,
-              effW.isFinite, effH.isFinite,
-              effW > 0, effH > 0,
-              effW < 1_000_000, effH < 1_000_000 else { return nil }
-
-        let scale = maxPixelSize / max(effW, effH)
-        let dstW = max(1, Int((effW * scale).rounded()))
-        let dstH = max(1, Int((effH * scale).rounded()))
-
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: dstW,
-            height: dstH,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-        ) else {
-            return nil
-        }
-
-        ctx.interpolationQuality = .high
-        ctx.setShouldAntialias(true)
-        ctx.setShouldSmoothFonts(true)
-        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: 0, width: dstW, height: dstH))
-
-        ctx.saveGState()
-        // `PDFPage.draw(with: .cropBox, to:)` already applies `page.transform(for: .cropBox)`
-        // (mapping cropBox origin to (0, 0) and rotating into (0..effW, 0..effH)), so we only scale to fit.
-        ctx.scaleBy(x: CGFloat(dstW) / effW, y: CGFloat(dstH) / effH)
-        page.draw(with: .cropBox, to: ctx)
-        ctx.restoreGState()
-
-        guard let out = ctx.makeImage() else { return nil }
-        return NSImage(cgImage: out, size: NSSize(width: dstW, height: dstH))
+        return PDFPageRenderer.renderImage(page: page, maxPixelSize: maxPixelSize)
     }
 
     nonisolated static func generateImageThumbnail(url: URL, maxPixelSize: CGFloat) -> NSImage? {

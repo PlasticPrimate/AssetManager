@@ -249,6 +249,7 @@ final class PDFReaderController {
             sidebarScaleLockedFactor = pdfView.scaleFactor
             sidebarScaleAnchorAtTop = currentPageIndex == 0
                 || (pageLayout.isTwoUp && !displaysAsBook && currentPageIndex == 1)
+            pdfView.beginSidebarCurtain(anchorAtTop: sidebarScaleAnchorAtTop)
         }
         suppressFitScaleUntil = CFAbsoluteTimeGetCurrent() + 0.21
     }
@@ -276,28 +277,27 @@ final class PDFReaderController {
         }
         baseScaleFactor = fit
         guard isFittedToPage, abs(pdfView.scaleFactor - fit) > 0.002 else {
+            centerDocumentHorizontally(in: pdfView)
             pdfView.clearLiveSidebarScale()
             return
         }
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        pdfView.clearLiveSidebarScale()
-        performProgrammaticZoom {
-            pdfView.autoScales = false
-            pdfView.scaleFactor = fit
-        }
-        pdfView.layoutDocumentView()
-        if anchorAtTop {
-            scrollToTopOfFirstPage(in: pdfView)
-        }
-        centerDocumentHorizontally(in: pdfView)
-        if wasLocked {
-            pdfView.installDisplayModeCover(for: activeCoverPages(in: pdfView))
-        }
-        CATransaction.commit()
-        if wasLocked {
-            pdfView.scheduleDisplayModeCoverRemoval()
+        performStableTransition(
+            in: pdfView,
+            minHoldMilliseconds: 50,
+            preferFastRotationReuse: false,
+            installCurtain: wasLocked
+        ) {
+            pdfView.endSidebarCurtainKeepingCover()
+            performProgrammaticZoom {
+                pdfView.autoScales = false
+                pdfView.scaleFactor = fit
+            }
+            pdfView.layoutDocumentView()
+            if anchorAtTop {
+                scrollToTopOfFirstPage(in: pdfView)
+            }
+            centerDocumentHorizontally(in: pdfView)
         }
     }
 
@@ -407,28 +407,27 @@ final class PDFReaderController {
         let onFirstSpread = pageIdx == 0 || (pageLayout.isTwoUp && !displaysAsBook && pageIdx == 1)
 
         cancelSidebarScaleAnimation()
-        pdfView.clearDisplayModeCover()
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        page.rotation = ((page.rotation + degrees) % 360 + 360) % 360
-        hasRotatedPage = true
-        currentPageSizePoints = Self.rotatedPageSize(for: page)
+        performStableTransition(
+            in: pdfView,
+            preferredPages: [page],
+            minHoldMilliseconds: 60,
+            preferFastRotationReuse: true
+        ) {
+            page.rotation = ((page.rotation + degrees) % 360 + 360) % 360
+            hasRotatedPage = true
+            currentPageSizePoints = Self.rotatedPageSize(for: page)
 
-        refreshBaseScaleIfAutoScaling()
-        pdfView.layoutDocumentView()
-        if onFirstSpread {
-            scrollToTopOfFirstPage(in: pdfView)
-        } else {
-            clearScrollTopInset(in: pdfView)
-            pdfView.go(to: page)
+            refreshBaseScaleIfAutoScaling()
+            pdfView.layoutDocumentView()
+            if onFirstSpread {
+                scrollToTopOfFirstPage(in: pdfView)
+            } else {
+                clearScrollTopInset(in: pdfView)
+                pdfView.go(to: page)
+            }
+            centerDocumentHorizontally(in: pdfView)
         }
-        centerDocumentHorizontally(in: pdfView)
-        pdfView.layoutSubtreeIfNeeded()
-        // Zero-offset PDFPageLayer cover hides PDFKit's blank white region while landscape/rotated tiles redraw.
-        pdfView.installDisplayModeCover(for: activeCoverPages(in: pdfView, fallback: page))
-        CATransaction.commit()
-        pdfView.scheduleDisplayModeCoverRemoval(minHoldMilliseconds: 120)
 
         // Update only the rotated page's sidebar thumbnail synchronously (~3ms) so the sidebar snaps cleanly
         // to the new orientation in 1 frame without stretching the old angle or flashing other pages.
@@ -448,14 +447,23 @@ final class PDFReaderController {
         guard let pdfView, document != nil else { return }
         if !isFirstPageReady { isFirstPageReady = true }
         cancelSidebarScaleAnimation()
-        pdfView.clearDisplayModeCover()
         isFittedToPage = true
-        performProgrammaticZoom {
-            pdfView.autoScales = false
-            if let fit = fitPageScale(in: pdfView) {
-                baseScaleFactor = fit
-                pdfView.scaleFactor = fit
+        let fit = fitPageScale(in: pdfView)
+        let shouldCurtain = pdfView.window != nil && pdfView.bounds.width > 40
+            && fit.map({ abs(pdfView.scaleFactor - $0) > 0.004 }) == true
+        performStableTransition(in: pdfView, minHoldMilliseconds: 50, installCurtain: shouldCurtain) {
+            performProgrammaticZoom {
+                pdfView.autoScales = false
+                if let fit {
+                    baseScaleFactor = fit
+                    pdfView.scaleFactor = fit
+                }
             }
+            pdfView.layoutDocumentView()
+            if currentPageIndex == 0 || (pageLayout.isTwoUp && !displaysAsBook && currentPageIndex == 1) {
+                scrollToTopOfFirstPage(in: pdfView)
+            }
+            centerDocumentHorizontally(in: pdfView)
         }
         lastReportedRelativeZoom = 1.0
         onRelativeZoomChanged?(1.0)
@@ -466,16 +474,20 @@ final class PDFReaderController {
               let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) else { return }
         if !isFirstPageReady { isFirstPageReady = true }
         cancelSidebarScaleAnimation()
-        pdfView.clearDisplayModeCover()
         if let fit = fitPageScale(in: pdfView) { baseScaleFactor = fit }
         let pageWidth = max(1, Self.rotatedPageSize(for: page).width)
         let targetContentW = pageLayout.isTwoUp ? (pageWidth * 2 + 24) : pageWidth
         let visibleWidth = max(120, pdfView.bounds.width - 48)
         let targetScale = max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, visibleWidth / targetContentW))
         isFittedToPage = false
-        performProgrammaticZoom {
-            pdfView.autoScales = false
-            pdfView.scaleFactor = targetScale
+        let shouldCurtain = pdfView.window != nil && pdfView.bounds.width > 40
+            && abs(pdfView.scaleFactor - targetScale) > 0.004
+        performStableTransition(in: pdfView, minHoldMilliseconds: 50, installCurtain: shouldCurtain) {
+            performProgrammaticZoom {
+                pdfView.autoScales = false
+                pdfView.scaleFactor = targetScale
+            }
+            pdfView.layoutDocumentView()
         }
         let relative = max(0.5, min(12.0, Double(targetScale / max(0.05, baseScaleFactor))))
         lastReportedRelativeZoom = relative
@@ -498,10 +510,15 @@ final class PDFReaderController {
                 lastReportedRelativeZoom = 1.0
                 return
             }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             performProgrammaticZoom {
                 pdfView.autoScales = false
                 pdfView.scaleFactor = target
             }
+            pdfView.layoutSubtreeIfNeeded()
+            pdfView.layer?.layoutIfNeeded()
+            CATransaction.commit()
             lastReportedRelativeZoom = 1.0
         } else {
             let clamped = max(0.25, min(12.0, scale))
@@ -511,10 +528,15 @@ final class PDFReaderController {
                 lastReportedRelativeZoom = clamped
                 return
             }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             performProgrammaticZoom {
                 pdfView.autoScales = false
                 pdfView.scaleFactor = target
             }
+            pdfView.layoutSubtreeIfNeeded()
+            pdfView.layer?.layoutIfNeeded()
+            CATransaction.commit()
             lastReportedRelativeZoom = clamped
         }
     }
@@ -691,28 +713,7 @@ final class PDFReaderController {
     }
 
     nonisolated static func renderPageToWhitePaper(_ page: PDFPage, maxPixelSize: CGFloat) -> NSImage? {
-        let size = rotatedPageSize(for: page)
-        guard maxPixelSize.isFinite, maxPixelSize > 0,
-              size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
-        let scale = maxPixelSize / max(size.width, size.height)
-        let dstW = max(1, Int((size.width * scale).rounded()))
-        let dstH = max(1, Int((size.height * scale).rounded()))
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil, width: dstW, height: dstH, bitsPerComponent: 8, bytesPerRow: 0,
-            space: colorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-        ) else { return nil }
-        ctx.interpolationQuality = .high
-        ctx.setShouldAntialias(true)
-        ctx.setShouldSmoothFonts(true)
-        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: 0, width: dstW, height: dstH))
-        ctx.saveGState()
-        ctx.scaleBy(x: CGFloat(dstW) / size.width, y: CGFloat(dstH) / size.height)
-        page.draw(with: .cropBox, to: ctx)
-        ctx.restoreGState()
-        guard let out = ctx.makeImage() else { return nil }
-        return NSImage(cgImage: out, size: NSSize(width: dstW, height: dstH))
+        PDFPageRenderer.renderImage(page: page, maxPixelSize: maxPixelSize)
     }
 
     // MARK: Coordinator & Thumbnail Bridges
@@ -748,15 +749,22 @@ final class PDFReaderController {
         isFittedToPage = true
         pendingInitialScrollToTop = true
         isFirstPageReady = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         performProgrammaticZoom {
             pdfView.autoScales = false
             if let fit = fitPageScale(in: pdfView) {
                 baseScaleFactor = fit
                 pdfView.scaleFactor = fit
+                pdfView.layoutDocumentView()
                 scrollToTopOfFirstPage(in: pdfView)
+                centerDocumentHorizontally(in: pdfView)
                 pendingInitialScrollToTop = false
             }
         }
+        pdfView.layoutSubtreeIfNeeded()
+        pdfView.layer?.layoutIfNeeded()
+        CATransaction.commit()
         handlePageChanged(in: pdfView)
         scheduleFirstPageReadyCheck(in: pdfView)
     }
@@ -765,15 +773,22 @@ final class PDFReaderController {
         firstPageReadyTask?.cancel()
         let expectedID = assetID
         firstPageReadyTask = Task { @MainActor [weak self, weak pdfView] in
-            // Let PDFView finish laying out & rasterizing Page 1 tiles before lifting the cover placeholder.
+            // Wait for PDFKit to materialize & rasterize every visible page's initial tiles
+            // (with zero running sublayer animations) before lifting the HeroZoom cover.
             try? await Task.sleep(for: .milliseconds(25))
-            for _ in 0..<25 {
+            var consecutiveReady = 0
+            for _ in 0..<30 {
                 guard let self, !Task.isCancelled, self.assetID == expectedID else { return }
-                if pdfView?.hasReadyPDFTiles() == true {
-                    self.isFirstPageReady = true
-                    return
+                if let pdfView, pdfView.areVisiblePageLayersReady(), !pdfView.hasRunningPageAnimations() {
+                    consecutiveReady += 1
+                    if consecutiveReady >= 2 {
+                        self.isFirstPageReady = true
+                        return
+                    }
+                } else {
+                    consecutiveReady = 0
                 }
-                try? await Task.sleep(for: .milliseconds(20))
+                try? await Task.sleep(for: .milliseconds(16))
             }
             if let self, !Task.isCancelled, self.assetID == expectedID {
                 self.isFirstPageReady = true
@@ -793,14 +808,23 @@ final class PDFReaderController {
         }
         baseScaleFactor = fit
         if isFittedToPage && abs(pdfView.scaleFactor - fit) > 0.002 {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             performProgrammaticZoom {
                 pdfView.autoScales = false
                 pdfView.scaleFactor = fit
             }
+            pdfView.layer?.layoutIfNeeded()
+            CATransaction.commit()
         }
         if pendingInitialScrollToTop {
             pendingInitialScrollToTop = false
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             scrollToTopOfFirstPage(in: pdfView)
+            centerDocumentHorizontally(in: pdfView)
+            pdfView.layer?.layoutIfNeeded()
+            CATransaction.commit()
         }
     }
 
@@ -877,6 +901,45 @@ final class PDFReaderController {
         }
     }
 
+    /// Single structural choke point for every discontinuous PDF layout change (rotation, Continuous
+    /// Scroll, Single ↔ Two Pages, book mode, sidebar settle, Fit Page / Fit Width):
+    /// 1. Runs the mutation inside `CATransaction.setDisableActions(true)`.
+    /// 2. Forces BOTH AppKit (`layoutSubtreeIfNeeded`) and Core Animation (`layer?.layoutIfNeeded`)
+    ///    layout synchronously while actions are disabled, eliminating PDFKit's 250ms deferred implicit
+    ///    bounds/position animations on `PDFPageLayer`'s clipping & shadow sublayers.
+    /// 3. Installs/reconciles our app-owned opaque darkroom curtain (`transitionCurtainLayer`) above
+    ///    `PDFView` covering every intersecting visible page at read-only `PDFPageLayer` rects.
+    /// 4. Schedules generation-gated reconciliation + lift once every visible page has ready tiles
+    ///    and zero running animations for two consecutive frames.
+    private func performStableTransition(
+        in pdfView: AssetPDFView,
+        preferredPages: [PDFPage] = [],
+        minHoldMilliseconds: Int = 50,
+        preferFastRotationReuse: Bool = false,
+        installCurtain: Bool = true,
+        mutation: () -> Void
+    ) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mutation()
+        pdfView.layoutSubtreeIfNeeded()
+        pdfView.layer?.layoutIfNeeded()
+        if installCurtain {
+            pdfView.installTransitionCurtain(
+                preferredPages: preferredPages,
+                preferFastRotationReuse: preferFastRotationReuse
+            )
+        }
+        CATransaction.commit()
+        if installCurtain {
+            pdfView.scheduleDisplayModeCoverRemoval(
+                minHoldMilliseconds: minHoldMilliseconds,
+                preferredPages: preferredPages,
+                preferFastRotationReuse: preferFastRotationReuse
+            )
+        }
+    }
+
     fileprivate func applyDisplaySettingsIfNeeded() {
         guard let pdfView else { return }
         let anchorIndex = currentPageIndex
@@ -891,80 +954,50 @@ final class PDFReaderController {
         let isOnlyContinuousToggle = (wasTwoUp == pageLayout.isTwoUp) && !needsBookChange
         let firstPageXBefore = (isOnlyContinuousToggle && onFirstSpread) ? firstPageScreenMinX(in: pdfView) : nil
 
-        // Always clear any prior cover or live sidebar transform before re-laying out.
         cancelSidebarScaleAnimation()
-        pdfView.clearDisplayModeCover()
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-
-        // When shrinking into Two Pages at Fit Page, apply the smaller fit scale BEFORE changing displayMode
-        // so the 2-page spread is never transiently wider than the viewport (prevents bottom-left horizontal scroller flash).
-        let targetFit = fitPageScale(in: pdfView)
-        if !isOnlyContinuousToggle, isFittedToPage, let fit = targetFit, fit < pdfView.scaleFactor - 0.002 {
-            baseScaleFactor = fit
-            performProgrammaticZoom {
-                pdfView.autoScales = false
-                pdfView.scaleFactor = fit
+        performStableTransition(
+            in: pdfView,
+            preferredPages: anchorPage.map { [$0] } ?? [],
+            minHoldMilliseconds: 50
+        ) {
+            // When shrinking into Two Pages at Fit Page, apply the smaller fit scale BEFORE changing displayMode
+            // so the 2-page spread is never transiently wider than the viewport (prevents bottom-left horizontal scroller flash).
+            let targetFit = fitPageScale(in: pdfView)
+            if !isOnlyContinuousToggle, isFittedToPage, let fit = targetFit, fit < pdfView.scaleFactor - 0.002 {
+                baseScaleFactor = fit
+                performProgrammaticZoom {
+                    pdfView.autoScales = false
+                    pdfView.scaleFactor = fit
+                }
             }
-        }
 
-        if needsModeChange {
-            pdfView.displayMode = effectivePDFDisplayMode
-        }
-        if needsBookChange {
-            pdfView.displaysAsBook = displaysAsBook
-        }
+            if needsModeChange {
+                pdfView.displayMode = effectivePDFDisplayMode
+            }
+            if needsBookChange {
+                pdfView.displaysAsBook = displaysAsBook
+            }
 
-        refreshBaseScaleIfAutoScaling()
-        pdfView.layoutDocumentView()
-        if onFirstSpread {
-            scrollToTopOfFirstPage(in: pdfView)
-            if isOnlyContinuousToggle {
-                keepFirstPageScreenX(firstPageXBefore, in: pdfView)
+            refreshBaseScaleIfAutoScaling()
+            pdfView.layoutDocumentView()
+            if onFirstSpread {
+                scrollToTopOfFirstPage(in: pdfView)
+                if isOnlyContinuousToggle {
+                    keepFirstPageScreenX(firstPageXBefore, in: pdfView)
+                } else {
+                    centerDocumentHorizontally(in: pdfView)
+                }
             } else {
-                centerDocumentHorizontally(in: pdfView)
-            }
-        } else {
-            clearScrollTopInset(in: pdfView)
-            if let anchorPage {
-                pdfView.go(to: anchorPage)
-            }
-            if !isOnlyContinuousToggle {
-                centerDocumentHorizontally(in: pdfView)
-            }
-        }
-
-        // Install pixel-exact Display P3 cover layer(s) AT THE FINAL NEW PAGE RECTS inside the exact same
-        // CATransaction: prevents white tile flashes on BOTH Continuous Scroll AND Single <-> Two Pages
-        // with zero double-cover overlap and zero white edge slivers.
-        pdfView.installDisplayModeCover(for: activeCoverPages(in: pdfView, fallback: anchorPage))
-        CATransaction.commit()
-        pdfView.scheduleDisplayModeCoverRemoval()
-    }
-
-    private func activeCoverPages(in pdfView: AssetPDFView, fallback: PDFPage? = nil) -> [PDFPage] {
-        var pages: [PDFPage] = []
-        let primary = pdfView.currentPage ?? fallback
-        if let primary { pages.append(primary) }
-        if pageLayout.isTwoUp, let document, let primary {
-            let idx = document.index(for: primary)
-            if idx != NSNotFound {
-                let partnerIdx: Int? = {
-                    if displaysAsBook {
-                        if idx == 0 { return nil }
-                        return idx % 2 == 1 ? idx + 1 : idx - 1
-                    } else {
-                        return idx % 2 == 0 ? idx + 1 : idx - 1
-                    }
-                }()
-                if let pIdx = partnerIdx, pIdx >= 0, pIdx < document.pageCount,
-                   let partner = document.page(at: pIdx), partner !== primary {
-                    pages.append(partner)
+                clearScrollTopInset(in: pdfView)
+                if let anchorPage {
+                    pdfView.go(to: anchorPage)
+                }
+                if !isOnlyContinuousToggle {
+                    centerDocumentHorizontally(in: pdfView)
                 }
             }
         }
-        return pages
     }
 
     fileprivate func refreshBaseScaleIfAutoScaling() {
@@ -1043,11 +1076,7 @@ final class PDFReaderController {
     // MARK: Static Helpers
 
     nonisolated static func rotatedPageSize(for page: PDFPage?) -> CGSize {
-        guard let page else { return .zero }
-        let box = page.bounds(for: .cropBox)
-        return (abs(page.rotation) % 180) != 0
-            ? CGSize(width: box.height, height: box.width)
-            : CGSize(width: box.width, height: box.height)
+        PDFPageRenderer.rotatedPageSize(for: page)
     }
 
     static func trimmedAttribute(_ doc: PDFDocument, key: PDFDocumentAttribute) -> String? {
@@ -1127,116 +1156,122 @@ final class AssetPDFView: PDFView {
         maxScaleFactor = 20.0
     }
 
-    // MARK: Zero-offset PDFPageLayer freeze-frame covers across displayMode switches
+    // MARK: App-Owned Opaque Darkroom Transition Curtain
     //
-    // Changing `PDFView.displayMode` or `scaleFactor` makes PDFKit tear down `PDFPageLayer` tiles
-    // and re-rasterize asynchronously on `PDFTilePool`, exposing `PDFPageLayer`'s blank white paper
-    // sublayer (`z = -900`). Placing the cover directly as a child sublayer of `PDFPageLayer` itself
-    // (`cover.frame = pageLayer.bounds`, `z = 1000`) locks it to `0.000pt` delta on all 4 edges so
-    // the white paper background can never peek out or shift when the cover lifts (only falling back
-    // to a root-level cover when PDFKit hasn't created a `PDFPageLayer` yet at 0ms).
+    // Discontinuous PDFView changes (rotation, displayMode, scale commits, sidebar settle) make PDFKit
+    // invalidate & re-rasterize `PDFPageLayerTile`s asynchronously on `PDFTilePool`, exposing white
+    // paper (`z = -900`) and 1,026px white tile surrounds. Rather than parenting covers inside PDFKit's
+    // private `PDFPageLayer` tree, `AssetPDFView` owns ONE opaque darkroom curtain mounted directly on
+    // its own root layer (`z = 1000`, `frame = bounds`). Each visible page's Display P3 bitmap is placed
+    // at its read-only settled `PDFPageLayer` rect (after forcing `layer?.layoutIfNeeded()` with
+    // actions disabled), reconciled across frames for all intersecting pages (1–6), and lifted only
+    // once every visible page has ready tiles and zero running animations for two consecutive frames.
 
-    private var transitionCoverLayers: [CALayer] = []
+    private struct CachedPageSnapshot {
+        let image: CGImage
+        let rotation: Int
+    }
+
+    private struct CurtainPageEntry {
+        let pageIndex: Int
+        let layer: CALayer
+        let alignedToPageLayer: Bool
+    }
+
+    private struct SidebarCurtainItem {
+        let pageIndex: Int
+        let layer: CALayer
+        let baseRect: CGRect
+    }
+
+    private var transitionCurtainLayer: CALayer?
+    private var curtainPageEntries: [Int: CurtainPageEntry] = [:]
     private var transitionCoverTask: Task<Void, Never>?
+    private var transitionGeneration: UInt64 = 0
     private(set) var isShowingTransitionCover: Bool = false
-    /// Live GPU scale ratio applied to `documentView.layer` while the PDF sidebar slides open/closed.
+
+    /// Live GPU scale ratio applied to curtain page artwork while the PDF sidebar slides open/closed.
     private(set) var liveSidebarScaleRatio: CGFloat = 1.0
+    private var sidebarCurtainItems: [SidebarCurtainItem] = []
+    private var sidebarStartPivot: CGPoint = .zero
+    private var isSidebarCurtainActive: Bool = false
     private var savedHasHorizontalScroller: Bool?
 
-    /// Smoothly GPU-scales `documentView.layer` on every frame of the sidebar slide animation
-    /// around the viewport's horizontal center (and top edge when on the first spread) without
-    /// changing `PDFView.scaleFactor` mid-flight, eliminating both tile stutter and end-of-slide pops.
-    func applyLiveSidebarScale(ratio: CGFloat, anchorAtTop: Bool) {
-        guard ratio.isFinite, ratio > 0.25, ratio < 4.0,
-              let docView = documentView,
-              let docLayer = docView.layer,
-              let root = layer else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        docLayer.transform = CATransform3DIdentity
-        if let scrollView = docView.enclosingScrollView {
-            if savedHasHorizontalScroller == nil {
-                savedHasHorizontalScroller = scrollView.hasHorizontalScroller
-                scrollView.hasHorizontalScroller = false
-            }
-            let clip = scrollView.contentView
-            let targetX = docView.frame.minX + (docView.frame.width - clip.bounds.width) * 0.5
-            let targetY = anchorAtTop
-                ? (clip.isFlipped ? docView.frame.minY : docView.frame.maxY - clip.bounds.height)
-                : clip.bounds.origin.y
-            clip.scroll(to: NSPoint(x: targetX, y: targetY))
-        }
-        if abs(ratio - 1.0) > 0.001 {
-            let pivotInRoot = CGPoint(x: bounds.width * 0.5, y: anchorAtTop ? bounds.height : bounds.height * 0.5)
-            let pivotInDoc = docLayer.convert(pivotInRoot, from: root)
-            let ax = docLayer.bounds.origin.x + docLayer.anchorPoint.x * docLayer.bounds.width
-            let ay = docLayer.bounds.origin.y + docLayer.anchorPoint.y * docLayer.bounds.height
-            let dx = pivotInDoc.x - ax
-            let dy = pivotInDoc.y - ay
-            var t = CATransform3DIdentity
-            t = CATransform3DTranslate(t, dx, dy, 0)
-            t = CATransform3DScale(t, ratio, ratio, 1)
-            t = CATransform3DTranslate(t, -dx, -dy, 0)
-            docLayer.transform = t
-        }
-        liveSidebarScaleRatio = ratio
-        CATransaction.commit()
-    }
-
-    func clearLiveSidebarScale() {
-        guard liveSidebarScaleRatio != 1.0 || savedHasHorizontalScroller != nil else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        documentView?.layer?.transform = CATransform3DIdentity
-        if let saved = savedHasHorizontalScroller,
-           let scrollView = documentView?.enclosingScrollView {
-            scrollView.hasHorizontalScroller = saved
-        }
-        savedHasHorizontalScroller = nil
-        liveSidebarScaleRatio = 1.0
-        CATransaction.commit()
-    }
-    /// Small cache of Display P3 Core Graphics page bitmaps so repeated toggles reuse artwork in <1ms.
-    private var cachedPageSnapshots: [String: CGImage] = [:]
+    /// Bounded Display P3 page snapshot cache (up to 16 pages) so toggles, sidebar slides, and rapid
+    /// rotations reuse artwork in <1ms (0ms with GPU rotation transform on consecutive Rotate clicks).
+    private var cachedPageSnapshots: [ObjectIdentifier: CachedPageSnapshot] = [:]
+    private var cachedSnapshotOrder: [ObjectIdentifier] = []
     private weak var cachedSnapshotDocument: PDFDocument?
 
-    /// Exposes the first active freeze-frame image and its frame in `AssetPDFView` coordinates for `TestMain`.
+    /// Test-inspection hooks for `TestMain` (read-only).
     private(set) var transitionCoverSnapshot: CGImage?
+    var curtainLayerForTesting: CALayer? { transitionCurtainLayer }
     var transitionCoverFrames: [CGRect] {
-        guard let root = layer else { return [] }
-        return transitionCoverLayers.compactMap { cover in
-            guard cover.superlayer != nil else { return nil }
-            return root.convert(cover.bounds, from: cover)
+        curtainPageEntries.keys.sorted().compactMap { key in
+            guard let entry = curtainPageEntries[key], entry.layer.superlayer != nil else { return nil }
+            return entry.layer.frame
         }
     }
-    /// True when every active cover is mounted directly on a `PDFPageLayer` at `0.000pt` delta (`cover.frame == superlayer.bounds`).
-    var allCoversFlushOnPageLayers: Bool {
-        !transitionCoverLayers.isEmpty && transitionCoverLayers.allSatisfy { cover in
-            guard let parent = cover.superlayer,
-                  String(describing: type(of: parent)) == "PDFPageLayer" else { return false }
-            return cover.frame == parent.bounds
-        }
+    /// True when the opaque full-viewport curtain is mounted directly on `AssetPDFView.layer` (never
+    /// parented inside PDFKit's private `PDFPageLayer` tree) and covers `bounds`.
+    var isCurtainOpaqueViewportCovering: Bool {
+        guard isShowingTransitionCover,
+              let root = layer,
+              let curtain = transitionCurtainLayer,
+              curtain.superlayer === root,
+              !curtain.isHidden else { return false }
+        return abs(curtain.frame.width - bounds.width) <= 0.5
+            && abs(curtain.frame.height - bounds.height) <= 0.5
+    }
+    /// True when every active curtain page layer matched a read-only settled `PDFPageLayer` rect (0.00pt delta).
+    var allCurtainPagesAlignedToPageLayers: Bool {
+        !curtainPageEntries.isEmpty && curtainPageEntries.values.allSatisfy(\.alignedToPageLayer)
     }
 
-    private func makeCoverLayer() -> CALayer {
+    private func ensureTransitionCurtainLayer() -> CALayer? {
+        guard let root = layer else { return nil }
+        if let existing = transitionCurtainLayer {
+            if existing.superlayer !== root { root.addSublayer(existing) }
+            return existing
+        }
+        let curtain = CALayer()
+        curtain.zPosition = 1000
+        curtain.masksToBounds = true
+        curtain.backgroundColor = NSColor(StudioTheme.bgDarkroom).cgColor
+        curtain.isHidden = true
+        curtain.frame = bounds
+        curtain.actions = [
+            "bounds": NSNull(), "position": NSNull(), "frame": NSNull(),
+            "hidden": NSNull(), "opacity": NSNull(), "backgroundColor": NSNull(),
+            "sublayers": NSNull(), "transform": NSNull()
+        ]
+        root.addSublayer(curtain)
+        transitionCurtainLayer = curtain
+        return curtain
+    }
+
+    private func makeCurtainPageLayer() -> CALayer {
         let l = CALayer()
-        l.zPosition = 1000
         l.masksToBounds = true
         l.contentsGravity = .resize
         l.minificationFilter = .trilinear
         l.magnificationFilter = .linear
+        l.anchorPoint = CGPoint(x: 0.5, y: 0.5)
         l.actions = [
             "contents": NSNull(), "bounds": NSNull(), "position": NSNull(),
-            "frame": NSNull(), "hidden": NSNull(), "opacity": NSNull()
+            "frame": NSNull(), "hidden": NSNull(), "opacity": NSNull(),
+            "transform": NSNull()
         ]
         return l
     }
 
+    /// Read-only discovery of PDFKit's `PDFPageLayer`s (never mutates or adds sublayers to them).
     private func findPDFPageLayers() -> [CALayer] {
         guard let root = layer else { return [] }
+        let curtain = transitionCurtainLayer
         var out: [CALayer] = []
         func walk(_ l: CALayer) {
-            if transitionCoverLayers.contains(where: { $0 === l }) { return }
+            if l === curtain { return }
             if String(describing: type(of: l)) == "PDFPageLayer" {
                 out.append(l)
                 return
@@ -1247,9 +1282,9 @@ final class AssetPDFView: PDFView {
         return out
     }
 
-    private func matchingPageLayer(for pageRect: CGRect, in pageLayers: [CALayer]) -> CALayer? {
+    private func matchingPageLayer(for pageRect: CGRect, in pageLayers: [CALayer]) -> (layer: CALayer, rect: CGRect)? {
         guard let root = layer else { return nil }
-        var best: CALayer?
+        var best: (CALayer, CGRect)?
         var bestDist = CGFloat.greatestFiniteMagnitude
         for candidate in pageLayers {
             let f = root.convert(candidate.bounds, from: candidate)
@@ -1257,156 +1292,439 @@ final class AssetPDFView: PDFView {
                 + abs(f.width - pageRect.width) + abs(f.height - pageRect.height)
             if dist < 4.0 && dist < bestDist {
                 bestDist = dist
-                best = candidate
+                best = (candidate, f)
             }
         }
         return best
     }
 
-    private func cachedPageBitmap(
+    /// Collects every page whose rect intersects the viewport (plus `neighborPadding` extra pages around
+    /// the visible index range when pre-capturing for a sidebar slide so incoming pages never flash white).
+    private func collectIntersectingPages(
+        preferredPages: [PDFPage] = [],
+        neighborPadding: Int = 0
+    ) -> [(index: Int, page: PDFPage, approxRect: CGRect)] {
+        guard let doc = document, doc.pageCount > 0 else { return [] }
+        let searchBounds = neighborPadding > 0
+            ? bounds.insetBy(dx: -bounds.width * 0.6, dy: -bounds.height * 0.8)
+            : bounds.insetBy(dx: -2, dy: -2)
+
+        var seedIndices = Set<Int>()
+        for page in visiblePages {
+            let idx = doc.index(for: page)
+            if idx != NSNotFound && idx >= 0 && idx < doc.pageCount { seedIndices.insert(idx) }
+        }
+        for page in preferredPages {
+            let idx = doc.index(for: page)
+            if idx != NSNotFound && idx >= 0 && idx < doc.pageCount { seedIndices.insert(idx) }
+        }
+        if seedIndices.isEmpty, let cur = currentPage {
+            let idx = doc.index(for: cur)
+            if idx != NSNotFound && idx >= 0 && idx < doc.pageCount { seedIndices.insert(idx) }
+        }
+        guard let minSeed = seedIndices.min(), let maxSeed = seedIndices.max() else { return [] }
+
+        let scanMargin = max(2, neighborPadding)
+        let lo = max(0, minSeed - scanMargin)
+        let hi = min(doc.pageCount - 1, maxSeed + scanMargin)
+        var results: [(Int, PDFPage, CGRect)] = []
+        for idx in lo...hi {
+            guard let page = doc.page(at: idx) else { continue }
+            let rect = convert(page.bounds(for: .cropBox), from: page)
+            guard rect.width > 2, rect.height > 2 else { continue }
+            if rect.intersects(searchBounds) || (neighborPadding > 0 && idx >= max(0, minSeed - neighborPadding) && idx <= min(doc.pageCount - 1, maxSeed + neighborPadding)) {
+                results.append((idx, page, rect))
+            }
+        }
+        return results
+    }
+
+    private func curtainBitmap(
         for page: PDFPage,
         targetPixelWidth: Int,
         targetPixelHeight: Int,
-        colorSpace: CGColorSpace
-    ) -> CGImage? {
+        preferFastRotationReuse: Bool
+    ) -> (image: CGImage, rotationDelta: Int)? {
         if cachedSnapshotDocument !== document {
             cachedPageSnapshots.removeAll(keepingCapacity: false)
+            cachedSnapshotOrder.removeAll(keepingCapacity: false)
             cachedSnapshotDocument = document
         }
-        let maxDim = 2400
-        let scaleDown = max(targetPixelWidth, targetPixelHeight) > maxDim
-            ? CGFloat(maxDim) / CGFloat(max(targetPixelWidth, targetPixelHeight))
-            : 1.0
-        let pw = max(1, Int((CGFloat(targetPixelWidth) * scaleDown).rounded()))
-        let ph = max(1, Int((CGFloat(targetPixelHeight) * scaleDown).rounded()))
-        let csName = (colorSpace.name as String?) ?? "rgb"
-        let key = "\(ObjectIdentifier(page).hashValue):\(page.rotation):\(pw)x\(ph):\(csName)"
-        if let hit = cachedPageSnapshots[key] { return hit }
+        let key = ObjectIdentifier(page)
+        let currentRot = ((page.rotation % 360) + 360) % 360
 
-        let size = PDFReaderController.rotatedPageSize(for: page)
-        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
-              let ctx = CGContext(
-                data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-              ) else { return nil }
-        ctx.interpolationQuality = .high
-        ctx.setShouldAntialias(true)
-        ctx.setShouldSmoothFonts(true)
-        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [1, 1, 1, 1]) ?? CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: 0, width: pw, height: ph))
-        ctx.saveGState()
-        // Draw edge-to-edge into 0..pw × 0..ph with zero sub-pixel offset.
-        ctx.scaleBy(x: CGFloat(pw) / size.width, y: CGFloat(ph) / size.height)
-        page.draw(with: .cropBox, to: ctx)
-        ctx.restoreGState()
-        guard let img = ctx.makeImage() else { return nil }
-        if cachedPageSnapshots.count >= 8 { cachedPageSnapshots.removeAll(keepingCapacity: true) }
-        cachedPageSnapshots[key] = img
-        return img
+        if let cached = cachedPageSnapshots[key] {
+            let delta = ((currentRot - cached.rotation) % 360 + 360) % 360
+            let effW = (delta == 90 || delta == 270) ? cached.image.height : cached.image.width
+            let effH = (delta == 90 || delta == 270) ? cached.image.width : cached.image.height
+            if delta == 0 {
+                let targetMax = max(1, min(2400, max(targetPixelWidth, targetPixelHeight)))
+                let cachedMax = max(effW, effH)
+                if cachedMax >= Int(Double(targetMax) * 0.85) && cachedMax <= Int(Double(targetMax) * 2.5) {
+                    return (cached.image, 0)
+                }
+            } else if preferFastRotationReuse {
+                let targetMin = max(1, min(targetPixelWidth, targetPixelHeight))
+                if min(effW, effH) >= Int(Double(targetMin) * 0.55) {
+                    return (cached.image, delta)
+                }
+            }
+        }
+
+        guard let img = PDFPageRenderer.renderCGImage(
+            page: page,
+            pixelWidth: targetPixelWidth,
+            pixelHeight: targetPixelHeight
+        ) else { return nil }
+
+        cachedPageSnapshots[key] = CachedPageSnapshot(image: img, rotation: currentRot)
+        cachedSnapshotOrder.removeAll { $0 == key }
+        cachedSnapshotOrder.append(key)
+        while cachedSnapshotOrder.count > 16 {
+            let evicted = cachedSnapshotOrder.removeFirst()
+            if evicted != key { cachedPageSnapshots.removeValue(forKey: evicted) }
+        }
+        return (img, 0)
     }
 
-    func installDisplayModeCover(for anchorPages: [PDFPage]? = nil) {
+    private func configureCurtainPageLayer(
+        _ pageLayer: CALayer,
+        image: CGImage,
+        rotationDelta: Int,
+        rect: CGRect,
+        backing: CGFloat,
+        isFlipped: Bool
+    ) {
+        pageLayer.contentsScale = backing
+        pageLayer.contents = image
+        pageLayer.position = CGPoint(x: rect.midX, y: rect.midY)
+        if rotationDelta == 90 || rotationDelta == 270 {
+            pageLayer.bounds = CGRect(x: 0, y: 0, width: rect.height, height: rect.width)
+        } else {
+            pageLayer.bounds = CGRect(x: 0, y: 0, width: rect.width, height: rect.height)
+        }
+        if rotationDelta == 0 {
+            pageLayer.transform = CATransform3DIdentity
+        } else {
+            let sign: CGFloat = isFlipped ? 1.0 : -1.0
+            let angle = sign * CGFloat(rotationDelta) * .pi / 180.0
+            pageLayer.transform = CATransform3DMakeRotation(angle, 0, 0, 1)
+        }
+    }
+
+    /// Installs or reconciles the opaque darkroom curtain to cover EVERY intersecting visible page at
+    /// its read-only settled `PDFPageLayer` rect (0.00px alignment, zero private-layer parenting).
+    func installTransitionCurtain(
+        preferredPages: [PDFPage] = [],
+        preferFastRotationReuse: Bool = false
+    ) {
         guard bounds.width > 10, bounds.height > 10,
-              let root = layer else { return }
-        let pages = (anchorPages?.isEmpty == false) ? anchorPages! : visiblePages
-        guard !pages.isEmpty else { return }
+              let curtain = ensureTransitionCurtainLayer() else { return }
+        let targets = collectIntersectingPages(preferredPages: preferredPages, neighborPadding: 0)
+        guard !targets.isEmpty else { return }
 
         let backing = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let colorSpace = window?.colorSpace?.cgColorSpace
-            ?? CGColorSpace(name: CGColorSpace.displayP3)
-            ?? CGColorSpace(name: CGColorSpace.sRGB)
-            ?? CGColorSpaceCreateDeviceRGB()
         let pageLayers = findPDFPageLayers()
-
-        var newEntries: [(parent: CALayer, cover: CALayer)] = []
-        var firstSnapshot: CGImage?
-        for page in pages.prefix(2) {
-            let pageRect = convert(page.bounds(for: .cropBox), from: page)
-            guard pageRect.width > 2, pageRect.height > 2, pageRect.intersects(bounds) else { continue }
-            let pw = max(1, Int((pageRect.width * backing).rounded()))
-            let ph = max(1, Int((pageRect.height * backing).rounded()))
-            guard let img = cachedPageBitmap(
-                for: page, targetPixelWidth: pw, targetPixelHeight: ph, colorSpace: colorSpace
-            ) else { continue }
-            let cover = makeCoverLayer()
-            cover.contentsScale = backing
-            cover.contents = img
-            if let pageLayer = matchingPageLayer(for: pageRect, in: pageLayers) {
-                // Direct child of PDFPageLayer: 0.000pt exact alignment with PDFPageLayer's bounds,
-                // GPU transform, shadows, and white-paper backing (zero edge shift possible).
-                cover.frame = pageLayer.bounds
-                newEntries.append((pageLayer, cover))
-            } else {
-                // Fallback when PDFKit hasn't created a PDFPageLayer yet at 0ms (e.g. Page > 1 Single -> Continuous).
-                cover.frame = pageRect
-                newEntries.append((root, cover))
-            }
-            if firstSnapshot == nil { firstSnapshot = img }
-        }
-        guard !newEntries.isEmpty else { return }
+        let isFlipped = curtain.isGeometryFlipped
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for old in transitionCoverLayers { old.removeFromSuperlayer() }
-        for entry in newEntries { entry.parent.addSublayer(entry.cover) }
+        curtain.frame = bounds
+        var nextEntries: [Int: CurtainPageEntry] = [:]
+        var firstSnapshot: CGImage?
+
+        for target in targets {
+            let matched = matchingPageLayer(for: target.approxRect, in: pageLayers)
+            let rect = matched?.rect ?? target.approxRect
+            let aligned = matched != nil
+            guard rect.width > 2, rect.height > 2 else { continue }
+
+            let pw = max(1, Int((rect.width * backing).rounded()))
+            let ph = max(1, Int((rect.height * backing).rounded()))
+            guard let snap = curtainBitmap(
+                for: target.page,
+                targetPixelWidth: pw,
+                targetPixelHeight: ph,
+                preferFastRotationReuse: preferFastRotationReuse
+            ) else { continue }
+
+            let sublayer = curtainPageEntries[target.index]?.layer ?? makeCurtainPageLayer()
+            if sublayer.superlayer !== curtain { curtain.addSublayer(sublayer) }
+            configureCurtainPageLayer(
+                sublayer,
+                image: snap.image,
+                rotationDelta: snap.rotationDelta,
+                rect: rect,
+                backing: backing,
+                isFlipped: isFlipped
+            )
+            nextEntries[target.index] = CurtainPageEntry(
+                pageIndex: target.index,
+                layer: sublayer,
+                alignedToPageLayer: aligned
+            )
+            if firstSnapshot == nil { firstSnapshot = snap.image }
+        }
+
+        guard !nextEntries.isEmpty else {
+            CATransaction.commit()
+            return
+        }
+
+        for (oldIdx, oldEntry) in curtainPageEntries where nextEntries[oldIdx] == nil {
+            oldEntry.layer.contents = nil
+            oldEntry.layer.removeFromSuperlayer()
+        }
+        curtainPageEntries = nextEntries
+        curtain.isHidden = false
         CATransaction.commit()
-        transitionCoverLayers = newEntries.map(\.cover)
+
         transitionCoverSnapshot = firstSnapshot
         isShowingTransitionCover = true
     }
 
-    func hasReadyPDFTiles() -> Bool {
-        guard let root = layer else { return false }
-        var pageCount = 0
-        var totalTiles = 0
-        var readyTiles = 0
-        func walk(_ l: CALayer) {
-            if transitionCoverLayers.contains(where: { $0 === l }) { return }
-            let name = String(describing: type(of: l))
-            if name == "PDFPageLayer" { pageCount += 1 }
-            if name.contains("Tile") {
-                totalTiles += 1
-                if l.contents != nil { readyTiles += 1 }
-            }
-            for sub in l.sublayers ?? [] { walk(sub) }
+    // MARK: Sidebar Slide Curtain (Smooth GPU scaling without PDFKit tile-edge bleed or white strips)
+
+    func beginSidebarCurtain(anchorAtTop: Bool) {
+        guard bounds.width > 10, bounds.height > 10,
+              let curtain = ensureTransitionCurtainLayer() else { return }
+
+        let targets = collectIntersectingPages(preferredPages: [], neighborPadding: 2)
+        guard !targets.isEmpty else { return }
+
+        let backing = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let pageLayers = findPDFPageLayers()
+        let isFlipped = curtain.isGeometryFlipped
+        let pivot = CGPoint(x: bounds.width * 0.5, y: anchorAtTop ? bounds.height : bounds.height * 0.5)
+
+        var rendered: [(index: Int, rect: CGRect, aligned: Bool, image: CGImage, rotationDelta: Int)] = []
+        for target in targets {
+            let matched = matchingPageLayer(for: target.approxRect, in: pageLayers)
+            let rect = matched?.rect ?? target.approxRect
+            guard rect.width > 2, rect.height > 2 else { continue }
+            let pw = max(1, Int((rect.width * backing).rounded()))
+            let ph = max(1, Int((rect.height * backing).rounded()))
+            guard let snap = curtainBitmap(
+                for: target.page,
+                targetPixelWidth: pw,
+                targetPixelHeight: ph,
+                preferFastRotationReuse: false
+            ) else { continue }
+            rendered.append((target.index, rect, matched != nil, snap.image, snap.rotationDelta))
         }
-        walk(root)
-        return pageCount > 0 && totalTiles > 0 && readyTiles == totalTiles
+        guard !rendered.isEmpty else { return }
+
+        transitionCoverTask?.cancel()
+        transitionCoverTask = nil
+        transitionGeneration &+= 1
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        curtain.frame = bounds
+        if let scrollView = documentView?.enclosingScrollView, savedHasHorizontalScroller == nil {
+            savedHasHorizontalScroller = scrollView.hasHorizontalScroller
+            scrollView.hasHorizontalScroller = false
+        }
+        var items: [SidebarCurtainItem] = []
+        var nextEntries: [Int: CurtainPageEntry] = [:]
+        for entry in rendered {
+            let sublayer = curtainPageEntries[entry.index]?.layer ?? makeCurtainPageLayer()
+            if sublayer.superlayer !== curtain { curtain.addSublayer(sublayer) }
+            configureCurtainPageLayer(
+                sublayer,
+                image: entry.image,
+                rotationDelta: entry.rotationDelta,
+                rect: entry.rect,
+                backing: backing,
+                isFlipped: isFlipped
+            )
+            items.append(SidebarCurtainItem(pageIndex: entry.index, layer: sublayer, baseRect: entry.rect))
+            nextEntries[entry.index] = CurtainPageEntry(
+                pageIndex: entry.index,
+                layer: sublayer,
+                alignedToPageLayer: entry.aligned
+            )
+        }
+
+        for (oldIdx, oldEntry) in curtainPageEntries where nextEntries[oldIdx] == nil {
+            oldEntry.layer.contents = nil
+            oldEntry.layer.removeFromSuperlayer()
+        }
+        curtainPageEntries = nextEntries
+        sidebarCurtainItems = items
+        sidebarStartPivot = pivot
+        isSidebarCurtainActive = true
+        curtain.isHidden = false
+        isShowingTransitionCover = true
+        transitionCoverSnapshot = rendered.first?.image
+        CATransaction.commit()
     }
 
-    func scheduleDisplayModeCoverRemoval(minHoldMilliseconds: Int = 50) {
+    /// Smoothly GPU-scales the curtain's captured page artwork (including ±2 incoming neighbors) on
+    /// every frame of the sidebar slide animation without touching `PDFView.scaleFactor` or
+    /// `documentView.layer.transform` — eliminating tile stutter, edge brightening, and white strips.
+    func applyLiveSidebarScale(ratio: CGFloat, anchorAtTop: Bool) {
+        guard ratio.isFinite, ratio > 0.25, ratio < 4.0 else { return }
+        if !isSidebarCurtainActive {
+            beginSidebarCurtain(anchorAtTop: anchorAtTop)
+        }
+        guard let curtain = transitionCurtainLayer else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        curtain.frame = bounds
+        let livePivot = CGPoint(x: bounds.width * 0.5, y: anchorAtTop ? bounds.height : bounds.height * 0.5)
+        for item in sidebarCurtainItems {
+            let scaledW = item.baseRect.width * ratio
+            let scaledH = item.baseRect.height * ratio
+            let dx = (item.baseRect.midX - sidebarStartPivot.x) * ratio
+            let dy = (item.baseRect.midY - sidebarStartPivot.y) * ratio
+            item.layer.position = CGPoint(x: livePivot.x + dx, y: livePivot.y + dy)
+            item.layer.bounds = CGRect(x: 0, y: 0, width: scaledW, height: scaledH)
+        }
+        liveSidebarScaleRatio = ratio
+        CATransaction.commit()
+    }
+
+    /// Ends the live sidebar scaling phase while keeping the curtain visible for the atomic settle swap.
+    func endSidebarCurtainKeepingCover() {
+        if let saved = savedHasHorizontalScroller,
+           let scrollView = documentView?.enclosingScrollView {
+            scrollView.hasHorizontalScroller = saved
+        }
+        savedHasHorizontalScroller = nil
+        sidebarCurtainItems.removeAll()
+        isSidebarCurtainActive = false
+        liveSidebarScaleRatio = 1.0
+    }
+
+    func clearLiveSidebarScale() {
+        let wasActive = isSidebarCurtainActive || liveSidebarScaleRatio != 1.0 || savedHasHorizontalScroller != nil
+        guard wasActive else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let saved = savedHasHorizontalScroller,
+           let scrollView = documentView?.enclosingScrollView {
+            scrollView.hasHorizontalScroller = saved
+        }
+        savedHasHorizontalScroller = nil
+        sidebarCurtainItems.removeAll()
+        isSidebarCurtainActive = false
+        liveSidebarScaleRatio = 1.0
+        CATransaction.commit()
+        clearDisplayModeCover()
+    }
+
+    // MARK: Generic Animation & Per-Visible-Page Readiness Checks
+
+    /// True if ANY `PDFPageLayer` or descendant inside PDFKit's page subtree currently has running
+    /// Core Animation animations (ignoring unrelated scrollbar or curtain layers).
+    func hasRunningPageAnimations() -> Bool {
+        let pageLayers = findPDFPageLayers()
+        func anyAnimating(_ l: CALayer) -> Bool {
+            if let keys = l.animationKeys(), !keys.isEmpty { return true }
+            for sub in l.sublayers ?? [] {
+                if anyAnimating(sub) { return true }
+            }
+            return false
+        }
+        return pageLayers.contains { anyAnimating($0) }
+    }
+
+    /// True only when EVERY visible intersecting page has a materialized `PDFPageLayer` whose tiles
+    /// are all populated (`tileCount > 0 && readyTiles == tileCount`). Prevents an already-ready
+    /// neighboring page from lifting the curtain while another visible page is still blank white.
+    func areVisiblePageLayersReady(preferredPages: [PDFPage] = []) -> Bool {
+        let targets = collectIntersectingPages(preferredPages: preferredPages, neighborPadding: 0)
+        guard !targets.isEmpty else { return false }
+        let pageLayers = findPDFPageLayers()
+        guard !pageLayers.isEmpty else { return false }
+
+        for target in targets {
+            guard let matched = matchingPageLayer(for: target.approxRect, in: pageLayers) else {
+                return false
+            }
+            var totalTiles = 0
+            var readyTiles = 0
+            func walkTiles(_ l: CALayer) {
+                if String(describing: type(of: l)).contains("Tile") {
+                    totalTiles += 1
+                    if l.contents != nil { readyTiles += 1 }
+                }
+                for sub in l.sublayers ?? [] { walkTiles(sub) }
+            }
+            walkTiles(matched.layer)
+            if totalTiles == 0 || readyTiles < totalTiles {
+                return false
+            }
+        }
+        return true
+    }
+
+    func hasReadyPDFTiles() -> Bool {
+        areVisiblePageLayersReady()
+    }
+
+    func scheduleDisplayModeCoverRemoval(
+        minHoldMilliseconds: Int = 50,
+        preferredPages: [PDFPage] = [],
+        preferFastRotationReuse: Bool = false
+    ) {
         guard isShowingTransitionCover else { return }
         transitionCoverTask?.cancel()
+        transitionGeneration &+= 1
+        let expectedGen = transitionGeneration
+        let minHoldSec = Double(max(40, minHoldMilliseconds)) / 1000.0
+        let startTime = CFAbsoluteTimeGetCurrent()
+
         transitionCoverTask = Task { @MainActor [weak self] in
-            // Wait a few frames first so PDFKit's async relayout/tile swap has begun and settled;
-            // the page-only P3 cover is pixel-identical so holding briefly is invisible.
-            try? await Task.sleep(for: .milliseconds(max(50, minHoldMilliseconds)))
-            for _ in 0..<30 {
-                guard let self, !Task.isCancelled else { return }
-                if self.hasReadyPDFTiles() {
-                    self.clearDisplayModeCover()
-                    return
+            var consecutiveReady = 0
+            for _ in 0..<38 {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard let self, !Task.isCancelled, self.transitionGeneration == expectedGen else { return }
+                guard !self.isSidebarCurtainActive else { return }
+
+                // Reconcile visible pages & settled PDFPageLayer rects each frame so late-materialized
+                // pages (e.g. pages 3–4 in Two Pages Continuous) are always covered at 0.00px alignment.
+                self.installTransitionCurtain(
+                    preferredPages: preferredPages,
+                    preferFastRotationReuse: preferFastRotationReuse
+                )
+
+                let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+                if elapsed >= minHoldSec,
+                   !self.hasRunningPageAnimations(),
+                   self.areVisiblePageLayersReady(preferredPages: preferredPages) {
+                    consecutiveReady += 1
+                    if consecutiveReady >= 2 {
+                        self.clearDisplayModeCover()
+                        return
+                    }
+                } else {
+                    consecutiveReady = 0
                 }
-                try? await Task.sleep(for: .milliseconds(20))
             }
-            self?.clearDisplayModeCover()
+            if let self, !Task.isCancelled, self.transitionGeneration == expectedGen {
+                self.clearDisplayModeCover()
+            }
         }
     }
 
     func clearDisplayModeCover() {
         transitionCoverTask?.cancel()
         transitionCoverTask = nil
-        guard isShowingTransitionCover || !transitionCoverLayers.isEmpty || transitionCoverSnapshot != nil else { return }
+        transitionGeneration &+= 1
+        guard isShowingTransitionCover || !curtainPageEntries.isEmpty || transitionCoverSnapshot != nil else { return }
         isShowingTransitionCover = false
         transitionCoverSnapshot = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for cover in transitionCoverLayers {
-            cover.contents = nil
-            cover.removeFromSuperlayer()
+        transitionCurtainLayer?.isHidden = true
+        for entry in curtainPageEntries.values {
+            entry.layer.contents = nil
+            entry.layer.removeFromSuperlayer()
         }
-        transitionCoverLayers.removeAll()
+        curtainPageEntries.removeAll()
         CATransaction.commit()
     }
 
@@ -1489,6 +1807,12 @@ final class AssetPDFView: PDFView {
     override func layout() {
         super.layout()
         pinShortDocumentToTop()
+        if let curtain = transitionCurtainLayer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            curtain.frame = bounds
+            CATransaction.commit()
+        }
         onLayoutScaleUpdated?()
     }
 

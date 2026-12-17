@@ -91,8 +91,8 @@ extension ThumbnailCache {
         if let cached = cacheKeyMemo.value(for: lookup) {
             return cached
         }
-        // SVGs carry their own suffix so pre-v0.5.310 QuickLook copies are replaced by crisp native renders.
-        let version = item.isSVG ? "v2svg" : "v2"
+        // SVGs and PDFs carry version suffixes so older QuickLook / sRGB previews are replaced cleanly.
+        let version = item.isSVG ? "v2svg" : (item.isPDFCompatible ? "v2pdfp3" : "v2")
         let raw = "\(item.id)|\(item.fileSize)|\(mtimeSec)|\(size)|\(version)"
         let digest = SHA256.hash(data: Data(raw.utf8))
         var out: [UInt8] = []

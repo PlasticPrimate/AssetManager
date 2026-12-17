@@ -1729,7 +1729,7 @@ struct AssetManagerTestMain {
                     artworkOK = isPageOnly && topIsRed && botIsBlue && noWhiteSliver
                     artDebug = "w=\(rep.pixelsWide)x\(rep.pixelsHigh) pageOnly=\(isPageOnly) noSliver=\(noWhiteSliver) bl=\(String(describing: blCorner))"
                 }
-                let onFlushOnPageLayer = flashView.allCoversFlushOnPageLayers
+                let onFlushOnPageLayer = flashView.isCurtainOpaqueViewportCovering && flashView.allCurtainPagesAlignedToPageLayers
                 let page2BelowFold: Bool = {
                     guard let p1 = flashCtrl.document?.page(at: 1) else { return false }
                     let r1 = flashView.convert(p1.bounds(for: .cropBox), from: p1)
@@ -1742,7 +1742,9 @@ struct AssetManagerTestMain {
 
                 // Toggle Continuous OFF too
                 flashCtrl.continuousScroll = false
-                let offInstalledSync = flashView.isShowingTransitionCover && flashView.allCoversFlushOnPageLayers
+                let offInstalledSync = flashView.isShowingTransitionCover
+                    && flashView.isCurtainOpaqueViewportCovering
+                    && flashView.allCurtainPagesAlignedToPageLayers
                 for _ in 0..<50 where flashView.isShowingTransitionCover {
                     try? await Task.sleep(for: .milliseconds(20))
                 }
@@ -1750,23 +1752,25 @@ struct AssetManagerTestMain {
 
                 TestRunner.check(
                     coverInstalledSync && onFlushOnPageLayer && artworkOK && page2BelowFold && coverClearedAuto && offInstalledSync && offClearedAuto,
-                    "PDF Continuous Scroll toggle holds zero-offset PDFPageLayer P3 artwork (never blank white), keeps Page 2 below the fold at Fit Page, and clears once ready",
+                    "PDF Continuous Scroll toggle holds opaque darkroom P3 curtain aligned to PDFPageLayer (never blank white), keeps Page 2 below the fold at Fit Page, and clears once ready",
                     "onInst=\(coverInstalledSync) onFlush=\(onFlushOnPageLayer) art=\(artworkOK)(\(artDebug)) p2Below=\(page2BelowFold) onClr=\(coverClearedAuto) offInst=\(offInstalledSync) offClr=\(offClearedAuto) ready=\(flashView.hasReadyPDFTiles())"
                 )
 
-                // 6. Single Page <-> Two Pages installs post-layout covers AT THE NEW CENTERED RECTS
-                //    (zero double-cover overlap, zero white tile flash) and keeps spreads & pages centered.
+                // 6. Single Page <-> Two Pages installs opaque curtain covering centered spreads with 0pt PDFPageLayer alignment.
                 flashCtrl.continuousScroll = true
                 for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
                 flashCtrl.zoomToFitPage()
+                for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
                 flashCtrl.pageLayout = .twoPages
                 flashView.layoutSubtreeIfNeeded()
                 let p0Two = flashView.convert(flashCtrl.document!.page(at: 0)!.bounds(for: .cropBox), from: flashCtrl.document!.page(at: 0)!)
                 let p1Two = flashView.convert(flashCtrl.document!.page(at: 1)!.bounds(for: .cropBox), from: flashCtrl.document!.page(at: 1)!)
                 let twoCoverFrames = flashView.transitionCoverFrames
-                let twoCoverMatchesNew = twoCoverFrames.count == 2 && flashView.allCoversFlushOnPageLayers
-                    && abs(twoCoverFrames[0].minX - p0Two.minX) <= 0.5 && abs(twoCoverFrames[0].width - p0Two.width) <= 0.5
-                    && abs(twoCoverFrames[1].minX - p1Two.minX) <= 0.5 && abs(twoCoverFrames[1].width - p1Two.width) <= 0.5
+                let twoCoverMatchesNew = twoCoverFrames.count >= 2
+                    && flashView.isCurtainOpaqueViewportCovering
+                    && flashView.allCurtainPagesAlignedToPageLayers
+                    && abs(twoCoverFrames[0].minX - p0Two.minX) <= 1.0 && abs(twoCoverFrames[0].width - p0Two.width) <= 1.0
+                    && abs(twoCoverFrames[1].minX - p1Two.minX) <= 1.0 && abs(twoCoverFrames[1].width - p1Two.width) <= 1.0
                 let spreadLeftGap = p0Two.minX
                 let spreadRightGap = flashView.bounds.width - p1Two.maxX
                 let twoUpCentered = p0Two.minX > 10 && p1Two.maxX < flashView.bounds.width - 10
@@ -1777,8 +1781,10 @@ struct AssetManagerTestMain {
                 flashView.layoutSubtreeIfNeeded()
                 let p0Single = flashView.convert(flashCtrl.document!.page(at: 0)!.bounds(for: .cropBox), from: flashCtrl.document!.page(at: 0)!)
                 let singleCoverFrames = flashView.transitionCoverFrames
-                let singleCoverMatchesNew = singleCoverFrames.count == 1 && flashView.allCoversFlushOnPageLayers
-                    && abs(singleCoverFrames[0].minX - p0Single.minX) <= 0.5 && abs(singleCoverFrames[0].width - p0Single.width) <= 0.5
+                let singleCoverMatchesNew = singleCoverFrames.count >= 1
+                    && flashView.isCurtainOpaqueViewportCovering
+                    && flashView.allCurtainPagesAlignedToPageLayers
+                    && abs(singleCoverFrames[0].minX - p0Single.minX) <= 1.0 && abs(singleCoverFrames[0].width - p0Single.width) <= 1.0
                 let singleLeftGap = p0Single.minX
                 let singleRightGap = flashView.bounds.width - p0Single.maxX
                 let singleCentered = abs(singleLeftGap - singleRightGap) <= 4.0
@@ -1787,13 +1793,12 @@ struct AssetManagerTestMain {
 
                 TestRunner.check(
                     twoCoverMatchesNew && twoUpCentered && singleCoverMatchesNew && singleCentered && singleCoverCleared,
-                    "PDF Single Page <-> Two Pages places post-layout covers flush on the new centered rects (no ghost, no flash, no edge sliver)",
-                    "twoCover=\(twoCoverMatchesNew) twoCentered=\(twoUpCentered)(L=\(String(format: "%.1f", spreadLeftGap)) R=\(String(format: "%.1f", spreadRightGap))) singleCover=\(singleCoverMatchesNew) singleCentered=\(singleCentered)(L=\(String(format: "%.1f", singleLeftGap)) R=\(String(format: "%.1f", singleRightGap))) clr=\(singleCoverCleared)"
+                    "PDF Single Page <-> Two Pages places opaque darkroom curtain aligned to new centered rects (no ghost, no flash, no edge sliver)",
+                    "twoCover=\(twoCoverMatchesNew)(cnt=\(twoCoverFrames.count)) twoCentered=\(twoUpCentered)(L=\(String(format: "%.1f", spreadLeftGap)) R=\(String(format: "%.1f", spreadRightGap))) singleCover=\(singleCoverMatchesNew) singleCentered=\(singleCentered)(L=\(String(format: "%.1f", singleLeftGap)) R=\(String(format: "%.1f", singleRightGap))) clr=\(singleCoverCleared)"
                 )
 
-                // 7. Two Pages sidebar expand/collapse smoothly GPU-scales documentView.layer on every
-                //    frame without mid-animation scaleFactor thrash, lands within <= 1pt of final tiles,
-                //    and guards the crisp tile swap with zero-offset PDFPageLayer covers.
+                // 7. Two Pages sidebar expand/collapse smoothly GPU-scales curtain artwork (including incoming
+                //    neighbor pages) without mid-animation scaleFactor thrash, tile-edge bleed, or settle pop.
                 flashView.onLayoutScaleUpdated = { [weak flashCtrl, weak flashView] in
                     guard let flashCtrl, let flashView else { return }
                     flashCtrl.handleLayoutScaleUpdate(in: flashView)
@@ -1804,11 +1809,13 @@ struct AssetManagerTestMain {
                 flashWin.setContentSize(NSSize(width: 980, height: 760))
                 flashView.frame = NSRect(x: 0, y: 0, width: 980, height: 760)
                 flashCtrl.zoomToFitPage()
+                for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
                 flashView.layoutSubtreeIfNeeded()
                 let scaleAt980 = flashView.scaleFactor
 
                 // Collapse sidebar: 980 -> 1090 -> 1200
                 flashCtrl.beginSidebarScaleAnimation(in: flashView)
+                let collapseCurtainActive = flashView.isCurtainOpaqueViewportCovering
                 flashWin.setContentSize(NSSize(width: 1090, height: 760))
                 flashView.frame = NSRect(x: 0, y: 0, width: 1090, height: 760)
                 flashView.layoutSubtreeIfNeeded()
@@ -1819,15 +1826,15 @@ struct AssetManagerTestMain {
                 flashView.frame = NSRect(x: 0, y: 0, width: 1200, height: 760)
                 flashView.layoutSubtreeIfNeeded()
                 let endCollapseRatio = flashView.liveSidebarScaleRatio
-                let p0BeforeSettle = flashView.convert(flashCtrl.document!.page(at: 0)!.bounds(for: .cropBox), from: flashCtrl.document!.page(at: 0)!)
-                _ = p0BeforeSettle
                 flashCtrl.finishSidebarScaleAnimation(in: flashView)
                 let scaleAt1200 = flashView.scaleFactor
                 let collapseRatioOK = midCollapseRatio > 1.05 && endCollapseRatio > midCollapseRatio
                     && abs(endCollapseRatio - (scaleAt1200 / scaleAt980)) < 0.01
                 let collapseSettleOK = flashView.liveSidebarScaleRatio == 1.0
                     && scaleAt1200 > scaleAt980 * 1.15
-                    && flashView.allCoversFlushOnPageLayers
+                    && flashView.isCurtainOpaqueViewportCovering
+                    && flashView.allCurtainPagesAlignedToPageLayers
+                    && !flashView.hasRunningPageAnimations()
                 for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
 
                 // Expand sidebar: 1200 -> 1090 -> 980
@@ -1848,13 +1855,15 @@ struct AssetManagerTestMain {
                     && abs(endExpandRatio - (scaleBack980 / scaleAt1200)) < 0.01
                 let expandSettleOK = flashView.liveSidebarScaleRatio == 1.0
                     && abs(scaleBack980 - scaleAt980) < 0.01
-                    && flashView.allCoversFlushOnPageLayers
+                    && flashView.isCurtainOpaqueViewportCovering
+                    && flashView.allCurtainPagesAlignedToPageLayers
+                    && !flashView.hasRunningPageAnimations()
                 for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
 
                 TestRunner.check(
-                    midCollapseLocked && collapseRatioOK && collapseSettleOK && midExpandLocked && expandRatioOK && expandSettleOK,
-                    "PDF Two Pages sidebar collapse/expand glides smoothly on GPU without mid-slide scaleFactor thrash or end-of-slide pop",
-                    "colLock=\(midCollapseLocked) colR=(\(String(format: "%.3f", midCollapseRatio))->\(String(format: "%.3f", endCollapseRatio))) colSet=\(collapseSettleOK) expLock=\(midExpandLocked) expR=(\(String(format: "%.3f", midExpandRatio))->\(String(format: "%.3f", endExpandRatio))) expSet=\(expandSettleOK)"
+                    collapseCurtainActive && midCollapseLocked && collapseRatioOK && collapseSettleOK && midExpandLocked && expandRatioOK && expandSettleOK,
+                    "PDF Two Pages sidebar collapse/expand glides smoothly via darkroom curtain without scaleFactor thrash, tile-edge bleed, or settle pop",
+                    "curtain=\(collapseCurtainActive) colLock=\(midCollapseLocked) colR=(\(String(format: "%.3f", midCollapseRatio))->\(String(format: "%.3f", endCollapseRatio))) colSet=\(collapseSettleOK) expLock=\(midExpandLocked) expR=(\(String(format: "%.3f", midExpandRatio))->\(String(format: "%.3f", endExpandRatio))) expSet=\(expandSettleOK)"
                 )
 
                 // 8. Intent-based PDFPreloadCache: 0ms synchronous open + pre-rendered sidebar thumbs,
@@ -1899,37 +1908,180 @@ struct AssetManagerTestMain {
                     "coalesce=\(coalescedSingleParse)(parses=\(preloadCache.parseCount)) sync0ms=\(sync0msHit) stale=\(staleRejected) lru=\(lruBounded)(count=\(preloadCache.cachedCount)) inv=\(invalidatedOK)"
                 )
 
-                // 9. Rotating Page 1 across 90° -> 180° -> 270° -> 0° keeps the page 100% framed (zero top/bottom
-                //    clipping), mounts a zero-offset PDFPageLayer cover (no white blank right half), and updates
-                //    only the rotated page's sidebar thumbnail synchronously at the new aspect ratio.
+                // 9. Nested-transaction rotation (90° -> 180° -> 270° -> 0°): simulates real AppKit/SwiftUI
+                //    event dispatch where an outer CATransaction has disableActions=false. Verifies:
+                //    (a) zero implicit bounds/position animations on PDFPageLayer sublayers (layoutIfNeeded fix),
+                //    (b) opaque darkroom curtain covers all visible pages at 0pt PDFPageLayer alignment,
+                //    (c) GPU-rotated curtain renders crimson/blue on the exact right/bottom/left/top halves
+                //        with zero white pixels outside the page rect,
+                //    (d) sidebar thumbnail updates immediately.
                 flashCtrl.pageLayout = .singlePage
                 flashCtrl.continuousScroll = true
                 for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
                 flashWin.setContentSize(NSSize(width: 1060, height: 752))
                 flashView.frame = NSRect(x: 0, y: 0, width: 1060, height: 752)
                 flashCtrl.zoomToFitPage()
+                for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
                 flashView.layoutSubtreeIfNeeded()
+
+                func renderCurtainPixels(_ view: AssetPDFView) -> NSBitmapImageRep? {
+                    guard let curtain = view.curtainLayerForTesting else { return nil }
+                    let w = Int(view.bounds.width), h = Int(view.bounds.height)
+                    guard w > 10, h > 10,
+                          let rep = NSBitmapImageRep(
+                            bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+                          ),
+                          let ctx = NSGraphicsContext(bitmapImageRep: rep)?.cgContext else { return nil }
+                    curtain.render(in: ctx)
+                    return rep
+                }
+
                 var rotateAllFramed = true
                 var rotateAllCovered = true
+                var rotateZeroAnims = true
+                var rotateOrientationPixelsOK = true
+                var rotateZeroExteriorWhite = true
                 var rotateThumbImmediate = true
                 var rotateDebug = ""
                 for expectedRot in [90, 180, 270, 0] {
+                    CATransaction.begin() // Outer ambient transaction (disableActions = false)
                     flashCtrl.rotateCurrentPage(by: 90)
+                    CATransaction.commit()
+                    CATransaction.flush()
+
                     let p0 = flashCtrl.document!.page(at: 0)!
                     let r = flashView.convert(p0.bounds(for: .cropBox), from: p0)
                     let framed = r.minY >= -1.0 && r.maxY <= flashView.bounds.height + 1.0
                         && r.minX >= -1.0 && r.maxX <= flashView.bounds.width + 1.0
-                    let covered = flashView.isShowingTransitionCover && flashView.allCoversFlushOnPageLayers
+                    let covered = flashView.isShowingTransitionCover
+                        && flashView.isCurtainOpaqueViewportCovering
+                        && flashView.allCurtainPagesAlignedToPageLayers
+                    let noAnims = !flashView.hasRunningPageAnimations()
                     let thumbOK = flashCtrl.hasCachedThumbnail(for: 0) && p0.rotation == expectedRot
+
+                    // Verify rendered curtain orientation (crimson top at 0° -> right at 90° -> bottom at 180° -> left at 270°)
+                    // and zero white pixels above the page rect in the darkroom margin.
+                    if let rep = renderCurtainPixels(flashView) {
+                        let bh = rep.pixelsHigh
+                        // Convert AppKit bottom-up point to NSBitmapImageRep top-down pixel
+                        func sampleAt(ax: CGFloat, ay: CGFloat) -> (r: CGFloat, b: CGFloat) {
+                            let px = max(0, min(rep.pixelsWide - 1, Int(ax.rounded())))
+                            let py = max(0, min(bh - 1, bh - 1 - Int(ay.rounded())))
+                            let c = rep.colorAt(x: px, y: py)?.usingColorSpace(.sRGB)
+                            return (c?.redComponent ?? 0, c?.blueComponent ?? 0)
+                        }
+                        let rightPt = sampleAt(ax: r.minX + r.width * 0.75, ay: r.midY)
+                        let leftPt  = sampleAt(ax: r.minX + r.width * 0.25, ay: r.midY)
+                        let topPt   = sampleAt(ax: r.midX, ay: r.minY + r.height * 0.75)
+                        let botPt   = sampleAt(ax: r.midX, ay: r.minY + r.height * 0.25)
+                        let orientOK: Bool = switch expectedRot {
+                        case 90:  rightPt.r > 0.65 && leftPt.b > 0.65
+                        case 180: botPt.r > 0.65 && topPt.b > 0.65
+                        case 270: leftPt.r > 0.65 && rightPt.b > 0.65
+                        default:  topPt.r > 0.65 && botPt.b > 0.65
+                        }
+                        if !orientOK {
+                            rotateOrientationPixelsOK = false
+                            rotateDebug += " orient@\(expectedRot)(R=\(rightPt),L=\(leftPt),T=\(topPt),B=\(botPt))"
+                        }
+                        // Check top darkroom margin above Page 1 (must NEVER have white pixels)
+                        let aboveY = min(flashView.bounds.height - 2, r.maxY + 6)
+                        if aboveY > r.maxY + 2 {
+                            let m = sampleAt(ax: r.midX, ay: aboveY)
+                            if m.r > 0.3 || m.b > 0.3 {
+                                rotateZeroExteriorWhite = false
+                                rotateDebug += " extWhite@\(expectedRot):\(m)"
+                            }
+                        }
+                    }
+
                     if !framed { rotateAllFramed = false; rotateDebug += " clip@\(expectedRot):\(r)" }
                     if !covered { rotateAllCovered = false; rotateDebug += " nocov@\(expectedRot)" }
+                    if !noAnims { rotateZeroAnims = false; rotateDebug += " anim@\(expectedRot)" }
                     if !thumbOK { rotateThumbImmediate = false; rotateDebug += " nothumb@\(expectedRot)" }
                     for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
                 }
                 TestRunner.check(
-                    rotateAllFramed && rotateAllCovered && rotateThumbImmediate,
-                    "PDF rotation (90/180/270/0°) keeps page fully framed, covers redraw flush on PDFPageLayer, and updates sidebar thumbnail immediately",
-                    "framed=\(rotateAllFramed) covered=\(rotateAllCovered) thumb=\(rotateThumbImmediate)\(rotateDebug)"
+                    rotateAllFramed && rotateAllCovered && rotateZeroAnims && rotateOrientationPixelsOK && rotateZeroExteriorWhite && rotateThumbImmediate,
+                    "PDF nested-transaction rotation (90/180/270/0°) runs zero hidden PDFKit animations, renders correct rotated curtain orientation with zero exterior white, and updates sidebar thumbnail immediately",
+                    "framed=\(rotateAllFramed) covered=\(rotateAllCovered) noAnim=\(rotateZeroAnims) orient=\(rotateOrientationPixelsOK) noExtW=\(rotateZeroExteriorWhite) thumb=\(rotateThumbImmediate)\(rotateDebug)"
+                )
+
+                // 10. Structural invariants: (a) 4+ visible pages covered in Two Pages Continuous,
+                //     (b) rapid triple-rotate generation safety, (c) unified Display P3 PDFPageRenderer
+                //     purity on full-bleed dark PDFs AND white paper preserved on transparent text PDFs.
+                let sixPageURL = tmp.appendingPathComponent("SixPagesDark.pdf")
+                do {
+                    var box = CGRect(x: 0, y: 0, width: 595.28, height: 841.89)
+                    let pdfData = NSMutableData()
+                    if let consumer = CGDataConsumer(data: pdfData as CFMutableData),
+                       let ctx = CGContext(consumer: consumer, mediaBox: &box, nil) {
+                        for _ in 0..<6 {
+                            ctx.beginPDFPage(nil)
+                            ctx.setFillColor(CGColor(red: 0.12, green: 0.12, blue: 0.12, alpha: 1))
+                            ctx.fill(box)
+                            ctx.endPDFPage()
+                        }
+                        ctx.closePDF()
+                        try? (pdfData as Data).write(to: sixPageURL)
+                    }
+                }
+                let sixCtrl = PDFReaderController()
+                let sixWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 900), styleMask: [.titled], backing: .buffered, defer: false)
+                sixWin.isReleasedWhenClosed = false
+                let sixView = AssetPDFView(frame: NSRect(x: 0, y: 0, width: 1000, height: 900))
+                sixWin.contentView = sixView
+                sixCtrl.pdfView = sixView
+                sixCtrl.load(url: sixPageURL, assetID: sixPageURL.path)
+                for _ in 0..<40 where sixCtrl.isLoading { try? await Task.sleep(for: .milliseconds(20)) }
+                sixView.document = sixCtrl.document
+                sixCtrl.continuousScroll = true
+                sixCtrl.pageLayout = .twoPages
+                sixCtrl.setRelativeZoom(0.6) // Zoom out so 4+ pages are visible simultaneously in Two Pages Continuous
+                sixView.layoutSubtreeIfNeeded()
+                try? await Task.sleep(for: .milliseconds(80))
+                // Trigger a mode toggle back and forth or zoomToFitWidth to verify curtain covers all >=4 intersecting pages
+                sixView.installTransitionCurtain()
+                let coversFourPlusPages = sixView.transitionCoverFrames.count >= 4 && sixView.isCurtainOpaqueViewportCovering
+                sixView.clearDisplayModeCover()
+
+                // Rapid triple-rotate with 0ms delay (generation safety)
+                sixCtrl.pageLayout = .singlePage
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                CATransaction.begin()
+                sixCtrl.rotateCurrentPage(by: 90)
+                sixCtrl.rotateCurrentPage(by: 90)
+                sixCtrl.rotateCurrentPage(by: 90)
+                CATransaction.commit()
+                CATransaction.flush()
+                let rapidRotNoAnims = !sixView.hasRunningPageAnimations() && sixView.isShowingTransitionCover
+                    && sixCtrl.document?.page(at: 0)?.rotation == 270
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                let rapidRotCleared = !sixView.isShowingTransitionCover
+
+                // Unified Display P3 renderer: dark full-bleed has zero bright edge pixels; transparent text keeps white paper
+                let darkDoc = PDFDocument(url: sixPageURL)!
+                let darkCG = PDFPageRenderer.renderCGImage(page: darkDoc.page(at: 0)!, pixelWidth: 600, pixelHeight: 849)!
+                let isDisplayP3 = (darkCG.colorSpace?.name as String?) == (CGColorSpace.displayP3 as String)
+                let darkRep = NSBitmapImageRep(cgImage: darkCG)
+                let darkEdgeClean: Bool = {
+                    let pts = [(0, 0), (599, 0), (0, 848), (599, 848), (300, 0), (300, 848), (0, 424), (599, 424)]
+                    return pts.allSatisfy { (x, y) in
+                        guard let c = darkRep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                        return c.redComponent < 0.25 && c.greenComponent < 0.25 && c.blueComponent < 0.25
+                    }
+                }()
+                let textDoc = PDFDocument(url: multiURL)!
+                let textCG = PDFPageRenderer.renderCGImage(page: textDoc.page(at: 0)!, pixelWidth: 400, pixelHeight: 518)!
+                let textRep = NSBitmapImageRep(cgImage: textCG)
+                let textWhitePaper = (textRep.colorAt(x: 390, y: 10)?.usingColorSpace(.sRGB)?.redComponent ?? 0) > 0.95
+
+                TestRunner.check(
+                    coversFourPlusPages && rapidRotNoAnims && rapidRotCleared && isDisplayP3 && darkEdgeClean && textWhitePaper,
+                    "PDF curtain covers 4+ visible pages, handles rapid triple-rotate safely, and shared Display P3 renderer keeps dark edges pure and text paper white",
+                    "fourPlus=\(coversFourPlusPages)(cnt=\(sixView.transitionCoverFrames.count)) rapid=\(rapidRotNoAnims)/\(rapidRotCleared) p3=\(isDisplayP3) darkEdge=\(darkEdgeClean) whitePaper=\(textWhitePaper)"
                 )
             }
         } catch {

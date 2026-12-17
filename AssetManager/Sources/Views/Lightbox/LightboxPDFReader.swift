@@ -1498,20 +1498,7 @@ struct LightboxPDFViewModeOverlay: View {
 
             dropdownDivider
 
-            StudioDropdownRow(title: "Continuous Scroll", isSelected: controller.continuousScroll) {
-                controller.continuousScroll.toggle()
-            }
-
-            StudioDropdownRow(
-                title: "Cover Page",
-                subtitle: controller.pageLayout.isTwoUp ? nil : "Two-page view",
-                isSelected: controller.displaysAsBook && controller.pageLayout.isTwoUp
-            ) {
-                guard controller.pageLayout.isTwoUp else { return }
-                controller.displaysAsBook.toggle()
-            }
-            .disabled(!controller.pageLayout.isTwoUp)
-            .opacity(controller.pageLayout.isTwoUp ? 1 : 0.45)
+            PDFMenuSwitchRow(title: "Continuous Scroll", isOn: $controller.continuousScroll)
 
             dropdownDivider
 
@@ -1551,5 +1538,35 @@ struct LightboxPDFViewModeOverlay: View {
         withAnimation(StudioDropdownMotion.animation) {
             controller.isViewModeMenuOpen = false
         }
+    }
+}
+
+private struct PDFMenuSwitchRow: View {
+    let title: String
+    @Binding var isOn: Bool
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(StudioTheme.ui(12.5, weight: .regular))
+                .foregroundStyle(isHovered || isOn ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+            Spacer(minLength: 8)
+            Toggle("", isOn: $isOn)
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.mini)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                .fill(isHovered ? StudioTheme.bgSurfaceHover : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            isOn.toggle()
+        }
+        .onHover { isHovered = $0 }
     }
 }

@@ -539,17 +539,21 @@ final class PDFReaderController {
         if pendingInitialScrollToTop {
             pendingInitialScrollToTop = false
             scrollToTopOfFirstPage(in: pdfView)
-        } else {
-            syncContinuousTopInset(in: pdfView, scrollToTop: false)
         }
     }
 
     private func scrollToTopOfFirstPage(in pdfView: AssetPDFView) {
         guard let first = document?.page(at: 0) else { return }
+        clearScrollTopInset(in: pdfView)
         if continuousScroll {
-            syncContinuousTopInset(in: pdfView, scrollToTop: true)
+            // Preview-style: land at the very top of the document in one synchronous step, so Page 1
+            // sits under PDFKit's own small page-break margin with nothing to scroll into above it.
+            if let docView = pdfView.documentView {
+                let visible = docView.visibleRect
+                let topY = docView.isFlipped ? docView.bounds.minY : docView.bounds.maxY - visible.height
+                docView.scroll(NSPoint(x: visible.origin.x, y: topY))
+            }
         } else {
-            syncContinuousTopInset(in: pdfView, scrollToTop: false)
             if pdfView.currentPage !== first {
                 pdfView.go(to: first)
             }
@@ -559,49 +563,14 @@ final class PDFReaderController {
         currentPageSizePoints = Self.rotatedPageSize(for: first)
     }
 
-    /// Keeps Page 1 (and Two-Pages Spread 1|2) vertically centered at the exact same screen Y in
-    /// Continuous Scroll as in non-continuous mode, so toggling Continuous Scroll never shifts Page 1.
-    fileprivate func syncContinuousTopInset(in pdfView: AssetPDFView, scrollToTop: Bool) {
-        guard let first = document?.page(at: 0),
-              let scrollView = pdfView.documentView?.enclosingScrollView,
-              let docView = scrollView.documentView else { return }
-        scrollView.automaticallyAdjustsContentInsets = false
-        let isCont = (pdfView.displayMode == .singlePageContinuous || pdfView.displayMode == .twoUpContinuous)
-        guard isCont else {
-            if scrollView.contentInsets.top != 0 {
-                scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
-            }
-            return
-        }
-        let pageSize = Self.rotatedPageSize(for: first)
-        let renderedPageH = pageSize.height * pdfView.scaleFactor
-        let desiredTopGap = max(14, (pdfView.bounds.height - renderedPageH) * 0.5)
-        let savedClipOrigin = scrollView.contentView.bounds.origin
-        let savedTopInset = scrollView.contentInsets.top
-
-        // Measure natural un-inset top gap of Page 1 when scrolled to y = 0.
-        if scrollToTop {
+    /// Continuous Scroll uses no extra top inset (owner chose Apple Preview's behavior). An older
+    /// centering inset left a large scrollable blank area above the cover and flashed black on toggle.
+    fileprivate func clearScrollTopInset(in pdfView: AssetPDFView) {
+        guard let scrollView = pdfView.documentView?.enclosingScrollView else { return }
+        if scrollView.automaticallyAdjustsContentInsets { scrollView.automaticallyAdjustsContentInsets = false }
+        let insets = scrollView.contentInsets
+        if insets.top != 0 || insets.left != 0 || insets.bottom != 0 || insets.right != 0 {
             scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
-            docView.scroll(NSPoint(x: docView.visibleRect.origin.x, y: 0))
-            let r0Base = pdfView.convert(first.bounds(for: .cropBox), from: first)
-            let baseTopGap = pdfView.bounds.height - r0Base.maxY
-            let extraInset = max(0, desiredTopGap - baseTopGap)
-            scrollView.contentInsets = NSEdgeInsets(top: extraInset, left: 0, bottom: 0, right: 0)
-            let targetY = -extraInset / max(0.01, scrollView.magnification)
-            scrollView.contentView.scroll(to: NSPoint(x: scrollView.contentView.bounds.origin.x, y: targetY))
-            scrollView.reflectScrolledClipView(scrollView.contentView)
-        } else {
-            // Recompute inset without disturbing the user's current scroll position mid-document.
-            let extraInset = max(0, desiredTopGap - 14)
-            if abs(savedTopInset - extraInset) > 0.5 {
-                let wasAtTop = abs(savedClipOrigin.y - (-savedTopInset / max(0.01, scrollView.magnification))) < 2.0
-                scrollView.contentInsets = NSEdgeInsets(top: extraInset, left: 0, bottom: 0, right: 0)
-                if wasAtTop {
-                    let targetY = -extraInset / max(0.01, scrollView.magnification)
-                    scrollView.contentView.scroll(to: NSPoint(x: savedClipOrigin.x, y: targetY))
-                    scrollView.reflectScrolledClipView(scrollView.contentView)
-                }
-            }
         }
     }
 
@@ -631,7 +600,7 @@ final class PDFReaderController {
         if onFirstSpread {
             scrollToTopOfFirstPage(in: pdfView)
         } else {
-            syncContinuousTopInset(in: pdfView, scrollToTop: false)
+            clearScrollTopInset(in: pdfView)
             if let anchorPage {
                 pdfView.go(to: anchorPage)
             }

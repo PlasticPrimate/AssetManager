@@ -79,7 +79,7 @@ for f in $staged; do
     */WindowChrome.swift|*/LoadingViews.swift)
       echo "⚠️  $f is an owner-signed-off area (traffic lights / loading screen). Confirm the owner asked for this change." >&2
       ;;
-    */HeroZoom.swift|*/ThumbnailCache.swift|*/MicroThumbnailStore.swift|*/PreviewLoader.swift|*/CatalogStore.swift|*/BoardSync.swift|*/GridScroller.swift|*/GridScroller+Transitions.swift|*/AssetGalleryLayout.swift|*/LightboxMediaViews.swift)
+    */HeroZoom.swift|*/ThumbnailCache.swift|*/ThumbnailCache+*.swift|*/ThumbnailCacheSupport.swift|*/MicroThumbnailStore.swift|*/PreviewLoader.swift|*/CatalogStore.swift|*/BoardSync.swift|*/GridScroller.swift|*/GridScroller+Transitions.swift|*/AssetGalleryLayout.swift|*/LightboxMediaViews.swift)
       [ -z "$core_hit" ] && core_hit="$f"
       ;;
   esac

@@ -182,6 +182,12 @@ struct InspectorView: View {
                                 }
                             } else {
                                 metaRow("Dimensions", asset.dimensionsText)
+                                if asset.isAnimated, let frames = asset.frameCount {
+                                    metaRow("Frames", "\(frames)")
+                                    if let length = asset.formattedAnimationDuration {
+                                        metaRow("Duration", length)
+                                    }
+                                }
                             }
                             metaRow("File Size", asset.formattedSize)
                             metaRow("Format", asset.fileExtension.uppercased())

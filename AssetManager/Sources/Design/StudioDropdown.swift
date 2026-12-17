@@ -79,6 +79,7 @@ struct StudioDropdownTrigger: View {
 /// One option row inside a `StudioDropdownOverlay` — identical look & hover feel to `ToolbarMenuRow`.
 struct StudioDropdownRow: View {
     let title: String
+    var icon: String? = nil
     var subtitle: String? = nil
     let isSelected: Bool
     let action: () -> Void
@@ -88,6 +89,12 @@ struct StudioDropdownRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(isSelected || isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                        .frame(width: 16, alignment: .center)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(StudioTheme.ui(12.5, weight: isSelected ? .medium : .regular))

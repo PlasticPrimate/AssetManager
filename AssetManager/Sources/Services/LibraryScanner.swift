@@ -35,7 +35,7 @@ enum LibraryScanner {
     }
 
     static let supportedExtensions: Set<String> = [
-        "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp", "avif",
+        "jpg", "jpeg", "png", "apng", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp", "avif",
         "jxl", "exr", "hdr", "ico", "icns",
         "dng", "cr2", "cr3", "nef", "arw", "raf", "raw", "orf", "rw2", "pef", "srw", "crw",
         "mp4", "mov", "m4v", "mkv", "webm",
@@ -601,7 +601,11 @@ enum LibraryScanner {
                cached.fileSize == entry.size,
                abs(cached.dateModified.timeIntervalSince(entry.modDate)) < 1.0,
                (cached.mediaType != .video || cached.pixelWidth != nil || cached.metadataProbed == true),
-               (!cached.isPDF || cached.pixelWidth != nil || cached.metadataProbed == true) {
+               (!cached.isPDF || cached.pixelWidth != nil || cached.metadataProbed == true),
+               // Pre-v0.5.310 catalogs stored SVGs as `.design` with no size: re-probe them once.
+               (!cached.isSVG || (cached.mediaType == .image && cached.metadataProbed == true)),
+               // Catalogs from before animation support have no frame count: re-probe GIF/WebP once for animation.
+               !Self.needsAnimationProbe(cached) {
                 scannedAssets.append(cached)
                 readDone += 1
                 cachedReused += 1
@@ -641,8 +645,22 @@ enum LibraryScanner {
                         var h: Int?
                         var duration: Double?
                         var pageCount: Int?
+                        var frameCount: Int?
                         var probed: Bool? = nil
-                        if mediaType == .image, let dims = readImageDimensions(url: entry.url) {
+                        if entry.ext == "svg" {
+                            probed = true
+                            if let dims = SVGRenderer.dimensions(url: entry.url) {
+                                w = dims.width
+                                h = dims.height
+                            }
+                        } else if mediaType == .image, AnimatedImage.candidateExtensions.contains(entry.ext) {
+                            if let anim = readAnimatableImageMetadata(url: entry.url) {
+                                w = anim.width
+                                h = anim.height
+                                frameCount = anim.frameCount
+                                if anim.frameCount > 1 { duration = anim.duration }
+                            }
+                        } else if mediaType == .image, let dims = readImageDimensions(url: entry.url) {
                             w = dims.width
                             h = dims.height
                         } else if mediaType == .video {
@@ -674,6 +692,7 @@ enum LibraryScanner {
                             pixelHeight: h,
                             durationSeconds: duration,
                             pageCount: pageCount,
+                            frameCount: frameCount,
                             sourceURL: sidecar?.url,
                             sourceTool: sidecar?.tool,
                             metadataProbed: probed,
@@ -793,6 +812,24 @@ enum LibraryScanner {
         let h = Int(rawH.rounded())
         guard w > 0, h > 0 else { return nil }
         return (w, h, pages)
+    }
+
+    /// GIF/WebP entries from catalogs made before animation support (no frame count yet).
+    nonisolated static func needsAnimationProbe(_ item: AssetItem) -> Bool {
+        item.mediaType == .image && item.frameCount == nil
+            && AnimatedImage.reprobeExtensions.contains(item.fileExtension.lowercased())
+    }
+
+    /// Size plus frame count and loop length from one ImageIO source (no pixels decoded).
+    nonisolated static func readAnimatableImageMetadata(url: URL) -> (width: Int, height: Int, frameCount: Int, duration: Double)? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let pw = props[kCGImagePropertyPixelWidth] as? Int,
+              let ph = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
+        let info = AnimatedImage.probe(source: src)
+        let (w, h) = orientation >= 5 && orientation <= 8 ? (ph, pw) : (pw, ph)
+        return (w, h, info?.frameCount ?? 1, info?.totalDuration ?? 0)
     }
 
     private static func readImageDimensions(url: URL) -> (width: Int, height: Int)? {

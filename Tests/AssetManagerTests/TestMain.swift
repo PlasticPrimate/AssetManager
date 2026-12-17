@@ -3,6 +3,8 @@ import CoreText
 import PDFKit
 import SwiftUI
 import Foundation
+import ImageIO
+import SQLite3
 
 // Permanent offline safety-net test suite for AssetManager (synthetic/isolated data only; zero NAS access).
 // Run via: ./scripts/test.sh
@@ -34,6 +36,8 @@ struct AssetManagerTestMain {
         await runDataSafetyAndScannerTests()
         await runViewerAndHeroZoomTests()
         await runFormatAndPDFReaderTests()
+        await runVectorSVGTests()
+        await runAnimatedImageTests()
         await runLoaderCacheAndBoardSyncTests()
 
         print("\nSummary: \(TestRunner.passed) passed, \(TestRunner.failed) failed")
@@ -733,6 +737,483 @@ struct AssetManagerTestMain {
         }
     }
 
+    // MARK: - Animated GIF / WebP / APNG Tests
+    // No WebP encoder ships with macOS (ImageIO reads WebP but can't write it), so WebP is covered only
+    // through the shared code paths; GIF and APNG files are generated synthetically below.
+
+    /// Writes a synthetic animation (solid color per frame) with the given per-frame delays.
+    private static func writeSyntheticAnimation(to url: URL, type: String, delays: [Double], size: Int = 64) -> Bool {
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, type as CFString, delays.count, nil) else { return false }
+        let isGIF = type == "com.compuserve.gif"
+        let fileProps: [CFString: Any] = isGIF
+            ? [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]]
+            : [kCGImagePropertyPNGDictionary: [kCGImagePropertyAPNGLoopCount: 0]]
+        CGImageDestinationSetProperties(dest, fileProps as CFDictionary)
+        for (i, delay) in delays.enumerated() {
+            guard let ctx = CGContext(
+                data: nil, width: size, height: size * 3 / 4, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            let hue = CGFloat(i) / CGFloat(max(1, delays.count))
+            ctx.setFillColor(NSColor(hue: hue, saturation: 0.8, brightness: 0.9, alpha: 1).cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: size, height: size * 3 / 4))
+            guard let img = ctx.makeImage() else { return false }
+            let frameProps: [CFString: Any] = isGIF
+                ? [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay, kCGImagePropertyGIFUnclampedDelayTime: delay]]
+                : [kCGImagePropertyPNGDictionary: [kCGImagePropertyAPNGDelayTime: delay, kCGImagePropertyAPNGUnclampedDelayTime: delay]]
+            CGImageDestinationAddImage(dest, img, frameProps as CFDictionary)
+        }
+        return CGImageDestinationFinalize(dest)
+    }
+
+    static func runAnimatedImageTests() async {
+        print("\n[Animated GIF / WebP / APNG]")
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-anim-\(UUID().uuidString)")
+        let rootDir = tmp.appendingPathComponent("Library", isDirectory: true)
+        let catDir = tmp.appendingPathComponent("Catalog", isDirectory: true)
+        try? FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: catDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let gifURL = rootDir.appendingPathComponent("loop.gif")
+        let apngURL = rootDir.appendingPathComponent("loop.png")
+        let staticGIFURL = rootDir.appendingPathComponent("still.gif")
+        let wroteGIF = writeSyntheticAnimation(to: gifURL, type: "com.compuserve.gif", delays: [0.05, 0.0, 0.01, 0.2])
+        let wroteAPNG = writeSyntheticAnimation(to: apngURL, type: "public.png", delays: [0.1, 0.1, 0.3])
+        let wroteStatic = writeSyntheticAnimation(to: staticGIFURL, type: "com.compuserve.gif", delays: [0.1])
+
+        // 1. Frame-delay clamp matches browsers (<20 ms, 0 or missing → 100 ms)
+        do {
+            let ok = AnimatedImage.clampedDelay(nil) == 0.1
+                && AnimatedImage.clampedDelay(0) == 0.1
+                && AnimatedImage.clampedDelay(0.01) == 0.1
+                && AnimatedImage.clampedDelay(.nan) == 0.1
+                && AnimatedImage.clampedDelay(0.02) == 0.02
+                && AnimatedImage.clampedDelay(0.05) == 0.05
+                && AnimatedImage.clampedDelay(1.5) == 1.5
+            TestRunner.check(ok, "Animation frame delays under 20 ms play at 100 ms (browser clamp)")
+        }
+
+        // 2. Detection: animated GIF and APNG report their frames and timing; a static GIF is not animated
+        let gifInfo = AnimatedImage.probe(url: gifURL)
+        let apngInfo = AnimatedImage.probe(url: apngURL)
+        let staticInfo = AnimatedImage.probe(url: staticGIFURL)
+        do {
+            let gifDelaysOK = gifInfo.map { info in
+                info.delays.count == 4
+                    && abs(info.delays[0] - 0.05) < 0.006 && info.delays[1] == 0.1 && info.delays[2] == 0.1
+                    && abs(info.delays[3] - 0.2) < 0.006 && abs(info.totalDuration - 0.45) < 0.02
+            } ?? false
+            let ok = wroteGIF && wroteAPNG && wroteStatic
+                && gifInfo?.frameCount == 4 && gifInfo?.isAnimated == true && gifDelaysOK
+                && apngInfo?.frameCount == 3 && apngInfo?.isAnimated == true
+                && abs((apngInfo?.totalDuration ?? 0) - 0.5) < 0.02
+                && staticInfo?.frameCount == 1 && staticInfo?.isAnimated == false
+            // Files named `.apng` are found by the scanner and treated as animation candidates (were skipped).
+            let dotAPNG = URL(fileURLWithPath: "/tmp/x/loop.apng")
+            let apngExtOK = LibraryScanner.supportedExtensions.contains("apng")
+                && AssetMediaType.detect(from: dotAPNG) == .image
+                && AnimatedImage.candidateExtensions.contains("apng")
+            TestRunner.check(apngExtOK, "Files ending in .apng are scanned as animated-image candidates")
+            TestRunner.check(
+                ok, "Animated GIF and APNG frame counts/timing are detected; a static GIF is not flagged",
+                "gif=\(String(describing: gifInfo)) apng=\(String(describing: apngInfo)) still=\(String(describing: staticInfo))"
+            )
+        }
+
+        // 3. Scanner stores the flag, catalog persists it, and catalogs from before the column still open
+        do {
+            let root = StorageRoot(storedID: UUID(), name: "AnimRoot", path: rootDir.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)
+            let scanned = await LibraryScanner.scanRoots([root], existingAssets: [], existingSubfolders: [:])
+            let byName = Dictionary(uniqueKeysWithValues: scanned.assets.map { ($0.filename, $0) })
+            let gif = byName["loop.gif"], apng = byName["loop.png"], still = byName["still.gif"]
+            let scanOK = gif?.frameCount == 4 && gif?.isAnimated == true
+                && abs((gif?.durationSeconds ?? 0) - 0.45) < 0.02
+                && gif?.badgeText == "GIF \(AssetItem.animatedBadgeMark)"
+                && apng?.frameCount == 3 && apng?.badgeText == "APNG \(AssetItem.animatedBadgeMark)"
+                && still?.frameCount == 1 && still?.isAnimated == false && still?.badgeText == "GIF"
+                && still?.durationSeconds == nil && gif?.pixelWidth == 64 && gif?.pixelHeight == 48
+                && gif?.formattedAnimationDuration == "0.45 s" && still?.formattedAnimationDuration == nil
+
+            let suiteName = "am.test.anim.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suiteName)!
+            defer { defs.removePersistentDomain(forName: suiteName) }
+            let cat = CatalogStore(directory: catDir, userDefaults: defs)
+            cat.saveAssets(scanned.assets, forRootIDs: [root.id], subfolders: scanned.subfolders)
+            cat.flush()
+            let reloaded = CatalogStore(directory: catDir, userDefaults: defs).loadSnapshot().assets
+            let rGIF = reloaded.first { $0.filename == "loop.gif" }
+            let rStill = reloaded.first { $0.filename == "still.gif" }
+            let persistOK = rGIF?.frameCount == 4 && rGIF?.isAnimated == true
+                && abs((rGIF?.durationSeconds ?? 0) - 0.45) < 0.02 && rStill?.frameCount == 1
+
+            // A catalog written before `frame_count` existed opens, gains the column, and its GIF is re-probed once.
+            let oldDir = tmp.appendingPathComponent("OldCatalog", isDirectory: true)
+            try? FileManager.default.createDirectory(at: oldDir, withIntermediateDirectories: true)
+            var db: OpaquePointer?
+            var legacyOK = sqlite3_open(oldDir.appendingPathComponent("catalog.sqlite").path, &db) == SQLITE_OK
+            let gifAttrs = try? FileManager.default.attributesOfItem(atPath: gifURL.path)
+            let gifSize = (gifAttrs?[.size] as? NSNumber)?.int64Value ?? 0
+            let gifMod = (gifAttrs?[.modificationDate] as? Date) ?? Date()
+            let oldSQL = """
+            CREATE TABLE assets (path TEXT PRIMARY KEY, root_id TEXT NOT NULL, filename TEXT NOT NULL,
+              file_ext TEXT NOT NULL, media_type TEXT NOT NULL, file_size INTEGER NOT NULL,
+              date_modified REAL NOT NULL, date_added REAL NOT NULL, pixel_width INTEGER, pixel_height INTEGER,
+              duration REAL, source_url TEXT, source_tool TEXT, metadata_probed INTEGER, page_count INTEGER);
+            INSERT INTO assets VALUES ('\(gifURL.path)', '\(root.id.uuidString)', 'loop.gif', 'gif', 'image',
+              \(gifSize), \(gifMod.timeIntervalSinceReferenceDate), 0, 64, 48, NULL, NULL, NULL, NULL, NULL);
+            """
+            legacyOK = legacyOK && sqlite3_exec(db, oldSQL, nil, nil, nil) == SQLITE_OK
+            sqlite3_close(db)
+            let oldCat = CatalogStore(directory: oldDir, userDefaults: defs)
+            let oldAssets = oldCat.loadSnapshot().assets
+            let oldGIF = oldAssets.first { $0.filename == "loop.gif" }
+            legacyOK = legacyOK && oldAssets.count == 1 && oldGIF?.frameCount == nil && oldGIF?.isAnimated == false
+                && LibraryScanner.needsAnimationProbe(oldGIF!)
+            let rescanned = await LibraryScanner.scanRoots([root], existingAssets: oldAssets, existingSubfolders: [:])
+            let reprobed = rescanned.assets.first { $0.filename == "loop.gif" }
+            let oldPNG = AssetItem(url: apngURL, rootID: root.id, filename: "loop.png", fileExtension: "png", mediaType: .image,
+                                   fileSize: 1, dateModified: Date(), dateAdded: Date(), pixelWidth: 64, pixelHeight: 48,
+                                   durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            legacyOK = legacyOK && reprobed?.frameCount == 4
+                && !LibraryScanner.needsAnimationProbe(reprobed!) && !LibraryScanner.needsAnimationProbe(oldPNG)
+                && oldPNG.mayBeAnimated && still?.mayBeAnimated == false
+            oldCat.saveAssets(rescanned.assets, forRootIDs: [root.id], subfolders: rescanned.subfolders)
+            oldCat.flush()
+            legacyOK = legacyOK && CatalogStore(directory: oldDir, userDefaults: defs).loadSnapshot().assets
+                .first { $0.filename == "loop.gif" }?.frameCount == 4
+
+            TestRunner.check(
+                scanOK && persistOK && legacyOK,
+                "Scanner flags animated files (badge, length), catalog persists frame_count, and old catalogs open and re-probe GIFs once",
+                "scan=\(scanOK) persist=\(persistOK) legacy=\(legacyOK) gifBadge=\(gif?.badgeText ?? "nil") dur=\(gif?.durationSeconds ?? -1)"
+            )
+        }
+
+        // 4. Frame decoder downsamples to the card size and never caches past its memory cap (then streams)
+        do {
+            let oneFrameBytes = 32 * 24 * 4
+            let capped = AnimatedFrameDecoder(url: gifURL, maxPixelSize: 32, memoryCapBytes: oneFrameBytes * 2 + 16)
+            var sizesOK = true
+            for i in 0..<4 {
+                let f = capped.frame(at: i)
+                sizesOK = sizesOK && f != nil && max(f!.width, f!.height) <= 32
+            }
+            let again = capped.frame(at: 3) // streamed frames still decode on demand
+            let roomy = AnimatedFrameDecoder(url: gifURL, maxPixelSize: 32, memoryCapBytes: 64 * 1024 * 1024)
+            for i in 0..<4 { _ = roomy.frame(at: i) }
+            let ok = sizesOK && again != nil
+                && capped.cachedBytes <= oneFrameBytes * 2 + 16 && capped.isStreaming && capped.cachedFrameCount < 4
+                && roomy.cachedFrameCount == 4 && !roomy.isStreaming
+                && AnimatedFrameDecoder(url: gifURL, maxPixelSize: 32, memoryCapBytes: 0).frame(at: 99) == nil
+                && AnimatedImage.fillPixelSize(card: CGSize(width: 200, height: 100), imagePixels: CGSize(width: 400, height: 400), scale: 2) == 400
+                && AnimatedImage.fillPixelSize(card: CGSize(width: 100, height: 100), imagePixels: CGSize(width: 1000, height: 500), scale: 2) == 400
+                && AnimatedImage.fillPixelSize(card: CGSize(width: 1000, height: 1000), imagePixels: CGSize(width: 100, height: 80), scale: 2) == 100
+            TestRunner.check(
+                ok, "Animation frame decoder downsamples to card pixels and respects its memory cap (streams the rest)",
+                "sizes=\(sizesOK) cappedBytes=\(capped.cachedBytes) cached=\(capped.cachedFrameCount) streaming=\(capped.isStreaming) roomy=\(roomy.cachedFrameCount)"
+            )
+        }
+
+        // 5. Hover-to-play: one card at a time, hover delay, stops on leave/scroll, honors Reduce Motion
+        do {
+            let ctl = AnimatedHoverController()
+            var scrolling = false
+            var reduce = false
+            ctl.isScrolling = { scrolling }
+            ctl.reduceMotion = { reduce }
+            ctl.hoverDelaySeconds = 0.05
+            let a = AnimatedHoverController.Target(id: gifURL.path, url: gifURL, pixelSize: 32)
+            let b = AnimatedHoverController.Target(id: apngURL.path, url: apngURL, pixelSize: 32)
+            func settle(_ ms: Int = 160) async { try? await Task.sleep(for: .milliseconds(ms)) }
+
+            // Sweeping across A then B within the delay never starts A.
+            ctl.hoverChanged(to: a)
+            ctl.hoverChanged(to: b)
+            let noneDuringDelay = ctl.playingID == nil
+            await settle()
+            let bPlays = ctl.playingID == b.id && ctl.frame != nil
+            // Moving to A stops B at once; only A plays after the delay.
+            ctl.hoverChanged(to: a)
+            let bStoppedAtOnce = ctl.playingID == nil && ctl.frame == nil
+            await settle()
+            let aPlays = ctl.playingID == a.id && ctl.frame != nil
+            ctl.hoverChanged(to: a) // same card again: keeps playing
+            let aKeeps = ctl.playingID == a.id
+            ctl.hoverChanged(to: nil)
+            let leaveStops = ctl.playingID == nil && ctl.frame == nil
+            // Scrolling: waits while scrolling, and a scroll stops playback.
+            scrolling = true
+            ctl.hoverChanged(to: b)
+            await settle()
+            let waitsWhileScrolling = ctl.playingID == nil
+            scrolling = false
+            await settle()
+            let startsAfterScroll = ctl.playingID == b.id
+            ctl.noteScroll()
+            let scrollStops = ctl.playingID == nil
+            // The card still under the pointer plays again once scrolling settles (no pointer move needed).
+            await settle()
+            let resumesAfterScroll = ctl.playingID == b.id
+            // A hover change mid-scroll survives later scroll events and starts once scrolling ends.
+            scrolling = true
+            ctl.hoverChanged(to: a)
+            ctl.noteScroll()
+            ctl.noteScroll()
+            await settle()
+            let heldDuringScroll = ctl.playingID == nil
+            scrolling = false
+            await settle()
+            let pendingSurvivesScroll = ctl.playingID == a.id
+            // Reduce Motion: no hover auto-play.
+            ctl.hoverChanged(to: nil)
+            reduce = true
+            ctl.hoverChanged(to: a)
+            await settle()
+            let reduceOK = ctl.playingID == nil
+            // A static file never "plays".
+            reduce = false
+            ctl.play(AnimatedHoverController.Target(id: staticGIFURL.path, url: staticGIFURL, pixelSize: 32))
+            await settle()
+            let staticOK = ctl.playingID == nil
+            ctl.stop()
+
+            TestRunner.check(
+                noneDuringDelay && bPlays && bStoppedAtOnce && aPlays && aKeeps && leaveStops
+                    && waitsWhileScrolling && startsAfterScroll && scrollStops && resumesAfterScroll
+                    && heldDuringScroll && pendingSurvivesScroll && reduceOK && staticOK,
+                "Hover-to-play runs only one card at a time, after a hover delay, never while scrolling or with Reduce Motion",
+                "delay=\(noneDuringDelay) b=\(bPlays) bStop=\(bStoppedAtOnce) a=\(aPlays) keep=\(aKeeps) leave=\(leaveStops) scrollWait=\(waitsWhileScrolling) afterScroll=\(startsAfterScroll) scrollStop=\(scrollStops) resume=\(resumesAfterScroll) held=\(heldDuringScroll) pendingScroll=\(pendingSurvivesScroll) reduce=\(reduceOK) static=\(staticOK)"
+            )
+        }
+
+        // 6. Lightbox: frames replace the viewer layer's still, and stopping restores the still
+        do {
+            let view = ClickableImageView(frame: NSRect(x: 0, y: 0, width: 64, height: 48))
+            let still = NSImage(size: NSSize(width: 64, height: 48))
+            still.lockFocus(); NSColor.black.setFill(); NSRect(x: 0, y: 0, width: 64, height: 48).fill(); still.unlockFocus()
+            view.image = still
+            let stillContents = view.imageLayer.contents as AnyObject?
+            let player = AnimatedLayerPlayer()
+            player.configure(url: gifURL, imageView: view)
+            var sawFrames = Set<ObjectIdentifier>()
+            for _ in 0..<12 {
+                try? await Task.sleep(for: .milliseconds(50))
+                if let c = view.imageLayer.contents as AnyObject?, c !== stillContents { sawFrames.insert(ObjectIdentifier(c)) }
+            }
+            player.configure(url: nil, imageView: view)
+            let restored = (view.imageLayer.contents as AnyObject?) === stillContents
+            TestRunner.check(
+                sawFrames.count >= 2 && restored,
+                "Lightbox plays animation frames on the zoomable layer and restores the still when stopped",
+                "frames=\(sawFrames.count) restored=\(restored)"
+            )
+        }
+    }
+
+    // MARK: - Vector SVG Tests (v0.5.310)
+
+    static func runVectorSVGTests() async {
+        print("\n[Vector SVG]")
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-svg-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        func write(_ name: String, _ body: String) -> URL {
+            let url = tmp.appendingPathComponent(name)
+            try? body.data(using: .utf8)?.write(to: url)
+            return url
+        }
+
+        // 1. `.svg` is a scanned image asset (not a QuickLook-only design file)
+        do {
+            let url = URL(fileURLWithPath: "/tmp/logo.SVG")
+            TestRunner.check(
+                AssetMediaType.detect(from: url) == .image && LibraryScanner.supportedExtensions.contains("svg"),
+                "SVG extension recognized as an image asset"
+            )
+        }
+
+        // 2. Aspect ratio / stored size from viewBox, width/height units, and fractional boxes
+        do {
+            let vb = write("vb.svg", #"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><rect width="200" height="100"/></svg>"#)
+            let mm = write("mm.svg", #"<svg width="30mm" height='10mm' xmlns="http://www.w3.org/2000/svg"></svg>"#)
+            let frac = write("frac.svg", "<svg\n viewBox=\"0,0,1.5,1\" xmlns=\"http://www.w3.org/2000/svg\"/>")
+            let pct = write("pct.svg", #"<svg width="100%" height="100%" viewBox="0 0 24 48"></svg>"#)
+            let vbDims = SVGRenderer.dimensions(url: vb)
+            let mmDims = SVGRenderer.dimensions(url: mm)
+            let fracDims = SVGRenderer.dimensions(url: frac)
+            let pctDims = SVGRenderer.dimensions(url: pct)
+            let fracAspectOK = fracDims.map { abs(Double($0.width) / Double($0.height) - 1.5) < 0.01 } ?? false
+            TestRunner.check(
+                vbDims?.width == 200 && vbDims?.height == 100
+                    && mmDims.map { abs(Double($0.width) / Double($0.height) / 3.0 - 1) <= 0.01 } == true
+                    && fracAspectOK
+                    && pctDims?.width == 24 && pctDims?.height == 48,
+                "SVG aspect ratio from viewBox / width+height",
+                "vb=\(String(describing: vbDims)) mm=\(String(describing: mmDims)) frac=\(String(describing: fracDims)) pct=\(String(describing: pctDims))"
+            )
+        }
+
+        // 3. Thumbnail renders crisp at the requested tier with transparency kept (saved as PNG)
+        do {
+            let url = write("dot.svg", #"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12"><rect x="6" y="3" width="12" height="6" fill="red"/></svg>"#)
+            let thumb = await SVGRenderer.renderThumbnail(url: url, maxPixelSize: 560)
+            let cg = thumb?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            var cornerClear = false
+            var centerOpaque = false
+            var softEdgePixels = -1
+            if let cg, let data = cg.dataProvider?.data, let ptr = CFDataGetBytePtr(data) {
+                let bpr = cg.bytesPerRow
+                let bpp = cg.bitsPerPixel / 8
+                func alpha(_ x: Int, _ y: Int) -> UInt8 { ptr[y * bpr + x * bpp + 3] }
+                cornerClear = alpha(2, 2) == 0
+                centerOpaque = alpha(cg.width / 2, cg.height / 2) == 255
+                softEdgePixels = 0
+                for y in 0..<cg.height { for x in 0..<cg.width { let a = alpha(x, y); if a != 0 && a != 255 { softEdgePixels += 1 } } }
+            }
+            TestRunner.check(
+                cg?.width == 560 && cg?.height == 280 && cornerClear && centerOpaque
+                    && softEdgePixels == 0 && cg.map(ThumbnailCache.hasMeaningfulAlpha) == true,
+                "SVG thumbnail renders crisp at requested size with transparency preserved",
+                "size=\(cg?.width ?? 0)x\(cg?.height ?? 0) corner=\(cornerClear) center=\(centerOpaque) soft=\(softEdgePixels)"
+            )
+        }
+
+        // 4. Malformed / hostile SVGs fail fast (→ QuickLook fallback) and a stuck parse can't hold a lane
+        do {
+            let bad = write("bad.svg", "garbage <svg <<< not xml")
+            let entity = write("lol.svg", #"<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;">]><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text>&b;</text></svg>"#)
+            let start = Date()
+            let badThumb = await SVGRenderer.renderThumbnail(url: bad, maxPixelSize: 560)
+            let entityDoc = SVGRenderer.loadDocument(url: entity)
+            let missing = await SVGRenderer.renderThumbnail(url: tmp.appendingPathComponent("nope.svg"), maxPixelSize: 560)
+            let fastFail = Date().timeIntervalSince(start) < 1.0
+            let tStart = Date()
+            let stuck: SendableCGImage? = await SVGRenderer.runWithTimeout(0.2) {
+                Thread.sleep(forTimeInterval: 2)
+                return nil
+            }
+            let timedOut = stuck == nil && Date().timeIntervalSince(tStart) < 1.0
+            TestRunner.check(
+                badThumb == nil && entityDoc == nil && missing == nil && fastFail && timedOut,
+                "Malformed SVG returns nil quickly and a hung render times out",
+                "bad=\(badThumb != nil) entity=\(entityDoc != nil) fast=\(fastFail) timedOut=\(timedOut)"
+            )
+        }
+
+        // 5. Lightbox zoom re-render: screen-exact pixels, never past the 8k long-side cap
+        do {
+            let content = CGSize(width: 1000, height: 500)
+            let drawing = CGSize(width: 200, height: 100)
+            let region = CGRect(x: 250, y: 125, width: 500, height: 250)
+            let normal = SVGRenderer.regionPlan(contentSize: content, drawing: drawing, visible: region, pointScale: 4)
+            let huge = SVGRenderer.regionPlan(contentSize: content, drawing: drawing,
+                                              visible: CGRect(origin: .zero, size: content), pointScale: 24)
+            let normalOK = normal?.pixelWidth == 2000 && normal?.pixelHeight == 1000
+                && normal.map { abs($0.drawRect.minX + 1000) < 0.01 && abs($0.drawRect.width - 4000) < 0.01 } == true
+            let capOK = huge.map { max($0.pixelWidth, $0.pixelHeight) <= SVGRenderer.zoomPixelCap && $0.pixelWidth == 8192 } == true
+            let whole = SVGRenderer.fittedPixelSize(for: drawing, maxPixelSize: 100_000)
+            TestRunner.check(
+                normalOK && capOK && (whole?.width ?? .max) <= SVGRenderer.zoomPixelCap,
+                "SVG zoomed render size respects the 8k cap",
+                "normal=\(String(describing: normal)) huge=\(String(describing: huge))"
+            )
+        }
+
+        // 6. Extreme-exponent sizes never trap Int(...) during scanning/rendering (review round 1, HIGH)
+        do {
+            let headers = [
+                #"<svg viewBox="0 0 1e-306 1e-306"/>"#, #"<svg viewBox="0 0 1e308 1e308"/>"#,
+                #"<svg viewBox="0 0 1e-306 5"/>"#, #"<svg width="1e-306" height="1e-306"/>"#,
+                #"<svg width="1e308px" viewBox="0 0 1 1"/>"#, #"<svg viewBox="0 0 NaN inf"/>"#
+            ]
+            let allNil = headers.allSatisfy { SVGRenderer.parseHeader($0).flatMap(SVGRenderer.storedDimensions) == nil }
+            let tinyFile = write("tiny.svg", #"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1e-306 1e-306"><rect width="1" height="1"/></svg>"#)
+            let scanned = SVGRenderer.dimensions(url: tinyFile)
+            _ = await SVGRenderer.renderThumbnail(url: tinyFile, maxPixelSize: 560)
+            let fitNil = SVGRenderer.fittedPixelSize(for: CGSize(width: 1e-306, height: 1e-306), maxPixelSize: 560) == nil
+            let planNil = SVGRenderer.regionPlan(
+                contentSize: CGSize(width: 1000, height: 500), drawing: CGSize(width: 1e-306, height: 1e-306),
+                visible: CGRect(x: 0, y: 0, width: 100, height: 100), pointScale: 1e300
+            ) == nil
+            TestRunner.check(allNil && scanned == nil && fitNil && planNil,
+                             "Tiny/huge exponent SVG sizes return safely instead of crashing",
+                             "allNil=\(allNil) scanned=\(String(describing: scanned)) fit=\(fitNil) plan=\(planNil)")
+        }
+
+        // 7. Zoom re-render allocates only the visible region (NSImage.draw cached the whole 9,600 px target: +243 MB)
+        do {
+            let url = write("zoom.svg", #"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 280"><rect x="10" y="10" width="540" height="260" fill="red"/><circle cx="280" cy="140" r="100" fill="blue"/></svg>"#)
+            func footprintMB() -> Double {
+                var info = task_vm_info_data_t()
+                var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+                _ = withUnsafeMutablePointer(to: &info) {
+                    $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                        task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+                    }
+                }
+                return Double(info.phys_footprint) / 1_000_000
+            }
+            var deltaMB = -1.0
+            var sizeOK = false
+            if let doc = SVGRenderer.loadDocument(url: url),
+               let plan = SVGRenderer.regionPlan(
+                   contentSize: CGSize(width: 1200, height: 600), drawing: doc.size,
+                   visible: CGRect(x: 400, y: 200, width: 100, height: 60), pointScale: 16
+               ) {
+                let before = footprintMB()
+                let tile = doc.rasterize(pixelWidth: plan.pixelWidth, pixelHeight: plan.pixelHeight, drawRect: plan.drawRect)
+                deltaMB = footprintMB() - before
+                sizeOK = tile?.width == plan.pixelWidth && tile?.height == plan.pixelHeight
+                    && plan.pixelWidth == 1600 && plan.pixelHeight == 960 && plan.drawRect.width > 19_000
+            }
+            // The 1,600×960 tile is ~6 MB; drawing through a whole-drawing bitmap would cost ~737 MB.
+            TestRunner.check(sizeOK && deltaMB < 30,
+                             "SVG zoom render memory stays bounded to the visible region",
+                             "delta=\(String(format: "%.1f", deltaMB)) MB sizeOK=\(sizeOK)")
+        }
+
+        // 8. Sharp tile over the base keeps semi-transparent alpha (50% stays 50%, not 75%)
+        do {
+            let url = write("half.svg", #"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><rect width="100" height="50" fill="red" fill-opacity="0.5"/></svg>"#)
+            var tileAlpha = -1
+            var outsideAlpha = -1
+            var removedAlpha = -1
+            if let doc = SVGRenderer.loadDocument(url: url),
+               let baseImage = SVGRenderer.rasterizeWhole(doc, maxPixelSize: 50)?.cgImage(forProposedRect: nil, context: nil, hints: nil),
+               let plan = SVGRenderer.regionPlan(contentSize: CGSize(width: 100, height: 50), drawing: doc.size,
+                                                 visible: CGRect(x: 0, y: 0, width: 50, height: 50), pointScale: 4),
+               let tileImage = doc.rasterize(pixelWidth: plan.pixelWidth, pixelHeight: plan.pixelHeight, drawRect: plan.drawRect),
+               let ctx = CGContext(data: nil, width: 100, height: 50, bitsPerComponent: 8, bytesPerRow: 0,
+                                   space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                let root = CALayer()
+                root.frame = CGRect(x: 0, y: 0, width: 100, height: 50)
+                let base = CALayer()
+                base.frame = root.bounds
+                base.contents = baseImage
+                root.addSublayer(base)
+                let tile = CALayer()
+                root.addSublayer(tile)
+                func alpha(_ x: Int, _ y: Int) -> Int {
+                    Int(ctx.data!.assumingMemoryBound(to: UInt8.self)[y * ctx.bytesPerRow + x * 4 + 3])
+                }
+                SVGZoomSharpener.installTile(base: base, tile: tile, image: tileImage,
+                                             frame: CGRect(x: 0, y: 0, width: 50, height: 50), scale: 4)
+                root.render(in: ctx)
+                tileAlpha = alpha(25, 25)
+                outsideAlpha = alpha(75, 25)
+                SVGZoomSharpener.removeTile(base: base, tile: tile)
+                ctx.clear(CGRect(x: 0, y: 0, width: 100, height: 50))
+                root.render(in: ctx)
+                removedAlpha = alpha(25, 25)
+            }
+            let near = { (a: Int) in abs(a - 128) <= 2 }
+            TestRunner.check(near(tileAlpha) && near(outsideAlpha) && near(removedAlpha),
+                             "SVG zoom tile keeps semi-transparent alpha (each pixel drawn once)",
+                             "tile=\(tileAlpha) outside=\(outsideAlpha) removed=\(removedAlpha)")
+        }
+    }
+
     // MARK: - Formats & Preview-Style PDF Reader Tests (v0.5.300)
 
     private static func writeSyntheticPDF(
@@ -922,16 +1403,29 @@ struct AssetManagerTestMain {
                 controller.zoomToFitPage()
             }
 
-            // Orthogonal Page Layout (Single / Two Pages) × Continuous Scroll toggle
+            // Orthogonal Page Layout (Single / Two Pages) × Continuous Scroll toggle, no default Cover Page,
+            // and Page 1 / Spread 1|2 stays vertically anchored (< 1pt shift) when toggling Continuous Scroll.
             let layoutModesOK = PDFReaderPageLayout.singlePage.pdfDisplayMode(continuous: true) == .singlePageContinuous
                 && PDFReaderPageLayout.singlePage.pdfDisplayMode(continuous: false) == .singlePage
                 && PDFReaderPageLayout.twoPages.pdfDisplayMode(continuous: true) == .twoUpContinuous
                 && PDFReaderPageLayout.twoPages.pdfDisplayMode(continuous: false) == .twoUp
+            let noCoverByDefault = !controller.displaysAsBook
+            let page0 = controller.document!.page(at: 0)!
+            controller.pageLayout = .singlePage
+            controller.continuousScroll = false
+            let singleNonContY = pdfView.convert(page0.bounds(for: .cropBox), from: page0).minY
+            controller.continuousScroll = true
+            let singleContY = pdfView.convert(page0.bounds(for: .cropBox), from: page0).minY
+            let singleNoShift = abs(singleNonContY - singleContY) < 1.0
+
             controller.continuousScroll = false
             controller.pageLayout = .twoPages
             let preservesScrollToggle = !controller.continuousScroll && controller.effectivePDFDisplayMode == .twoUp
+            let twoUpNonContY = pdfView.convert(page0.bounds(for: .cropBox), from: page0).minY
             controller.continuousScroll = true
             let twoUpContOK = controller.effectivePDFDisplayMode == .twoUpContinuous
+            let twoUpContY = pdfView.convert(page0.bounds(for: .cropBox), from: page0).minY
+            let twoUpNoShift = abs(twoUpNonContY - twoUpContY) < 1.0
             controller.pageLayout = .singlePage
 
             // Whole-page fit on 900x700 viewport must fit 612x792 portrait height (~0.84x), never fit-width (~1.47x)
@@ -944,7 +1438,7 @@ struct AssetManagerTestMain {
                 && controller.documentAuthor == "Studio"
                 && controller.isSidebarVisible
                 && fitPageOK
-                && layoutModesOK && preservesScrollToggle && twoUpContOK
+                && layoutModesOK && noCoverByDefault && preservesScrollToggle && twoUpContOK && singleNoShift && twoUpNoShift
                 && PDFSidebarTab.allCases.map(\.label) == ["Pages", "Contents", "Files"]
 
             // Single-page PDF keeps sidebar closed by default; manual toggle overrides auto-open on later PDFs

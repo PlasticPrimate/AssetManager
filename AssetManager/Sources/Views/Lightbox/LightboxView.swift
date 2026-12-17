@@ -34,6 +34,7 @@ struct LightboxView: View {
     @ViewState var preloadTask: Task<Void, Never>?
     @ViewState var pdfController = PDFReaderController()
     @ViewState var lastReportedPDFZoom: Double?
+    @ViewState var svgBackground: SVGViewerBackground = .stored
 
     init(asset: AssetItem, library: LibraryStore) {
         self.asset = asset
@@ -340,6 +341,7 @@ struct LightboxView: View {
             let targetID = asset.id
             if zoomScale != 1.0 { zoomScale = 1.0 }
             if isCropping { isCropping = false }
+            if asset.isSVG, isEditBarVisible { isEditBarVisible = false } // no raster Quick Edit for vectors
             if isSavingCrop { isSavingCrop = false }
             if cropRect != CropGeometry.full { cropRect = CropGeometry.full }
             if cropAspectPreset != .free { cropAspectPreset = .free }
@@ -792,6 +794,16 @@ struct LightboxView: View {
 
                 if asset.isPDF {
                     LightboxPDFTopControls(controller: pdfController)
+                } else if asset.isSVG {
+                    // Vector SVGs: background behind the drawing instead of raster Edit/Crop.
+                    toolbarIconButton(
+                        svgBackground.symbolName,
+                        isActive: false,
+                        tooltip: "Background: \(svgBackground.title) (click for \(svgBackground.next.title))"
+                    ) {
+                        svgBackground = svgBackground.next
+                        SVGViewerBackground.stored = svgBackground
+                    }
                 } else if asset.mediaType == .image {
                     toolbarIconButton(
                         "slider.horizontal.3",
@@ -1048,6 +1060,9 @@ struct LightboxView: View {
                         contrast: contrast,
                         saturation: saturation,
                         rotationDegrees: rotationDegrees,
+                        vectorURL: asset.isSVG ? asset.url : nil,
+                        vectorBackground: svgBackground,
+                        animatedURL: asset.mayBeAnimated ? asset.url : nil,
                         onToggleChromeless: {
                             setChromeless(!isChromeless)
                         }

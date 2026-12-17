@@ -33,6 +33,8 @@ The Figma source is at https://www.figma.com/design/ma6nSyZ6tA7BBXMHOi1scX. It d
 - **Interface text** uses SF Pro (Geist in Figma) on a tight 4-step scale: `13.5pt` medium (view & sheet titles), `12.5pt` (sidebar items, menu rows, inputs, controls; `13pt` for top-bar parent breadcrumbs), `11.5pt` (secondary helper copy & small buttons), and `11pt` (card hover scrims & tooltips).
 - **Metadata** uses SF Mono with even-width digits on a 2-step scale: `11pt` (paths, stats, speeds, counts) and `10pt` (badges, shortcuts, inspector eyebrows). Sidebar section headers (`LIBRARY`, `SOURCES`) stay uppercase SF Mono (`eyebrow`) in `textMuted` at `12.5pt` to match the sidebar items beneath them while staying visually distinct (owner's preference).
 
+- **Card badges:** animated GIF / WebP / APNG cards add a play mark to the usual format badge (`GIF ▸`, `WEBP ▸`, `APNG ▸`; same badge style); static ones keep the plain `GIF` / `WEBP`. Hovering plays the card in place, with no other chrome.
+
 ## Shapes
 - Strict 2-radius system: `6pt` (`radiusCard` / `radiusControl`) for cards, inputs, tooltips, and buttons; `10pt` (`radiusMenu`) for floating menus. The only exception is `4pt` for tiny chips, checkboxes, filmstrip thumbnails, and segments nested 2pt inside a 6pt control (so the corners stay concentric).
 - **All dropdowns use `StudioDropdown`** (`StudioDropdown.swift`), matching the Layout and Sort menus (`bgSurface` fill, `borderStrong` stroke, `10pt` radius, `0.2s` scale+opacity motion, `bgChip` active row, `bgSurfaceHover` hover row) — never native macOS pop-up menus.
@@ -56,6 +58,7 @@ The Figma source is at https://www.figma.com/design/ma6nSyZ6tA7BBXMHOi1scX. It d
   - Layout and Sort have no hover tooltip (the owner's call): the icon says it. Others show a tooltip on hover.
   - Layout and Sort menus stay open after a pick; any click outside closes them, but a click on the other one's button switches straight to it (one click, v0.5.148).
   - The Layout icon is drawn by the app (outlined tiles), shows the current layout, and morphs when it changes. Masonry is three plain columns and Justified three plain rows, so the direction reads at a glance (owner's pick over uneven tiles).
+- **SVG background (viewer, SVGs only):** where Edit and Crop would be, a bare icon cycles checkerboard → light → dark behind the drawing. It never shows a box because it's a switch, not a mode, and the last choice is remembered (default checkerboard). Grid cards keep the normal card color.
 - **Sliders** sit 8pt left of the icons.
   - The grid's size slider shows 7 marks.
   - The viewer's zoom slider shows none, but its knob matches. See ARCHITECTURE "Sliders".

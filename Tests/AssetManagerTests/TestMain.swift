@@ -1717,14 +1717,19 @@ struct AssetManagerTestMain {
                     let botColor = rep.colorAt(x: rep.pixelsWide / 2, y: Int(Double(rep.pixelsHigh) * 0.75))?.usingColorSpace(.sRGB)
                     let topIsRed = (topColor?.redComponent ?? 0) > 0.65 && (topColor?.blueComponent ?? 1) < 0.35
                     let botIsBlue = (botColor?.blueComponent ?? 0) > 0.65 && (botColor?.redComponent ?? 1) < 0.35
-                    // Verify outermost bottom-left & top-left pixels are colored artwork, NEVER a 1px white sliver!
+                    // Verify all 4 outermost corner pixels are colored artwork, NEVER a 1px white sliver!
                     let blCorner = rep.colorAt(x: 0, y: rep.pixelsHigh - 1)?.usingColorSpace(.sRGB)
+                    let brCorner = rep.colorAt(x: rep.pixelsWide - 1, y: rep.pixelsHigh - 1)?.usingColorSpace(.sRGB)
                     let tlCorner = rep.colorAt(x: 0, y: 0)?.usingColorSpace(.sRGB)
+                    let trCorner = rep.colorAt(x: rep.pixelsWide - 1, y: 0)?.usingColorSpace(.sRGB)
                     let noWhiteSliver = (blCorner?.blueComponent ?? 0) > 0.65 && (blCorner?.redComponent ?? 1) < 0.35
+                        && (brCorner?.blueComponent ?? 0) > 0.65 && (brCorner?.redComponent ?? 1) < 0.35
                         && (tlCorner?.redComponent ?? 0) > 0.65 && (tlCorner?.blueComponent ?? 1) < 0.35
+                        && (trCorner?.redComponent ?? 0) > 0.65 && (trCorner?.blueComponent ?? 1) < 0.35
                     artworkOK = isPageOnly && topIsRed && botIsBlue && noWhiteSliver
                     artDebug = "w=\(rep.pixelsWide)x\(rep.pixelsHigh) pageOnly=\(isPageOnly) noSliver=\(noWhiteSliver) bl=\(String(describing: blCorner))"
                 }
+                let onFlushOnPageLayer = flashView.allCoversFlushOnPageLayers
                 let page2BelowFold: Bool = {
                     guard let p1 = flashCtrl.document?.page(at: 1) else { return false }
                     let r1 = flashView.convert(p1.bounds(for: .cropBox), from: p1)
@@ -1737,16 +1742,16 @@ struct AssetManagerTestMain {
 
                 // Toggle Continuous OFF too
                 flashCtrl.continuousScroll = false
-                let offInstalledSync = flashView.isShowingTransitionCover
+                let offInstalledSync = flashView.isShowingTransitionCover && flashView.allCoversFlushOnPageLayers
                 for _ in 0..<50 where flashView.isShowingTransitionCover {
                     try? await Task.sleep(for: .milliseconds(20))
                 }
                 let offClearedAuto = !flashView.isShowingTransitionCover && flashView.hasReadyPDFTiles()
 
                 TestRunner.check(
-                    coverInstalledSync && artworkOK && page2BelowFold && coverClearedAuto && offInstalledSync && offClearedAuto,
-                    "PDF Continuous Scroll toggle holds pixel-snapped page-only P3 artwork (never blank white), keeps Page 2 below the fold at Fit Page, and clears once ready",
-                    "onInst=\(coverInstalledSync) art=\(artworkOK)(\(artDebug)) p2Below=\(page2BelowFold) onClr=\(coverClearedAuto) offInst=\(offInstalledSync) offClr=\(offClearedAuto) ready=\(flashView.hasReadyPDFTiles())"
+                    coverInstalledSync && onFlushOnPageLayer && artworkOK && page2BelowFold && coverClearedAuto && offInstalledSync && offClearedAuto,
+                    "PDF Continuous Scroll toggle holds zero-offset PDFPageLayer P3 artwork (never blank white), keeps Page 2 below the fold at Fit Page, and clears once ready",
+                    "onInst=\(coverInstalledSync) onFlush=\(onFlushOnPageLayer) art=\(artworkOK)(\(artDebug)) p2Below=\(page2BelowFold) onClr=\(coverClearedAuto) offInst=\(offInstalledSync) offClr=\(offClearedAuto) ready=\(flashView.hasReadyPDFTiles())"
                 )
 
                 // 6. Single Page <-> Two Pages installs post-layout covers AT THE NEW CENTERED RECTS
@@ -1759,7 +1764,7 @@ struct AssetManagerTestMain {
                 let p0Two = flashView.convert(flashCtrl.document!.page(at: 0)!.bounds(for: .cropBox), from: flashCtrl.document!.page(at: 0)!)
                 let p1Two = flashView.convert(flashCtrl.document!.page(at: 1)!.bounds(for: .cropBox), from: flashCtrl.document!.page(at: 1)!)
                 let twoCoverFrames = flashView.transitionCoverFrames
-                let twoCoverMatchesNew = twoCoverFrames.count == 2
+                let twoCoverMatchesNew = twoCoverFrames.count == 2 && flashView.allCoversFlushOnPageLayers
                     && abs(twoCoverFrames[0].minX - p0Two.minX) <= 0.5 && abs(twoCoverFrames[0].width - p0Two.width) <= 0.5
                     && abs(twoCoverFrames[1].minX - p1Two.minX) <= 0.5 && abs(twoCoverFrames[1].width - p1Two.width) <= 0.5
                 let spreadLeftGap = p0Two.minX
@@ -1772,7 +1777,7 @@ struct AssetManagerTestMain {
                 flashView.layoutSubtreeIfNeeded()
                 let p0Single = flashView.convert(flashCtrl.document!.page(at: 0)!.bounds(for: .cropBox), from: flashCtrl.document!.page(at: 0)!)
                 let singleCoverFrames = flashView.transitionCoverFrames
-                let singleCoverMatchesNew = singleCoverFrames.count == 1
+                let singleCoverMatchesNew = singleCoverFrames.count == 1 && flashView.allCoversFlushOnPageLayers
                     && abs(singleCoverFrames[0].minX - p0Single.minX) <= 0.5 && abs(singleCoverFrames[0].width - p0Single.width) <= 0.5
                 let singleLeftGap = p0Single.minX
                 let singleRightGap = flashView.bounds.width - p0Single.maxX

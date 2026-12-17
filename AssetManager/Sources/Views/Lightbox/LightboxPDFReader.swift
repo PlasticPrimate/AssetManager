@@ -973,34 +973,38 @@ final class AssetPDFView: PDFView {
         maxScaleFactor = 20.0
     }
 
-    // MARK: Pixel-snapped per-page freeze-frame covers across displayMode switches
+    // MARK: Zero-offset PDFPageLayer freeze-frame covers across displayMode switches
     //
-    // Changing `PDFView.displayMode` makes PDFKit tear down `PDFPageLayer` tiles and re-rasterize
-    // asynchronously on `PDFTilePool`, exposing `PDFPageLayer`'s blank white background for 1–2 frames.
-    // We place up to two pixel-snapped `CALayer`s strictly over the staying page rectangle(s) — NEVER
-    // over the surrounding canvas, bottom edge, or right scrollbar — rendered via Core Graphics
-    // (`PDFPage.draw`) in the window's actual color space (Display P3) at exact integer Retina pixels.
+    // Changing `PDFView.displayMode` or `scaleFactor` makes PDFKit tear down `PDFPageLayer` tiles
+    // and re-rasterize asynchronously on `PDFTilePool`, exposing `PDFPageLayer`'s blank white paper
+    // sublayer (`z = -900`). Placing the cover directly as a child sublayer of `PDFPageLayer` itself
+    // (`cover.frame = pageLayer.bounds`, `z = 1000`) locks it to `0.000pt` delta on all 4 edges so
+    // the white paper background can never peek out or shift when the cover lifts (only falling back
+    // to a root-level cover when PDFKit hasn't created a `PDFPageLayer` yet at 0ms).
 
     private var transitionCoverLayers: [CALayer] = []
     private var transitionCoverTask: Task<Void, Never>?
     private(set) var isShowingTransitionCover: Bool = false
-    /// Small cache of Core Graphics page bitmaps so repeated Continuous Scroll toggles reuse the
-    /// exact page artwork in <1ms instead of re-rasterizing a heavy cover PDF on every click.
+    /// Small cache of Display P3 Core Graphics page bitmaps so repeated toggles reuse artwork in <1ms.
     private var cachedPageSnapshots: [String: CGImage] = [:]
     private weak var cachedSnapshotDocument: PDFDocument?
 
-    /// Exposes the first active freeze-frame image and its placed frame for offline pixel verification in `TestMain`.
+    /// Exposes the first active freeze-frame image and its frame in `AssetPDFView` coordinates for `TestMain`.
     private(set) var transitionCoverSnapshot: CGImage?
-    var transitionCoverFrames: [CGRect] { transitionCoverLayers.map(\.frame) }
-
-    /// Rounds a clipped rect strictly INWARD to Retina pixels so `pageRect` always covers 100% of
-    /// `coverFrame` with zero exposed white margin at the bottom-left or any other edge.
-    private static func inwardSnappedRect(_ rect: CGRect, scale: CGFloat) -> CGRect {
-        let minX = ceil(rect.minX * scale) / scale
-        let maxX = floor(rect.maxX * scale) / scale
-        let minY = ceil(rect.minY * scale) / scale
-        let maxY = floor(rect.maxY * scale) / scale
-        return CGRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
+    var transitionCoverFrames: [CGRect] {
+        guard let root = layer else { return [] }
+        return transitionCoverLayers.compactMap { cover in
+            guard cover.superlayer != nil else { return nil }
+            return root.convert(cover.bounds, from: cover)
+        }
+    }
+    /// True when every active cover is mounted directly on a `PDFPageLayer` at `0.000pt` delta (`cover.frame == superlayer.bounds`).
+    var allCoversFlushOnPageLayers: Bool {
+        !transitionCoverLayers.isEmpty && transitionCoverLayers.allSatisfy { cover in
+            guard let parent = cover.superlayer,
+                  String(describing: type(of: parent)) == "PDFPageLayer" else { return false }
+            return cover.frame == parent.bounds
+        }
     }
 
     private func makeCoverLayer() -> CALayer {
@@ -1017,27 +1021,55 @@ final class AssetPDFView: PDFView {
         return l
     }
 
-    private func cachedPageSliceBitmap(
+    private func findPDFPageLayers() -> [CALayer] {
+        guard let root = layer else { return [] }
+        var out: [CALayer] = []
+        func walk(_ l: CALayer) {
+            if transitionCoverLayers.contains(where: { $0 === l }) { return }
+            if String(describing: type(of: l)) == "PDFPageLayer" {
+                out.append(l)
+                return
+            }
+            for sub in l.sublayers ?? [] { walk(sub) }
+        }
+        walk(root)
+        return out
+    }
+
+    private func matchingPageLayer(for pageRect: CGRect, in pageLayers: [CALayer]) -> CALayer? {
+        guard let root = layer else { return nil }
+        var best: CALayer?
+        var bestDist = CGFloat.greatestFiniteMagnitude
+        for candidate in pageLayers {
+            let f = root.convert(candidate.bounds, from: candidate)
+            let dist = abs(f.minX - pageRect.minX) + abs(f.minY - pageRect.minY)
+                + abs(f.width - pageRect.width) + abs(f.height - pageRect.height)
+            if dist < 4.0 && dist < bestDist {
+                bestDist = dist
+                best = candidate
+            }
+        }
+        return best
+    }
+
+    private func cachedPageBitmap(
         for page: PDFPage,
-        pageRect: CGRect,
-        coverFrame: CGRect,
-        isFullPage: Bool,
-        scale: CGFloat,
+        targetPixelWidth: Int,
+        targetPixelHeight: Int,
         colorSpace: CGColorSpace
     ) -> CGImage? {
         if cachedSnapshotDocument !== document {
             cachedPageSnapshots.removeAll(keepingCapacity: false)
             cachedSnapshotDocument = document
         }
-        let pw = max(1, Int((coverFrame.width * scale).rounded()))
-        let ph = max(1, Int((coverFrame.height * scale).rounded()))
-        guard pw <= 4096, ph <= 4096 else { return nil }
-        let dx = isFullPage ? 0 : Int(((pageRect.minX - coverFrame.minX) * scale).rounded())
-        let dy = isFullPage ? 0 : Int(((pageRect.minY - coverFrame.minY) * scale).rounded())
-        let rw = isFullPage ? pw : Int((pageRect.width * scale).rounded())
-        let rh = isFullPage ? ph : Int((pageRect.height * scale).rounded())
+        let maxDim = 2400
+        let scaleDown = max(targetPixelWidth, targetPixelHeight) > maxDim
+            ? CGFloat(maxDim) / CGFloat(max(targetPixelWidth, targetPixelHeight))
+            : 1.0
+        let pw = max(1, Int((CGFloat(targetPixelWidth) * scaleDown).rounded()))
+        let ph = max(1, Int((CGFloat(targetPixelHeight) * scaleDown).rounded()))
         let csName = (colorSpace.name as String?) ?? "rgb"
-        let key = "\(ObjectIdentifier(page).hashValue):\(page.rotation):\(pw)x\(ph):\(dx),\(dy):\(rw)x\(rh):\(csName)"
+        let key = "\(ObjectIdentifier(page).hashValue):\(page.rotation):\(pw)x\(ph):\(csName)"
         if let hit = cachedPageSnapshots[key] { return hit }
 
         let size = PDFReaderController.rotatedPageSize(for: page)
@@ -1053,15 +1085,8 @@ final class AssetPDFView: PDFView {
         ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [1, 1, 1, 1]) ?? CGColor(red: 1, green: 1, blue: 1, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: pw, height: ph))
         ctx.saveGState()
-        if isFullPage {
-            // Draw edge-to-edge into 0..pw × 0..ph with zero sub-pixel offset so dark full-bleed covers
-            // never expose a 1px white bottom-left sliver.
-            ctx.scaleBy(x: CGFloat(pw) / size.width, y: CGFloat(ph) / size.height)
-        } else {
-            ctx.scaleBy(x: scale, y: scale)
-            ctx.translateBy(x: pageRect.minX - coverFrame.minX, y: pageRect.minY - coverFrame.minY)
-            ctx.scaleBy(x: pageRect.width / size.width, y: pageRect.height / size.height)
-        }
+        // Draw edge-to-edge into 0..pw × 0..ph with zero sub-pixel offset.
+        ctx.scaleBy(x: CGFloat(pw) / size.width, y: CGFloat(ph) / size.height)
         page.draw(with: .cropBox, to: ctx)
         ctx.restoreGState()
         guard let img = ctx.makeImage() else { return nil }
@@ -1076,44 +1101,46 @@ final class AssetPDFView: PDFView {
         let pages = (anchorPages?.isEmpty == false) ? anchorPages! : visiblePages
         guard !pages.isEmpty else { return }
 
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let backing = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         let colorSpace = window?.colorSpace?.cgColorSpace
             ?? CGColorSpace(name: CGColorSpace.displayP3)
             ?? CGColorSpace(name: CGColorSpace.sRGB)
             ?? CGColorSpaceCreateDeviceRGB()
+        let pageLayers = findPDFPageLayers()
 
-        var newLayers: [CALayer] = []
+        var newEntries: [(parent: CALayer, cover: CALayer)] = []
         var firstSnapshot: CGImage?
         for page in pages.prefix(2) {
             let pageRect = convert(page.bounds(for: .cropBox), from: page)
-            let visible = pageRect.intersection(bounds)
-            guard !visible.isNull, visible.width > 2, visible.height > 2 else { continue }
-            let isFullPage = abs(visible.minX - pageRect.minX) < 0.5
-                && abs(visible.maxX - pageRect.maxX) < 0.5
-                && abs(visible.minY - pageRect.minY) < 0.5
-                && abs(visible.maxY - pageRect.maxY) < 0.5
-            // Unclipped pages sit at the exact `pageRect` (100% flush with `PDFPageLayer`, zero overhang);
-            // clipped (zoomed) pages snap strictly inward so artwork covers 100% of the bitmap.
-            let coverFrame = isFullPage ? pageRect : Self.inwardSnappedRect(visible, scale: scale)
-            guard let img = cachedPageSliceBitmap(
-                for: page, pageRect: pageRect, coverFrame: coverFrame,
-                isFullPage: isFullPage, scale: scale, colorSpace: colorSpace
+            guard pageRect.width > 2, pageRect.height > 2, pageRect.intersects(bounds) else { continue }
+            let pw = max(1, Int((pageRect.width * backing).rounded()))
+            let ph = max(1, Int((pageRect.height * backing).rounded()))
+            guard let img = cachedPageBitmap(
+                for: page, targetPixelWidth: pw, targetPixelHeight: ph, colorSpace: colorSpace
             ) else { continue }
             let cover = makeCoverLayer()
-            cover.contentsScale = scale
-            cover.frame = coverFrame
+            cover.contentsScale = backing
             cover.contents = img
-            newLayers.append(cover)
+            if let pageLayer = matchingPageLayer(for: pageRect, in: pageLayers) {
+                // Direct child of PDFPageLayer: 0.000pt exact alignment with PDFPageLayer's bounds,
+                // GPU transform, shadows, and white-paper backing (zero edge shift possible).
+                cover.frame = pageLayer.bounds
+                newEntries.append((pageLayer, cover))
+            } else {
+                // Fallback when PDFKit hasn't created a PDFPageLayer yet at 0ms (e.g. Page > 1 Single -> Continuous).
+                cover.frame = pageRect
+                newEntries.append((root, cover))
+            }
             if firstSnapshot == nil { firstSnapshot = img }
         }
-        guard !newLayers.isEmpty else { return }
+        guard !newEntries.isEmpty else { return }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for old in transitionCoverLayers { old.removeFromSuperlayer() }
-        for cover in newLayers { root.addSublayer(cover) }
+        for entry in newEntries { entry.parent.addSublayer(entry.cover) }
         CATransaction.commit()
-        transitionCoverLayers = newLayers
+        transitionCoverLayers = newEntries.map(\.cover)
         transitionCoverSnapshot = firstSnapshot
         isShowingTransitionCover = true
     }
@@ -1436,20 +1463,24 @@ struct LightboxPDFStageView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            // Hold the exact Page-1 cover in place while the PDF loads AND until PDFKit finishes
-            // rasterizing Page 1's initial tiles so HeroZoom lands with zero black or white flash.
+            // Hold the exact Page-1 cover over a darkroom mask while the PDF loads AND until PDFKit
+            // finishes rasterizing Page 1's initial tiles so HeroZoom lands with zero black flash and
+            // zero white-paper edge sliver peeking from PDFView underneath.
             if !controller.loadFailed, !controller.isFirstPageReady, let cover = coverImage {
-                GeometryReader { geo in
-                    let rect = HeroZoom.pdfFittedRect(
-                        in: CGRect(origin: .zero, size: geo.size),
-                        pageSize: fallbackPageSize ?? cover.size
-                    )
-                    Image(nsImage: cover)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: rect.width, height: rect.height)
-                        .clipped()
-                        .position(x: rect.midX, y: rect.midY)
+                ZStack {
+                    StudioTheme.bgDarkroom
+                    GeometryReader { geo in
+                        let rect = HeroZoom.pdfFittedRect(
+                            in: CGRect(origin: .zero, size: geo.size),
+                            pageSize: fallbackPageSize ?? cover.size
+                        )
+                        Image(nsImage: cover)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: rect.width, height: rect.height)
+                            .clipped()
+                            .position(x: rect.midX, y: rect.midY)
+                    }
                 }
                 .allowsHitTesting(false)
             }

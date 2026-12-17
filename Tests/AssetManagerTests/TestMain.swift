@@ -5820,5 +5820,107 @@ struct AssetManagerTestMain {
         } catch {
             TestRunner.check(false, "Astra diff-review guards test setup", "\(error)")
         }
+
+        // 44. Sidebar drag minimize geometry, left-edge handoff parity, and drop receipt classification
+        do {
+            let layerSize = CGSize(width: 1440, height: 900)
+            let liftSize = CGSize(width: 240, height: 320)
+            let compactSize = CGSize(width: 108, height: 144) // 3:4 portrait -> token 48x64, k = 64/144
+            let edge: CGFloat = 240
+            let start = CGPoint(x: 420, y: 400)
+            let grab = UnitPoint(x: 0.35, y: 0.4)
+
+            // 1. At edge + 24: full grid rect, s == 0
+            let atOuter = SidebarDragGeometry.resolve(
+                pointer: CGPoint(x: edge + 24, y: 400),
+                start: start, layerSize: layerSize, liftSize: liftSize, compactSize: compactSize,
+                grabAnchor: grab, sidebarEdgeX: edge, isSidebarVisible: true
+            )
+            let outerOK = abs(atOuter.sidebarProgress) < 0.0001
+                && abs(atOuter.rect.width - liftSize.width) < 0.01
+                && abs(atOuter.rect.height - liftSize.height) < 0.01
+
+            // 2. At edge - 16: exact 64pt token rect at pointer + (14, 20), s == 1
+            let innerPt = CGPoint(x: edge - 16, y: 400)
+            let atInner = SidebarDragGeometry.resolve(
+                pointer: innerPt,
+                start: start, layerSize: layerSize, liftSize: liftSize, compactSize: compactSize,
+                grabAnchor: grab, sidebarEdgeX: edge, isSidebarVisible: true
+            )
+            let expectedTokenW = compactSize.width * (64.0 / 144.0)
+            let expectedTokenH: CGFloat = 64.0
+            let innerOK = abs(atInner.sidebarProgress - 1) < 0.0001
+                && abs(atInner.effectStrength) < 0.0001
+                && abs(atInner.rect.width - expectedTokenW) < 0.01
+                && abs(atInner.rect.height - expectedTokenH) < 0.01
+                && abs(atInner.rect.minX - (innerPt.x + 14)) < 0.01
+                && abs(atInner.rect.minY - (innerPt.y + 20)) < 0.01
+
+            // 3. Strictly monotonic shrink across the 40pt ramp (never jumps back)
+            var monotonic = true
+            var prevW = atOuter.rect.width
+            var prevH = atOuter.rect.height
+            for step in 1...20 {
+                let x = (edge + 24) - CGFloat(step) * 2
+                let sample = SidebarDragGeometry.resolve(
+                    pointer: CGPoint(x: x, y: 400),
+                    start: start, layerSize: layerSize, liftSize: liftSize, compactSize: compactSize,
+                    grabAnchor: grab, sidebarEdgeX: edge, isSidebarVisible: true
+                )
+                if sample.rect.width > prevW + 0.001 || sample.rect.height > prevH + 0.001 {
+                    monotonic = false
+                    break
+                }
+                prevW = sample.rect.width
+                prevH = sample.rect.height
+            }
+
+            // 4. First-column pickup near divider doesn't shrink on pickup
+            let nearDividerStart = CGPoint(x: edge + 14, y: 400)
+            let atNearPickup = SidebarDragGeometry.resolve(
+                pointer: nearDividerStart,
+                start: nearDividerStart, layerSize: layerSize, liftSize: liftSize, compactSize: compactSize,
+                grabAnchor: grab, sidebarEdgeX: edge, isSidebarVisible: true
+            )
+            let pickupClampOK = abs(atNearPickup.sidebarProgress) < 0.0001
+
+            // 5. Left-edge exit from sidebar matches padded token frame; grid exit stays centered compact
+            let screenPt = NSPoint(x: 100, y: 500)
+            let padMulti = DragStackFanSpec.snapshotPadding(isMulti: true)
+            let compactCanvas = CGSize(width: compactSize.width + padMulti.width * 2, height: compactSize.height + padMulti.height * 2)
+            let sidebarExitFrame = SidebarDragGeometry.externalDraggingFrame(
+                screenPoint: screenPt, sidebarProgress: 1.0,
+                compactSize: compactSize, compactCanvasSize: compactCanvas, isMulti: true
+            )
+            let k = 64.0 / 144.0
+            let exitMatchOK = abs(sidebarExitFrame.minX - (screenPt.x + 14 - padMulti.width * k)) < 0.01
+                && abs(sidebarExitFrame.minY - (screenPt.y - 20 - 64 - padMulti.height * k)) < 0.01
+                && abs(sidebarExitFrame.width - (expectedTokenW + padMulti.width * 2 * k)) < 0.01
+                && abs(sidebarExitFrame.height - (expectedTokenH + padMulti.height * 2 * k)) < 0.01
+            let gridExitFrame = SidebarDragGeometry.externalDraggingFrame(
+                screenPoint: screenPt, sidebarProgress: 0.0,
+                compactSize: compactSize, compactCanvasSize: compactCanvas, isMulti: true
+            )
+            let gridExitOK = abs(gridExitFrame.midX - screenPt.x) < 0.01
+                && abs(gridExitFrame.midY - screenPt.y) < 0.01
+                && abs(gridExitFrame.width - compactCanvas.width) < 0.01
+
+            // 6. Receipt classification distinguishes added vs alreadyPresent vs non-sidebar
+            let folderID = UUID()
+            let addedReceipt = DropReceiptKind.classify(
+                ResolvedDropAction(kind: .addToLibraryFolder(folderID: folderID, folderName: "Refs", newCount: 2), dropOperation: .copy, pillLabel: "Add 2 to Refs", pillIcon: "folder.badge.plus")
+            )
+            let alreadyReceipt = DropReceiptKind.classify(
+                ResolvedDropAction(kind: .addToLibraryFolder(folderID: folderID, folderName: "Refs", newCount: 0), dropOperation: .copy, pillLabel: "Already in Refs", pillIcon: "checkmark.circle")
+            )
+            let forbiddenReceipt = DropReceiptKind.classify(.forbidden())
+            let receiptOK = (addedReceipt == .added) && (alreadyReceipt == .alreadyPresent) && (forbiddenReceipt == nil)
+
+            TestRunner.check(
+                outerOK && innerOK && monotonic && pickupClampOK && exitMatchOK && gridExitOK && receiptOK,
+                "Sidebar drag geometry shrinks monotonically to 64pt offset token, matches left-edge external handoff, clamps near-divider pickup, and classifies drop receipts",
+                "outer=\(outerOK) inner=\(innerOK) mono=\(monotonic) clamp=\(pickupClampOK) exit=\(exitMatchOK) gridExit=\(gridExitOK) receipt=\(receiptOK)"
+            )
+        }
     }
 }

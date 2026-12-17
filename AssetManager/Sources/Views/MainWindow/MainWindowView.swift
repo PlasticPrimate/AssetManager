@@ -43,8 +43,12 @@ struct MainWindowView: View {
                 .zIndex(21)
 
             // Carried tile while dragging to reorder (drawn above every pane, never clipped by the grid)
-            LiftedTileLayer(controller: library.drag)
+            LiftedTileLayer(controller: library.drag, isSidebarVisible: library.isSidebarVisible)
                 .zIndex(22)
+
+            // Dropped token absorbing into the cursor tip on accepted sidebar drops (zero grid rebuilds)
+            DropAbsorbLayer(controller: library.drag)
+                .zIndex(22.1)
 
             // Sort and Layout menus + persistent click-outside dismissal layer (observation-isolated)
             MainToolbarMenusOverlay(library: library, buttonFrames: buttonFrames)

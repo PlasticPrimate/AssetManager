@@ -92,6 +92,7 @@ extension GridDragController {
         image: NSImage?,
         grab: CGPoint
     ) {
+        clearDropAbsorbGhost()
         hostWindow = library.hostWindow
         draggedAssetIDs = draggedIDs.isEmpty ? [itemID] : draggedIDs
         let items = library.filteredAssets
@@ -358,9 +359,33 @@ extension GridDragController {
     }
 
     /// Called when a carried tile is dropped onto a Library folder or Favorites in the sidebar.
+    func playDropAbsorb(_ ghost: DropAbsorbGhost) {
+        dropAbsorbClearTask?.cancel()
+        dropAbsorbGhost = ghost
+        let ghostID = ghost.id
+        let clearMs = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 140 : 200
+        dropAbsorbClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(clearMs))
+            guard !Task.isCancelled, let self, self.dropAbsorbGhost?.id == ghostID else { return }
+            self.dropAbsorbGhost = nil
+        }
+    }
+
+    func clearDropAbsorbGhost() {
+        dropAbsorbClearTask?.cancel()
+        dropAbsorbClearTask = nil
+        if dropAbsorbGhost != nil {
+            dropAbsorbGhost = nil
+        }
+    }
+
     func completeSidebarDrop() {
         didCommit = true
-        endDrag()
+        var quiet = Transaction()
+        quiet.disablesAnimations = true
+        withTransaction(quiet) {
+            endDrag()
+        }
     }
 
     /// The system drag ended. Commits were already handled in `commitDrop`; anything else flies back home,

@@ -65,6 +65,12 @@ final class GridDragController {
     /// Size of the small file preview macOS shows once the picture leaves the window.
     var compactSize: CGSize = CGSize(width: 112, height: 112)
 
+    /// Ephemeral ghost absorbing into the cursor tip after an accepted sidebar drop (only `DropAbsorbLayer` reads this).
+    var dropAbsorbGhost: DropAbsorbGhost? = nil
+    @ObservationIgnored var dropAbsorbClearTask: Task<Void, Never>?
+    /// Cached global origin of the window-level `LiftedTileLayer` (not observed).
+    @ObservationIgnored var windowLayerOrigin: CGPoint = .zero
+
     /// The small "file" preview used outside the window. Shared by the system drag image and the lifted
     /// tile, so the tile can shrink to exactly this before handing over.
     static func compactPreviewSize(tileWidth: CGFloat, aspectRatio: CGFloat) -> CGSize {

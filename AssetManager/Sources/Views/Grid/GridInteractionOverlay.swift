@@ -791,6 +791,24 @@ struct GridInteractionOverlay: NSViewRepresentable {
             guard isOutsideWindow != showingExternalPreview else { return }
             showingExternalPreview = isOutsideWindow
 
+            let exitSidebarProgress: CGFloat = {
+                guard isOutsideWindow, let library, let window else { return 0 }
+                let winPt = window.convertPoint(fromScreen: screenPoint)
+                let pointerX = winPt.x
+                let startWinPt = window.convertPoint(fromScreen: startScreenPoint)
+                let startX = startWinPt.x
+                let sidebarEdgeX: CGFloat = (library.isSidebarVisible && library.drag.gridViewport != .zero)
+                    ? (library.drag.gridViewport.minX - library.drag.windowLayerOrigin.x)
+                    : 0
+                return SidebarDragGeometry.sidebarProgress(
+                    pointerX: pointerX,
+                    startX: startX,
+                    sidebarEdgeX: sidebarEdgeX,
+                    isSidebarVisible: library.isSidebarVisible
+                )
+            }()
+            let isMulti = (library?.drag.draggedAssetIDs.count ?? 1) > 1
+
             session.enumerateDraggingItems(
                 options: [],
                 for: nil,
@@ -798,12 +816,14 @@ struct GridInteractionOverlay: NSViewRepresentable {
                 searchOptions: [:]
             ) { draggingItem, idx, _ in
                 if isOutsideWindow, idx == 0, let compact = self.compactSnapshot {
-                    let w = self.compactCanvasSize.width
-                    let h = self.compactCanvasSize.height
-                    draggingItem.setDraggingFrame(
-                        NSRect(x: screenPoint.x - w * 0.5, y: screenPoint.y - h * 0.5, width: w, height: h),
-                        contents: compact
+                    let frame = SidebarDragGeometry.externalDraggingFrame(
+                        screenPoint: screenPoint,
+                        sidebarProgress: exitSidebarProgress,
+                        compactSize: self.compactSize,
+                        compactCanvasSize: self.compactCanvasSize,
+                        isMulti: isMulti
                     )
+                    draggingItem.setDraggingFrame(frame, contents: compact)
                 } else {
                     draggingItem.setDraggingFrame(
                         NSRect(x: screenPoint.x, y: screenPoint.y, width: 1, height: 1),
@@ -848,8 +868,9 @@ struct GridInteractionOverlay: NSViewRepresentable {
             let safeW = max(24, cardSize.width)
             let safeH = max(24, cardSize.height)
             let isMulti = totalCount > 1
-            let padX: CGFloat = isMulti ? 18 : 2
-            let padY: CGFloat = isMulti ? 16 : 2
+            let pad = DragStackFanSpec.snapshotPadding(isMulti: isMulti)
+            let padX = pad.width
+            let padY = pad.height
             let canvasSize = NSSize(width: safeW + padX * 2, height: safeH + padY * 2)
 
             let rendered = NSImage(size: canvasSize)
@@ -897,17 +918,14 @@ struct GridInteractionOverlay: NSViewRepresentable {
             let center = NSPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
             let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             if isMulti {
-                let fanSpecs: [(dx: CGFloat, dy: CGFloat, angle: CGFloat, darken: CGFloat)] = [
-                    (dx: 7, dy: 4, angle: reduceMotion ? 0 : -4.2, darken: 0.22),
-                    (dx: -6, dy: 2, angle: reduceMotion ? 0 : 3.6, darken: 0.12)
-                ]
+                let fanSpecs = DragStackFanSpec.cards
                 for idx in stride(from: min(companionImages.count, fanSpecs.count) - 1, through: 0, by: -1) {
                     let spec = fanSpecs[idx]
                     drawCard(
                         companionImages[idx],
-                        center: NSPoint(x: center.x + spec.dx, y: center.y + spec.dy),
-                        angleDegrees: spec.angle,
-                        darkenAlpha: spec.darken,
+                        center: NSPoint(x: center.x + spec.dx, y: center.y + spec.dyAppKit),
+                        angleDegrees: reduceMotion ? 0 : CGFloat(spec.angleDegrees),
+                        darkenAlpha: spec.darkenAlpha,
                         borderAlpha: 0.18
                     )
                 }
@@ -933,7 +951,7 @@ struct GridInteractionOverlay: NSViewRepresentable {
                     height: pillH
                 )
                 let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: pillH * 0.5, yRadius: pillH * 0.5)
-                NSColor(red: 0.94, green: 0.94, blue: 0.96, alpha: 0.98).setFill()
+                DragStackFanSpec.badgeFillNSColor.setFill()
                 pillPath.fill()
                 NSColor.black.withAlphaComponent(0.18).setStroke()
                 pillPath.lineWidth = 0.75
@@ -1010,13 +1028,20 @@ struct GridReorderDropDelegate: DropDelegate {
 /// Only this view reads the per-mouse-move state, so the grid never re-renders while dragging.
 struct LiftedTileLayer: View {
     let controller: GridDragController
+    var isSidebarVisible: Bool = true
 
     var body: some View {
         GeometryReader { geo in
             if controller.draggingID != nil, controller.liftSize != .zero {
                 let layerOrigin = geo.frame(in: .global).origin
-                LiftedTile(controller: controller, layerOrigin: layerOrigin, layerSize: geo.size)
-                    .id(controller.draggingID)
+                let _ = { controller.windowLayerOrigin = layerOrigin }()
+                LiftedTile(
+                    controller: controller,
+                    layerOrigin: layerOrigin,
+                    layerSize: geo.size,
+                    isSidebarVisible: isSidebarVisible
+                )
+                .id(controller.draggingID)
             }
         }
         .allowsHitTesting(false)
@@ -1029,10 +1054,13 @@ private struct LiftedCompanionCard: View, Animatable {
     let homeRect: CGRect
     let targetRect: CGRect
     let targetRotation: Double
-    let stackDepth: Int
+    let cornerRadius: CGFloat
+    let darkenAlpha: Double
+    let borderAlpha: Double
+    let stackOpacity: Double
+    let shadowStrength: CGFloat
     let tucksUnderDeck: Bool
     var gatherProgress: CGFloat
-    let fileProgress: CGFloat
 
     nonisolated var animatableData: CGFloat {
         get { gatherProgress }
@@ -1049,7 +1077,7 @@ private struct LiftedCompanionCard: View, Animatable {
         let y = homeRect.minY + (targetRect.minY - homeRect.minY) * t
         let w = max(1, homeRect.width + (targetRect.width - homeRect.width) * t)
         let h = max(1, homeRect.height + (targetRect.height - homeRect.height) * t)
-        let rot = targetRotation * Double(t) * Double(1 - fileProgress)
+        let rot = targetRotation * Double(t)
 
         Group {
             if let image {
@@ -1061,19 +1089,19 @@ private struct LiftedCompanionCard: View, Animatable {
             }
         }
         .frame(width: w, height: h)
-        .overlay(Color.black.opacity(0.08 * Double(min(stackDepth, 3) + 1) * Double(clamped)))
-        .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
+        .overlay(Color.black.opacity(darkenAlpha * Double(clamped)))
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
         .overlay(
-            RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
-                .stroke(Color.white.opacity(0.10 * Double(clamped)), lineWidth: 1)
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .stroke(Color.white.opacity(borderAlpha * Double(clamped)), lineWidth: 1)
         )
         .shadow(
-            color: .black.opacity(tucksUnderDeck ? 0 : 0.32 * Double(clamped) * Double(1 - fileProgress)),
+            color: .black.opacity(tucksUnderDeck ? 0 : 0.32 * Double(clamped) * Double(shadowStrength)),
             radius: tucksUnderDeck ? 0 : 14 * clamped,
             y: tucksUnderDeck ? 0 : 8 * clamped
         )
         .rotationEffect(.degrees(rot))
-        .opacity(tuckOpacity)
+        .opacity(tuckOpacity * stackOpacity)
         .offset(x: x, y: y)
     }
 }
@@ -1082,26 +1110,11 @@ private struct LiftedTile: View {
     let controller: GridDragController
     let layerOrigin: CGPoint
     let layerSize: CGSize
+    let isSidebarVisible: Bool
     @ViewState private var raised = false
     @ViewState private var gatherProgress: CGFloat = 0
     @ViewState private var gatherSettled = false
     @ViewState private var gatherSettleTask: Task<Void, Never>?
-
-    /// How far the picture has turned into the small Mac file (0 = full picture, 1 = exactly the file
-    /// preview macOS shows outside). It follows the pointer's distance to the window's left, right and top
-    /// edges (not the bottom, where the grid scrolls), so the swap at the edge is invisible.
-    /// Each edge's shrink zone is up to 64pt (44pt at the top), but never reaches where the pointer was at
-    /// pickup, so a card near the edge doesn't shrink the moment it's picked up.
-    private func fileProgress(pointer: CGPoint, start: CGPoint) -> CGFloat {
-        func zone(_ max: CGFloat, _ startDistance: CGFloat) -> CGFloat {
-            Swift.max(12, Swift.min(max, startDistance - 6))
-        }
-        let left = 1 - pointer.x / zone(64, start.x)
-        let right = 1 - (layerSize.width - pointer.x) / zone(64, layerSize.width - start.x)
-        let top = 1 - pointer.y / zone(44, start.y)
-        let t = min(1, max(0, max(left, right, top)))
-        return t * t * (3 - 2 * t) // smooth start and finish
-    }
 
     var body: some View {
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -1115,31 +1128,47 @@ private struct LiftedTile: View {
             x: controller.liftStartOrigin.x + controller.grabPoint.x - layerOrigin.x,
             y: controller.liftStartOrigin.y + controller.grabPoint.y - layerOrigin.y
         )
-        let p = settling ? 0 : fileProgress(pointer: pointer, start: start)
-        let lift = controller.liftSize, file = controller.compactSize
-        let size = controller.settleTarget?.size ?? CGSize(
-            width: lift.width + (file.width - lift.width) * p,
-            height: lift.height + (file.height - lift.height) * p
+        let sidebarEdgeX: CGFloat = (isSidebarVisible && controller.gridViewport != .zero)
+            ? (controller.gridViewport.minX - layerOrigin.x)
+            : 0
+        let layout = SidebarDragGeometry.resolve(
+            pointer: pointer,
+            start: start,
+            layerSize: layerSize,
+            liftSize: controller.liftSize,
+            compactSize: controller.compactSize,
+            grabAnchor: controller.liftGrabAnchor,
+            sidebarEdgeX: sidebarEdgeX,
+            isSidebarVisible: isSidebarVisible && !settling
         )
-        // The grabbed spot stays under the pointer, drifting to the centre as it becomes the file preview.
-        let anchor = UnitPoint(
-            x: controller.liftGrabAnchor.x + (0.5 - controller.liftGrabAnchor.x) * p,
-            y: controller.liftGrabAnchor.y + (0.5 - controller.liftGrabAnchor.y) * p
-        )
-        let globalOrigin = controller.settleTarget?.origin ?? CGPoint(
-            x: layerOrigin.x + pointer.x - anchor.x * size.width,
-            y: layerOrigin.y + pointer.y - anchor.y * size.height
-        )
+        let s: CGFloat = settling ? 0 : layout.sidebarProgress
+        let p: CGFloat = settling ? 0 : layout.fileProgress
+        let effectStrength: CGFloat = settling ? 0 : layout.effectStrength
+        let size = controller.settleTarget?.size ?? layout.rect.size
+        let anchor = settling ? controller.liftGrabAnchor : layout.anchor
+        let localLeadOrigin = controller.settleTarget.map {
+            CGPoint(x: $0.minX - layerOrigin.x, y: $0.minY - layerOrigin.y)
+        } ?? layout.rect.origin
         let lifted = raised && !settling
         let companions = controller.liftedCompanions
-        let leadStackOrigin = CGPoint(
-            x: (settling ? (controller.settleStartOrigin ?? globalOrigin).x : globalOrigin.x) - layerOrigin.x,
-            y: (settling ? (controller.settleStartOrigin ?? globalOrigin).y : globalOrigin.y) - layerOrigin.y
-        )
+        let leadStackOrigin = settling
+            ? CGPoint(
+                x: (controller.settleStartOrigin?.x ?? (localLeadOrigin.x + layerOrigin.x)) - layerOrigin.x,
+                y: (controller.settleStartOrigin?.y ?? (localLeadOrigin.y + layerOrigin.y)) - layerOrigin.y
+            )
+            : localLeadOrigin
         let badgeT = min(1, max(0, gatherProgress))
+        let cornerRadius = settling ? StudioTheme.radiusCard : layout.cornerRadius
 
         let skipTucked = gatherSettled && gatherProgress >= 0.999 && !settling
         let renderedCompanions = companions.enumerated().reversed().filter { !(skipTucked && $0.element.tucksUnderDeck) }
+        let fanSpecs = DragStackFanSpec.cards
+
+        let borderAlpha = 0.10 + 0.25 * Double(max(p, s))
+        let borderWidth: CGFloat = 1.0 + 0.5 * s + 1.0 * p
+        let shadowAlpha = lifted ? (0.45 * (1 - p) * (1 - s) + 0.30 * s) : 0.0
+        let shadowRadius: CGFloat = lifted ? (22 * (1 - s) + 6 * s) : 4
+        let shadowY: CGFloat = lifted ? (14 * (1 - s) + 3 * s) : 2
 
         ZStack(alignment: .topLeading) {
             ForEach(renderedCompanions, id: \.element.id) { idx, comp in
@@ -1149,22 +1178,39 @@ private struct LiftedTile: View {
                     width: comp.homeLayoutFrame.width,
                     height: comp.homeLayoutFrame.height
                 )
-                let tuck = 1 - p
+                let baseOffsetX = comp.stackOffset.width * (1 - p)
+                let baseOffsetY = comp.stackOffset.height * (1 - p)
+                let fanSpec: DragStackFanSpec? = idx < fanSpecs.count ? fanSpecs[idx] : nil
+                let tokenOffsetX = (fanSpec?.dx ?? 0) * layout.tokenScale
+                let tokenOffsetY = -(fanSpec?.dyAppKit ?? 0) * layout.tokenScale
+                let offsetX = baseOffsetX + (tokenOffsetX - baseOffsetX) * s
+                let offsetY = baseOffsetY + (tokenOffsetY - baseOffsetY) * s
                 let targetRect = CGRect(
-                    x: leadStackOrigin.x + comp.stackOffset.width * tuck,
-                    y: leadStackOrigin.y + comp.stackOffset.height * tuck,
+                    x: leadStackOrigin.x + offsetX,
+                    y: leadStackOrigin.y + offsetY,
                     width: size.width,
                     height: size.height
                 )
+                let baseRot = reduceMotion ? 0 : comp.stackRotation * Double(1 - p)
+                let tokenRot = reduceMotion ? 0 : -(fanSpec?.angleDegrees ?? 0)
+                let rot = baseRot + (tokenRot - baseRot) * Double(s)
+                let baseDarken = 0.08 * Double(min(idx, 3) + 1)
+                let tokenDarken = Double(fanSpec?.darkenAlpha ?? 0.22)
+                let darken = baseDarken + (tokenDarken - baseDarken) * Double(s)
+                let compBorderAlpha = 0.10 + (0.18 - 0.10) * Double(s)
+                let compStackOpacity = idx < fanSpecs.count ? 1.0 : Double(1 - s)
                 LiftedCompanionCard(
                     image: comp.image,
                     homeRect: homeRect,
                     targetRect: targetRect,
-                    targetRotation: reduceMotion ? 0 : comp.stackRotation,
-                    stackDepth: idx,
+                    targetRotation: rot,
+                    cornerRadius: cornerRadius,
+                    darkenAlpha: darken,
+                    borderAlpha: compBorderAlpha,
+                    stackOpacity: compStackOpacity,
+                    shadowStrength: effectStrength,
                     tucksUnderDeck: comp.tucksUnderDeck,
-                    gatherProgress: gatherProgress,
-                    fileProgress: p
+                    gatherProgress: gatherProgress
                 )
             }
 
@@ -1178,29 +1224,32 @@ private struct LiftedTile: View {
                 }
             }
             .frame(width: size.width, height: size.height)
-            .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
             .overlay(
-                // Blends into the file preview's border (white 35%, 2pt) as it becomes the file.
-                RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
-                    .stroke(Color.white.opacity(0.10 + 0.25 * p), lineWidth: 1 + p)
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .stroke(Color.white.opacity(borderAlpha), lineWidth: borderWidth)
             )
             .overlay(alignment: .topTrailing) {
                 if controller.draggedAssetIDs.count > 1 {
+                    let badgeScale = (0.65 + 0.35 * badgeT) * (1 - 0.15 * s)
+                    let insetPad: CGFloat = 8 * (1 - s)
+                    let badgeOpacity = Double(badgeT) * Double(1 - p * 0.5 * (1 - s))
                     Text("\(controller.draggedAssetIDs.count)")
                         .font(StudioTheme.ui(11, weight: .semibold))
                         .foregroundStyle(Color.black)
                         .padding(StudioTheme.pillSmall)
                         .background(StudioTheme.accentFocus, in: Capsule())
                         .shadow(color: .black.opacity(0.45), radius: 4, y: 2)
-                        .padding(8)
-                        .scaleEffect(0.65 + 0.35 * badgeT)
-                        .opacity(Double(badgeT) * Double(1 - p * 0.5))
+                        .padding(insetPad)
+                        .scaleEffect(badgeScale)
+                        .offset(x: 6 * s, y: -6 * s)
+                        .opacity(badgeOpacity)
                 }
             }
-            .shadow(color: .black.opacity(lifted ? 0.45 * (1 - p) : 0.0), radius: lifted ? 22 : 4, y: lifted ? 14 : 2)
-            .rotationEffect(.degrees(lifted && !reduceMotion ? 1.5 * (1 - p) : 0))
-            .scaleEffect(lifted && !reduceMotion ? 1 + 0.04 * (1 - p) : 1, anchor: anchor)
-            .offset(x: globalOrigin.x - layerOrigin.x, y: globalOrigin.y - layerOrigin.y)
+            .shadow(color: .black.opacity(shadowAlpha), radius: shadowRadius, y: shadowY)
+            .rotationEffect(.degrees(lifted && !reduceMotion ? 1.5 * Double(effectStrength) : 0))
+            .scaleEffect(lifted && !reduceMotion ? 1 + 0.04 * effectStrength : 1, anchor: anchor)
+            .offset(x: localLeadOrigin.x, y: localLeadOrigin.y)
         }
         // Outside the window macOS shows the file preview; by then this copy is the same size and spot.
         .opacity(controller.isOutsideWindow ? 0 : 1)

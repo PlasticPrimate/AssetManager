@@ -540,6 +540,10 @@ private struct LibrarySidebarRowView: View {
     @ViewState private var isHovered: Bool = false
     @ViewState private var dropPlacement: LibraryStore.LibraryDropPlacement? = nil
     @ViewState private var springLoadTask: Task<Void, Never>? = nil
+    @ViewState private var receiptHighlightOpacity: Double = 0
+    @ViewState private var receiptIconScale: CGFloat = 1.0
+    @ViewState private var receiptCountFlashed: Bool = false
+    @ViewState private var receiptTask: Task<Void, Never>? = nil
 
     private var title: String {
         switch row.kind {
@@ -596,6 +600,8 @@ private struct LibrarySidebarRowView: View {
     }
 
     var body: some View {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let isHighlighted = isSelected || dropPlacement == .into || receiptHighlightOpacity > 0.01
         HStack(spacing: 0) {
             if indent > 0 {
                 Spacer().frame(width: indent)
@@ -637,22 +643,28 @@ private struct LibrarySidebarRowView: View {
                 HStack(spacing: showChevronSlot ? 7 : 8) {
                     Image(systemName: icon)
                         .font(.system(size: 12.5, weight: .regular))
-                        .foregroundStyle(isSelected || dropPlacement == .into ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                        .foregroundStyle(isHighlighted ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                        .scaleEffect(receiptIconScale)
                         .frame(width: 16, alignment: .center)
 
                     Text(title)
                         .font(StudioTheme.ui(12.5, weight: isSelected ? .medium : .regular))
-                        .foregroundStyle(isSelected || dropPlacement == .into ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                        .foregroundStyle(isHighlighted ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
                     Spacer(minLength: 4)
 
-                    if let count, count > 0 {
-                        Text("\(count)")
-                            .font(StudioTheme.mono(10.5))
-                            .foregroundStyle(StudioTheme.textMuted)
+                    Group {
+                        if let count, count > 0 {
+                            Text("\(count)")
+                                .font(StudioTheme.mono(10.5))
+                                .foregroundStyle(receiptCountFlashed ? StudioTheme.textPrimary : StudioTheme.textMuted)
+                                .contentTransition(reduceMotion ? .opacity : .numericText(value: Double(count)))
+                                .transition(.opacity)
+                        }
                     }
+                    .animation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.24), value: count ?? 0)
                 }
                 .padding(.vertical, showChevronSlot ? 5 : 6)
                 .padding(.leading, showChevronSlot ? 2 : 8)
@@ -663,19 +675,31 @@ private struct LibrarySidebarRowView: View {
         }
         .padding(.leading, showChevronSlot ? 4 : 0)
         .background(
-            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                .fill(
-                    dropPlacement == .into
-                        ? StudioTheme.bgChip
-                        : (isSelected
-                            ? StudioTheme.bgSurfaceHover
-                            : (isHovered ? StudioTheme.bgSurfaceHover.opacity(0.45) : Color.clear))
-                )
+            ZStack {
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                    .fill(
+                        dropPlacement == .into
+                            ? StudioTheme.bgChip
+                            : (isSelected
+                                ? StudioTheme.bgSurfaceHover
+                                : (isHovered ? StudioTheme.bgSurfaceHover.opacity(0.45) : Color.clear))
+                    )
+                if receiptHighlightOpacity > 0.001 {
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(StudioTheme.bgChip.opacity(receiptHighlightOpacity))
+                }
+            }
         )
         .overlay {
-            if dropPlacement == .into {
-                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                    .stroke(StudioTheme.accentFocus.opacity(0.70), lineWidth: 1.5)
+            ZStack {
+                if dropPlacement == .into {
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .stroke(StudioTheme.accentFocus.opacity(0.70), lineWidth: 1.5)
+                }
+                if receiptHighlightOpacity > 0.001 {
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .stroke(StudioTheme.accentFocus.opacity(0.70 * receiptHighlightOpacity), lineWidth: 1.5)
+                }
             }
         }
         .animation(GridMotion.dragHighlight, value: dropPlacement)
@@ -703,6 +727,8 @@ private struct LibrarySidebarRowView: View {
         .onDisappear {
             springLoadTask?.cancel()
             springLoadTask = nil
+            receiptTask?.cancel()
+            receiptTask = nil
         }
         .onDrag {
             library.draggingLibraryItemKey = row.id
@@ -727,11 +753,72 @@ private struct LibrarySidebarRowView: View {
                 allowsNestDrop: allowsNestDrop,
                 library: library,
                 dropPlacement: $dropPlacement,
-                springLoadTask: $springLoadTask
+                springLoadTask: $springLoadTask,
+                onAssetDropAccepted: { kind in
+                    triggerReceipt(kind)
+                }
             )
         )
         .contextMenu {
             rowContextMenu
+        }
+    }
+
+    private func triggerReceipt(_ kind: DropReceiptKind) {
+        receiptTask?.cancel()
+        receiptTask = nil
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        // Seamless handoff from `dropPlacement == .into` to the receipt highlight on the same frame.
+        var quiet = Transaction()
+        quiet.disablesAnimations = true
+        withTransaction(quiet) {
+            receiptHighlightOpacity = 1.0
+            dropPlacement = nil
+            if kind == .added {
+                receiptCountFlashed = true
+            }
+        }
+
+        if kind == .alreadyPresent {
+            withAnimation(.timingCurve(0.16, 1, 0.3, 1, duration: 0.16)) {
+                receiptHighlightOpacity = 0
+            }
+            return
+        }
+
+        receiptTask = Task { @MainActor in
+            if reduceMotion {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.16)) {
+                    receiptHighlightOpacity = 0
+                }
+                try? await Task.sleep(for: .milliseconds(480))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.24)) {
+                    receiptCountFlashed = false
+                }
+            } else {
+                try? await Task.sleep(for: .milliseconds(80))
+                guard !Task.isCancelled else { return }
+                withAnimation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.12)) {
+                    receiptIconScale = 1.16
+                }
+                withAnimation(.timingCurve(0.16, 1, 0.3, 1, duration: 0.22)) {
+                    receiptHighlightOpacity = 0
+                }
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                withAnimation(.timingCurve(0.16, 1, 0.3, 1, duration: 0.22)) {
+                    receiptIconScale = 1.0
+                }
+                try? await Task.sleep(for: .milliseconds(400))
+                guard !Task.isCancelled else { return }
+                withAnimation(.timingCurve(0.16, 1, 0.3, 1, duration: 0.24)) {
+                    receiptCountFlashed = false
+                }
+            }
         }
     }
 
@@ -843,6 +930,7 @@ private struct LibraryRowDropDelegate: DropDelegate {
     let library: LibraryStore
     @Binding var dropPlacement: LibraryStore.LibraryDropPlacement?
     @Binding var springLoadTask: Task<Void, Never>?
+    let onAssetDropAccepted: (DropReceiptKind) -> Void
 
     private var assetDestination: CrossWindowDropDestination? {
         switch targetKind {
@@ -941,14 +1029,32 @@ private struct LibraryRowDropDelegate: DropDelegate {
     func performDrop(info: DropInfo) -> Bool {
         let currentPlacement = dropPlacement
         cancelSpringLoad()
-        dropPlacement = nil
 
         if info.hasItemsConforming(to: [.assetManagerID]),
            acceptsAssetDrop,
            let dest = assetDestination {
-            return library.core.dragCoordinator.performDrop(destination: dest, in: library)
+            let coordinator = library.core.dragCoordinator
+            let action = coordinator.resolve(destination: dest, in: library)
+            let ghost = coordinator.activeDrag.flatMap {
+                SidebarDropReceiptBuilder.buildGhost(for: $0, in: library)
+            }
+            let ok = coordinator.performDrop(destination: dest, in: library)
+            if ok {
+                if let ghost {
+                    library.drag.playDropAbsorb(ghost)
+                }
+                if let receiptKind = DropReceiptKind.classify(action) {
+                    onAssetDropAccepted(receiptKind)
+                } else {
+                    dropPlacement = nil
+                }
+            } else {
+                dropPlacement = nil
+            }
+            return ok
         }
 
+        dropPlacement = nil
         if info.hasItemsConforming(to: [.librarySidebarItem]),
            let draggedKey = library.draggingLibraryItemKey {
             library.draggingLibraryItemKey = nil
@@ -1250,11 +1356,17 @@ private struct SidebarTrashButton: View {
     let library: LibraryStore
     @ViewState private var isDropTargeted = false
     @ViewState private var isHovered = false
+    @ViewState private var receiptHighlightOpacity: Double = 0
+    @ViewState private var receiptIconScale: CGFloat = 1.0
+    @ViewState private var dotScale: CGFloat = 1.0
+    @ViewState private var dotOpacity: Double = 1.0
+    @ViewState private var receiptTask: Task<Void, Never>? = nil
 
     var body: some View {
         let count = library.trashedCount
         let isActive = library.selection == .trash
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let targetScale: CGFloat = (isDropTargeted && !reduceMotion) ? 1.03 : 1.0
         Button {
             library.selection = .trash
         } label: {
@@ -1265,23 +1377,103 @@ private struct SidebarTrashButton: View {
                         isActive: isActive,
                         isHovered: isHovered,
                         glyphSize: 16.5,
+                        tint: receiptHighlightOpacity > 0.01 ? StudioTheme.accentError : nil,
                         isDropTargeted: isDropTargeted
                     ))
-                    .scaleEffect(isDropTargeted && !reduceMotion ? 1.03 : 1.0)
+                    .overlay {
+                        if receiptHighlightOpacity > 0.001 {
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                .fill(StudioTheme.accentError.opacity(0.16 * receiptHighlightOpacity))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                        .stroke(StudioTheme.accentError.opacity(receiptHighlightOpacity), lineWidth: 1.5)
+                                )
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .scaleEffect(targetScale * receiptIconScale)
                     .animation(GridMotion.dragHighlight, value: isDropTargeted)
 
                 if count > 0 {
                     SidebarFooterIcon.badge(StudioTheme.textSecondary)
+                        .scaleEffect(dotScale)
+                        .opacity(dotOpacity)
                 }
             }
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+        .onDisappear {
+            receiptTask?.cancel()
+            receiptTask = nil
+        }
         .help(count > 0 ? "Trash (\(count) \(count == 1 ? "item" : "items"))" : "Trash")
         .onDrop(
             of: [.assetManagerID],
-            delegate: SidebarTrashDropDelegate(library: library, isDropTargeted: $isDropTargeted)
+            delegate: SidebarTrashDropDelegate(
+                library: library,
+                isDropTargeted: $isDropTargeted,
+                onTrashDropAccepted: { wasEmpty in
+                    triggerTrashReceipt(wasEmpty: wasEmpty)
+                }
+            )
         )
+    }
+
+    private func triggerTrashReceipt(wasEmpty: Bool) {
+        receiptTask?.cancel()
+        receiptTask = nil
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        var quiet = Transaction()
+        quiet.disablesAnimations = true
+        withTransaction(quiet) {
+            receiptHighlightOpacity = 1.0
+            isDropTargeted = false
+            if wasEmpty {
+                dotOpacity = 0
+                dotScale = reduceMotion ? 1.0 : 0.6
+            }
+        }
+
+        receiptTask = Task { @MainActor in
+            if reduceMotion {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.16)) {
+                    receiptHighlightOpacity = 0
+                }
+                if wasEmpty {
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        dotOpacity = 1.0
+                    }
+                }
+            } else {
+                try? await Task.sleep(for: .milliseconds(80))
+                guard !Task.isCancelled else { return }
+                withAnimation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.12)) {
+                    receiptIconScale = 1.12
+                }
+                withAnimation(.timingCurve(0.16, 1, 0.3, 1, duration: 0.22)) {
+                    receiptHighlightOpacity = 0
+                }
+                if wasEmpty {
+                    try? await Task.sleep(for: .milliseconds(40))
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.16)) {
+                        dotOpacity = 1.0
+                        dotScale = 1.0
+                    }
+                    try? await Task.sleep(for: .milliseconds(80))
+                } else {
+                    try? await Task.sleep(for: .milliseconds(120))
+                }
+                guard !Task.isCancelled else { return }
+                withAnimation(.timingCurve(0.16, 1, 0.3, 1, duration: 0.22)) {
+                    receiptIconScale = 1.0
+                }
+            }
+        }
     }
 }
 
@@ -1289,6 +1481,7 @@ private struct SidebarTrashButton: View {
 private struct SidebarTrashDropDelegate: DropDelegate {
     let library: LibraryStore
     @Binding var isDropTargeted: Bool
+    let onTrashDropAccepted: (Bool) -> Void
 
     func validateDrop(info: DropInfo) -> Bool {
         guard info.hasItemsConforming(to: [.assetManagerID]) else { return false }
@@ -1317,8 +1510,21 @@ private struct SidebarTrashDropDelegate: DropDelegate {
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        isDropTargeted = false
-        return library.core.dragCoordinator.performDrop(destination: .trash, in: library)
+        let coordinator = library.core.dragCoordinator
+        let wasEmpty = (library.trashedCount == 0)
+        let ghost = coordinator.activeDrag.flatMap {
+            SidebarDropReceiptBuilder.buildGhost(for: $0, in: library)
+        }
+        let ok = coordinator.performDrop(destination: .trash, in: library)
+        if ok {
+            if let ghost {
+                library.drag.playDropAbsorb(ghost)
+            }
+            onTrashDropAccepted(wasEmpty)
+        } else {
+            isDropTargeted = false
+        }
+        return ok
     }
 }
 

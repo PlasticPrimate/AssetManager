@@ -1062,6 +1062,7 @@ struct LightboxView: View {
                         rotationDegrees: rotationDegrees,
                         vectorURL: asset.isSVG ? asset.url : nil,
                         vectorBackground: svgBackground,
+                        animatedURL: asset.mayBeAnimated ? asset.url : nil,
                         onToggleChromeless: {
                             setChromeless(!isChromeless)
                         }

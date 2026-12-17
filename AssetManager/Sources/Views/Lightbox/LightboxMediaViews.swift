@@ -19,6 +19,8 @@ struct ZoomableImageScrollView: NSViewRepresentable {
     /// Set only for vector SVGs: enables sharp zoom re-renders and the chosen background behind the drawing.
     var vectorURL: URL? = nil
     var vectorBackground: SVGViewerBackground = .checkerboard
+    /// Set for GIF / WebP / PNG files that may be animated: plays them live, looping (see `AnimatedLayerPlayer`).
+    var animatedURL: URL? = nil
     let onToggleChromeless: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -143,6 +145,12 @@ struct ZoomableImageScrollView: NSViewRepresentable {
             sharpener.configure(url: vectorURL, background: vectorBackground, contentSize: contentSize)
         }
 
+        if animatedURL != nil || context.coordinator.animationPlayer != nil, let imageView = context.coordinator.imageView {
+            let player = context.coordinator.animationPlayer ?? AnimatedLayerPlayer()
+            context.coordinator.animationPlayer = player
+            player.configure(url: animatedURL, imageView: imageView)
+        }
+
         // Photo changed: snap magnification back to 1.0 without animation
         if context.coordinator.lastAssetID != assetID {
             context.coordinator.lastAssetID = assetID
@@ -208,6 +216,7 @@ struct ZoomableImageScrollView: NSViewRepresentable {
     static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
         coordinator.stopObserving()
         coordinator.svgSharpener?.detach()
+        coordinator.animationPlayer?.stop()
     }
 
     @MainActor
@@ -225,6 +234,7 @@ struct ZoomableImageScrollView: NSViewRepresentable {
         var lastFilterParams: (Double, Double, Double) = (0, 1, 1)
         var isLiveMagnifying: Bool = false
         var svgSharpener: SVGZoomSharpener?
+        var animationPlayer: AnimatedLayerPlayer?
         private var lastSliderSync: TimeInterval = 0
         private var observers: [NSObjectProtocol] = []
 
@@ -297,12 +307,28 @@ final class ClickableImageView: NSView {
     private var downPoint: NSPoint?
     let imageLayer = CALayer()
     private(set) var appliedRotationDegrees: Double = 0
+    /// Live frame of an animated GIF/WebP/APNG; shown instead of `image` while set.
+    private var animationFrame: CGImage?
 
     var image: NSImage? {
         didSet {
             guard image !== oldValue else { return }
             applyImageToLayer()
         }
+    }
+
+    /// Shows one animation frame (nil returns to the still picture). Same layer, so zoom, pan,
+    /// rotation and Quick Edit filters apply unchanged.
+    func showAnimationFrame(_ frame: CGImage?) {
+        animationFrame = frame
+        guard let frame else {
+            applyImageToLayer()
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.contents = frame
+        CATransaction.commit()
     }
 
     override init(frame frameRect: NSRect) {
@@ -374,7 +400,9 @@ final class ClickableImageView: NSView {
         CATransaction.setDisableActions(true)
         ZoomableImageScrollView.configureLayerFiltering(imageLayer, gravity: .resizeAspect)
         imageLayer.contentsScale = scale
-        if let image {
+        if let animationFrame {
+            imageLayer.contents = animationFrame
+        } else if let image {
             imageLayer.contents = image.cgImage(forProposedRect: nil, context: nil, hints: nil) ?? image
         } else {
             imageLayer.contents = nil

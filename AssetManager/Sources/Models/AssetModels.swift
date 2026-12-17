@@ -633,7 +633,7 @@ enum AssetMediaType: String, Codable, Sendable {
     static func detect(from url: URL) -> AssetMediaType {
         let ext = url.pathExtension.lowercased()
         switch ext {
-        case "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp", "avif",
+        case "jpg", "jpeg", "png", "apng", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp", "avif",
              "jxl", "exr", "hdr", "ico", "icns", "svg",
              "dng", "cr2", "cr3", "nef", "arw", "raf", "raw", "orf", "rw2", "pef", "srw", "crw":
             return .image
@@ -662,6 +662,9 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
     var pixelHeight: Int?
     var durationSeconds: Double?
     var pageCount: Int? = nil
+    /// GIF / WebP / PNG frame count (1 = static, nil = not probed yet). Animated files keep their
+    /// total loop length in `durationSeconds`.
+    var frameCount: Int? = nil
     var sourceURL: String?
     var sourceTool: String?
     /// True once metadata (like video dimensions or PDF page count) has been probed, so unreadable
@@ -681,6 +684,7 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
         pixelHeight: Int?,
         durationSeconds: Double?,
         pageCount: Int? = nil,
+        frameCount: Int? = nil,
         sourceURL: String?,
         sourceTool: String?,
         metadataProbed: Bool? = nil,
@@ -699,6 +703,7 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
         self.pixelHeight = pixelHeight
         self.durationSeconds = durationSeconds
         self.pageCount = pageCount
+        self.frameCount = frameCount
         self.sourceURL = sourceURL
         self.sourceTool = sourceTool
         self.metadataProbed = metadataProbed
@@ -707,7 +712,7 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case url, rootID, filename, fileExtension, mediaType, fileSize,
              dateModified, dateAdded, pixelWidth, pixelHeight, durationSeconds,
-             pageCount, sourceURL, sourceTool, metadataProbed
+             pageCount, frameCount, sourceURL, sourceTool, metadataProbed
     }
 
     init(from decoder: Decoder) throws {
@@ -726,6 +731,7 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
         self.pixelHeight = try c.decodeIfPresent(Int.self, forKey: .pixelHeight)
         self.durationSeconds = try c.decodeIfPresent(Double.self, forKey: .durationSeconds)
         self.pageCount = try c.decodeIfPresent(Int.self, forKey: .pageCount)
+        self.frameCount = try c.decodeIfPresent(Int.self, forKey: .frameCount)
         self.sourceURL = try c.decodeIfPresent(String.self, forKey: .sourceURL)
         self.sourceTool = try c.decodeIfPresent(String.self, forKey: .sourceTool)
         self.metadataProbed = try c.decodeIfPresent(Bool.self, forKey: .metadataProbed)
@@ -735,6 +741,24 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
 
     /// Vector SVG: an image asset rendered natively (crisp thumbnails, sharp Lightbox zoom re-renders).
     var isSVG: Bool { fileExtension.lowercased() == "svg" }
+
+    /// Animated GIF / WebP / APNG (more than one frame, found at scan time).
+    var isAnimated: Bool { (frameCount ?? 0) > 1 && mediaType == .image }
+
+    /// Worth probing for animation when opened (known animated, or an older catalog entry never probed).
+    var mayBeAnimated: Bool {
+        guard mediaType == .image else { return false }
+        if let frameCount { return frameCount > 1 }
+        return AnimatedImage.candidateExtensions.contains(fileExtension.lowercased())
+    }
+
+    /// "1.2 s" / "12.4 s" / "1:05" for the Inspector.
+    var formattedAnimationDuration: String? {
+        guard isAnimated, let d = durationSeconds, d > 0 else { return nil }
+        if d < 60 { return String(format: d < 10 ? "%.2f s" : "%.1f s", d) }
+        let total = Int(d.rounded())
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
 
     var isPDFCompatible: Bool {
         let e = fileExtension.lowercased()
@@ -789,6 +813,9 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
         return String(format: "%02d:%02d", mins, secs)
     }
 
+    /// Small play mark that tells animated cards apart from static GIF/WebP ones.
+    static let animatedBadgeMark = "\u{25B8}"
+
     var badgeText: String? {
         if mediaType == .video, let dur = formattedDuration {
             return dur
@@ -800,6 +827,10 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
             return "PDF"
         }
         let ext = fileExtension.uppercased()
+        if isAnimated {
+            // Animated cards: "GIF ▸" / "WEBP ▸" / "APNG ▸" (static GIF/WebP keep their plain badge).
+            return (ext == "PNG" ? "APNG" : ext) + " " + Self.animatedBadgeMark
+        }
         if [
             "RAW", "DNG", "CR2", "CR3", "ARW", "NEF", "RAF", "ORF", "RW2", "PEF", "SRW", "CRW",
             "JXL", "EXR", "HDR", "ICO", "ICNS",

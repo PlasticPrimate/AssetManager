@@ -137,6 +137,7 @@ extension LibraryStore {
                 pixelHeight: old.pixelHeight,
                 durationSeconds: old.durationSeconds,
                 pageCount: old.pageCount,
+                frameCount: old.frameCount,
                 sourceURL: old.sourceURL,
                 sourceTool: old.sourceTool,
                 metadataProbed: old.metadataProbed,

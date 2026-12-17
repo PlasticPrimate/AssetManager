@@ -96,20 +96,7 @@ struct AssetTileView: View, Equatable {
 
             // Subtle Format / Duration Badge (top-right)
             if let badge = item.badgeText {
-                Text(badge)
-                    .font(StudioTheme.mono(10, weight: .medium))
-                    .foregroundStyle(StudioTheme.textPrimary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.black.opacity(0.72))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 4)
-                                    .stroke(Color.white.opacity(0.12), lineWidth: 0.75)
-                            )
-                    )
-                    .padding(8)
+                CardFormatBadge(text: badge)
             }
 
             // Soft Bottom Gradient Hover / Selection Scrim
@@ -261,6 +248,18 @@ struct AssetTileView: View, Equatable {
 struct GridHoverOverlay: View {
     let library: LibraryStore
     private var dragController: GridDragController { library.drag }
+    @Environment(\.displayScale) private var displayScale
+
+    /// The hovered animated card to play (nil: none, or the viewer/menus cover the grid).
+    private func playTarget(item: AssetItem, frame: CGRect) -> AnimatedHoverController.Target? {
+        guard item.isAnimated, library.lightboxAssetID == nil, library.heroZoom == nil else { return nil }
+        let pixels = AnimatedImage.fillPixelSize(
+            card: frame.size,
+            imagePixels: item.pixelSize == .zero ? frame.size : item.pixelSize,
+            scale: displayScale > 0 ? displayScale : 2
+        )
+        return AnimatedHoverController.Target(id: item.id, url: item.url, pixelSize: pixels)
+    }
 
     var body: some View {
         let hoveredID = dragController.hoveredID
@@ -277,7 +276,8 @@ struct GridHoverOverlay: View {
         let rolesVer = mode == .mosaic ? library.mosaicRolesVersion : 0
         let colMemVer = mode == .masonry ? library.columnMemoryVersion : 0
 
-        Group {
+        var hoverPlay: AnimatedHoverController.Target? = nil
+        return Group {
             if let hoveredID,
                draggingID == nil,
                !isLiveResizing,
@@ -301,6 +301,22 @@ struct GridHoverOverlay: View {
                     let mosaicRole: Int? = (mode == .mosaic && idx < cached.tileRoles.count)
                         ? cached.tileRoles[idx]
                         : nil
+                    let target = playTarget(item: item, frame: frame)
+                    let _ = { hoverPlay = target }()
+
+                    if let target {
+                        // Hovered animated card: its live frames sit over the still card (one card at a time),
+                        // with the selection ring and name bar redrawn on top when it's selected.
+                        GridAnimatedFrameView(
+                            id: target.id,
+                            badge: item.badgeText,
+                            name: isSelected ? library.displayName(for: item) : nil,
+                            isSelected: isSelected,
+                            nameTrailing: mosaicRole != nil ? SizeStepMetrics.totalWidth : 0
+                        )
+                        .frame(width: frame.width, height: frame.height)
+                        .offset(x: frame.minX, y: frame.minY)
+                    }
 
                     if !isSelected {
                         ZStack(alignment: .bottomLeading) {
@@ -380,6 +396,105 @@ struct GridHoverOverlay: View {
             }
         }
         .allowsHitTesting(false)
+        .onAppear {
+            let drag = dragController
+            AnimatedHoverController.shared.isScrolling = { [weak drag] in drag?.isScrollingActively ?? false }
+        }
+        .onDisappear {
+            AnimatedHoverController.shared.hoverChanged(to: nil)
+        }
+        .onChange(of: hoverPlay, initial: true) { _, newTarget in
+            AnimatedHoverController.shared.hoverChanged(to: newTarget)
+        }
+    }
+}
+
+/// The small format/duration badge in a card's top-right corner (also drawn over a playing animation).
+struct CardFormatBadge: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(StudioTheme.mono(10, weight: .medium))
+            .foregroundStyle(StudioTheme.textPrimary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(Color.black.opacity(0.72))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4)
+                            .stroke(Color.white.opacity(0.12), lineWidth: 0.75)
+                    )
+            )
+            .padding(8)
+    }
+}
+
+/// Live frames of the one playing hovered card. Only this small view watches the frame clock, so
+/// playback never re-evaluates `GridHoverOverlay` or `GridContent`. Draws nothing until the first
+/// frame is decoded (the still card shows through) and again once playback stops.
+struct GridAnimatedFrameView: View {
+    let id: String
+    let badge: String?
+    /// Set only for a selected card, whose own name bar and ring would otherwise be covered.
+    let name: String?
+    let isSelected: Bool
+    let nameTrailing: CGFloat
+
+    var body: some View {
+        let controller = AnimatedHoverController.shared
+        if controller.playingID == id, let frame = controller.frame {
+            ZStack(alignment: .topTrailing) {
+                // Opaque grid colour under each frame: see-through areas would otherwise show the still
+                // card underneath (a ghost of the first frame), so cover it with what a transparent still shows.
+                StudioTheme.bgCanvas
+                    .overlay {
+                        Image(decorative: frame, scale: 1)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fill)
+                    }
+                    .clipped()
+                if let badge {
+                    CardFormatBadge(text: badge)
+                }
+                if let name {
+                    VStack {
+                        Spacer()
+                        HStack(spacing: 8) {
+                            Text(name)
+                                .font(StudioTheme.ui(11, weight: .medium))
+                                .foregroundStyle(StudioTheme.textPrimary)
+                                .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.trailing, nameTrailing)
+                        .padding(.top, 18)
+                        .padding(.bottom, 7)
+                        .background(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Color.black.opacity(0.0), location: 0.0),
+                                    .init(color: Color.black.opacity(0.56), location: 0.52),
+                                    .init(color: Color.black.opacity(0.84), location: 1.0)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
+            .overlay(
+                RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                    .stroke(isSelected ? StudioTheme.accentFocus : Color.white.opacity(0.16), lineWidth: isSelected ? 2 : 1)
+            )
+        }
     }
 }
 

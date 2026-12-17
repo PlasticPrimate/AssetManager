@@ -1438,7 +1438,7 @@ struct AssetManagerTestMain {
                 let on = page1Rect()
                 let inset = pdfView.documentView?.enclosingScrollView?.contentInsets.top ?? -1
                 let gapAbove = pdfView.bounds.height - on.maxY
-                let normalGap = 14 * pdfView.scaleFactor
+                let normalGap = AssetPDFView.continuousPageBreakMargins.top * pdfView.scaleFactor
                 controller.continuousScroll = false
                 let offAgain = page1Rect()
                 let ok = inset == 0
@@ -1500,7 +1500,7 @@ struct AssetManagerTestMain {
                 && controller.isSidebarVisible
                 && fitPageOK
                 && layoutModesOK && noCoverByDefault && preservesScrollToggle && twoUpContOK && page1Fixed
-                && PDFSidebarTab.allCases.map(\.label) == ["Pages", "Contents", "Files"]
+                && PDFSidebarTab.allCases.map(\.label) == ["Pages", "Contents"]
 
             // Single-page PDF keeps sidebar closed by default; manual toggle overrides auto-open on later PDFs
             let singleCtrl = PDFReaderController()
@@ -1703,20 +1703,28 @@ struct AssetManagerTestMain {
                 flashView.layoutSubtreeIfNeeded()
                 try? await Task.sleep(for: .milliseconds(100))
 
-                // Toggle Continuous ON: cover must hold real crimson-top / blue-bottom artwork (NOT white!),
-                // then clear automatically once PDFKit finishes populating the new tiles.
+                // Toggle Continuous ON: page-only P3 cover must hold real crimson-top / blue-bottom artwork
+                // (never blank white, and narrower than the full viewport so edges/scrollbar never flash),
+                // and Page 2 must stay cleanly below the fold at Fit Page (no bottom-edge sliver).
                 flashCtrl.continuousScroll = true
                 let coverInstalledSync = flashView.isShowingTransitionCover
                 var artworkOK = false
+                var artDebug = "nil"
                 if let snap = flashView.transitionCoverSnapshot {
                     let rep = NSBitmapImageRep(cgImage: snap)
-                    // NSBitmapImageRep y=0 is TOP of image: top quarter of page should be crimson, lower quarter blue.
+                    let isPageOnly = rep.pixelsWide < Int(flashView.bounds.width * 1.6)
                     let topColor = rep.colorAt(x: rep.pixelsWide / 2, y: Int(Double(rep.pixelsHigh) * 0.25))?.usingColorSpace(.sRGB)
                     let botColor = rep.colorAt(x: rep.pixelsWide / 2, y: Int(Double(rep.pixelsHigh) * 0.75))?.usingColorSpace(.sRGB)
-                    let topIsRed = (topColor?.redComponent ?? 0) > 0.65 && (topColor?.blueComponent ?? 1) < 0.30
-                    let botIsBlue = (botColor?.blueComponent ?? 0) > 0.65 && (botColor?.redComponent ?? 1) < 0.30
-                    artworkOK = topIsRed && botIsBlue
+                    let topIsRed = (topColor?.redComponent ?? 0) > 0.65 && (topColor?.blueComponent ?? 1) < 0.35
+                    let botIsBlue = (botColor?.blueComponent ?? 0) > 0.65 && (botColor?.redComponent ?? 1) < 0.35
+                    artworkOK = isPageOnly && topIsRed && botIsBlue
+                    artDebug = "w=\(rep.pixelsWide)x\(rep.pixelsHigh) pageOnly=\(isPageOnly) top=\(String(describing: topColor)) bot=\(String(describing: botColor))"
                 }
+                let page2BelowFold: Bool = {
+                    guard let p1 = flashCtrl.document?.page(at: 1) else { return false }
+                    let r1 = flashView.convert(p1.bounds(for: .cropBox), from: p1)
+                    return r1.maxY <= 0.5
+                }()
                 for _ in 0..<50 where flashView.isShowingTransitionCover {
                     try? await Task.sleep(for: .milliseconds(20))
                 }
@@ -1731,9 +1739,9 @@ struct AssetManagerTestMain {
                 let offClearedAuto = !flashView.isShowingTransitionCover && flashView.hasReadyPDFTiles()
 
                 TestRunner.check(
-                    coverInstalledSync && artworkOK && coverClearedAuto && offInstalledSync && offClearedAuto,
-                    "PDF Continuous Scroll toggle holds real right-side-up Core Graphics page artwork (never blank white) while PDFKit rebuilds tiles and clears once ready",
-                    "onInst=\(coverInstalledSync) art=\(artworkOK) onClr=\(coverClearedAuto) offInst=\(offInstalledSync) offClr=\(offClearedAuto) ready=\(flashView.hasReadyPDFTiles())"
+                    coverInstalledSync && artworkOK && page2BelowFold && coverClearedAuto && offInstalledSync && offClearedAuto,
+                    "PDF Continuous Scroll toggle holds pixel-snapped page-only P3 artwork (never blank white), keeps Page 2 below the fold at Fit Page, and clears once ready",
+                    "onInst=\(coverInstalledSync) art=\(artworkOK)(\(artDebug)) p2Below=\(page2BelowFold) onClr=\(coverClearedAuto) offInst=\(offInstalledSync) offClr=\(offClearedAuto) ready=\(flashView.hasReadyPDFTiles())"
                 )
             }
         } catch {

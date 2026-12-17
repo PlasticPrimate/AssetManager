@@ -26,14 +26,12 @@ enum PDFReaderPageLayout: String, CaseIterable, Identifiable, Sendable {
 enum PDFSidebarTab: String, CaseIterable, Identifiable, Sendable {
     case thumbnails
     case outline
-    case files
 
     var id: String { rawValue }
     var label: String {
         switch self {
         case .thumbnails: "Pages"
         case .outline: "Contents"
-        case .files: "Files"
         }
     }
 }
@@ -84,6 +82,9 @@ final class PDFReaderController {
 
     var thumbnailRevision: Int = 0
     var searchFocusTrigger: Int = 0
+    /// True once `AssetPDFView` has populated its first page tiles after opening a document,
+    /// keeping the HeroZoom cover placeholder on top so heavy PDFs never flash white on open.
+    var isFirstPageReady: Bool = false
     var hasOutline: Bool { !outlineItems.isEmpty }
 
     @ObservationIgnored let viewModeFrameBox = StudioDropdownFrameBox()
@@ -91,6 +92,7 @@ final class PDFReaderController {
     @ObservationIgnored weak var pdfView: AssetPDFView?
 
     @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var firstPageReadyTask: Task<Void, Never>?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var sidebarSettleTask: Task<Void, Never>?
     @ObservationIgnored private var suppressFitScaleUntil: CFAbsoluteTime = 0
@@ -205,6 +207,7 @@ final class PDFReaderController {
 
     func reset() {
         loadTask?.cancel(); loadTask = nil
+        firstPageReadyTask?.cancel(); firstPageReadyTask = nil
         searchTask?.cancel(); searchTask = nil
         sidebarSettleTask?.cancel(); sidebarSettleTask = nil
         suppressFitScaleUntil = 0
@@ -219,6 +222,8 @@ final class PDFReaderController {
     }
 
     private func clearDocumentState() {
+        firstPageReadyTask?.cancel(); firstPageReadyTask = nil
+        isFirstPageReady = false
         thumbnailCache.removeAllObjects()
         performProgrammaticZoom {
             pdfView?.clearDisplayModeCover()
@@ -256,11 +261,13 @@ final class PDFReaderController {
         guard let page = document.page(at: clamped) else { return }
         currentPageIndex = clamped
         currentPageSizePoints = Self.rotatedPageSize(for: page)
+        if !isFirstPageReady { isFirstPageReady = true }
         pdfView?.clearDisplayModeCover()
         pdfView?.go(to: page)
     }
 
     func goToOutlineItem(_ item: PDFOutlineItem) {
+        if !isFirstPageReady { isFirstPageReady = true }
         pdfView?.clearDisplayModeCover()
         if let destination = item.destination, let pdfView {
             pdfView.go(to: destination)
@@ -303,6 +310,8 @@ final class PDFReaderController {
 
     func zoomToFitPage() {
         guard let pdfView, document != nil else { return }
+        if !isFirstPageReady { isFirstPageReady = true }
+        pdfView.clearDisplayModeCover()
         isFittedToPage = true
         performProgrammaticZoom {
             pdfView.autoScales = false
@@ -318,6 +327,8 @@ final class PDFReaderController {
     func zoomToFitWidth() {
         guard let pdfView,
               let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) else { return }
+        if !isFirstPageReady { isFirstPageReady = true }
+        pdfView.clearDisplayModeCover()
         if let fit = fitPageScale(in: pdfView) { baseScaleFactor = fit }
         let pageWidth = max(1, Self.rotatedPageSize(for: page).width)
         let targetContentW = pageLayout.isTwoUp ? (pageWidth * 2 + 24) : pageWidth
@@ -335,6 +346,8 @@ final class PDFReaderController {
 
     func setRelativeZoom(_ scale: Double) {
         guard let pdfView, document != nil else { return }
+        if !isFirstPageReady { isFirstPageReady = true }
+        pdfView.clearDisplayModeCover()
         if isFittedToPage || baseScaleFactor <= 0.05, let fit = fitPageScale(in: pdfView) {
             baseScaleFactor = fit
         }
@@ -538,7 +551,7 @@ final class PDFReaderController {
         return nil
     }
 
-    static func renderPageToWhitePaper(_ page: PDFPage, maxPixelSize: CGFloat) -> NSImage? {
+    nonisolated static func renderPageToWhitePaper(_ page: PDFPage, maxPixelSize: CGFloat) -> NSImage? {
         let size = rotatedPageSize(for: page)
         guard maxPixelSize.isFinite, maxPixelSize > 0,
               size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
@@ -595,6 +608,7 @@ final class PDFReaderController {
     fileprivate func prepareNewlyAttachedDocument(in pdfView: AssetPDFView) {
         isFittedToPage = true
         pendingInitialScrollToTop = true
+        isFirstPageReady = false
         performProgrammaticZoom {
             pdfView.autoScales = false
             if let fit = fitPageScale(in: pdfView) {
@@ -605,6 +619,27 @@ final class PDFReaderController {
             }
         }
         handlePageChanged(in: pdfView)
+        scheduleFirstPageReadyCheck(in: pdfView)
+    }
+
+    private func scheduleFirstPageReadyCheck(in pdfView: AssetPDFView) {
+        firstPageReadyTask?.cancel()
+        let expectedID = assetID
+        firstPageReadyTask = Task { @MainActor [weak self, weak pdfView] in
+            // Let PDFView finish laying out & rasterizing Page 1 tiles before lifting the cover placeholder.
+            try? await Task.sleep(for: .milliseconds(25))
+            for _ in 0..<25 {
+                guard let self, !Task.isCancelled, self.assetID == expectedID else { return }
+                if pdfView?.hasReadyPDFTiles() == true {
+                    self.isFirstPageReady = true
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            if let self, !Task.isCancelled, self.assetID == expectedID {
+                self.isFirstPageReady = true
+            }
+        }
     }
 
     fileprivate func handleLayoutScaleUpdate(in pdfView: AssetPDFView) {
@@ -669,6 +704,8 @@ final class PDFReaderController {
     fileprivate func clearScrollTopInset(in pdfView: AssetPDFView) {
         guard let scrollView = pdfView.documentView?.enclosingScrollView else { return }
         if scrollView.automaticallyAdjustsContentInsets { scrollView.automaticallyAdjustsContentInsets = false }
+        if scrollView.scrollerStyle != .overlay { scrollView.scrollerStyle = .overlay }
+        if !scrollView.autohidesScrollers { scrollView.autohidesScrollers = true }
         let insets = scrollView.contentInsets
         if insets.top != 0 || insets.left != 0 || insets.bottom != 0 || insets.right != 0 {
             scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
@@ -690,10 +727,28 @@ final class PDFReaderController {
         let needsBookChange = pdfView.displaysAsBook != displaysAsBook
         guard needsModeChange || needsBookChange else { return }
 
-        // Freeze the currently rendered page(s) in an overlay layer before PDFKit tears down its
-        // `PDFPageLayer`s on `displayMode` change (which otherwise flashes black for 1–30 frames while
-        // `PDFTilePool` re-rasterizes asynchronously).
-        pdfView.installDisplayModeCover()
+        // Freeze only the active page(s) in pixel-snapped P3 cover layers before PDFKit tears down
+        // its `PDFPageLayer` tiles (never covering the surrounding canvas, bottom edge, or scrollbar).
+        let anchorPages: [PDFPage] = {
+            var pages: [PDFPage] = []
+            if let primary = anchorPage { pages.append(primary) }
+            if pageLayout.isTwoUp, let document {
+                let partnerIdx: Int? = {
+                    if displaysAsBook {
+                        if anchorIndex == 0 { return nil }
+                        return anchorIndex % 2 == 1 ? anchorIndex + 1 : anchorIndex - 1
+                    } else {
+                        return anchorIndex % 2 == 0 ? anchorIndex + 1 : anchorIndex - 1
+                    }
+                }()
+                if let pIdx = partnerIdx, pIdx >= 0, pIdx < document.pageCount,
+                   let partner = document.page(at: pIdx), partner !== anchorPage {
+                    pages.append(partner)
+                }
+            }
+            return pages
+        }()
+        pdfView.installDisplayModeCover(for: anchorPages)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -741,18 +796,22 @@ final class PDFReaderController {
         return max(0.35, min(2.4, size.width / size.height))
     }
 
-    fileprivate func renderAndCacheThumbnail(for pageIndex: Int, pixelWidth: CGFloat = 300) -> NSImage? {
+    fileprivate func renderAndCacheThumbnailAsync(for pageIndex: Int, pixelWidth: CGFloat = 300) async -> NSImage? {
         let key = thumbnailCacheKey(for: pageIndex)
         if let cached = thumbnailCache.object(forKey: key) { return cached }
         guard let page = document?.page(at: pageIndex) else { return nil }
-        let targetSize = NSSize(width: pixelWidth, height: max(40, pixelWidth / pageAspectRatio(for: pageIndex)))
-        let image = page.thumbnail(of: targetSize, for: .cropBox)
-        thumbnailCache.setObject(image, forKey: key)
-        return image
+        let boxedPage = UncheckedSendableBox(value: page)
+        let rendered = await Task.detached(priority: .utility) {
+            Self.renderPageToWhitePaper(boxedPage.value, maxPixelSize: pixelWidth).map(SendableImage.init)
+        }.value?.nsImage
+        guard let rendered else { return nil }
+        thumbnailCache.setObject(rendered, forKey: key)
+        return rendered
     }
 
-    /// Computes whole-page fit scale (like Apple Preview) with comfortable darkroom breathing room
-    /// around the page and clearance for the left/right navigation chevrons.
+    /// Computes whole-page fit scale (like Apple Preview) with balanced darkroom breathing room
+    /// around the page (`40pt` vertical so Page 1 sits centered and Page 2 stays cleanly below the
+    /// fold at Fit Page) and `128pt` horizontal clearance for the left/right navigation chevrons.
     private func fitPageScale(in pdfView: AssetPDFView) -> CGFloat? {
         guard pdfView.bounds.width > 40, pdfView.bounds.height > 40,
               let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) ?? document?.page(at: 0) else {
@@ -761,7 +820,7 @@ final class PDFReaderController {
         let pageSize = Self.rotatedPageSize(for: page)
         guard pageSize.width > 1, pageSize.height > 1 else { return nil }
         let padH: CGFloat = 128
-        let padV: CGFloat = 48
+        let padV: CGFloat = 40
         let availW = max(120, pdfView.bounds.width - padH)
         let availH = max(120, pdfView.bounds.height - padV)
         let contentW = pageLayout.isTwoUp ? (pageSize.width * 2 + 24) : pageSize.width
@@ -783,7 +842,7 @@ final class PDFReaderController {
 
     // MARK: Static Helpers
 
-    static func rotatedPageSize(for page: PDFPage?) -> CGSize {
+    nonisolated static func rotatedPageSize(for page: PDFPage?) -> CGSize {
         guard let page else { return .zero }
         let box = page.bounds(for: .cropBox)
         return (abs(page.rotation) % 180) != 0
@@ -868,23 +927,15 @@ final class AssetPDFView: PDFView {
         maxScaleFactor = 20.0
     }
 
-    // MARK: Freeze-frame cover across displayMode switches
+    // MARK: Pixel-snapped per-page freeze-frame covers across displayMode switches
     //
-    // Changing `PDFView.displayMode` makes PDFKit tear down `PDFPageLayer`s and re-rasterize tiles
-    // asynchronously on `PDFTilePool`. Whenever that misses a vsync (especially on Page > 1 or heavy
-    // cover PDFs), the screen flashes solid darkroom black. Holding a snapshot of the current layer
-    // until the new tiles report `contents != nil` eliminates the flash completely.
+    // Changing `PDFView.displayMode` makes PDFKit tear down `PDFPageLayer` tiles and re-rasterize
+    // asynchronously on `PDFTilePool`, exposing `PDFPageLayer`'s blank white background for 1–2 frames.
+    // We place up to two pixel-snapped `CALayer`s strictly over the staying page rectangle(s) — NEVER
+    // over the surrounding canvas, bottom edge, or right scrollbar — rendered via Core Graphics
+    // (`PDFPage.draw`) in the window's actual color space (Display P3) at exact integer Retina pixels.
 
-    private let transitionCoverLayer: CALayer = {
-        let layer = CALayer()
-        layer.zPosition = 1000
-        layer.isHidden = true
-        layer.actions = [
-            "contents": NSNull(), "bounds": NSNull(), "position": NSNull(),
-            "frame": NSNull(), "hidden": NSNull(), "opacity": NSNull()
-        ]
-        return layer
-    }()
+    private var transitionCoverLayers: [CALayer] = []
     private var transitionCoverTask: Task<Void, Never>?
     private(set) var isShowingTransitionCover: Bool = false
     /// Small cache of Core Graphics page bitmaps so repeated Continuous Scroll toggles reuse the
@@ -892,95 +943,118 @@ final class AssetPDFView: PDFView {
     private var cachedPageSnapshots: [String: CGImage] = [:]
     private weak var cachedSnapshotDocument: PDFDocument?
 
-    /// Exposes the active freeze-frame image for offline pixel verification in `TestMain`.
+    /// Exposes the first active freeze-frame image for offline pixel verification in `TestMain`.
     private(set) var transitionCoverSnapshot: CGImage?
 
-    private func cachedPageBitmap(for page: PDFPage, pixelWidth: Int, pixelHeight: Int) -> CGImage? {
+    private static func snappedRect(_ rect: CGRect, scale: CGFloat) -> CGRect {
+        let snap: (CGFloat) -> CGFloat = { ($0 * scale).rounded() / scale }
+        let minX = snap(rect.minX)
+        let maxX = snap(rect.maxX)
+        let minY = snap(rect.minY)
+        let maxY = snap(rect.maxY)
+        return CGRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
+    }
+
+    private func makeCoverLayer() -> CALayer {
+        let l = CALayer()
+        l.zPosition = 1000
+        l.masksToBounds = true
+        l.contentsGravity = .resize
+        l.minificationFilter = .trilinear
+        l.magnificationFilter = .linear
+        l.actions = [
+            "contents": NSNull(), "bounds": NSNull(), "position": NSNull(),
+            "frame": NSNull(), "hidden": NSNull(), "opacity": NSNull()
+        ]
+        return l
+    }
+
+    private func cachedPageSliceBitmap(
+        for page: PDFPage,
+        pageRect: CGRect,
+        coverFrame: CGRect,
+        scale: CGFloat,
+        colorSpace: CGColorSpace
+    ) -> CGImage? {
         if cachedSnapshotDocument !== document {
             cachedPageSnapshots.removeAll(keepingCapacity: false)
             cachedSnapshotDocument = document
         }
-        let maxDim = 2400
-        let scaleDown = max(pixelWidth, pixelHeight) > maxDim
-            ? CGFloat(maxDim) / CGFloat(max(pixelWidth, pixelHeight))
-            : 1.0
-        let w = max(1, Int((CGFloat(pixelWidth) * scaleDown).rounded()))
-        let h = max(1, Int((CGFloat(pixelHeight) * scaleDown).rounded()))
-        let key = "\(ObjectIdentifier(page).hashValue):\(page.rotation):\(w)x\(h)"
+        let pw = max(1, Int((coverFrame.width * scale).rounded()))
+        let ph = max(1, Int((coverFrame.height * scale).rounded()))
+        guard pw <= 4096, ph <= 4096 else { return nil }
+        let dx = Int(((pageRect.minX - coverFrame.minX) * scale).rounded())
+        let dy = Int(((pageRect.minY - coverFrame.minY) * scale).rounded())
+        let rw = Int((pageRect.width * scale).rounded())
+        let rh = Int((pageRect.height * scale).rounded())
+        let csName = (colorSpace.name as String?) ?? "rgb"
+        let key = "\(ObjectIdentifier(page).hashValue):\(page.rotation):\(pw)x\(ph):\(dx),\(dy):\(rw)x\(rh):\(csName)"
         if let hit = cachedPageSnapshots[key] { return hit }
 
         let size = PDFReaderController.rotatedPageSize(for: page)
         guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
               let ctx = CGContext(
-                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0,
+                space: colorSpace,
                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
               ) else { return nil }
         ctx.interpolationQuality = .high
         ctx.setShouldAntialias(true)
         ctx.setShouldSmoothFonts(true)
-        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [1, 1, 1, 1]) ?? CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: pw, height: ph))
         ctx.saveGState()
-        ctx.scaleBy(x: CGFloat(w) / size.width, y: CGFloat(h) / size.height)
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: pageRect.minX - coverFrame.minX, y: pageRect.minY - coverFrame.minY)
+        ctx.scaleBy(x: pageRect.width / size.width, y: pageRect.height / size.height)
         page.draw(with: .cropBox, to: ctx)
         ctx.restoreGState()
         guard let img = ctx.makeImage() else { return nil }
-        if cachedPageSnapshots.count >= 4 { cachedPageSnapshots.removeAll(keepingCapacity: true) }
+        if cachedPageSnapshots.count >= 6 { cachedPageSnapshots.removeAll(keepingCapacity: true) }
         cachedPageSnapshots[key] = img
         return img
     }
 
-    func installDisplayModeCover() {
+    func installDisplayModeCover(for anchorPages: [PDFPage]? = nil) {
         // Keep an already-visible cover during rapid consecutive clicks so we never snapshot a half-drawn frame.
         guard !isShowingTransitionCover,
               bounds.width > 10, bounds.height > 10,
               let root = layer else { return }
-        let pages = visiblePages
+        let pages = (anchorPages?.isEmpty == false) ? anchorPages! : visiblePages
         guard !pages.isEmpty else { return }
 
-        // Render visible pages directly through Core Graphics (`PDFPage.draw`) onto `bgDarkroom` instead
-        // of `CALayer.render(in:)`: macOS PDFKit backs `PDFPageLayerTile` with Metal/IOSurface textures
-        // that `CALayer.render(in:)` cannot read back, which otherwise painted a solid white page flash!
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let pw = max(1, Int((bounds.width * scale).rounded()))
-        let ph = max(1, Int((bounds.height * scale).rounded()))
-        guard pw <= 8192, ph <= 8192,
-              let ctx = CGContext(
-                data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0,
-                space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-              ) else { return }
-        ctx.interpolationQuality = .high
-        ctx.scaleBy(x: scale, y: scale)
-        ctx.setFillColor(NSColor(StudioTheme.bgDarkroom).cgColor)
-        ctx.fill(bounds)
+        let colorSpace = window?.colorSpace?.cgColorSpace
+            ?? CGColorSpace(name: CGColorSpace.displayP3)
+            ?? CGColorSpace(name: CGColorSpace.sRGB)
+            ?? CGColorSpaceCreateDeviceRGB()
 
-        var drewAnyPage = false
-        for page in pages {
-            let rect = convert(page.bounds(for: .cropBox), from: page)
-            guard rect.width > 1, rect.height > 1, rect.intersects(bounds) else { continue }
-            let pagePxW = max(1, Int((rect.width * scale).rounded()))
-            let pagePxH = max(1, Int((rect.height * scale).rounded()))
-            if let pageCG = cachedPageBitmap(for: page, pixelWidth: pagePxW, pixelHeight: pagePxH) {
-                ctx.draw(pageCG, in: rect)
-                drewAnyPage = true
-            }
+        var newLayers: [CALayer] = []
+        var firstSnapshot: CGImage?
+        for page in pages.prefix(2) {
+            let pageRect = convert(page.bounds(for: .cropBox), from: page)
+            let visible = pageRect.intersection(bounds)
+            guard !visible.isNull, visible.width > 2, visible.height > 2 else { continue }
+            let coverFrame = Self.snappedRect(visible, scale: scale)
+            guard let img = cachedPageSliceBitmap(
+                for: page, pageRect: pageRect, coverFrame: coverFrame, scale: scale, colorSpace: colorSpace
+            ) else { continue }
+            let cover = makeCoverLayer()
+            cover.contentsScale = scale
+            cover.frame = coverFrame
+            cover.contents = img
+            newLayers.append(cover)
+            if firstSnapshot == nil { firstSnapshot = img }
         }
-        guard drewAnyPage, let snapshot = ctx.makeImage() else { return }
+        guard !newLayers.isEmpty else { return }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if transitionCoverLayer.superlayer !== root {
-            transitionCoverLayer.removeFromSuperlayer()
-            root.addSublayer(transitionCoverLayer)
-        }
-        transitionCoverLayer.contentsScale = scale
-        transitionCoverLayer.frame = bounds
-        transitionCoverLayer.contents = snapshot
-        transitionCoverLayer.isHidden = false
+        for old in transitionCoverLayers { old.removeFromSuperlayer() }
+        for cover in newLayers { root.addSublayer(cover) }
         CATransaction.commit()
-        transitionCoverSnapshot = snapshot
+        transitionCoverLayers = newLayers
+        transitionCoverSnapshot = firstSnapshot
         isShowingTransitionCover = true
     }
 
@@ -990,7 +1064,7 @@ final class AssetPDFView: PDFView {
         var totalTiles = 0
         var readyTiles = 0
         func walk(_ l: CALayer) {
-            if l === transitionCoverLayer { return }
+            if transitionCoverLayers.contains(where: { $0 === l }) { return }
             let name = String(describing: type(of: l))
             if name == "PDFPageLayer" { pageCount += 1 }
             if name.contains("Tile") {
@@ -1008,7 +1082,7 @@ final class AssetPDFView: PDFView {
         transitionCoverTask?.cancel()
         transitionCoverTask = Task { @MainActor [weak self] in
             // Wait ~3 frames first so PDFKit's async relayout/tile swap has begun and settled;
-            // the cover is pixel-identical Core Graphics artwork so holding 50ms is invisible.
+            // the page-only P3 cover is pixel-identical so holding 50ms is invisible.
             try? await Task.sleep(for: .milliseconds(50))
             for _ in 0..<30 {
                 guard let self, !Task.isCancelled else { return }
@@ -1025,13 +1099,16 @@ final class AssetPDFView: PDFView {
     func clearDisplayModeCover() {
         transitionCoverTask?.cancel()
         transitionCoverTask = nil
-        guard isShowingTransitionCover || !transitionCoverLayer.isHidden || transitionCoverLayer.contents != nil else { return }
+        guard isShowingTransitionCover || !transitionCoverLayers.isEmpty || transitionCoverSnapshot != nil else { return }
         isShowingTransitionCover = false
         transitionCoverSnapshot = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        transitionCoverLayer.isHidden = true
-        transitionCoverLayer.contents = nil
+        for cover in transitionCoverLayers {
+            cover.contents = nil
+            cover.removeFromSuperlayer()
+        }
+        transitionCoverLayers.removeAll()
         CATransaction.commit()
     }
 
@@ -1039,13 +1116,13 @@ final class AssetPDFView: PDFView {
     //
     // Toggling Continuous Scroll must not move Page 1 at all (owner rule). PDFKit lays pages out
     // differently per mode: Single Page / Two Pages pad each page with *twice* the top/bottom
-    // `pageBreakMargins` (28pt above Page 1 vs 14pt in Continuous) and center a page that is shorter
+    // `pageBreakMargins` (40pt above Page 1 vs 20pt in Continuous) and center a page that is shorter
     // than the view. So non-continuous modes get half the top/bottom margins (left/right already line
     // up) and a document shorter than the view is pinned to the top in every mode, which puts Page 1
-    // exactly where Continuous does. Both rules derive from the live
-    // display mode and geometry on every layout/scroll — nothing is stored, so nothing can go stale.
+    // exactly where Continuous does. Balanced `top: 20, bottom: 16` with `padV: 40` centers Page 1
+    // visually at Fit Page and keeps Page 2 cleanly below the fold (no awkward sliver at the bottom).
 
-    nonisolated static let continuousPageBreakMargins = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
+    nonisolated static let continuousPageBreakMargins = NSEdgeInsets(top: 18, left: 16, bottom: 18, right: 16)
 
     static func isContinuous(_ mode: PDFDisplayMode) -> Bool {
         mode == .singlePageContinuous || mode == .twoUpContinuous
@@ -1113,12 +1190,6 @@ final class AssetPDFView: PDFView {
 
     override func layout() {
         super.layout()
-        if isShowingTransitionCover {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            transitionCoverLayer.frame = bounds
-            CATransaction.commit()
-        }
         pinShortDocumentToTop()
         onLayoutScaleUpdated?()
     }
@@ -1303,9 +1374,11 @@ struct LightboxPDFStageView: View {
                     onEscape: onEscape
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if !controller.loadFailed, let cover = coverImage {
-                // Hold the exact Page-1 cover in place while a large/NAS PDF loads off-main so
-                // HeroZoom hands off with zero black flash and swaps seamlessly into PDFView.
+            }
+
+            // Hold the exact Page-1 cover in place while the PDF loads AND until PDFKit finishes
+            // rasterizing Page 1's initial tiles so HeroZoom lands with zero black or white flash.
+            if !controller.loadFailed, !controller.isFirstPageReady, let cover = coverImage {
                 GeometryReader { geo in
                     let rect = HeroZoom.pdfFittedRect(
                         in: CGRect(origin: .zero, size: geo.size),
@@ -1360,13 +1433,7 @@ struct LightboxPDFStageView: View {
 struct PDFSidebarView: View {
     @Bindable var controller: PDFReaderController
     let library: LibraryStore
-    let activeAssetID: String
     var deferThumbRender: Bool = false
-    let onSelectAsset: (AssetItem) -> Void
-
-    private var visibleTabs: [PDFSidebarTab] {
-        controller.hasOutline ? [.thumbnails, .outline, .files] : [.thumbnails, .files]
-    }
 
     @ViewBuilder
     private func sidebarTabButton(_ tab: PDFSidebarTab) -> some View {
@@ -1395,22 +1462,26 @@ struct PDFSidebarView: View {
         return VStack(spacing: 0) {
             // Clear the 48pt top chrome (traffic lights + pinned sidebar toggle), matching SidebarView.
             Spacer().frame(height: 48)
-
-            HStack(spacing: 2) {
-                ForEach(visibleTabs) { tab in
-                    sidebarTabButton(tab)
-                }
-            }
-            .padding(2)
-            .background(
-                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                    .fill(StudioTheme.bgCanvas)
-                    .overlay(RoundedRectangle(cornerRadius: StudioTheme.radiusControl).stroke(StudioTheme.borderHairline, lineWidth: 1))
-            )
-            .padding(.horizontal, 12)
-            .padding(.bottom, 12)
-
             Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
+
+            // Match Apple Preview: only show the Pages / Contents switcher when the PDF has bookmarks.
+            if controller.hasOutline {
+                HStack(spacing: 2) {
+                    ForEach(PDFSidebarTab.allCases) { tab in
+                        sidebarTabButton(tab)
+                    }
+                }
+                .padding(2)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(StudioTheme.bgCanvas)
+                        .overlay(RoundedRectangle(cornerRadius: StudioTheme.radiusControl).stroke(StudioTheme.borderHairline, lineWidth: 1))
+                )
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+
+                Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
+            }
 
             switch controller.sidebarTab {
             case .thumbnails:
@@ -1444,154 +1515,12 @@ struct PDFSidebarView: View {
                     }
                     .padding(8)
                 }
-            case .files:
-                PDFSidebarFilesList(
-                    library: library,
-                    listVersion: library.listVersion,
-                    activeID: activeAssetID,
-                    onSelect: onSelectAsset
-                )
-                .equatable()
             }
         }
         .frame(width: sidebarWidth)
         .frame(maxHeight: .infinity)
         .background(StudioTheme.bgSidebar)
         .overlay(alignment: .trailing) { Rectangle().fill(StudioTheme.borderHairline).frame(width: 1) }
-    }
-}
-
-/// Equatable vertical folder filmstrip inside the PDF sidebar (`Files` tab), reusing the same ±24
-/// windowed slice as `LightboxFilmstripBar` so huge folders stay instant.
-private struct PDFSidebarFilesList: View, Equatable {
-    let library: LibraryStore
-    let listVersion: Int
-    let activeID: String
-    let onSelect: (AssetItem) -> Void
-
-    nonisolated static func == (lhs: PDFSidebarFilesList, rhs: PDFSidebarFilesList) -> Bool {
-        lhs.listVersion == rhs.listVersion && lhs.activeID == rhs.activeID
-    }
-
-    var body: some View {
-        let items = library.filteredAssets
-        let cachedIdx: Int? = (library.drag.cachedLayout?.key.listVersion == listVersion)
-            ? library.drag.cachedLayout?.indexByID[activeID]
-            : nil
-        let visibleSlice = LightboxView.filmstripSlice(items: items, activeID: activeID, cachedIndex: cachedIdx)
-
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 12) {
-                    ForEach(visibleSlice) { item in
-                        PDFSidebarFileRow(
-                            item: item,
-                            displayName: library.displayName(for: item),
-                            isActive: item.id == activeID
-                        ) {
-                            onSelect(item)
-                        }
-                        .equatable()
-                        .id(item.id)
-                    }
-                }
-                .padding(12)
-            }
-            .onAppear {
-                proxy.scrollTo(activeID, anchor: .center)
-            }
-            .onChange(of: activeID) { _, newID in
-                withAnimation(.easeOut(duration: 0.16)) {
-                    proxy.scrollTo(newID, anchor: .center)
-                }
-            }
-        }
-    }
-}
-
-private struct PDFSidebarFileRow: View, Equatable {
-    let item: AssetItem
-    let displayName: String
-    let isActive: Bool
-    let action: () -> Void
-
-    @ViewState private var thumb: NSImage?
-    @ViewState private var isHovered: Bool = false
-
-    private let thumbWidth: CGFloat = 150
-
-    nonisolated static func == (lhs: PDFSidebarFileRow, rhs: PDFSidebarFileRow) -> Bool {
-        lhs.item.id == rhs.item.id
-            && lhs.displayName == rhs.displayName
-            && lhs.isActive == rhs.isActive
-    }
-
-    init(item: AssetItem, displayName: String, isActive: Bool, action: @escaping () -> Void) {
-        self.item = item
-        self.displayName = displayName
-        self.isActive = isActive
-        self.action = action
-        _thumb = SwiftUI.State(initialValue: ThumbnailCache.shared.syncPreviewImage(for: item)
-            ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item))
-    }
-
-    var body: some View {
-        let thumbHeight = max(64, min(140, round(thumbWidth / max(0.55, item.aspectRatio))))
-
-        Button(action: action) {
-            VStack(spacing: 4) {
-                ZStack(alignment: .bottomTrailing) {
-                    RoundedRectangle(cornerRadius: 4).fill(StudioTheme.bgSurface)
-                    if let image = thumb {
-                        Image(nsImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: thumbWidth, height: thumbHeight)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
-                    }
-                    if let badge = item.badgeText {
-                        Text(badge)
-                            .font(StudioTheme.mono(9, weight: .medium))
-                            .foregroundStyle(StudioTheme.textPrimary)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 2)
-                            .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 3))
-                            .padding(4)
-                    }
-                }
-                .frame(width: thumbWidth, height: thumbHeight)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 4).stroke(
-                        isActive ? StudioTheme.accentFocus : (isHovered ? StudioTheme.borderStrong : StudioTheme.borderHairline),
-                        lineWidth: isActive ? 2 : 1
-                    )
-                )
-
-                Text(displayName)
-                    .font(StudioTheme.ui(10.5, weight: isActive ? .medium : .regular))
-                    .foregroundStyle(isActive ? StudioTheme.textPrimary : StudioTheme.textMuted)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: thumbWidth)
-            }
-            .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .task(id: item.id) {
-            if let hot = ThumbnailCache.shared.syncPreviewImage(for: item) {
-                thumb = hot
-                return
-            }
-            if let loaded = await ThumbnailCache.shared.thumbnail(
-                for: item,
-                maxPixelSize: CGFloat(ThumbnailCache.smallTier),
-                lane: .grid
-            )?.nsImage {
-                thumb = loaded
-            }
-        }
     }
 }
 
@@ -1616,7 +1545,7 @@ private struct PDFThumbnailRow: View {
                     if let image = thumbnail ?? controller.cachedThumbnail(for: pageIndex) {
                         Image(nsImage: image)
                             .resizable()
-                            .aspectRatio(contentMode: .fit)
+                            .aspectRatio(contentMode: .fill)
                             .frame(width: thumbWidth, height: thumbHeight)
                             .clipShape(RoundedRectangle(cornerRadius: 4))
                     }
@@ -1647,7 +1576,9 @@ private struct PDFThumbnailRow: View {
             guard !deferRender else { return }
             try? await Task.sleep(for: .milliseconds(20))
             guard !Task.isCancelled else { return }
-            thumbnail = controller.renderAndCacheThumbnail(for: pageIndex, pixelWidth: thumbWidth * 2)
+            let rendered = await controller.renderAndCacheThumbnailAsync(for: pageIndex, pixelWidth: thumbWidth * 2)
+            guard !Task.isCancelled else { return }
+            thumbnail = rendered
         }
     }
 }
@@ -1974,30 +1905,33 @@ private struct PDFMenuSwitchRow: View {
     @ViewState private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(isHovered || isOn ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                .frame(width: 16, alignment: .center)
-            Text(title)
-                .font(StudioTheme.ui(12.5, weight: .regular))
-                .foregroundStyle(isHovered || isOn ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-            Spacer(minLength: 8)
-            Toggle("", isOn: $isOn)
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .controlSize(.mini)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, StudioTheme.menuRowPadding)
-        .background(
-            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                .fill(isHovered ? StudioTheme.bgSurfaceHover : Color.clear)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture {
+        Button {
             isOn.toggle()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(isHovered || isOn ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                    .frame(width: 16, alignment: .center)
+                Text(title)
+                    .font(StudioTheme.ui(12.5, weight: .regular))
+                    .foregroundStyle(isHovered || isOn ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                Spacer(minLength: 8)
+                Toggle("", isOn: $isOn)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.mini)
+                    .allowsHitTesting(false)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, StudioTheme.menuRowPadding)
+            .background(
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                    .fill(isHovered ? StudioTheme.bgSurfaceHover : Color.clear)
+            )
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .onHover { isHovered = $0 }
     }
 }

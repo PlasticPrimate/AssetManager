@@ -154,13 +154,13 @@ struct HeroZoom: Equatable {
     }
 
     /// Exact screen rectangle where `AssetPDFView` places Page 1 at Fit Page (Single Page / Continuous):
-    /// matches `PDFReaderController.fitPageScale` (`128pt` horizontal / `48pt` vertical clearance) and
-    /// PDFKit's `14 * scale` top page-break margin so PDF HeroZoom lands at 0.0px alignment.
+    /// matches `PDFReaderController.fitPageScale` (`128pt` horizontal / `40pt` vertical clearance) and
+    /// PDFKit's `20 * scale` top page-break margin so PDF HeroZoom lands at 0.0px alignment.
     static func pdfFittedRect(in stage: CGRect, pageSize: CGSize) -> CGRect {
         let pw = (pageSize.width.isFinite && pageSize.width > 1) ? pageSize.width : 612
         let ph = (pageSize.height.isFinite && pageSize.height > 1) ? pageSize.height : 792
         let availW = max(120, stage.width - 128)
-        let availH = max(120, stage.height - 48)
+        let availH = max(120, stage.height - 40)
         let rawScale = min(availW / pw, availH / ph)
         let scale = max(0.05, min(20.0, rawScale.isFinite ? rawScale : 1.0))
         let w = ((pw * scale) * 2).rounded() / 2

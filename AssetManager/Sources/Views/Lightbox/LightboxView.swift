@@ -108,13 +108,7 @@ struct LightboxView: View {
                     PDFSidebarView(
                         controller: pdfController,
                         library: library,
-                        activeAssetID: asset.id,
-                        deferThumbRender: isHeroOpening,
-                        onSelectAsset: { item in
-                            library.endHeroZoomNow()
-                            library.selectedAssetID = item.id
-                            library.lightboxAssetID = item.id
-                        }
+                        deferThumbRender: isHeroOpening
                     )
                     .opacity(isClosingViewer ? 0 : (isTopBarContentVisible ? 1 : 0))
                     .animation(

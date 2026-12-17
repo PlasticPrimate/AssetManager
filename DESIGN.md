@@ -55,6 +55,7 @@ The Figma source is at https://www.figma.com/design/ma6nSyZ6tA7BBXMHOi1scX. It d
   - Layout and Sort have no hover tooltip (the owner's call): the icon says it. Others show a tooltip on hover.
   - Layout and Sort menus stay open after a pick; any click outside closes them, but a click on the other one's button switches straight to it (one click, v0.5.148).
   - The Layout icon is drawn by the app (outlined tiles), shows the current layout, and morphs when it changes. Masonry is three plain columns and Justified three plain rows, so the direction reads at a glance (owner's pick over uneven tiles).
+- **SVG background (viewer, SVGs only):** where Edit and Crop would be, a bare icon cycles checkerboard → light → dark behind the drawing. It never shows a box because it's a switch, not a mode, and the last choice is remembered (default checkerboard). Grid cards keep the normal card color.
 - **Sliders** sit 8pt left of the icons.
   - The grid's size slider shows 7 marks.
   - The viewer's zoom slider shows none, but its knob matches. See ARCHITECTURE "Sliders".

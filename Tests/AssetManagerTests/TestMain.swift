@@ -34,6 +34,7 @@ struct AssetManagerTestMain {
         await runDataSafetyAndScannerTests()
         await runViewerAndHeroZoomTests()
         await runFormatAndPDFReaderTests()
+        await runVectorSVGTests()
         await runLoaderCacheAndBoardSyncTests()
 
         print("\nSummary: \(TestRunner.passed) passed, \(TestRunner.failed) failed")
@@ -730,6 +731,116 @@ struct AssetManagerTestMain {
             )
         } catch {
             TestRunner.check(false, "HeroZoom upgrade test setup", "\(error)")
+        }
+    }
+
+    // MARK: - Vector SVG Tests (v0.5.310)
+
+    static func runVectorSVGTests() async {
+        print("\n[Vector SVG]")
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-svg-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        func write(_ name: String, _ body: String) -> URL {
+            let url = tmp.appendingPathComponent(name)
+            try? body.data(using: .utf8)?.write(to: url)
+            return url
+        }
+
+        // 1. `.svg` is a scanned image asset (not a QuickLook-only design file)
+        do {
+            let url = URL(fileURLWithPath: "/tmp/logo.SVG")
+            TestRunner.check(
+                AssetMediaType.detect(from: url) == .image && LibraryScanner.supportedExtensions.contains("svg"),
+                "SVG extension recognized as an image asset"
+            )
+        }
+
+        // 2. Aspect ratio / stored size from viewBox, width/height units, and fractional boxes
+        do {
+            let vb = write("vb.svg", #"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><rect width="200" height="100"/></svg>"#)
+            let mm = write("mm.svg", #"<svg width="30mm" height='10mm' xmlns="http://www.w3.org/2000/svg"></svg>"#)
+            let frac = write("frac.svg", "<svg\n viewBox=\"0,0,1.5,1\" xmlns=\"http://www.w3.org/2000/svg\"/>")
+            let pct = write("pct.svg", #"<svg width="100%" height="100%" viewBox="0 0 24 48"></svg>"#)
+            let vbDims = SVGRenderer.dimensions(url: vb)
+            let mmDims = SVGRenderer.dimensions(url: mm)
+            let fracDims = SVGRenderer.dimensions(url: frac)
+            let pctDims = SVGRenderer.dimensions(url: pct)
+            let fracAspectOK = fracDims.map { abs(Double($0.width) / Double($0.height) - 1.5) < 0.01 } ?? false
+            TestRunner.check(
+                vbDims?.width == 200 && vbDims?.height == 100
+                    && mmDims.map { abs(Double($0.width) / Double($0.height) / 3.0 - 1) <= 0.01 } == true
+                    && fracAspectOK
+                    && pctDims?.width == 24 && pctDims?.height == 48,
+                "SVG aspect ratio from viewBox / width+height",
+                "vb=\(String(describing: vbDims)) mm=\(String(describing: mmDims)) frac=\(String(describing: fracDims)) pct=\(String(describing: pctDims))"
+            )
+        }
+
+        // 3. Thumbnail renders crisp at the requested tier with transparency kept (saved as PNG)
+        do {
+            let url = write("dot.svg", #"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12"><rect x="6" y="3" width="12" height="6" fill="red"/></svg>"#)
+            let thumb = await SVGRenderer.renderThumbnail(url: url, maxPixelSize: 560)
+            let cg = thumb?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            var cornerClear = false
+            var centerOpaque = false
+            var softEdgePixels = -1
+            if let cg, let data = cg.dataProvider?.data, let ptr = CFDataGetBytePtr(data) {
+                let bpr = cg.bytesPerRow
+                let bpp = cg.bitsPerPixel / 8
+                func alpha(_ x: Int, _ y: Int) -> UInt8 { ptr[y * bpr + x * bpp + 3] }
+                cornerClear = alpha(2, 2) == 0
+                centerOpaque = alpha(cg.width / 2, cg.height / 2) == 255
+                softEdgePixels = 0
+                for y in 0..<cg.height { for x in 0..<cg.width { let a = alpha(x, y); if a != 0 && a != 255 { softEdgePixels += 1 } } }
+            }
+            TestRunner.check(
+                cg?.width == 560 && cg?.height == 280 && cornerClear && centerOpaque
+                    && softEdgePixels == 0 && cg.map(ThumbnailCache.hasMeaningfulAlpha) == true,
+                "SVG thumbnail renders crisp at requested size with transparency preserved",
+                "size=\(cg?.width ?? 0)x\(cg?.height ?? 0) corner=\(cornerClear) center=\(centerOpaque) soft=\(softEdgePixels)"
+            )
+        }
+
+        // 4. Malformed / hostile SVGs fail fast (→ QuickLook fallback) and a stuck parse can't hold a lane
+        do {
+            let bad = write("bad.svg", "garbage <svg <<< not xml")
+            let entity = write("lol.svg", #"<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;">]><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text>&b;</text></svg>"#)
+            let start = Date()
+            let badThumb = await SVGRenderer.renderThumbnail(url: bad, maxPixelSize: 560)
+            let entityDoc = SVGRenderer.loadDocument(url: entity)
+            let missing = await SVGRenderer.renderThumbnail(url: tmp.appendingPathComponent("nope.svg"), maxPixelSize: 560)
+            let fastFail = Date().timeIntervalSince(start) < 1.0
+            let tStart = Date()
+            let stuck: SendableCGImage? = await SVGRenderer.runWithTimeout(0.2) {
+                Thread.sleep(forTimeInterval: 2)
+                return nil
+            }
+            let timedOut = stuck == nil && Date().timeIntervalSince(tStart) < 1.0
+            TestRunner.check(
+                badThumb == nil && entityDoc == nil && missing == nil && fastFail && timedOut,
+                "Malformed SVG returns nil quickly and a hung render times out",
+                "bad=\(badThumb != nil) entity=\(entityDoc != nil) fast=\(fastFail) timedOut=\(timedOut)"
+            )
+        }
+
+        // 5. Lightbox zoom re-render: screen-exact pixels, never past the 8k long-side cap
+        do {
+            let content = CGSize(width: 1000, height: 500)
+            let drawing = CGSize(width: 200, height: 100)
+            let region = CGRect(x: 250, y: 125, width: 500, height: 250)
+            let normal = SVGRenderer.regionPlan(contentSize: content, drawing: drawing, visible: region, pointScale: 4)
+            let huge = SVGRenderer.regionPlan(contentSize: content, drawing: drawing,
+                                              visible: CGRect(origin: .zero, size: content), pointScale: 24)
+            let normalOK = normal?.pixelWidth == 2000 && normal?.pixelHeight == 1000
+                && normal.map { abs($0.drawRect.minX + 1000) < 0.01 && abs($0.drawRect.width - 4000) < 0.01 } == true
+            let capOK = huge.map { max($0.pixelWidth, $0.pixelHeight) <= SVGRenderer.zoomPixelCap && $0.pixelWidth == 8192 } == true
+            let whole = SVGRenderer.fittedPixelSize(for: drawing, maxPixelSize: 100_000)
+            TestRunner.check(
+                normalOK && capOK && whole.width <= SVGRenderer.zoomPixelCap,
+                "SVG zoomed render size respects the 8k cap",
+                "normal=\(String(describing: normal)) huge=\(String(describing: huge))"
+            )
         }
     }
 

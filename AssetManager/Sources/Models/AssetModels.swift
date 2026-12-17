@@ -634,12 +634,12 @@ enum AssetMediaType: String, Codable, Sendable {
         let ext = url.pathExtension.lowercased()
         switch ext {
         case "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp", "avif",
-             "jxl", "exr", "hdr", "ico", "icns",
+             "jxl", "exr", "hdr", "ico", "icns", "svg",
              "dng", "cr2", "cr3", "nef", "arw", "raf", "raw", "orf", "rw2", "pef", "srw", "crw":
             return .image
         case "mp4", "mov", "m4v", "mkv", "webm", "avi":
             return .video
-        case "psd", "psb", "ai", "eps", "svg", "pdf", "fig", "sketch", "afdesign", "afphoto", "blend", "usdz", "obj", "otf", "ttf":
+        case "psd", "psb", "ai", "eps", "pdf", "fig", "sketch", "afdesign", "afphoto", "blend", "usdz", "obj", "otf", "ttf":
             return .design
         default:
             return .other
@@ -732,6 +732,9 @@ struct AssetItem: Identifiable, Hashable, Codable, Sendable {
     }
 
     var isPDF: Bool { fileExtension.lowercased() == "pdf" }
+
+    /// Vector SVG: an image asset rendered natively (crisp thumbnails, sharp Lightbox zoom re-renders).
+    var isSVG: Bool { fileExtension.lowercased() == "svg" }
 
     var isPDFCompatible: Bool {
         let e = fileExtension.lowercased()

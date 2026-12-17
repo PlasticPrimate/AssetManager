@@ -10,6 +10,12 @@ extension ThumbnailCache {
 
     /// Per-format dispatch: picks the decoder for each media type (new formats plug in here).
     nonisolated static func generate(for item: AssetItem, maxPixelSize: CGFloat) async -> NSImage? {
+        if item.isSVG {
+            // Native vector render (crisp at any tier, transparency kept); QuickLook if macOS can't draw it.
+            if let svg = await SVGRenderer.renderThumbnail(url: item.url, maxPixelSize: maxPixelSize) { return svg }
+            if Task.isCancelled { return nil }
+            return await generateQuickLookThumbnail(url: item.url, maxPixelSize: maxPixelSize)
+        }
         switch item.mediaType {
         case .image:
             return generateImageThumbnail(url: item.url, maxPixelSize: maxPixelSize)

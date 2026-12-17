@@ -91,7 +91,9 @@ extension ThumbnailCache {
         if let cached = cacheKeyMemo.value(for: lookup) {
             return cached
         }
-        let raw = "\(item.id)|\(item.fileSize)|\(mtimeSec)|\(size)|v2"
+        // SVGs carry their own suffix so pre-v0.5.310 QuickLook copies are replaced by crisp native renders.
+        let version = item.isSVG ? "v2svg" : "v2"
+        let raw = "\(item.id)|\(item.fileSize)|\(mtimeSec)|\(size)|\(version)"
         let digest = SHA256.hash(data: Data(raw.utf8))
         var out: [UInt8] = []
         out.reserveCapacity(32)

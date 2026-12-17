@@ -601,7 +601,9 @@ enum LibraryScanner {
                cached.fileSize == entry.size,
                abs(cached.dateModified.timeIntervalSince(entry.modDate)) < 1.0,
                (cached.mediaType != .video || cached.pixelWidth != nil || cached.metadataProbed == true),
-               (!cached.isPDF || cached.pixelWidth != nil || cached.metadataProbed == true) {
+               (!cached.isPDF || cached.pixelWidth != nil || cached.metadataProbed == true),
+               // Pre-v0.5.310 catalogs stored SVGs as `.design` with no size: re-probe them once.
+               (!cached.isSVG || (cached.mediaType == .image && cached.metadataProbed == true)) {
                 scannedAssets.append(cached)
                 readDone += 1
                 cachedReused += 1
@@ -642,7 +644,13 @@ enum LibraryScanner {
                         var duration: Double?
                         var pageCount: Int?
                         var probed: Bool? = nil
-                        if mediaType == .image, let dims = readImageDimensions(url: entry.url) {
+                        if entry.ext == "svg" {
+                            probed = true
+                            if let dims = SVGRenderer.dimensions(url: entry.url) {
+                                w = dims.width
+                                h = dims.height
+                            }
+                        } else if mediaType == .image, let dims = readImageDimensions(url: entry.url) {
                             w = dims.width
                             h = dims.height
                         } else if mediaType == .video {

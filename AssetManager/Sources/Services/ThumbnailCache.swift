@@ -250,8 +250,13 @@ actor ThumbnailCache {
         }
         return await PreviewLoader.shared.load(key: "full|" + key, lane: lane) { [self] in
             if let mem = fullImageCache.object(forKey: key) { return SendableImage(nsImage: mem) }
-            let decoded: NSImage? = Self.generateImageThumbnail(url: item.url, maxPixelSize: CGFloat(maxPixelSize))
-                ?? Self.decodedImage(at: item.url)
+            let decoded: NSImage?
+            if item.isSVG {
+                decoded = await SVGRenderer.renderThumbnail(url: item.url, maxPixelSize: CGFloat(maxPixelSize))
+            } else {
+                decoded = Self.generateImageThumbnail(url: item.url, maxPixelSize: CGFloat(maxPixelSize))
+                    ?? Self.decodedImage(at: item.url)
+            }
             guard let decoded else { return nil }
             fullImageCache.setObject(decoded, forKey: key, cost: Self.cost(of: decoded))
             let sendable = SendableImage(nsImage: decoded)

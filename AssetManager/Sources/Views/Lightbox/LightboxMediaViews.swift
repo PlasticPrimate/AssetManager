@@ -16,6 +16,9 @@ struct ZoomableImageScrollView: NSViewRepresentable {
     let contrast: Double
     let saturation: Double
     let rotationDegrees: Double
+    /// Set only for vector SVGs: enables sharp zoom re-renders and the chosen background behind the drawing.
+    var vectorURL: URL? = nil
+    var vectorBackground: SVGViewerBackground = .checkerboard
     let onToggleChromeless: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -133,6 +136,13 @@ struct ZoomableImageScrollView: NSViewRepresentable {
             }
         }
 
+        if vectorURL != nil || context.coordinator.svgSharpener != nil, let imageView = context.coordinator.imageView {
+            let sharpener = context.coordinator.svgSharpener ?? SVGZoomSharpener()
+            context.coordinator.svgSharpener = sharpener
+            sharpener.attach(scrollView: scrollView, imageView: imageView)
+            sharpener.configure(url: vectorURL, background: vectorBackground, contentSize: contentSize)
+        }
+
         // Photo changed: snap magnification back to 1.0 without animation
         if context.coordinator.lastAssetID != assetID {
             context.coordinator.lastAssetID = assetID
@@ -197,6 +207,7 @@ struct ZoomableImageScrollView: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
         coordinator.stopObserving()
+        coordinator.svgSharpener?.detach()
     }
 
     @MainActor
@@ -213,6 +224,7 @@ struct ZoomableImageScrollView: NSViewRepresentable {
         var colorFilter: CIFilter?
         var lastFilterParams: (Double, Double, Double) = (0, 1, 1)
         var isLiveMagnifying: Bool = false
+        var svgSharpener: SVGZoomSharpener?
         private var lastSliderSync: TimeInterval = 0
         private var observers: [NSObjectProtocol] = []
 

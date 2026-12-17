@@ -919,7 +919,11 @@ struct AssetManagerTestMain {
             }
             if let doc = controller.document {
                 pdfView.document = doc
+                controller.zoomToFitPage()
             }
+
+            // Whole-page fit on 900x700 viewport must fit 612x792 portrait height (~0.84x), never fit-width (~1.47x)
+            let fitPageOK = !pdfView.autoScales && pdfView.scaleFactor > 0.70 && pdfView.scaleFactor < 0.96
 
             let loadedOK = !controller.isLoading && !controller.loadFailed
                 && controller.pageCount == 3
@@ -927,6 +931,7 @@ struct AssetManagerTestMain {
                 && controller.documentTitle == "Design Spec"
                 && controller.documentAuthor == "Studio"
                 && controller.isSidebarVisible
+                && fitPageOK
                 && PDFSidebarTab.allCases.map(\.label) == ["Pages", "Contents", "Files"]
 
             // Single-page PDF keeps sidebar closed by default; manual toggle overrides auto-open on later PDFs

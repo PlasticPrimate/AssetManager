@@ -109,6 +109,8 @@ final class PDFReaderController {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var baseScaleFactor: CGFloat = 1.0
+    @ObservationIgnored private var isFittedToPage: Bool = true
+    @ObservationIgnored private var pendingInitialScrollToTop: Bool = false
     @ObservationIgnored private var isProgrammaticZoomUpdate: Bool = false
     @ObservationIgnored private var lastReportedRelativeZoom: Double = 1.0
     @ObservationIgnored private let thumbnailCache: NSCache<NSString, NSImage> = {
@@ -168,6 +170,8 @@ final class PDFReaderController {
                 self.isSidebarVisible = doc.pageCount > 1
             }
             self.baseScaleFactor = 1.0
+            self.isFittedToPage = true
+            self.pendingInitialScrollToTop = true
             self.lastReportedRelativeZoom = 1.0
             self.isLoading = false
             self.loadFailed = false
@@ -197,7 +201,7 @@ final class PDFReaderController {
         performProgrammaticZoom {
             pdfView?.highlightedSelections = nil
             pdfView?.clearSelection()
-            pdfView?.autoScales = true
+            pdfView?.autoScales = false
             pdfView?.document = nil
         }
         document = nil
@@ -215,6 +219,8 @@ final class PDFReaderController {
         currentPageSizePoints = .zero
         outlineItems = []
         baseScaleFactor = 1.0
+        isFittedToPage = true
+        pendingInitialScrollToTop = false
         lastReportedRelativeZoom = 1.0
     }
 
@@ -269,9 +275,10 @@ final class PDFReaderController {
 
     func zoomToFitPage() {
         guard let pdfView, document != nil else { return }
+        isFittedToPage = true
         performProgrammaticZoom {
-            pdfView.autoScales = true
-            if let fit = validFitScale(in: pdfView) {
+            pdfView.autoScales = false
+            if let fit = fitPageScale(in: pdfView) {
                 baseScaleFactor = fit
                 pdfView.scaleFactor = fit
             }
@@ -283,10 +290,12 @@ final class PDFReaderController {
     func zoomToFitWidth() {
         guard let pdfView,
               let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) else { return }
-        if let fit = validFitScale(in: pdfView) { baseScaleFactor = fit }
+        if let fit = fitPageScale(in: pdfView) { baseScaleFactor = fit }
         let pageWidth = max(1, Self.rotatedPageSize(for: page).width)
-        let visibleWidth = max(100, pdfView.bounds.width - 32)
-        let targetScale = max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, visibleWidth / pageWidth))
+        let targetContentW = viewMode.isTwoUp ? (pageWidth * 2 + 24) : pageWidth
+        let visibleWidth = max(120, pdfView.bounds.width - 48)
+        let targetScale = max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, visibleWidth / targetContentW))
+        isFittedToPage = false
         performProgrammaticZoom {
             pdfView.autoScales = false
             pdfView.scaleFactor = targetScale
@@ -298,23 +307,27 @@ final class PDFReaderController {
 
     func setRelativeZoom(_ scale: Double) {
         guard let pdfView, document != nil else { return }
-        if pdfView.autoScales || baseScaleFactor <= 0.05, let fit = validFitScale(in: pdfView) {
+        if isFittedToPage || baseScaleFactor <= 0.05, let fit = fitPageScale(in: pdfView) {
             baseScaleFactor = fit
         }
         if abs(scale - 1.0) < 0.005 {
-            guard !pdfView.autoScales || abs(pdfView.scaleFactor - baseScaleFactor) > 0.005 else {
+            isFittedToPage = true
+            let target = fitPageScale(in: pdfView) ?? baseScaleFactor
+            baseScaleFactor = target
+            guard abs(pdfView.scaleFactor - target) > 0.004 else {
                 lastReportedRelativeZoom = 1.0
                 return
             }
             performProgrammaticZoom {
-                pdfView.autoScales = true
-                if let fit = validFitScale(in: pdfView) { baseScaleFactor = fit }
+                pdfView.autoScales = false
+                pdfView.scaleFactor = target
             }
             lastReportedRelativeZoom = 1.0
         } else {
             let clamped = max(0.25, min(12.0, scale))
+            isFittedToPage = false
             let target = max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, baseScaleFactor * CGFloat(clamped)))
-            guard pdfView.autoScales || abs(pdfView.scaleFactor - target) > 0.004 else {
+            guard abs(pdfView.scaleFactor - target) > 0.004 else {
                 lastReportedRelativeZoom = clamped
                 return
             }
@@ -446,12 +459,9 @@ final class PDFReaderController {
         guard !isProgrammaticZoomUpdate,
               let document,
               pdfView.document === document else { return }
-        if pdfView.autoScales {
-            if let fit = validFitScale(in: pdfView) { baseScaleFactor = fit }
-            return
-        }
-        if baseScaleFactor <= 0.05, let fit = validFitScale(in: pdfView) { baseScaleFactor = fit }
+        if baseScaleFactor <= 0.05, let fit = fitPageScale(in: pdfView) { baseScaleFactor = fit }
         let relative = max(0.5, min(12.0, Double(pdfView.scaleFactor / max(0.05, baseScaleFactor))))
+        isFittedToPage = abs(relative - 1.0) < 0.01
         if abs(relative - lastReportedRelativeZoom) > 0.005 {
             lastReportedRelativeZoom = relative
             onRelativeZoomChanged?(relative)
@@ -463,10 +473,43 @@ final class PDFReaderController {
         if hasTextSelection != hasText { hasTextSelection = hasText }
     }
 
+    fileprivate func prepareNewlyAttachedDocument(in pdfView: AssetPDFView) {
+        isFittedToPage = true
+        pendingInitialScrollToTop = true
+        performProgrammaticZoom {
+            pdfView.autoScales = false
+            if let fit = fitPageScale(in: pdfView) {
+                baseScaleFactor = fit
+                pdfView.scaleFactor = fit
+                scrollToTopOfFirstPage(in: pdfView)
+                pendingInitialScrollToTop = false
+            }
+        }
+        handlePageChanged(in: pdfView)
+    }
+
     fileprivate func handleLayoutScaleUpdate(in pdfView: AssetPDFView) {
-        guard pdfView.bounds.width > 20, pdfView.bounds.height > 20,
-              let fit = validFitScale(in: pdfView) else { return }
-        if pdfView.autoScales || baseScaleFactor <= 0.05 { baseScaleFactor = fit }
+        guard pdfView.bounds.width > 40, pdfView.bounds.height > 40,
+              let fit = fitPageScale(in: pdfView) else { return }
+        baseScaleFactor = fit
+        if isFittedToPage && abs(pdfView.scaleFactor - fit) > 0.002 {
+            performProgrammaticZoom {
+                pdfView.autoScales = false
+                pdfView.scaleFactor = fit
+            }
+        }
+        if pendingInitialScrollToTop {
+            pendingInitialScrollToTop = false
+            scrollToTopOfFirstPage(in: pdfView)
+        }
+    }
+
+    private func scrollToTopOfFirstPage(in pdfView: AssetPDFView) {
+        guard let first = document?.page(at: 0) else { return }
+        let box = first.bounds(for: .cropBox)
+        pdfView.go(to: PDFDestination(page: first, at: CGPoint(x: box.minX, y: box.maxY + 20)))
+        currentPageIndex = 0
+        currentPageSizePoints = Self.rotatedPageSize(for: first)
     }
 
     fileprivate func shouldApplyExternalZoom(_ zoomScale: Double) -> Bool {
@@ -488,9 +531,15 @@ final class PDFReaderController {
     }
 
     fileprivate func refreshBaseScaleIfAutoScaling() {
-        guard let pdfView, pdfView.bounds.width > 20, pdfView.bounds.height > 20,
-              pdfView.autoScales, let fit = validFitScale(in: pdfView) else { return }
+        guard let pdfView, pdfView.bounds.width > 40, pdfView.bounds.height > 40,
+              let fit = fitPageScale(in: pdfView) else { return }
         baseScaleFactor = fit
+        if isFittedToPage {
+            performProgrammaticZoom {
+                pdfView.autoScales = false
+                pdfView.scaleFactor = fit
+            }
+        }
     }
 
     fileprivate func cachedThumbnail(for pageIndex: Int) -> NSImage? {
@@ -513,9 +562,23 @@ final class PDFReaderController {
         return image
     }
 
-    private func validFitScale(in pdfView: AssetPDFView) -> CGFloat? {
-        let fit = pdfView.scaleFactorForSizeToFit
-        return (fit.isFinite && fit > 0.05) ? fit : nil
+    /// Computes whole-page fit scale (like Apple Preview) with comfortable darkroom breathing room
+    /// around the page and clearance for the left/right navigation chevrons.
+    private func fitPageScale(in pdfView: AssetPDFView) -> CGFloat? {
+        guard pdfView.bounds.width > 40, pdfView.bounds.height > 40,
+              let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) ?? document?.page(at: 0) else {
+            return nil
+        }
+        let pageSize = Self.rotatedPageSize(for: page)
+        guard pageSize.width > 1, pageSize.height > 1 else { return nil }
+        let padH: CGFloat = 128
+        let padV: CGFloat = 32
+        let availW = max(120, pdfView.bounds.width - padH)
+        let availH = max(120, pdfView.bounds.height - padV)
+        let contentW = viewMode.isTwoUp ? (pageSize.width * 2 + 24) : pageSize.width
+        let scale = min(availW / contentW, availH / pageSize.height)
+        guard scale.isFinite, scale > 0.05 else { return nil }
+        return max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, scale))
     }
 
     private func thumbnailCacheKey(for pageIndex: Int) -> NSString {
@@ -608,9 +671,9 @@ final class AssetPDFView: PDFView {
         backgroundColor = NSColor(StudioTheme.bgDarkroom)
         displayDirection = .vertical
         displaysPageBreaks = true
-        pageBreakMargins = NSEdgeInsets(top: 10, left: 16, bottom: 10, right: 16)
+        pageBreakMargins = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
         interpolationQuality = .high
-        autoScales = true
+        autoScales = false
         minScaleFactor = 0.05
         maxScaleFactor = 20.0
     }
@@ -672,9 +735,7 @@ struct PDFViewRepresentable: NSViewRepresentable {
         if let doc = controller.document {
             view.document = doc
             context.coordinator.lastDocumentID = ObjectIdentifier(doc)
-            view.autoScales = true
-            controller.handleLayoutScaleUpdate(in: view)
-            controller.handlePageChanged(in: view)
+            controller.prepareNewlyAttachedDocument(in: view)
             DispatchQueue.main.async { [weak controller] in
                 guard let controller, !controller.isSearchVisible, !controller.isPageJumpEditing else { return }
                 controller.focusPDFViewIfNeeded()
@@ -698,9 +759,7 @@ struct PDFViewRepresentable: NSViewRepresentable {
             pdfView.document = controller.document
             pdfView.displayMode = controller.viewMode.pdfDisplayMode
             pdfView.displaysAsBook = controller.displaysAsBook
-            pdfView.autoScales = true
-            controller.handleLayoutScaleUpdate(in: pdfView)
-            controller.handlePageChanged(in: pdfView)
+            controller.prepareNewlyAttachedDocument(in: pdfView)
             context.coordinator.lastAppliedZoom = 1.0
             DispatchQueue.main.async { [weak controller] in
                 guard let controller, !controller.isSearchVisible, !controller.isPageJumpEditing else { return }
@@ -860,22 +919,21 @@ private struct PDFSidebarView: View {
     let activeAssetID: String
     let onSelectAsset: (AssetItem) -> Void
 
+    private var visibleTabs: [PDFSidebarTab] {
+        controller.hasOutline ? [.thumbnails, .outline, .files] : [.thumbnails, .files]
+    }
+
     @ViewBuilder
     private func sidebarTabButton(_ tab: PDFSidebarTab) -> some View {
-        let isDisabled = tab == .outline && !controller.hasOutline
         let isSelected = controller.sidebarTab == tab
-        let labelColor: Color = isDisabled
-            ? StudioTheme.textMuted
-            : (isSelected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
         Button {
-            guard !isDisabled else { return }
             controller.sidebarTab = tab
         } label: {
             Text(tab.label)
                 .font(StudioTheme.ui(11, weight: isSelected ? .medium : .regular))
                 .lineLimit(1)
                 .minimumScaleFactor(0.9)
-                .foregroundStyle(labelColor)
+                .foregroundStyle(isSelected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                 .frame(maxWidth: .infinity)
                 .frame(height: 24)
                 .background(
@@ -885,14 +943,12 @@ private struct PDFSidebarView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(isDisabled)
-        .opacity(isDisabled ? 0.45 : 1)
     }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 2) {
-                ForEach(PDFSidebarTab.allCases) { tab in
+                ForEach(visibleTabs) { tab in
                     sidebarTabButton(tab)
                 }
             }
@@ -1239,7 +1295,7 @@ struct LightboxPDFSearchBar: View {
             RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
                 .fill(StudioTheme.bgSurface)
                 .overlay(RoundedRectangle(cornerRadius: StudioTheme.radiusMenu).stroke(StudioTheme.borderStrong, lineWidth: 1))
-                .shadow(color: .black.opacity(0.45), radius: 16, y: 8)
+                .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
         )
         .onAppear { isSearchFocused = true }
         .onChange(of: controller.searchFocusTrigger) { _, _ in isSearchFocused = true }

@@ -26,7 +26,7 @@ struct InspectorView: View {
             .padding(.top, 18)
             .padding(.bottom, 14)
 
-            if library.selectedAssetIDs.count > 1 {
+            if library.lightboxAsset == nil && library.selectedAssetIDs.count > 1 {
                 let items = library.selectedAssets
                 let totalBytes = items.reduce(Int64(0)) { $0 + $1.fileSize }
                 let allFav = !items.isEmpty && items.allSatisfy { library.isFavorite($0) }
@@ -77,7 +77,7 @@ struct InspectorView: View {
                     .padding(.horizontal, StudioTheme.panelInset)
                     .padding(.bottom, 24)
                 }
-            } else if let asset = library.selectedAsset {
+            } else if let asset = library.lightboxAsset ?? library.selectedAsset {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 18) {
                         // Preview Thumbnail

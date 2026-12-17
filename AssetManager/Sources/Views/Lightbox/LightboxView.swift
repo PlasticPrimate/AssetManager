@@ -882,6 +882,7 @@ struct LightboxView: View {
                 isChromeless: isChromeless,
                 onSelectAsset: { item in
                     library.endHeroZoomNow()
+                    library.selectedAssetID = item.id
                     library.lightboxAssetID = item.id
                 },
                 onStepAsset: { delta in

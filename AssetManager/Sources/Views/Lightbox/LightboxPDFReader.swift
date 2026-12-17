@@ -716,39 +716,63 @@ final class PDFReaderController {
         abs(zoomScale - lastReportedRelativeZoom) > 0.005
     }
 
+    /// Centers the document horizontally inside `pdfView` after a Single Page ↔ Two Pages layout switch
+    /// so neither the 2-page spread nor the returning single page ever gets stuck off-center.
+    private func centerDocumentHorizontally(in pdfView: AssetPDFView) {
+        guard let docView = pdfView.documentView,
+              let scrollView = docView.enclosingScrollView else { return }
+        let clip = scrollView.contentView
+        let docFrame = docView.frame
+        let targetX: CGFloat = docFrame.width <= clip.bounds.width
+            ? docFrame.minX + (docFrame.width - clip.bounds.width) * 0.5
+            : docFrame.minX + (docFrame.width - clip.bounds.width) * 0.5
+        if abs(clip.bounds.origin.x - targetX) > 0.25 {
+            clip.scroll(to: NSPoint(x: targetX, y: clip.bounds.origin.y))
+            scrollView.reflectScrolledClipView(clip)
+        }
+    }
+
     fileprivate func applyDisplaySettingsIfNeeded() {
         guard let pdfView else { return }
         let anchorIndex = currentPageIndex
         let anchorPage = pdfView.currentPage ?? document?.page(at: anchorIndex)
         let onFirstSpread = anchorIndex == 0 || (pageLayout.isTwoUp && !displaysAsBook && anchorIndex == 1)
 
-        let firstPageXBefore = onFirstSpread ? firstPageScreenMinX(in: pdfView) : nil
         let needsModeChange = pdfView.displayMode != effectivePDFDisplayMode
         let needsBookChange = pdfView.displaysAsBook != displaysAsBook
         guard needsModeChange || needsBookChange else { return }
 
-        // Freeze only the active page(s) in pixel-snapped P3 cover layers before PDFKit tears down
-        // its `PDFPageLayer` tiles (never covering the surrounding canvas, bottom edge, or scrollbar).
-        let anchorPages: [PDFPage] = {
-            var pages: [PDFPage] = []
-            if let primary = anchorPage { pages.append(primary) }
-            if pageLayout.isTwoUp, let document {
-                let partnerIdx: Int? = {
-                    if displaysAsBook {
-                        if anchorIndex == 0 { return nil }
-                        return anchorIndex % 2 == 1 ? anchorIndex + 1 : anchorIndex - 1
-                    } else {
-                        return anchorIndex % 2 == 0 ? anchorIndex + 1 : anchorIndex - 1
+        let wasTwoUp = (pdfView.displayMode == .twoUp || pdfView.displayMode == .twoUpContinuous)
+        let isOnlyContinuousToggle = (wasTwoUp == pageLayout.isTwoUp) && !needsBookChange
+        let firstPageXBefore = (isOnlyContinuousToggle && onFirstSpread) ? firstPageScreenMinX(in: pdfView) : nil
+
+        if isOnlyContinuousToggle {
+            // Freeze only the active page(s) in pixel-snapped P3 cover layers when toggling Continuous Scroll
+            // (where the page stays at the exact same size & spot) so PDFKit's async tile swap never flashes.
+            let anchorPages: [PDFPage] = {
+                var pages: [PDFPage] = []
+                if let primary = anchorPage { pages.append(primary) }
+                if pageLayout.isTwoUp, let document {
+                    let partnerIdx: Int? = {
+                        if displaysAsBook {
+                            if anchorIndex == 0 { return nil }
+                            return anchorIndex % 2 == 1 ? anchorIndex + 1 : anchorIndex - 1
+                        } else {
+                            return anchorIndex % 2 == 0 ? anchorIndex + 1 : anchorIndex - 1
+                        }
+                    }()
+                    if let pIdx = partnerIdx, pIdx >= 0, pIdx < document.pageCount,
+                       let partner = document.page(at: pIdx), partner !== anchorPage {
+                        pages.append(partner)
                     }
-                }()
-                if let pIdx = partnerIdx, pIdx >= 0, pIdx < document.pageCount,
-                   let partner = document.page(at: pIdx), partner !== anchorPage {
-                    pages.append(partner)
                 }
-            }
-            return pages
-        }()
-        pdfView.installDisplayModeCover(for: anchorPages)
+                return pages
+            }()
+            pdfView.installDisplayModeCover(for: anchorPages)
+        } else {
+            // Single Page <-> Two Pages changes page sizes and positions: never freeze the old layout on top.
+            pdfView.clearDisplayModeCover()
+        }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -763,15 +787,24 @@ final class PDFReaderController {
         pdfView.layoutDocumentView()
         if onFirstSpread {
             scrollToTopOfFirstPage(in: pdfView)
-            keepFirstPageScreenX(firstPageXBefore, in: pdfView)
+            if isOnlyContinuousToggle {
+                keepFirstPageScreenX(firstPageXBefore, in: pdfView)
+            } else {
+                centerDocumentHorizontally(in: pdfView)
+            }
         } else {
             clearScrollTopInset(in: pdfView)
             if let anchorPage {
                 pdfView.go(to: anchorPage)
             }
+            if !isOnlyContinuousToggle {
+                centerDocumentHorizontally(in: pdfView)
+            }
         }
         CATransaction.commit()
-        pdfView.scheduleDisplayModeCoverRemoval()
+        if isOnlyContinuousToggle {
+            pdfView.scheduleDisplayModeCoverRemoval()
+        }
     }
 
     fileprivate func refreshBaseScaleIfAutoScaling() {

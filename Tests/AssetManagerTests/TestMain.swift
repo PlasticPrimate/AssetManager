@@ -1743,6 +1743,34 @@ struct AssetManagerTestMain {
                     "PDF Continuous Scroll toggle holds pixel-snapped page-only P3 artwork (never blank white), keeps Page 2 below the fold at Fit Page, and clears once ready",
                     "onInst=\(coverInstalledSync) art=\(artworkOK)(\(artDebug)) p2Below=\(page2BelowFold) onClr=\(coverClearedAuto) offInst=\(offInstalledSync) offClr=\(offClearedAuto) ready=\(flashView.hasReadyPDFTiles())"
                 )
+
+                // 6. Single Page <-> Two Pages must NEVER leave a double-cover ghost or shove pages off-center
+                flashCtrl.continuousScroll = true
+                for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                flashCtrl.zoomToFitPage()
+                flashCtrl.pageLayout = .twoPages
+                let noCoverOnTwoUp = !flashView.isShowingTransitionCover
+                flashView.layoutSubtreeIfNeeded()
+                let p0Two = flashView.convert(flashCtrl.document!.page(at: 0)!.bounds(for: .cropBox), from: flashCtrl.document!.page(at: 0)!)
+                let p1Two = flashView.convert(flashCtrl.document!.page(at: 1)!.bounds(for: .cropBox), from: flashCtrl.document!.page(at: 1)!)
+                let spreadLeftGap = p0Two.minX
+                let spreadRightGap = flashView.bounds.width - p1Two.maxX
+                let twoUpCentered = p0Two.minX > 10 && p1Two.maxX < flashView.bounds.width - 10
+                    && abs(spreadLeftGap - spreadRightGap) <= 4.0
+
+                flashCtrl.pageLayout = .singlePage
+                let noCoverOnSingle = !flashView.isShowingTransitionCover
+                flashView.layoutSubtreeIfNeeded()
+                let p0Single = flashView.convert(flashCtrl.document!.page(at: 0)!.bounds(for: .cropBox), from: flashCtrl.document!.page(at: 0)!)
+                let singleLeftGap = p0Single.minX
+                let singleRightGap = flashView.bounds.width - p0Single.maxX
+                let singleCentered = abs(singleLeftGap - singleRightGap) <= 4.0
+
+                TestRunner.check(
+                    noCoverOnTwoUp && twoUpCentered && noCoverOnSingle && singleCentered,
+                    "PDF Single Page <-> Two Pages never shows a double-cover ghost and keeps spreads & pages horizontally centered",
+                    "noCoverTwo=\(noCoverOnTwoUp) twoCentered=\(twoUpCentered)(L=\(String(format: "%.1f", spreadLeftGap)) R=\(String(format: "%.1f", spreadRightGap))) noCoverSingle=\(noCoverOnSingle) singleCentered=\(singleCentered)(L=\(String(format: "%.1f", singleLeftGap)) R=\(String(format: "%.1f", singleRightGap)))"
+                )
             }
         } catch {
             TestRunner.check(false, "Formats & PDF Reader test setup", "\(error)")

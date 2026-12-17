@@ -232,15 +232,37 @@ final class LibraryStore {
     }
 
     /// Quietly warms the selected card into RAM so click 2 of a double-click (or Space) opens at 0 ms.
-    /// Reads full-res only for local-drive images; for NAS items, only warms an already-saved local SSD copy.
-    func preloadSelectedAssetIfLocal() {
+    /// - Photos: reads full-res only for local-drive images; for NAS items, only warms an already-saved local SSD copy.
+    /// - PDFs: warms the selected PDF + first visible sidebar thumbnails immediately on local SSD, or after a
+    ///   220 ms dwell debounce on NAS so rapid arrow-keying across a folder reads zero files over SMB.
+    func preloadSelectedAssetIfLocal(pdfCache: PDFPreloadCache? = nil) {
         selectionPreloadTask?.cancel()
         selectionPreloadTask = nil
         guard lightboxAssetID == nil,
-              let item = selectedAsset,
-              item.mediaType == .image,
-              ThumbnailCache.shared.syncFullImage(for: item) == nil else { return }
+              let item = selectedAsset else { return }
+
         let isLocalFile = Self.isLocalFastPath(item: item, roots: roots)
+        if item.isPDF {
+            let cache = pdfCache ?? .shared
+            guard cache.syncEntry(for: item.id, url: item.url, dateModified: item.dateModified) == nil else { return }
+            selectionPreloadTask = Task(priority: .utility) {
+                if !isLocalFile {
+                    try? await Task.sleep(for: .milliseconds(PDFPreloadCache.nasSelectionDwellMilliseconds))
+                    guard !Task.isCancelled else { return }
+                }
+                _ = await cache.preload(
+                    url: item.url,
+                    assetID: item.id,
+                    dateModified: item.dateModified,
+                    sidebarThumbCount: isLocalFile ? PDFPreloadCache.defaultSidebarWarmCount : 6,
+                    priority: .utility
+                )
+            }
+            return
+        }
+
+        guard item.mediaType == .image,
+              ThumbnailCache.shared.syncFullImage(for: item) == nil else { return }
         selectionPreloadTask = Task(priority: .userInitiated) {
             if isLocalFile {
                 _ = await ThumbnailCache.shared.fullImage(for: item, lane: .viewer)

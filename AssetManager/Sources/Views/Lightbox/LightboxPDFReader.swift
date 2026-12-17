@@ -93,6 +93,7 @@ final class PDFReaderController {
 
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var firstPageReadyTask: Task<Void, Never>?
+    @ObservationIgnored private var sidebarWarmTask: Task<Void, Never>?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var sidebarSettleTask: Task<Void, Never>?
     @ObservationIgnored private var suppressFitScaleUntil: CFAbsoluteTime = 0
@@ -112,11 +113,20 @@ final class PDFReaderController {
 
     // MARK: Lifecycle
 
-    func load(url: URL, assetID: String, expectedPageCount: Int? = nil, animateSidebarOpen: Bool = true) {
+    func load(
+        url: URL,
+        assetID: String,
+        dateModified: Date? = nil,
+        expectedPageCount: Int? = nil,
+        animateSidebarOpen: Bool = true,
+        preloadCache: PDFPreloadCache? = nil
+    ) {
+        let cache = preloadCache ?? .shared
         if self.assetID == assetID, self.documentURL == url, (document != nil || isLoading), !loadFailed {
             return
         }
         loadTask?.cancel(); loadTask = nil
+        sidebarWarmTask?.cancel(); sidebarWarmTask = nil
         searchTask?.cancel(); searchTask = nil
         clearDocumentState()
         self.documentURL = url
@@ -131,47 +141,74 @@ final class PDFReaderController {
             }
         }
 
+        // Fast 0ms path: if already warmed by grid selection, recent open, or neighbor preload,
+        // adopt the document and pre-rendered sidebar thumbnails synchronously on Frame 0.
+        if let warm = cache.syncEntry(for: assetID, url: url, dateModified: dateModified) {
+            adoptPreloadedEntry(warm, animateSidebarOpen: animateSidebarOpen, preloadCache: cache)
+            return
+        }
+
         loadTask = Task { [weak self] in
-            let boxed = await Task.detached(priority: .userInitiated) {
-                UncheckedSendableBox(value: PDFDocument(url: url))
-            }.value
+            let outcome = await cache.loadDocument(
+                url: url, assetID: assetID, dateModified: dateModified, priority: .userInitiated
+            )
             guard let self, !Task.isCancelled, self.assetID == assetID else { return }
-            guard let doc = boxed.value else {
-                self.isLoading = false
-                self.loadFailed = true
-                return
-            }
-            if doc.isLocked {
+            switch outcome {
+            case .ready(let entry):
+                self.adoptPreloadedEntry(entry, animateSidebarOpen: animateSidebarOpen, preloadCache: cache)
+            case .locked:
                 self.isLoading = false
                 self.isLockedDocument = true
                 self.loadFailed = true
-                return
-            }
-            guard doc.pageCount > 0 else {
+            case .failed:
                 self.isLoading = false
                 self.loadFailed = true
-                return
             }
-            self.document = doc
-            self.pageCount = doc.pageCount
-            self.currentPageIndex = 0
-            self.documentTitle = Self.trimmedAttribute(doc, key: .titleAttribute)
-            self.documentAuthor = Self.trimmedAttribute(doc, key: .authorAttribute)
-            self.currentPageSizePoints = Self.rotatedPageSize(for: doc.page(at: 0))
-            self.outlineItems = Self.flattenOutline(doc.outlineRoot, in: doc)
-            if self.sidebarTab == .outline && self.outlineItems.isEmpty { self.sidebarTab = .thumbnails }
-            if !self.hasUserToggledSidebar {
-                let shouldShow = doc.pageCount > 1
-                if self.isSidebarVisible != shouldShow {
-                    self.setSidebarVisible(shouldShow, animated: shouldShow ? animateSidebarOpen : false)
+        }
+    }
+
+    private func adoptPreloadedEntry(
+        _ entry: PDFPreloadedEntry,
+        animateSidebarOpen: Bool,
+        preloadCache: PDFPreloadCache
+    ) {
+        self.document = entry.document
+        self.pageCount = entry.pageCount
+        self.currentPageIndex = 0
+        self.documentTitle = entry.title
+        self.documentAuthor = entry.author
+        self.currentPageSizePoints = entry.firstPageSizePoints
+        self.outlineItems = entry.outlineItems
+        if self.sidebarTab == .outline && self.outlineItems.isEmpty { self.sidebarTab = .thumbnails }
+        for (pageIndex, thumb) in entry.thumbnails {
+            self.thumbnailCache.setObject(thumb, forKey: self.thumbnailCacheKey(for: pageIndex))
+        }
+        if !self.hasUserToggledSidebar {
+            let shouldShow = entry.pageCount > 1
+            if self.isSidebarVisible != shouldShow {
+                self.setSidebarVisible(shouldShow, animated: shouldShow ? animateSidebarOpen : false)
+            }
+        }
+        self.baseScaleFactor = 1.0
+        self.isFittedToPage = true
+        self.pendingInitialScrollToTop = true
+        self.lastReportedRelativeZoom = 1.0
+        self.isLoading = false
+        self.loadFailed = false
+
+        // Warm any not-yet-rendered visible sidebar thumbnails serially off-main (even during HeroZoom)
+        // so the sidebar appears populated instead of popping thumbnails in one by one after landing.
+        if entry.pageCount > 1 {
+            let expectedID = entry.assetID
+            sidebarWarmTask?.cancel()
+            sidebarWarmTask = Task { [weak self] in
+                await preloadCache.warmSidebarThumbnails(for: entry, count: PDFPreloadCache.defaultSidebarWarmCount) { [weak self] idx, img in
+                    guard let self, self.assetID == expectedID else { return }
+                    self.thumbnailCache.setObject(img, forKey: self.thumbnailCacheKey(for: idx))
                 }
+                guard let self, !Task.isCancelled, self.assetID == expectedID else { return }
+                self.thumbnailRevision &+= 1
             }
-            self.baseScaleFactor = 1.0
-            self.isFittedToPage = true
-            self.pendingInitialScrollToTop = true
-            self.lastReportedRelativeZoom = 1.0
-            self.isLoading = false
-            self.loadFailed = false
         }
     }
 
@@ -272,6 +309,7 @@ final class PDFReaderController {
     func reset() {
         loadTask?.cancel(); loadTask = nil
         firstPageReadyTask?.cancel(); firstPageReadyTask = nil
+        sidebarWarmTask?.cancel(); sidebarWarmTask = nil
         searchTask?.cancel(); searchTask = nil
         sidebarSettleTask?.cancel(); sidebarSettleTask = nil
         suppressFitScaleUntil = 0
@@ -289,6 +327,7 @@ final class PDFReaderController {
 
     private func clearDocumentState() {
         firstPageReadyTask?.cancel(); firstPageReadyTask = nil
+        sidebarWarmTask?.cancel(); sidebarWarmTask = nil
         isFirstPageReady = false
         thumbnailCache.removeAllObjects()
         performProgrammaticZoom {
@@ -370,7 +409,10 @@ final class PDFReaderController {
         pdfView.clearDisplayModeCover()
         pdfView.layoutDocumentView()
         currentPageSizePoints = Self.rotatedPageSize(for: page)
+        sidebarWarmTask?.cancel(); sidebarWarmTask = nil
         thumbnailCache.removeAllObjects()
+        // Evict mutated in-memory PDFDocument from preload cache so re-opening starts fresh/unrotated.
+        if let assetID { PDFPreloadCache.shared.remove(assetID: assetID) }
         thumbnailRevision &+= 1
         refreshBaseScaleIfAutoScaling()
     }
@@ -916,6 +958,10 @@ final class PDFReaderController {
         thumbnailCache.object(forKey: thumbnailCacheKey(for: pageIndex))
     }
 
+    func hasCachedThumbnail(for pageIndex: Int) -> Bool {
+        cachedThumbnail(for: pageIndex) != nil
+    }
+
     fileprivate func pageAspectRatio(for pageIndex: Int) -> CGFloat {
         let size = Self.rotatedPageSize(for: document?.page(at: pageIndex))
         guard size.width > 1, size.height > 1 else { return 0.77 }
@@ -932,6 +978,9 @@ final class PDFReaderController {
         }.value?.nsImage
         guard let rendered else { return nil }
         thumbnailCache.setObject(rendered, forKey: key)
+        if let assetID {
+            PDFPreloadCache.shared.storeThumbnail(rendered, for: assetID, pageIndex: pageIndex)
+        }
         return rendered
     }
 
@@ -976,14 +1025,14 @@ final class PDFReaderController {
             : CGSize(width: box.width, height: box.height)
     }
 
-    private static func trimmedAttribute(_ doc: PDFDocument, key: PDFDocumentAttribute) -> String? {
+    static func trimmedAttribute(_ doc: PDFDocument, key: PDFDocumentAttribute) -> String? {
         let attrs = doc.documentAttributes
         let raw = (attrs?[key] as? String) ?? (attrs?[key.rawValue] as? String)
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private static func flattenOutline(_ root: PDFOutline?, in doc: PDFDocument) -> [PDFOutlineItem] {
+    static func flattenOutline(_ root: PDFOutline?, in doc: PDFDocument) -> [PDFOutlineItem] {
         guard let root else { return [] }
         var items: [PDFOutlineItem] = []
         var visited: Set<ObjectIdentifier> = [ObjectIdentifier(root)]

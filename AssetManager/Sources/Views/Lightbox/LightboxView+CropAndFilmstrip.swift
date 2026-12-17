@@ -361,17 +361,41 @@ extension LightboxView {
             return items[target]
         }
 
+        // Immediate PDF neighbor(s): always warm +1 (next file in folder), and -1 when on a local drive,
+        // so stepping through a PDF folder with Left/Right opens instantly without over-fetching on NAS.
+        let rootsSnapshot = library.roots
+        let pdfNeighbors: [AssetItem] = [1, -1].compactMap { offset -> AssetItem? in
+            let target = idx + offset
+            guard items.indices.contains(target) else { return nil }
+            let candidate = items[target]
+            guard candidate.isPDF else { return nil }
+            if offset == -1 && !LibraryStore.isLocalFastPath(item: candidate, roots: rootsSnapshot) {
+                return nil
+            }
+            return candidate
+        }
+
         let thumbStart = max(0, idx - 12)
         let thumbEnd = min(items.count - 1, idx + 12)
         let thumbSlice = Array(items[thumbStart...thumbEnd])
         let smallSize = CGFloat(ThumbnailCache.smallTier)
 
-        // Tracked & cancellable off the main actor: warm immediate next/prev full-res photos FIRST
+        // Tracked & cancellable off the main actor: warm immediate next/prev full-res photos & next PDF FIRST
         // so stepping left/right is instant, then fill the surrounding filmstrip thumbs.
         preloadTask = Task.detached(priority: .utility) {
             for item in fullNeighbors where item.mediaType == .image {
                 if Task.isCancelled { return }
                 _ = await ThumbnailCache.shared.fullImage(for: item, lane: .grid)
+            }
+            for pdfItem in pdfNeighbors {
+                if Task.isCancelled { return }
+                _ = await PDFPreloadCache.shared.preload(
+                    url: pdfItem.url,
+                    assetID: pdfItem.id,
+                    dateModified: pdfItem.dateModified,
+                    sidebarThumbCount: 6,
+                    priority: .utility
+                )
             }
             for item in thumbSlice {
                 if Task.isCancelled { return }

@@ -1856,6 +1856,48 @@ struct AssetManagerTestMain {
                     "PDF Two Pages sidebar collapse/expand glides smoothly on GPU without mid-slide scaleFactor thrash or end-of-slide pop",
                     "colLock=\(midCollapseLocked) colR=(\(String(format: "%.3f", midCollapseRatio))->\(String(format: "%.3f", endCollapseRatio))) colSet=\(collapseSettleOK) expLock=\(midExpandLocked) expR=(\(String(format: "%.3f", midExpandRatio))->\(String(format: "%.3f", endExpandRatio))) expSet=\(expandSettleOK)"
                 )
+
+                // 8. Intent-based PDFPreloadCache: 0ms synchronous open + pre-rendered sidebar thumbs,
+                //    in-flight coalescing (single parse), bounded LRU eviction (max 3), mtime freshness,
+                //    and NAS selection dwell safety.
+                let preloadCache = PDFPreloadCache(maxEntries: 3)
+                let baseMtime = Date(timeIntervalSince1970: 1_700_000_000)
+
+                // 8a. Coalesced concurrent load parses only once
+                async let raceA = preloadCache.loadDocument(url: coloredPDFURL, assetID: "pdf-1", dateModified: baseMtime)
+                async let raceB = preloadCache.loadDocument(url: coloredPDFURL, assetID: "pdf-1", dateModified: baseMtime)
+                _ = await (raceA, raceB)
+                let coalescedSingleParse = preloadCache.parseCount == 1
+
+                // 8b. Preload warms sidebar thumbnails, and PDFReaderController adopts synchronously at 0ms
+                let warmed = await preloadCache.preload(url: coloredPDFURL, assetID: "pdf-1", dateModified: baseMtime, sidebarThumbCount: 6)
+                let warmCtrl = PDFReaderController()
+                warmCtrl.load(url: coloredPDFURL, assetID: "pdf-1", dateModified: baseMtime, preloadCache: preloadCache)
+                let sync0msHit = !warmCtrl.isLoading && warmCtrl.document != nil && warmCtrl.pageCount == 3
+                    && warmCtrl.hasCachedThumbnail(for: 0) && warmCtrl.hasCachedThumbnail(for: 1) && warmCtrl.hasCachedThumbnail(for: 2)
+                    && (warmed?.thumbnails.count ?? 0) == 3
+
+                // 8c. Freshness: newer dateModified invalidates stale entry
+                let staleRejected = preloadCache.syncEntry(for: "pdf-1", url: coloredPDFURL, dateModified: baseMtime.addingTimeInterval(60)) == nil
+
+                // 8d. Bounded LRU cap = 3 evicts oldest entries when 5 PDFs are loaded
+                for i in 1...5 {
+                    _ = await preloadCache.loadDocument(url: coloredPDFURL, assetID: "lru-\(i)", dateModified: baseMtime)
+                }
+                let lruBounded = preloadCache.cachedCount == 3
+                    && preloadCache.syncEntry(for: "lru-1", url: coloredPDFURL, dateModified: baseMtime) == nil
+                    && preloadCache.syncEntry(for: "lru-2", url: coloredPDFURL, dateModified: baseMtime) == nil
+                    && preloadCache.syncEntry(for: "lru-5", url: coloredPDFURL, dateModified: baseMtime) != nil
+
+                // 8e. Thumbnail invalidation helper clears cached thumbnails cleanly
+                preloadCache.invalidateThumbnails(for: "lru-5")
+                let invalidatedOK = preloadCache.syncEntry(for: "lru-5", url: coloredPDFURL, dateModified: baseMtime)?.thumbnails.isEmpty == true
+
+                TestRunner.check(
+                    coalescedSingleParse && sync0msHit && staleRejected && lruBounded && invalidatedOK,
+                    "PDFPreloadCache coalesces parses, adopts warm docs + sidebar thumbs in 0ms, enforces mtime freshness, and bounds LRU to 3 docs",
+                    "coalesce=\(coalescedSingleParse)(parses=\(preloadCache.parseCount)) sync0ms=\(sync0msHit) stale=\(staleRejected) lru=\(lruBounded)(count=\(preloadCache.cachedCount)) inv=\(invalidatedOK)"
+                )
             }
         } catch {
             TestRunner.check(false, "Formats & PDF Reader test setup", "\(error)")

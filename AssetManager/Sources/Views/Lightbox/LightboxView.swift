@@ -395,6 +395,7 @@ struct LightboxView: View {
                 pdfController.load(
                     url: asset.url,
                     assetID: targetID,
+                    dateModified: asset.dateModified,
                     expectedPageCount: asset.pageCount,
                     animateSidebarOpen: !isHeroOpening && !library.isSidebarVisible
                 )

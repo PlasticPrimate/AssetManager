@@ -30,8 +30,9 @@ struct DragStackFanSpec: Sendable, Equatable {
 /// Called identically by `LiftedTile`, `draggingSession(_:movedTo:)`, `DropAbsorbGhost`, and offline tests.
 enum SidebarDragGeometry {
     static let tokenLongEdge: CGFloat = 64
-    static let sidebarOuterLead: CGFloat = 24
-    static let sidebarInnerFinish: CGFloat = 16
+    /// Small horizontal buffer when pulling back out of the sidebar so resting on the 1px divider
+    /// never chatters between shrunk and full size.
+    static let sidebarExitHysteresis: CGFloat = 8
 
     struct Layout: Equatable {
         /// 0 inside the grid, smoothly rising to 1 across the sidebar boundary.
@@ -74,27 +75,22 @@ enum SidebarDragGeometry {
         return smoothstep(max(left, right, top))
     }
 
-    /// Continuous pointer-driven sidebar shrink progress:
-    /// 0 at `sidebarEdgeX + 24` (grid gutter), 1 at `sidebarEdgeX - 16` (inside sidebar before counts),
-    /// with the same pickup clamp so first-column cards never shrink the moment they're picked up.
-    static func sidebarProgress(
+    /// Boundary trigger for the sidebar shrink spring:
+    /// stays `false` anywhere inside the grid (zero accidental shrinking in the leftmost column),
+    /// engages the instant the pointer crosses into the sidebar (`pointerX <= sidebarEdgeX`),
+    /// and holds through an 8pt hysteresis margin before blooming back out into the grid.
+    static func nextSidebarEngaged(
+        currentlyEngaged: Bool,
         pointerX: CGFloat,
-        startX: CGFloat,
         sidebarEdgeX: CGFloat,
         isSidebarVisible: Bool
-    ) -> CGFloat {
-        guard isSidebarVisible, sidebarEdgeX > 1 else { return 0 }
-        let targetUpper = sidebarEdgeX + sidebarOuterLead
-        let lower = sidebarEdgeX - sidebarInnerFinish
-        let upper: CGFloat
-        if startX > sidebarEdgeX {
-            upper = min(targetUpper, max(lower + 12, startX - 6))
+    ) -> Bool {
+        guard isSidebarVisible, sidebarEdgeX > 1 else { return false }
+        if currentlyEngaged {
+            return pointerX < sidebarEdgeX + sidebarExitHysteresis
         } else {
-            upper = targetUpper
+            return pointerX <= sidebarEdgeX
         }
-        let span = max(12, upper - lower)
-        let raw = (upper - pointerX) / span
-        return smoothstep(raw)
     }
 
     static func resolve(
@@ -104,16 +100,10 @@ enum SidebarDragGeometry {
         liftSize: CGSize,
         compactSize: CGSize,
         grabAnchor: UnitPoint,
-        sidebarEdgeX: CGFloat,
-        isSidebarVisible: Bool
+        sidebarProgress: CGFloat
     ) -> Layout {
         let rawFile = edgeFileProgress(pointer: pointer, start: start, layerSize: layerSize)
-        let s = sidebarProgress(
-            pointerX: pointer.x,
-            startX: start.x,
-            sidebarEdgeX: sidebarEdgeX,
-            isSidebarVisible: isSidebarVisible
-        )
+        let s = min(1, max(0, sidebarProgress))
         let pPrime = rawFile * (1 - s)
 
         let fileW = liftSize.width + (compactSize.width - liftSize.width) * pPrime
@@ -290,9 +280,6 @@ enum SidebarDropReceiptBuilder {
                 x: drag.liftStartOrigin.x + drag.grabPoint.x - drag.windowLayerOrigin.x,
                 y: drag.liftStartOrigin.y + drag.grabPoint.y - drag.windowLayerOrigin.y
             )
-            let sidebarEdgeX: CGFloat = (targetLibrary.isSidebarVisible && drag.gridViewport != .zero)
-                ? (drag.gridViewport.minX - drag.windowLayerOrigin.x)
-                : 0
             let layout = SidebarDragGeometry.resolve(
                 pointer: pointer,
                 start: start,
@@ -300,8 +287,7 @@ enum SidebarDropReceiptBuilder {
                 liftSize: drag.liftSize == .zero ? compactSize : drag.liftSize,
                 compactSize: compactSize,
                 grabAnchor: drag.liftGrabAnchor,
-                sidebarEdgeX: sidebarEdgeX,
-                isSidebarVisible: targetLibrary.isSidebarVisible
+                sidebarProgress: drag.liveSidebarProgress
             )
             return DropAbsorbGhost(
                 leadImage: leadImage,

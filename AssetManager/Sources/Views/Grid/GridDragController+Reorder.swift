@@ -311,6 +311,7 @@ extension GridDragController {
         settleStartOrigin = nil
         settleClip = nil
         isOutsideWindow = false
+        liveSidebarProgress = 0
         dragDelta = .zero
         liftSize = frames[idx].size
         liftImage = image
@@ -697,6 +698,7 @@ extension GridDragController {
         settleStartOrigin = nil
         settleClip = nil
         isOutsideWindow = false
+        liveSidebarProgress = 0
         dragDelta = .zero
         draggingID = nil
         draggedAssetIDs = []

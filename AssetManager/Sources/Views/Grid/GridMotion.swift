@@ -300,6 +300,12 @@ enum GridMotion {
         reduceMotion ? nil : .timingCurve(0.23, 1, 0.32, 1, duration: 0.18)
     }
 
+    /// Smooth, interruptible shrink/bloom when dragging a card across the sidebar edge.
+    /// Critically damped (no overshoot, zero starting snap) while mouse tracking stays 1:1 instant.
+    static var sidebarShrink: Animation? {
+        reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 1.0)
+    }
+
     /// Calm 160ms arrival fade when dropped items appear in a destination window.
     static var dropArrival: Animation {
         reduceMotion ? .easeOut(duration: 0.10) : .timingCurve(0.23, 1, 0.32, 1, duration: 0.16)

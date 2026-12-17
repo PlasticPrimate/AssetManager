@@ -795,17 +795,13 @@ struct GridInteractionOverlay: NSViewRepresentable {
                 guard isOutsideWindow, let library, let window else { return 0 }
                 let winPt = window.convertPoint(fromScreen: screenPoint)
                 let pointerX = winPt.x
-                let startWinPt = window.convertPoint(fromScreen: startScreenPoint)
-                let startX = startWinPt.x
                 let sidebarEdgeX: CGFloat = (library.isSidebarVisible && library.drag.gridViewport != .zero)
                     ? (library.drag.gridViewport.minX - library.drag.windowLayerOrigin.x)
                     : 0
-                return SidebarDragGeometry.sidebarProgress(
-                    pointerX: pointerX,
-                    startX: startX,
-                    sidebarEdgeX: sidebarEdgeX,
-                    isSidebarVisible: library.isSidebarVisible
-                )
+                if library.isSidebarVisible, sidebarEdgeX > 1, pointerX <= sidebarEdgeX {
+                    return 1
+                }
+                return library.drag.liveSidebarProgress
             }()
             let isMulti = (library?.drag.draggedAssetIDs.count ?? 1) > 1
 
@@ -1115,11 +1111,13 @@ private struct LiftedTile: View {
     @ViewState private var gatherProgress: CGFloat = 0
     @ViewState private var gatherSettled = false
     @ViewState private var gatherSettleTask: Task<Void, Never>?
+    @ViewState private var sidebarEngaged = false
+    @ViewState private var sidebarProgress: CGFloat = 0
 
     var body: some View {
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let settling = controller.settleTarget != nil
-        // Pointer position inside this layer.
+        // Pointer position inside this layer (always live, never animated, so mouse tracking has 0ms lag).
         let pointer = CGPoint(
             x: controller.liftStartOrigin.x + controller.grabPoint.x + controller.dragDelta.width - layerOrigin.x,
             y: controller.liftStartOrigin.y + controller.grabPoint.y + controller.dragDelta.height - layerOrigin.y
@@ -1131,6 +1129,98 @@ private struct LiftedTile: View {
         let sidebarEdgeX: CGFloat = (isSidebarVisible && controller.gridViewport != .zero)
             ? (controller.gridViewport.minX - layerOrigin.x)
             : 0
+        let targetSidebarEngaged = SidebarDragGeometry.nextSidebarEngaged(
+            currentlyEngaged: sidebarEngaged,
+            pointerX: pointer.x,
+            sidebarEdgeX: sidebarEdgeX,
+            isSidebarVisible: isSidebarVisible && !settling
+        )
+
+        LiftedTileBody(
+            controller: controller,
+            layerOrigin: layerOrigin,
+            layerSize: layerSize,
+            pointer: pointer,
+            start: start,
+            settling: settling,
+            raised: raised,
+            gatherProgress: gatherProgress,
+            gatherSettled: gatherSettled,
+            reduceMotion: reduceMotion,
+            sidebarProgress: sidebarProgress
+        )
+        .onAppear {
+            if reduceMotion {
+                raised = true
+                gatherProgress = 1
+                gatherSettled = true
+            } else {
+                withAnimation(GridMotion.dragPickup) { raised = true }
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) { gatherProgress = 1 }
+                gatherSettleTask?.cancel()
+                gatherSettleTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(420))
+                    guard !Task.isCancelled, controller.settleTarget == nil else { return }
+                    gatherSettled = true
+                }
+            }
+        }
+        .onDisappear {
+            gatherSettleTask?.cancel()
+            gatherSettleTask = nil
+        }
+        .onChange(of: targetSidebarEngaged) { _, engaged in
+            sidebarEngaged = engaged
+            if settling || reduceMotion {
+                sidebarProgress = engaged ? 1 : 0
+            } else if let anim = GridMotion.sidebarShrink {
+                withAnimation(anim) {
+                    sidebarProgress = engaged ? 1 : 0
+                }
+            } else {
+                sidebarProgress = engaged ? 1 : 0
+            }
+        }
+        .onChange(of: settling) { _, isSettling in
+            if isSettling {
+                gatherSettleTask?.cancel()
+                gatherSettleTask = nil
+                gatherSettled = false
+                sidebarEngaged = false
+                sidebarProgress = 0
+                if reduceMotion {
+                    gatherProgress = 0
+                } else {
+                    withAnimation(GridDragController.settleAnimation) { gatherProgress = 0 }
+                }
+            }
+        }
+    }
+}
+
+/// Inner animatable body that interpolates ONLY `sidebarProgress` (0...1) with a calm critically
+/// damped spring while keeping `pointer` un-animated for zero-lag 1:1 mouse tracking.
+private struct LiftedTileBody: View, Animatable {
+    let controller: GridDragController
+    let layerOrigin: CGPoint
+    let layerSize: CGSize
+    let pointer: CGPoint
+    let start: CGPoint
+    let settling: Bool
+    let raised: Bool
+    let gatherProgress: CGFloat
+    let gatherSettled: Bool
+    let reduceMotion: Bool
+    var sidebarProgress: CGFloat
+
+    nonisolated var animatableData: CGFloat {
+        get { sidebarProgress }
+        set { sidebarProgress = newValue }
+    }
+
+    var body: some View {
+        let clampedSidebar: CGFloat = settling ? 0 : min(1, max(0, sidebarProgress))
+        let _ = (controller.liveSidebarProgress = clampedSidebar)
         let layout = SidebarDragGeometry.resolve(
             pointer: pointer,
             start: start,
@@ -1138,8 +1228,7 @@ private struct LiftedTile: View {
             liftSize: controller.liftSize,
             compactSize: controller.compactSize,
             grabAnchor: controller.liftGrabAnchor,
-            sidebarEdgeX: sidebarEdgeX,
-            isSidebarVisible: isSidebarVisible && !settling
+            sidebarProgress: clampedSidebar
         )
         let s: CGFloat = settling ? 0 : layout.sidebarProgress
         let p: CGFloat = settling ? 0 : layout.fileProgress
@@ -1261,38 +1350,6 @@ private struct LiftedTile: View {
                     .offset(x: clip.minX - layerOrigin.x, y: clip.minY - layerOrigin.y)
             } else {
                 Rectangle()
-            }
-        }
-        .onAppear {
-            if reduceMotion {
-                raised = true
-                gatherProgress = 1
-                gatherSettled = true
-            } else {
-                withAnimation(GridMotion.dragPickup) { raised = true }
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) { gatherProgress = 1 }
-                gatherSettleTask?.cancel()
-                gatherSettleTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(420))
-                    guard !Task.isCancelled, controller.settleTarget == nil else { return }
-                    gatherSettled = true
-                }
-            }
-        }
-        .onDisappear {
-            gatherSettleTask?.cancel()
-            gatherSettleTask = nil
-        }
-        .onChange(of: settling) { _, isSettling in
-            if isSettling {
-                gatherSettleTask?.cancel()
-                gatherSettleTask = nil
-                gatherSettled = false
-                if reduceMotion {
-                    gatherProgress = 0
-                } else {
-                    withAnimation(GridDragController.settleAnimation) { gatherProgress = 0 }
-                }
             }
         }
     }

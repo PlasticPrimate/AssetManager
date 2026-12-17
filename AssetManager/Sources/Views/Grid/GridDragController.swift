@@ -70,6 +70,9 @@ final class GridDragController {
     @ObservationIgnored var dropAbsorbClearTask: Task<Void, Never>?
     /// Cached global origin of the window-level `LiftedTileLayer` (not observed).
     @ObservationIgnored var windowLayerOrigin: CGPoint = .zero
+    /// Live interpolated sidebar-shrink progress (`0...1`) written per frame by `LiftedTileBody`
+    /// so mid-shrink sidebar drops and window exits match the exact on-screen card size.
+    @ObservationIgnored var liveSidebarProgress: CGFloat = 0
 
     /// The small "file" preview used outside the window. Shared by the system drag image and the lifted
     /// tile, so the tile can shrink to exactly this before handing over.

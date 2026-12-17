@@ -4,39 +4,21 @@ import SwiftUI
 
 // MARK: - Models
 
-enum PDFReaderViewMode: String, CaseIterable, Identifiable, Sendable {
-    case continuous
+enum PDFReaderPageLayout: String, CaseIterable, Identifiable, Sendable {
     case singlePage
-    case twoUp
-    case twoUpContinuous
+    case twoPages
 
     var id: String { rawValue }
-    var isTwoUp: Bool { self == .twoUp || self == .twoUpContinuous }
+    var isTwoUp: Bool { self == .twoPages }
+    var label: String { self == .singlePage ? "Single Page" : "Two Pages" }
+    var iconName: String { self == .singlePage ? "doc" : "book" }
 
-    var label: String {
-        switch self {
-        case .continuous: "Continuous Scroll"
-        case .singlePage: "Single Page"
-        case .twoUp: "Two Pages"
-        case .twoUpContinuous: "Two Pages Continuous"
-        }
-    }
-
-    var pdfDisplayMode: PDFDisplayMode {
-        switch self {
-        case .continuous: .singlePageContinuous
-        case .singlePage: .singlePage
-        case .twoUp: .twoUp
-        case .twoUpContinuous: .twoUpContinuous
-        }
-    }
-
-    var iconName: String {
-        switch self {
-        case .continuous: "rectangle.split.1x2"
-        case .singlePage: "doc"
-        case .twoUp: "book"
-        case .twoUpContinuous: "rectangle.split.2x1"
+    func pdfDisplayMode(continuous: Bool) -> PDFDisplayMode {
+        switch (self, continuous) {
+        case (.singlePage, true): .singlePageContinuous
+        case (.singlePage, false): .singlePage
+        case (.twoPages, true): .twoUpContinuous
+        case (.twoPages, false): .twoUp
         }
     }
 }
@@ -81,8 +63,10 @@ final class PDFReaderController {
     var isLockedDocument: Bool = false
     var currentPageIndex: Int = 0
     var pageCount: Int = 0
-    var viewMode: PDFReaderViewMode = .continuous { didSet { applyDisplaySettingsIfNeeded() } }
+    var pageLayout: PDFReaderPageLayout = .singlePage { didSet { applyDisplaySettingsIfNeeded() } }
+    var continuousScroll: Bool = true { didSet { applyDisplaySettingsIfNeeded() } }
     var displaysAsBook: Bool = true { didSet { applyDisplaySettingsIfNeeded() } }
+    var effectivePDFDisplayMode: PDFDisplayMode { pageLayout.pdfDisplayMode(continuous: continuousScroll) }
     var isSidebarVisible: Bool = false
     var hasUserToggledSidebar: Bool = false
     var sidebarTab: PDFSidebarTab = .thumbnails
@@ -292,7 +276,7 @@ final class PDFReaderController {
               let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) else { return }
         if let fit = fitPageScale(in: pdfView) { baseScaleFactor = fit }
         let pageWidth = max(1, Self.rotatedPageSize(for: page).width)
-        let targetContentW = viewMode.isTwoUp ? (pageWidth * 2 + 24) : pageWidth
+        let targetContentW = pageLayout.isTwoUp ? (pageWidth * 2 + 24) : pageWidth
         let visibleWidth = max(120, pdfView.bounds.width - 48)
         let targetScale = max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, visibleWidth / targetContentW))
         isFittedToPage = false
@@ -519,8 +503,8 @@ final class PDFReaderController {
     fileprivate func applyDisplaySettingsIfNeeded() {
         guard let pdfView else { return }
         var changed = false
-        if pdfView.displayMode != viewMode.pdfDisplayMode {
-            pdfView.displayMode = viewMode.pdfDisplayMode
+        if pdfView.displayMode != effectivePDFDisplayMode {
+            pdfView.displayMode = effectivePDFDisplayMode
             changed = true
         }
         if pdfView.displaysAsBook != displaysAsBook {
@@ -575,7 +559,7 @@ final class PDFReaderController {
         let padV: CGFloat = 32
         let availW = max(120, pdfView.bounds.width - padH)
         let availH = max(120, pdfView.bounds.height - padV)
-        let contentW = viewMode.isTwoUp ? (pageSize.width * 2 + 24) : pageSize.width
+        let contentW = pageLayout.isTwoUp ? (pageSize.width * 2 + 24) : pageSize.width
         let scale = min(availW / contentW, availH / pageSize.height)
         guard scale.isFinite, scale > 0.05 else { return nil }
         return max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, scale))
@@ -719,7 +703,7 @@ struct PDFViewRepresentable: NSViewRepresentable {
 
     func makeNSView(context: Context) -> AssetPDFView {
         let view = AssetPDFView()
-        view.displayMode = controller.viewMode.pdfDisplayMode
+        view.displayMode = controller.effectivePDFDisplayMode
         view.displaysAsBook = controller.displaysAsBook
         view.onStepAsset = onStepAsset
         view.onEscape = onEscape
@@ -757,7 +741,7 @@ struct PDFViewRepresentable: NSViewRepresentable {
             pdfView.highlightedSelections = nil
             pdfView.clearSelection()
             pdfView.document = controller.document
-            pdfView.displayMode = controller.viewMode.pdfDisplayMode
+            pdfView.displayMode = controller.effectivePDFDisplayMode
             pdfView.displaysAsBook = controller.displaysAsBook
             controller.prepareNewlyAttachedDocument(in: pdfView)
             context.coordinator.lastAppliedZoom = 1.0
@@ -1344,7 +1328,7 @@ struct LightboxPDFTopControls: View {
             StudioToolbarIconButton(isActive: controller.isViewModeMenuOpen) {
                 withAnimation(StudioDropdownMotion.animation) { controller.isViewModeMenuOpen.toggle() }
             } icon: {
-                Image(systemName: controller.viewMode.iconName).font(.system(size: 12.5, weight: .regular))
+                Image(systemName: controller.pageLayout.iconName).font(.system(size: 12.5, weight: .regular))
             }
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { controller.viewModeFrameBox.frame = $0 }
             .studioTooltip("PDF View Options", alignment: .trailing)
@@ -1440,24 +1424,30 @@ struct LightboxPDFViewModeOverlay: View {
             frameBox: controller.viewModeFrameBox,
             onDismiss: { controller.isViewModeMenuOpen = false }
         ) {
-            ForEach(PDFReaderViewMode.allCases) { mode in
-                StudioDropdownRow(title: mode.label, isSelected: controller.viewMode == mode) {
-                    controller.viewMode = mode
+            ForEach(PDFReaderPageLayout.allCases) { layout in
+                StudioDropdownRow(title: layout.label, isSelected: controller.pageLayout == layout) {
+                    controller.pageLayout = layout
                 }
             }
 
             dropdownDivider
 
+            StudioDropdownRow(title: "Continuous Scroll", isSelected: controller.continuousScroll) {
+                controller.continuousScroll.toggle()
+            }
+
             StudioDropdownRow(
                 title: "Cover Page",
-                subtitle: controller.viewMode.isTwoUp ? nil : "Two-page view",
-                isSelected: controller.displaysAsBook && controller.viewMode.isTwoUp
+                subtitle: controller.pageLayout.isTwoUp ? nil : "Two-page view",
+                isSelected: controller.displaysAsBook && controller.pageLayout.isTwoUp
             ) {
-                guard controller.viewMode.isTwoUp else { return }
+                guard controller.pageLayout.isTwoUp else { return }
                 controller.displaysAsBook.toggle()
             }
-            .disabled(!controller.viewMode.isTwoUp)
-            .opacity(controller.viewMode.isTwoUp ? 1 : 0.45)
+            .disabled(!controller.pageLayout.isTwoUp)
+            .opacity(controller.pageLayout.isTwoUp ? 1 : 0.45)
+
+            dropdownDivider
 
             StudioDropdownRow(title: "Fit Page", isSelected: false) {
                 closeMenu()

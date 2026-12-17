@@ -922,6 +922,18 @@ struct AssetManagerTestMain {
                 controller.zoomToFitPage()
             }
 
+            // Orthogonal Page Layout (Single / Two Pages) × Continuous Scroll toggle
+            let layoutModesOK = PDFReaderPageLayout.singlePage.pdfDisplayMode(continuous: true) == .singlePageContinuous
+                && PDFReaderPageLayout.singlePage.pdfDisplayMode(continuous: false) == .singlePage
+                && PDFReaderPageLayout.twoPages.pdfDisplayMode(continuous: true) == .twoUpContinuous
+                && PDFReaderPageLayout.twoPages.pdfDisplayMode(continuous: false) == .twoUp
+            controller.continuousScroll = false
+            controller.pageLayout = .twoPages
+            let preservesScrollToggle = !controller.continuousScroll && controller.effectivePDFDisplayMode == .twoUp
+            controller.continuousScroll = true
+            let twoUpContOK = controller.effectivePDFDisplayMode == .twoUpContinuous
+            controller.pageLayout = .singlePage
+
             // Whole-page fit on 900x700 viewport must fit 612x792 portrait height (~0.84x), never fit-width (~1.47x)
             let fitPageOK = !pdfView.autoScales && pdfView.scaleFactor > 0.70 && pdfView.scaleFactor < 0.96
 
@@ -932,6 +944,7 @@ struct AssetManagerTestMain {
                 && controller.documentAuthor == "Studio"
                 && controller.isSidebarVisible
                 && fitPageOK
+                && layoutModesOK && preservesScrollToggle && twoUpContOK
                 && PDFSidebarTab.allCases.map(\.label) == ["Pages", "Contents", "Files"]
 
             // Single-page PDF keeps sidebar closed by default; manual toggle overrides auto-open on later PDFs

@@ -48,6 +48,14 @@ struct LightboxView: View {
                 _previewImage = SwiftUI.State(initialValue: ramThumb)
                 _loadedAssetID = SwiftUI.State(initialValue: asset.id)
             }
+        } else if asset.isPDF {
+            let ctrl = PDFReaderController()
+            // If the normal Library sidebar is already open, start the PDF sidebar already open on Frame 0
+            // (zero expand slide); only play the expand animation when opening from a collapsed normal sidebar.
+            if (asset.pageCount ?? 0) > 1 && library.isSidebarVisible {
+                ctrl.isSidebarVisible = true
+            }
+            _pdfController = SwiftUI.State(initialValue: ctrl)
         }
     }
 
@@ -102,7 +110,7 @@ struct LightboxView: View {
                         }
                     )
                     .zIndex(6)
-                    .transition(.move(edge: .leading).combined(with: .opacity))
+                    .transition(.move(edge: .leading))
                 }
 
                 VStack(spacing: 0) {
@@ -228,7 +236,7 @@ struct LightboxView: View {
                     .animation(nil, value: isHeroOpening)
                 }
             }
-            .animation(.easeOut(duration: 0.18), value: pdfController.isSidebarVisible)
+            .background(asset.isPDF ? StudioTheme.bgCanvas : Color.clear)
 
             if asset.isPDF && !isChromeless {
                 LightboxPDFViewModeOverlay(controller: pdfController)
@@ -258,7 +266,7 @@ struct LightboxView: View {
                     height: 26,
                     idleColor: pdfController.isSidebarVisible ? StudioTheme.textSecondary : StudioTheme.textPrimary
                 ) {
-                    withAnimation(.easeOut(duration: 0.18)) { pdfController.toggleSidebar() }
+                    pdfController.toggleSidebar()
                 } icon: {
                     Image(systemName: "sidebar.left")
                         .font(.system(size: 13))
@@ -370,7 +378,12 @@ struct LightboxView: View {
                     }
                 }
                 registerActivePDFHooks()
-                pdfController.load(url: asset.url, assetID: targetID, expectedPageCount: asset.pageCount)
+                pdfController.load(
+                    url: asset.url,
+                    assetID: targetID,
+                    expectedPageCount: asset.pageCount,
+                    animateSidebarOpen: !library.isSidebarVisible
+                )
             } else {
                 pdfController.onRelativeZoomChanged = nil
                 pdfController.reset()
@@ -640,9 +653,7 @@ struct LightboxView: View {
             controller.isPDFInputFocused()
         }
         library.activePDFToggleSidebar = {
-            withAnimation(.easeOut(duration: 0.16)) {
-                controller.toggleSidebar()
-            }
+            controller.toggleSidebar()
         }
     }
 

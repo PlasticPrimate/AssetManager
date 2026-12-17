@@ -92,6 +92,8 @@ final class PDFReaderController {
 
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var sidebarSettleTask: Task<Void, Never>?
+    @ObservationIgnored private var suppressFitScaleUntil: CFAbsoluteTime = 0
     @ObservationIgnored private var baseScaleFactor: CGFloat = 1.0
     @ObservationIgnored private var isFittedToPage: Bool = true
     @ObservationIgnored private var pendingInitialScrollToTop: Bool = false
@@ -105,7 +107,7 @@ final class PDFReaderController {
 
     // MARK: Lifecycle
 
-    func load(url: URL, assetID: String, expectedPageCount: Int? = nil) {
+    func load(url: URL, assetID: String, expectedPageCount: Int? = nil, animateSidebarOpen: Bool = true) {
         if self.assetID == assetID, self.documentURL == url, (document != nil || isLoading), !loadFailed {
             return
         }
@@ -118,7 +120,10 @@ final class PDFReaderController {
         self.loadFailed = false
         self.isLockedDocument = false
         if !hasUserToggledSidebar, let expectedPageCount {
-            self.isSidebarVisible = expectedPageCount > 1
+            let shouldShow = expectedPageCount > 1
+            if self.isSidebarVisible != shouldShow {
+                setSidebarVisible(shouldShow, animated: shouldShow ? animateSidebarOpen : false)
+            }
         }
 
         loadTask = Task { [weak self] in
@@ -151,7 +156,10 @@ final class PDFReaderController {
             self.outlineItems = Self.flattenOutline(doc.outlineRoot, in: doc)
             if self.sidebarTab == .outline && self.outlineItems.isEmpty { self.sidebarTab = .thumbnails }
             if !self.hasUserToggledSidebar {
-                self.isSidebarVisible = doc.pageCount > 1
+                let shouldShow = doc.pageCount > 1
+                if self.isSidebarVisible != shouldShow {
+                    self.setSidebarVisible(shouldShow, animated: shouldShow ? animateSidebarOpen : false)
+                }
             }
             self.baseScaleFactor = 1.0
             self.isFittedToPage = true
@@ -162,14 +170,43 @@ final class PDFReaderController {
         }
     }
 
+    func setSidebarVisible(_ visible: Bool, animated: Bool) {
+        guard isSidebarVisible != visible else { return }
+        sidebarSettleTask?.cancel()
+        sidebarSettleTask = nil
+
+        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            // Defer PDFKit rescale until after the 180ms sidebar slide finishes so PDFKit never
+            // re-rasterizes the Retina PDF page 20+ times mid-animation (keeps both directions 120fps).
+            suppressFitScaleUntil = CFAbsoluteTimeGetCurrent() + 0.21
+            withAnimation(.easeOut(duration: 0.18)) {
+                isSidebarVisible = visible
+            }
+            sidebarSettleTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(215))
+                guard let self, !Task.isCancelled, let pdfView = self.pdfView else { return }
+                self.suppressFitScaleUntil = 0
+                self.handleLayoutScaleUpdate(in: pdfView)
+            }
+        } else {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
+                isSidebarVisible = visible
+            }
+        }
+    }
+
     func toggleSidebar() {
         hasUserToggledSidebar = true
-        isSidebarVisible.toggle()
+        setSidebarVisible(!isSidebarVisible, animated: true)
     }
 
     func reset() {
         loadTask?.cancel(); loadTask = nil
         searchTask?.cancel(); searchTask = nil
+        sidebarSettleTask?.cancel(); sidebarSettleTask = nil
+        suppressFitScaleUntil = 0
         clearDocumentState()
         documentURL = nil
         assetID = nil
@@ -489,6 +526,7 @@ final class PDFReaderController {
     }
 
     fileprivate func handleLayoutScaleUpdate(in pdfView: AssetPDFView) {
+        guard CFAbsoluteTimeGetCurrent() >= suppressFitScaleUntil else { return }
         guard pdfView.bounds.width > 40, pdfView.bounds.height > 40,
               let fit = fitPageScale(in: pdfView) else { return }
         baseScaleFactor = fit
@@ -930,7 +968,8 @@ struct PDFSidebarView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let sidebarWidth = min(280, max(210, library.sidebarWidth))
+        return VStack(spacing: 0) {
             // Clear the 48pt top chrome (traffic lights + pinned sidebar toggle), matching SidebarView.
             Spacer().frame(height: 48)
 
@@ -991,7 +1030,7 @@ struct PDFSidebarView: View {
                 .equatable()
             }
         }
-        .frame(width: 210)
+        .frame(width: sidebarWidth)
         .frame(maxHeight: .infinity)
         .background(StudioTheme.bgSidebar)
         .overlay(alignment: .trailing) { Rectangle().fill(StudioTheme.borderHairline).frame(width: 1) }

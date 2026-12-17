@@ -16,7 +16,7 @@ AssetManager browses pictures and videos **where they already are**, on the Mac 
 | `Services/Library/` | `LibraryStore` split by topic: core state (`LibraryStore.swift`), `+VirtualFolders`, `+Devices`, `+BoardSync`, `+Filtering`, `+Actions`, `+Scanning`, `+Persistence`. |
 | `Services/CatalogStore.swift` | Single local SQLite catalog (`catalog.sqlite`, WAL mode, serialized writes) migrating legacy JSON/defaults. |
 | `Services/LibraryScanner.swift` | Background folder enumerator, image/video metadata reader, and sidecar parser. |
-| `Services/ThumbnailCache.swift` | Two-tier local preview cache (560 / 1,600 px, PNG for transparent assets, JPEG for opaque). |
+| `Services/ThumbnailCache*.swift` | Two-tier local preview cache (560 / 1,600 px, PNG for transparent assets, JPEG for opaque), split by topic: core state and lookups (`ThumbnailCache.swift`), `+Prefetch`, `+Disk` (keys, save/load, legacy cleanup), `+Generation` (per-format decoders), `+Palette`, and helper types in `ThumbnailCacheSupport.swift`. |
 | `Services/MicroThumbnailStore.swift` | Packed local SQLite cache of ~80 px micro-thumbnails derived from local 560 px previews. |
 | `Services/PreviewLoader.swift` | Runs slow NAS reads a few at a time in lanes with shared keys and priority promotion. |
 | `Services/DownloadManager.swift` | `gallery-dl` / `yt-dlp` downloads. Stages locally, copies safely with unique names; never overwrites. |

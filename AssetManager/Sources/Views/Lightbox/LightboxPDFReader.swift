@@ -65,7 +65,7 @@ final class PDFReaderController {
     var pageCount: Int = 0
     var pageLayout: PDFReaderPageLayout = .singlePage { didSet { applyDisplaySettingsIfNeeded() } }
     var continuousScroll: Bool = true { didSet { applyDisplaySettingsIfNeeded() } }
-    var displaysAsBook: Bool = true { didSet { applyDisplaySettingsIfNeeded() } }
+    var displaysAsBook: Bool = false { didSet { applyDisplaySettingsIfNeeded() } }
     var effectivePDFDisplayMode: PDFDisplayMode { pageLayout.pdfDisplayMode(continuous: continuousScroll) }
     var isSidebarVisible: Bool = false
     var hasUserToggledSidebar: Bool = false
@@ -539,15 +539,70 @@ final class PDFReaderController {
         if pendingInitialScrollToTop {
             pendingInitialScrollToTop = false
             scrollToTopOfFirstPage(in: pdfView)
+        } else {
+            syncContinuousTopInset(in: pdfView, scrollToTop: false)
         }
     }
 
     private func scrollToTopOfFirstPage(in pdfView: AssetPDFView) {
         guard let first = document?.page(at: 0) else { return }
-        let box = first.bounds(for: .cropBox)
-        pdfView.go(to: PDFDestination(page: first, at: CGPoint(x: box.minX, y: box.maxY + 20)))
+        if continuousScroll {
+            syncContinuousTopInset(in: pdfView, scrollToTop: true)
+        } else {
+            syncContinuousTopInset(in: pdfView, scrollToTop: false)
+            if pdfView.currentPage !== first {
+                pdfView.go(to: first)
+            }
+            pdfView.layoutDocumentView()
+        }
         currentPageIndex = 0
         currentPageSizePoints = Self.rotatedPageSize(for: first)
+    }
+
+    /// Keeps Page 1 (and Two-Pages Spread 1|2) vertically centered at the exact same screen Y in
+    /// Continuous Scroll as in non-continuous mode, so toggling Continuous Scroll never shifts Page 1.
+    fileprivate func syncContinuousTopInset(in pdfView: AssetPDFView, scrollToTop: Bool) {
+        guard let first = document?.page(at: 0),
+              let scrollView = pdfView.documentView?.enclosingScrollView,
+              let docView = scrollView.documentView else { return }
+        scrollView.automaticallyAdjustsContentInsets = false
+        let isCont = (pdfView.displayMode == .singlePageContinuous || pdfView.displayMode == .twoUpContinuous)
+        guard isCont else {
+            if scrollView.contentInsets.top != 0 {
+                scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+            }
+            return
+        }
+        let pageSize = Self.rotatedPageSize(for: first)
+        let renderedPageH = pageSize.height * pdfView.scaleFactor
+        let desiredTopGap = max(14, (pdfView.bounds.height - renderedPageH) * 0.5)
+        let savedClipOrigin = scrollView.contentView.bounds.origin
+        let savedTopInset = scrollView.contentInsets.top
+
+        // Measure natural un-inset top gap of Page 1 when scrolled to y = 0.
+        if scrollToTop {
+            scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+            docView.scroll(NSPoint(x: docView.visibleRect.origin.x, y: 0))
+            let r0Base = pdfView.convert(first.bounds(for: .cropBox), from: first)
+            let baseTopGap = pdfView.bounds.height - r0Base.maxY
+            let extraInset = max(0, desiredTopGap - baseTopGap)
+            scrollView.contentInsets = NSEdgeInsets(top: extraInset, left: 0, bottom: 0, right: 0)
+            let targetY = -extraInset / max(0.01, scrollView.magnification)
+            scrollView.contentView.scroll(to: NSPoint(x: scrollView.contentView.bounds.origin.x, y: targetY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        } else {
+            // Recompute inset without disturbing the user's current scroll position mid-document.
+            let extraInset = max(0, desiredTopGap - 14)
+            if abs(savedTopInset - extraInset) > 0.5 {
+                let wasAtTop = abs(savedClipOrigin.y - (-savedTopInset / max(0.01, scrollView.magnification))) < 2.0
+                scrollView.contentInsets = NSEdgeInsets(top: extraInset, left: 0, bottom: 0, right: 0)
+                if wasAtTop {
+                    let targetY = -extraInset / max(0.01, scrollView.magnification)
+                    scrollView.contentView.scroll(to: NSPoint(x: savedClipOrigin.x, y: targetY))
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                }
+            }
+        }
     }
 
     fileprivate func shouldApplyExternalZoom(_ zoomScale: Double) -> Bool {
@@ -556,6 +611,10 @@ final class PDFReaderController {
 
     fileprivate func applyDisplaySettingsIfNeeded() {
         guard let pdfView else { return }
+        let anchorIndex = currentPageIndex
+        let anchorPage = pdfView.currentPage ?? document?.page(at: anchorIndex)
+        let onFirstSpread = anchorIndex == 0 || (pageLayout.isTwoUp && !displaysAsBook && anchorIndex == 1)
+
         var changed = false
         if pdfView.displayMode != effectivePDFDisplayMode {
             pdfView.displayMode = effectivePDFDisplayMode
@@ -565,7 +624,18 @@ final class PDFReaderController {
             pdfView.displaysAsBook = displaysAsBook
             changed = true
         }
-        if changed { refreshBaseScaleIfAutoScaling() }
+        guard changed else { return }
+
+        refreshBaseScaleIfAutoScaling()
+        pdfView.layoutDocumentView()
+        if onFirstSpread {
+            scrollToTopOfFirstPage(in: pdfView)
+        } else {
+            syncContinuousTopInset(in: pdfView, scrollToTop: false)
+            if let anchorPage {
+                pdfView.go(to: anchorPage)
+            }
+        }
     }
 
     fileprivate func refreshBaseScaleIfAutoScaling() {
@@ -610,7 +680,7 @@ final class PDFReaderController {
         let pageSize = Self.rotatedPageSize(for: page)
         guard pageSize.width > 1, pageSize.height > 1 else { return nil }
         let padH: CGFloat = 128
-        let padV: CGFloat = 32
+        let padV: CGFloat = 48
         let availW = max(120, pdfView.bounds.width - padH)
         let availH = max(120, pdfView.bounds.height - padV)
         let contentW = pageLayout.isTwoUp ? (pageSize.width * 2 + 24) : pageSize.width
@@ -1491,35 +1561,35 @@ struct LightboxPDFViewModeOverlay: View {
             onDismiss: { controller.isViewModeMenuOpen = false }
         ) {
             ForEach(PDFReaderPageLayout.allCases) { layout in
-                StudioDropdownRow(title: layout.label, isSelected: controller.pageLayout == layout) {
+                StudioDropdownRow(title: layout.label, icon: layout.iconName, isSelected: controller.pageLayout == layout) {
                     controller.pageLayout = layout
                 }
             }
 
             dropdownDivider
 
-            PDFMenuSwitchRow(title: "Continuous Scroll", isOn: $controller.continuousScroll)
+            PDFMenuSwitchRow(title: "Continuous Scroll", icon: "rectangle.split.1x2", isOn: $controller.continuousScroll)
 
             dropdownDivider
 
-            StudioDropdownRow(title: "Fit Page", isSelected: false) {
+            StudioDropdownRow(title: "Fit Page", icon: "viewfinder", isSelected: false) {
                 closeMenu()
                 controller.zoomToFitPage()
             }
 
-            StudioDropdownRow(title: "Fit Width", isSelected: false) {
+            StudioDropdownRow(title: "Fit Width", icon: "arrow.left.and.right", isSelected: false) {
                 closeMenu()
                 controller.zoomToFitWidth()
             }
 
             dropdownDivider
 
-            StudioDropdownRow(title: "Open in Preview", isSelected: false) {
+            StudioDropdownRow(title: "Open in Preview", icon: "arrow.up.forward.app", isSelected: false) {
                 closeMenu()
                 controller.openInPreview()
             }
 
-            StudioDropdownRow(title: "Print…", isSelected: false) {
+            StudioDropdownRow(title: "Print…", icon: "printer", isSelected: false) {
                 closeMenu()
                 controller.printDocument()
             }
@@ -1543,11 +1613,16 @@ struct LightboxPDFViewModeOverlay: View {
 
 private struct PDFMenuSwitchRow: View {
     let title: String
+    let icon: String
     @Binding var isOn: Bool
     @ViewState private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(isHovered || isOn ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .frame(width: 16, alignment: .center)
             Text(title)
                 .font(StudioTheme.ui(12.5, weight: .regular))
                 .foregroundStyle(isHovered || isOn ? StudioTheme.textPrimary : StudioTheme.textSecondary)

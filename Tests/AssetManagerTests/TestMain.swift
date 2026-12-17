@@ -1127,16 +1127,29 @@ struct AssetManagerTestMain {
                 controller.zoomToFitPage()
             }
 
-            // Orthogonal Page Layout (Single / Two Pages) × Continuous Scroll toggle
+            // Orthogonal Page Layout (Single / Two Pages) × Continuous Scroll toggle, no default Cover Page,
+            // and Page 1 / Spread 1|2 stays vertically anchored (< 1pt shift) when toggling Continuous Scroll.
             let layoutModesOK = PDFReaderPageLayout.singlePage.pdfDisplayMode(continuous: true) == .singlePageContinuous
                 && PDFReaderPageLayout.singlePage.pdfDisplayMode(continuous: false) == .singlePage
                 && PDFReaderPageLayout.twoPages.pdfDisplayMode(continuous: true) == .twoUpContinuous
                 && PDFReaderPageLayout.twoPages.pdfDisplayMode(continuous: false) == .twoUp
+            let noCoverByDefault = !controller.displaysAsBook
+            let page0 = controller.document!.page(at: 0)!
+            controller.pageLayout = .singlePage
+            controller.continuousScroll = false
+            let singleNonContY = pdfView.convert(page0.bounds(for: .cropBox), from: page0).minY
+            controller.continuousScroll = true
+            let singleContY = pdfView.convert(page0.bounds(for: .cropBox), from: page0).minY
+            let singleNoShift = abs(singleNonContY - singleContY) < 1.0
+
             controller.continuousScroll = false
             controller.pageLayout = .twoPages
             let preservesScrollToggle = !controller.continuousScroll && controller.effectivePDFDisplayMode == .twoUp
+            let twoUpNonContY = pdfView.convert(page0.bounds(for: .cropBox), from: page0).minY
             controller.continuousScroll = true
             let twoUpContOK = controller.effectivePDFDisplayMode == .twoUpContinuous
+            let twoUpContY = pdfView.convert(page0.bounds(for: .cropBox), from: page0).minY
+            let twoUpNoShift = abs(twoUpNonContY - twoUpContY) < 1.0
             controller.pageLayout = .singlePage
 
             // Whole-page fit on 900x700 viewport must fit 612x792 portrait height (~0.84x), never fit-width (~1.47x)
@@ -1149,7 +1162,7 @@ struct AssetManagerTestMain {
                 && controller.documentAuthor == "Studio"
                 && controller.isSidebarVisible
                 && fitPageOK
-                && layoutModesOK && preservesScrollToggle && twoUpContOK
+                && layoutModesOK && noCoverByDefault && preservesScrollToggle && twoUpContOK && singleNoShift && twoUpNoShift
                 && PDFSidebarTab.allCases.map(\.label) == ["Pages", "Contents", "Files"]
 
             // Single-page PDF keeps sidebar closed by default; manual toggle overrides auto-open on later PDFs

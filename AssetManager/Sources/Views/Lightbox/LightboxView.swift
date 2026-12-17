@@ -89,12 +89,28 @@ struct LightboxView: View {
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            VStack(spacing: 0) {
-                if !isChromeless {
-                    topBar
-                        .zIndex(5)
-                        .transition(.opacity)
+            HStack(spacing: 0) {
+                if asset.isPDF && !isChromeless && pdfController.isSidebarVisible {
+                    PDFSidebarView(
+                        controller: pdfController,
+                        library: library,
+                        activeAssetID: asset.id,
+                        onSelectAsset: { item in
+                            library.endHeroZoomNow()
+                            library.selectedAssetID = item.id
+                            library.lightboxAssetID = item.id
+                        }
+                    )
+                    .zIndex(6)
+                    .transition(.move(edge: .leading).combined(with: .opacity))
                 }
+
+                VStack(spacing: 0) {
+                    if !isChromeless {
+                        topBar
+                            .zIndex(5)
+                            .transition(.opacity)
+                    }
 
                 // Single continuous darkroom background shared by the stage and transparent filmstrip
                 // (never duplicated behind topBar or inside stageGeo, so exiting never splits into uneven opacity bands).
@@ -129,9 +145,7 @@ struct LightboxView: View {
                                             library.stepLightbox(by: 1)
                                         }
                                     }
-                                    .padding(.leading, asset.isPDF && pdfController.isSidebarVisible ? 228 : 18)
-                                    .padding(.trailing, 18)
-                                    .animation(.easeOut(duration: 0.16), value: pdfController.isSidebarVisible)
+                                    .padding(.horizontal, 18)
                                     .opacity(hideChevrons ? 0 : 1)
                                     .animation(
                                         isClosingViewer
@@ -210,9 +224,11 @@ struct LightboxView: View {
                         .transition(Self.filmstripChromeTransition)
                     }
                 }
-                .background(isHeroOpening ? Color.clear : StudioTheme.bgDarkroom)
-                .animation(nil, value: isHeroOpening)
+                    .background(isHeroOpening ? Color.clear : StudioTheme.bgDarkroom)
+                    .animation(nil, value: isHeroOpening)
+                }
             }
+            .animation(.easeOut(duration: 0.18), value: pdfController.isSidebarVisible)
 
             if asset.isPDF && !isChromeless {
                 LightboxPDFViewModeOverlay(controller: pdfController)
@@ -231,6 +247,35 @@ struct LightboxView: View {
                 .padding(.top, 11)
                 .padding(.trailing, 16)
                 .zIndex(5)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            // Pinned PDF sidebar toggle in the exact same spot as MainSidebarToggleButton next to the traffic lights.
+            if asset.isPDF && !isChromeless {
+                StudioToolbarIconButton(
+                    isActive: false,
+                    width: 28,
+                    height: 26,
+                    idleColor: pdfController.isSidebarVisible ? StudioTheme.textSecondary : StudioTheme.textPrimary
+                ) {
+                    withAnimation(.easeOut(duration: 0.18)) { pdfController.toggleSidebar() }
+                } icon: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 13))
+                }
+                .studioTooltip(
+                    pdfController.isSidebarVisible ? "Hide Sidebar" : "Show Sidebar",
+                    shortcut: "⌘\\",
+                    alignment: .leading
+                )
+                .padding(.leading, library.sidebarButtonLeading)
+                .frame(height: 48)
+                .opacity(isClosingViewer ? 0 : (isTopBarContentVisible ? 1 : 0))
+                .animation(
+                    HeroZoom.ChromeTiming.topBarDissolve(showing: !isClosingViewer),
+                    value: isClosingViewer
+                )
+                .zIndex(10)
             }
         }
         .ignoresSafeArea(.container, edges: .top)
@@ -653,30 +698,23 @@ struct LightboxView: View {
 
     var topBar: some View {
         HStack(spacing: 12) {
-            // Leave clean room for macOS traffic lights (not needed in full screen, where they're hidden)
-            if !library.isWindowFullScreen {
+            // Match MainTopToolbarView: when the PDF sidebar is open, < Back + title start right past
+            // the sidebar edge; when closed, leave room for traffic lights + pinned sidebar toggle.
+            if asset.isPDF {
+                if !pdfController.isSidebarVisible {
+                    Spacer().frame(width: max(0, library.topBarLeadingClearance - 8))
+                }
+            } else if !library.isWindowFullScreen {
                 Spacer().frame(width: 68)
             }
 
-            HStack(spacing: 4) {
-                StudioToolbarIconButton(isActive: false, width: 28, height: 26) {
-                    library.closeLightbox()
-                } icon: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 12.5, weight: .semibold))
-                }
-                .studioTooltip("Back to Library", shortcut: "Esc", alignment: .leading)
-
-                if asset.isPDF {
-                    StudioToolbarIconButton(isActive: pdfController.isSidebarVisible, width: 28, height: 26) {
-                        withAnimation(.easeOut(duration: 0.16)) { pdfController.toggleSidebar() }
-                    } icon: {
-                        Image(systemName: "sidebar.left")
-                            .font(.system(size: 13, weight: .regular))
-                    }
-                    .studioTooltip("Toggle Sidebar", shortcut: "⌘\\", alignment: .leading)
-                }
+            StudioToolbarIconButton(isActive: false, width: 28, height: 26) {
+                library.closeLightbox()
+            } icon: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 12.5, weight: .semibold))
             }
+            .studioTooltip("Back to Library", shortcut: "Esc", alignment: .leading)
 
             // File Path Breadcrumb
             let path = displayPath
@@ -894,15 +932,8 @@ struct LightboxView: View {
         if asset.isPDF {
             LightboxPDFStageView(
                 controller: pdfController,
-                library: library,
-                activeAssetID: asset.id,
                 zoomScale: zoomScale,
                 isChromeless: isChromeless,
-                onSelectAsset: { item in
-                    library.endHeroZoomNow()
-                    library.selectedAssetID = item.id
-                    library.lightboxAssetID = item.id
-                },
                 onStepAsset: { delta in
                     library.endHeroZoomNow()
                     library.stepLightbox(by: delta)

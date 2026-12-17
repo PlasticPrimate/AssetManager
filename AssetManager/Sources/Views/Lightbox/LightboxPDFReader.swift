@@ -826,78 +826,62 @@ struct PDFViewRepresentable: NSViewRepresentable {
 
 struct LightboxPDFStageView: View {
     @Bindable var controller: PDFReaderController
-    let library: LibraryStore
-    let activeAssetID: String
     let zoomScale: Double
     let isChromeless: Bool
-    var onSelectAsset: (AssetItem) -> Void = { _ in }
     var onStepAsset: (Int) -> Void = { _ in }
     var onEscape: () -> Void = {}
 
     var body: some View {
-        HStack(spacing: 0) {
-            if !isChromeless && controller.isSidebarVisible {
-                PDFSidebarView(
+        ZStack(alignment: .top) {
+            StudioTheme.bgDarkroom
+
+            if controller.document != nil {
+                PDFViewRepresentable(
                     controller: controller,
-                    library: library,
-                    activeAssetID: activeAssetID,
-                    onSelectAsset: onSelectAsset
+                    zoomScale: zoomScale,
+                    onStepAsset: onStepAsset,
+                    onEscape: onEscape
                 )
-                .transition(.move(edge: .leading).combined(with: .opacity))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            ZStack(alignment: .top) {
-                StudioTheme.bgDarkroom
-
-                if controller.document != nil {
-                    PDFViewRepresentable(
-                        controller: controller,
-                        zoomScale: zoomScale,
-                        onStepAsset: onStepAsset,
-                        onEscape: onEscape
-                    )
+            if controller.isLoading {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(StudioTheme.textSecondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if controller.loadFailed {
+                VStack(spacing: 12) {
+                    Image(systemName: "doc.text.fill")
+                        .font(.system(size: 24, weight: .light))
+                        .foregroundStyle(StudioTheme.textMuted)
+                    Text(controller.isLockedDocument ? "This PDF is password-protected" : "Unable to open this PDF")
+                        .font(StudioTheme.ui(13, weight: .medium))
+                        .foregroundStyle(StudioTheme.textSecondary)
+                    Button("Open in Preview") { controller.openInPreview() }
+                        .buttonStyle(.plain)
+                        .font(StudioTheme.ui(12, weight: .medium))
+                        .foregroundStyle(StudioTheme.bgCanvas)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
                 }
-
-                if controller.isLoading {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(StudioTheme.textSecondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if controller.loadFailed {
-                    VStack(spacing: 12) {
-                        Image(systemName: "doc.text.fill")
-                            .font(.system(size: 24, weight: .light))
-                            .foregroundStyle(StudioTheme.textMuted)
-                        Text(controller.isLockedDocument ? "This PDF is password-protected" : "Unable to open this PDF")
-                            .font(StudioTheme.ui(13, weight: .medium))
-                            .foregroundStyle(StudioTheme.textSecondary)
-                        Button("Open in Preview") { controller.openInPreview() }
-                            .buttonStyle(.plain)
-                            .font(StudioTheme.ui(12, weight: .medium))
-                            .foregroundStyle(StudioTheme.bgCanvas)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-
-                if !isChromeless && controller.isSearchVisible {
-                    LightboxPDFSearchBar(controller: controller)
-                        .padding(.top, 12)
-                        .transition(.opacity.combined(with: .offset(y: -6)))
-                        .zIndex(4)
-                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if !isChromeless && controller.isSearchVisible {
+                LightboxPDFSearchBar(controller: controller)
+                    .padding(.top, 12)
+                    .transition(.opacity.combined(with: .offset(y: -6)))
+                    .zIndex(4)
+            }
         }
-        .animation(.easeOut(duration: 0.16), value: controller.isSidebarVisible)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(.easeOut(duration: 0.14), value: controller.isSearchVisible)
     }
 }
 
-private struct PDFSidebarView: View {
+struct PDFSidebarView: View {
     @Bindable var controller: PDFReaderController
     let library: LibraryStore
     let activeAssetID: String
@@ -931,6 +915,9 @@ private struct PDFSidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // Clear the 48pt top chrome (traffic lights + pinned sidebar toggle), matching SidebarView.
+            Spacer().frame(height: 48)
+
             HStack(spacing: 2) {
                 ForEach(visibleTabs) { tab in
                     sidebarTabButton(tab)
@@ -942,8 +929,8 @@ private struct PDFSidebarView: View {
                     .fill(StudioTheme.bgCanvas)
                     .overlay(RoundedRectangle(cornerRadius: StudioTheme.radiusControl).stroke(StudioTheme.borderHairline, lineWidth: 1))
             )
-            .padding(.horizontal, 10)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
 
             Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
 

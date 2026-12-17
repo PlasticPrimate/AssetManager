@@ -125,15 +125,43 @@ enum SVGRenderer {
         return CGFloat(v * factor)
     }
 
+    /// Sides outside this range (or a shape thinner than 1:10,000) are treated as unreadable, so later
+    /// scaling can never overflow to infinity (e.g. `viewBox="0 0 1e-306 1e-306"`).
+    static let minSide: CGFloat = 1e-4
+    static let maxSide: CGFloat = 1e7
+    static let maxAspect: CGFloat = 1e4
+
+    static func isSaneSize(_ size: CGSize) -> Bool {
+        guard size.width.isFinite, size.height.isFinite,
+              size.width >= minSide, size.height >= minSide,
+              size.width <= maxSide, size.height <= maxSide else { return false }
+        let aspect = size.width / size.height
+        return aspect.isFinite && aspect <= maxAspect && aspect >= 1 / maxAspect
+    }
+
+    /// `Int(v)` traps on infinity/NaN/huge values: every SVG pixel/size conversion goes through this.
+    static func safeInt(_ v: CGFloat, max upper: Int = 100_000_000) -> Int? {
+        guard v.isFinite, v >= 0, v <= CGFloat(upper) else { return nil }
+        return Int(v)
+    }
+
     /// Intrinsic drawing size: `width`×`height` when both are absolute, else the `viewBox` size.
     static func intrinsicSize(_ header: Header) -> CGSize? {
-        if let w = header.width, let h = header.height, w > 0, h > 0 { return CGSize(width: w, height: h) }
-        if let vb = header.viewBox {
-            if let w = header.width { return CGSize(width: w, height: w * vb.height / vb.width) }
-            if let h = header.height { return CGSize(width: h * vb.width / vb.height, height: h) }
-            return vb
+        var size: CGSize?
+        if let w = header.width, let h = header.height, w > 0, h > 0 {
+            size = CGSize(width: w, height: h)
+        } else if let vb = header.viewBox, isSaneSize(vb) {
+            let aspect = vb.width / vb.height
+            if let w = header.width {
+                size = CGSize(width: w, height: w / aspect)
+            } else if let h = header.height {
+                size = CGSize(width: h * aspect, height: h)
+            } else {
+                size = vb
+            }
         }
-        return nil
+        guard let size, isSaneSize(size) else { return nil }
+        return size
     }
 
     /// Whole-number size stored on the asset: the viewBox (shown in the Inspector) when its shape matches
@@ -142,20 +170,21 @@ enum SVGRenderer {
     static func storedDimensions(_ header: Header) -> (width: Int, height: Int)? {
         guard let intrinsic = intrinsicSize(header) else { return nil }
         var size = intrinsic
-        if let vb = header.viewBox, abs(vb.width / vb.height - intrinsic.width / intrinsic.height) < 0.01 {
+        if let vb = header.viewBox, isSaneSize(vb),
+           abs(vb.width / vb.height - intrinsic.width / intrinsic.height) < 0.01 {
             size = vb
         }
-        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
-              size.width < 10_000_000, size.height < 10_000_000 else { return nil }
-        var w = Int(size.width.rounded())
-        var h = Int(size.height.rounded())
+        guard isSaneSize(size) else { return nil }
         let aspect = size.width / size.height
-        if w < 1 || h < 1 || abs(CGFloat(w) / CGFloat(max(h, 1)) - aspect) / aspect > 0.01 {
-            let scale = 1000 / max(size.width, size.height)
-            w = max(1, Int((size.width * scale).rounded()))
-            h = max(1, Int((size.height * scale).rounded()))
+        var w = size.width.rounded()
+        var h = size.height.rounded()
+        if w < 1 || h < 1 || abs(w / h - aspect) / aspect > 0.01 {
+            // Rebuild from the aspect alone (never multiply a tiny side by a huge scale).
+            w = aspect >= 1 ? 1000 : max(1, (1000 * aspect).rounded())
+            h = aspect >= 1 ? max(1, (1000 / aspect).rounded()) : 1000
         }
-        return (w, h)
+        guard let iw = safeInt(w), let ih = safeInt(h), iw > 0, ih > 0 else { return nil }
+        return (iw, ih)
     }
 
     static func dimensions(url: URL) -> (width: Int, height: Int)? {
@@ -167,19 +196,28 @@ enum SVGRenderer {
     /// A parsed SVG drawing that can be rasterized repeatedly (draws are serialized by a lock).
     final class Document: @unchecked Sendable {
         let image: NSImage
+        /// The native SVG representation, drawn directly so memory stays bounded by the output canvas.
+        let rep: NSImageRep
         let size: CGSize
         private let lock = NSLock()
 
-        init(image: NSImage, size: CGSize) {
+        init(image: NSImage, rep: NSImageRep, size: CGSize) {
             self.image = image
+            self.rep = rep
             self.size = size
         }
 
         /// Draws the whole drawing scaled into `drawRect` of a fresh `pixelWidth`×`pixelHeight` transparent canvas.
+        /// `drawRect` may be far larger than the canvas (zoomed region): the vector rep is drawn through a
+        /// translate+scale transform, so only canvas pixels are allocated. (`NSImage.draw(in:)` instead cached a
+        /// bitmap of the whole `drawRect`: +243 MB for a 9,600 px zoom target vs +2.6 MB this way.)
         func rasterize(pixelWidth: Int, pixelHeight: Int, drawRect: CGRect) -> CGImage? {
+            let repSize = rep.size
             guard pixelWidth > 0, pixelHeight > 0,
                   pixelWidth <= SVGRenderer.zoomPixelCap, pixelHeight <= SVGRenderer.zoomPixelCap,
-                  drawRect.width.isFinite, drawRect.height.isFinite,
+                  drawRect.minX.isFinite, drawRect.minY.isFinite,
+                  drawRect.width.isFinite, drawRect.height.isFinite, drawRect.width > 0, drawRect.height > 0,
+                  SVGRenderer.isSaneSize(repSize),
                   let ctx = CGContext(
                     data: nil, width: pixelWidth, height: pixelHeight, bitsPerComponent: 8, bytesPerRow: 0,
                     space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
@@ -191,7 +229,9 @@ enum SVGRenderer {
             lock.lock()
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-            image.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1)
+            ctx.translateBy(x: drawRect.minX, y: drawRect.minY)
+            ctx.scaleBy(x: drawRect.width / repSize.width, y: drawRect.height / repSize.height)
+            _ = rep.draw(in: NSRect(origin: .zero, size: repSize))
             NSGraphicsContext.restoreGraphicsState()
             lock.unlock()
             return ctx.makeImage()
@@ -207,29 +247,33 @@ enum SVGRenderer {
         guard header?.hasEntityDeclarations != true,
               let data = try? Data(contentsOf: url, options: .mappedIfSafe),
               let image = NSImage(data: data),
-              image.representations.contains(where: { String(describing: type(of: $0)).contains("SVG") }) else {
+              let rep = image.representations.first(where: { String(describing: type(of: $0)).contains("SVG") }),
+              isSaneSize(rep.size) else {
             return nil
         }
         var drawing = image.size
-        if !(drawing.width.isFinite && drawing.height.isFinite && drawing.width > 0 && drawing.height > 0),
-           let fallback = header.flatMap(intrinsicSize) {
+        if !isSaneSize(drawing), let fallback = header.flatMap(intrinsicSize) {
             drawing = fallback
         }
-        guard drawing.width > 0, drawing.height > 0, drawing.width.isFinite, drawing.height.isFinite else { return nil }
-        return Document(image: image, size: drawing)
+        guard isSaneSize(drawing) else { return nil }
+        return Document(image: image, rep: rep, size: drawing)
     }
 
     /// Pixel size of a whole-drawing render whose long side is exactly `maxPixelSize` (vectors scale up crisply).
-    static func fittedPixelSize(for drawing: CGSize, maxPixelSize: CGFloat) -> (width: Int, height: Int) {
-        let longSide = max(1, min(maxPixelSize, CGFloat(zoomPixelCap)))
-        let scale = longSide / max(drawing.width, drawing.height)
-        return (max(1, Int((drawing.width * scale).rounded())), max(1, Int((drawing.height * scale).rounded())))
+    static func fittedPixelSize(for drawing: CGSize, maxPixelSize: CGFloat) -> (width: Int, height: Int)? {
+        guard isSaneSize(drawing), maxPixelSize.isFinite, maxPixelSize > 0 else { return nil }
+        let longSide = max(1, min(maxPixelSize, CGFloat(zoomPixelCap))).rounded()
+        let aspect = drawing.width / drawing.height
+        let w = aspect >= 1 ? longSide : max(1, (longSide * aspect).rounded())
+        let h = aspect >= 1 ? max(1, (longSide / aspect).rounded()) : longSide
+        guard let iw = safeInt(w, max: zoomPixelCap), let ih = safeInt(h, max: zoomPixelCap) else { return nil }
+        return (iw, ih)
     }
 
     /// Synchronous whole-drawing raster (call off the main thread; prefer `renderThumbnail` which adds a timeout).
     static func rasterizeWhole(_ doc: Document, maxPixelSize: CGFloat) -> NSImage? {
-        let px = fittedPixelSize(for: doc.size, maxPixelSize: maxPixelSize)
-        guard let cg = doc.rasterize(
+        guard let px = fittedPixelSize(for: doc.size, maxPixelSize: maxPixelSize),
+              let cg = doc.rasterize(
             pixelWidth: px.width, pixelHeight: px.height,
             drawRect: CGRect(x: 0, y: 0, width: px.width, height: px.height)
         ) else { return nil }
@@ -264,8 +308,9 @@ enum SVGRenderer {
     /// Plans a sharp re-render of `visible` (document-view points) of a drawing aspect-fitted into
     /// `contentSize`, at `pointScale` pixels per point, capped at `zoomPixelCap` on the long side.
     static func regionPlan(contentSize: CGSize, drawing: CGSize, visible: CGRect, pointScale: CGFloat) -> RegionPlan? {
-        guard contentSize.width > 0, contentSize.height > 0, drawing.width > 0, drawing.height > 0,
-              visible.width > 0, visible.height > 0, pointScale.isFinite, pointScale > 0 else { return nil }
+        guard isSaneSize(contentSize), isSaneSize(drawing),
+              visible.minX.isFinite, visible.minY.isFinite, visible.width.isFinite, visible.height.isFinite,
+              visible.width >= 1, visible.height >= 1, pointScale.isFinite, pointScale > 0 else { return nil }
         let fit = min(contentSize.width / drawing.width, contentSize.height / drawing.height)
         let fitted = CGRect(
             x: (contentSize.width - drawing.width * fit) / 2,
@@ -275,14 +320,17 @@ enum SVGRenderer {
         var scale = pointScale
         let longPoints = max(visible.width, visible.height)
         if longPoints * scale > CGFloat(zoomPixelCap) { scale = CGFloat(zoomPixelCap) / longPoints }
-        let pw = min(zoomPixelCap, max(1, Int((visible.width * scale).rounded(.down))))
-        let ph = min(zoomPixelCap, max(1, Int((visible.height * scale).rounded(.down))))
+        guard let rawW = safeInt(min(CGFloat(zoomPixelCap), (visible.width * scale).rounded(.down))),
+              let rawH = safeInt(min(CGFloat(zoomPixelCap), (visible.height * scale).rounded(.down))) else { return nil }
+        let pw = max(1, rawW)
+        let ph = max(1, rawH)
         let sx = CGFloat(pw) / visible.width
         let sy = CGFloat(ph) / visible.height
         let draw = CGRect(
             x: (fitted.minX - visible.minX) * sx, y: (fitted.minY - visible.minY) * sy,
             width: fitted.width * sx, height: fitted.height * sy
         )
+        guard draw.minX.isFinite, draw.minY.isFinite, draw.width.isFinite, draw.height.isFinite else { return nil }
         return RegionPlan(pixelWidth: pw, pixelHeight: ph, drawRect: draw)
     }
 

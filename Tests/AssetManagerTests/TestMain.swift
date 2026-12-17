@@ -837,10 +837,104 @@ struct AssetManagerTestMain {
             let capOK = huge.map { max($0.pixelWidth, $0.pixelHeight) <= SVGRenderer.zoomPixelCap && $0.pixelWidth == 8192 } == true
             let whole = SVGRenderer.fittedPixelSize(for: drawing, maxPixelSize: 100_000)
             TestRunner.check(
-                normalOK && capOK && whole.width <= SVGRenderer.zoomPixelCap,
+                normalOK && capOK && (whole?.width ?? .max) <= SVGRenderer.zoomPixelCap,
                 "SVG zoomed render size respects the 8k cap",
                 "normal=\(String(describing: normal)) huge=\(String(describing: huge))"
             )
+        }
+
+        // 6. Extreme-exponent sizes never trap Int(...) during scanning/rendering (review round 1, HIGH)
+        do {
+            let headers = [
+                #"<svg viewBox="0 0 1e-306 1e-306"/>"#, #"<svg viewBox="0 0 1e308 1e308"/>"#,
+                #"<svg viewBox="0 0 1e-306 5"/>"#, #"<svg width="1e-306" height="1e-306"/>"#,
+                #"<svg width="1e308px" viewBox="0 0 1 1"/>"#, #"<svg viewBox="0 0 NaN inf"/>"#
+            ]
+            let allNil = headers.allSatisfy { SVGRenderer.parseHeader($0).flatMap(SVGRenderer.storedDimensions) == nil }
+            let tinyFile = write("tiny.svg", #"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1e-306 1e-306"><rect width="1" height="1"/></svg>"#)
+            let scanned = SVGRenderer.dimensions(url: tinyFile)
+            _ = await SVGRenderer.renderThumbnail(url: tinyFile, maxPixelSize: 560)
+            let fitNil = SVGRenderer.fittedPixelSize(for: CGSize(width: 1e-306, height: 1e-306), maxPixelSize: 560) == nil
+            let planNil = SVGRenderer.regionPlan(
+                contentSize: CGSize(width: 1000, height: 500), drawing: CGSize(width: 1e-306, height: 1e-306),
+                visible: CGRect(x: 0, y: 0, width: 100, height: 100), pointScale: 1e300
+            ) == nil
+            TestRunner.check(allNil && scanned == nil && fitNil && planNil,
+                             "Tiny/huge exponent SVG sizes return safely instead of crashing",
+                             "allNil=\(allNil) scanned=\(String(describing: scanned)) fit=\(fitNil) plan=\(planNil)")
+        }
+
+        // 7. Zoom re-render allocates only the visible region (NSImage.draw cached the whole 9,600 px target: +243 MB)
+        do {
+            let url = write("zoom.svg", #"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 280"><rect x="10" y="10" width="540" height="260" fill="red"/><circle cx="280" cy="140" r="100" fill="blue"/></svg>"#)
+            func footprintMB() -> Double {
+                var info = task_vm_info_data_t()
+                var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+                _ = withUnsafeMutablePointer(to: &info) {
+                    $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                        task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+                    }
+                }
+                return Double(info.phys_footprint) / 1_000_000
+            }
+            var deltaMB = -1.0
+            var sizeOK = false
+            if let doc = SVGRenderer.loadDocument(url: url),
+               let plan = SVGRenderer.regionPlan(
+                   contentSize: CGSize(width: 1200, height: 600), drawing: doc.size,
+                   visible: CGRect(x: 400, y: 200, width: 100, height: 60), pointScale: 16
+               ) {
+                let before = footprintMB()
+                let tile = doc.rasterize(pixelWidth: plan.pixelWidth, pixelHeight: plan.pixelHeight, drawRect: plan.drawRect)
+                deltaMB = footprintMB() - before
+                sizeOK = tile?.width == plan.pixelWidth && tile?.height == plan.pixelHeight
+                    && plan.pixelWidth == 1600 && plan.pixelHeight == 960 && plan.drawRect.width > 19_000
+            }
+            // The 1,600×960 tile is ~6 MB; drawing through a whole-drawing bitmap would cost ~737 MB.
+            TestRunner.check(sizeOK && deltaMB < 30,
+                             "SVG zoom render memory stays bounded to the visible region",
+                             "delta=\(String(format: "%.1f", deltaMB)) MB sizeOK=\(sizeOK)")
+        }
+
+        // 8. Sharp tile over the base keeps semi-transparent alpha (50% stays 50%, not 75%)
+        do {
+            let url = write("half.svg", #"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><rect width="100" height="50" fill="red" fill-opacity="0.5"/></svg>"#)
+            var tileAlpha = -1
+            var outsideAlpha = -1
+            var removedAlpha = -1
+            if let doc = SVGRenderer.loadDocument(url: url),
+               let baseImage = SVGRenderer.rasterizeWhole(doc, maxPixelSize: 50)?.cgImage(forProposedRect: nil, context: nil, hints: nil),
+               let plan = SVGRenderer.regionPlan(contentSize: CGSize(width: 100, height: 50), drawing: doc.size,
+                                                 visible: CGRect(x: 0, y: 0, width: 50, height: 50), pointScale: 4),
+               let tileImage = doc.rasterize(pixelWidth: plan.pixelWidth, pixelHeight: plan.pixelHeight, drawRect: plan.drawRect),
+               let ctx = CGContext(data: nil, width: 100, height: 50, bitsPerComponent: 8, bytesPerRow: 0,
+                                   space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                let root = CALayer()
+                root.frame = CGRect(x: 0, y: 0, width: 100, height: 50)
+                let base = CALayer()
+                base.frame = root.bounds
+                base.contents = baseImage
+                root.addSublayer(base)
+                let tile = CALayer()
+                root.addSublayer(tile)
+                func alpha(_ x: Int, _ y: Int) -> Int {
+                    Int(ctx.data!.assumingMemoryBound(to: UInt8.self)[y * ctx.bytesPerRow + x * 4 + 3])
+                }
+                SVGZoomSharpener.installTile(base: base, tile: tile, image: tileImage,
+                                             frame: CGRect(x: 0, y: 0, width: 50, height: 50), scale: 4)
+                root.render(in: ctx)
+                tileAlpha = alpha(25, 25)
+                outsideAlpha = alpha(75, 25)
+                SVGZoomSharpener.removeTile(base: base, tile: tile)
+                ctx.clear(CGRect(x: 0, y: 0, width: 100, height: 50))
+                root.render(in: ctx)
+                removedAlpha = alpha(25, 25)
+            }
+            let near = { (a: Int) in abs(a - 128) <= 2 }
+            TestRunner.check(near(tileAlpha) && near(outsideAlpha) && near(removedAlpha),
+                             "SVG zoom tile keeps semi-transparent alpha (each pixel drawn once)",
+                             "tile=\(tileAlpha) outside=\(outsideAlpha) removed=\(removedAlpha)")
         }
     }
 

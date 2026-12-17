@@ -54,7 +54,8 @@ enum SVGViewerBackground: String, CaseIterable, Sendable {
         case .checkerboard:
             let mag = max(0.05, magnification.isFinite ? magnification : 1)
             let cell = Self.checkerScreenPoints / mag
-            let pixelsPerCell = max(1, Int((Self.checkerScreenPoints * max(1, backingScale)).rounded()))
+            let backing = backingScale.isFinite ? min(max(backingScale, 1), 4) : 2
+            let pixelsPerCell = max(1, Int((Self.checkerScreenPoints * backing).rounded()))
             let side = pixelsPerCell * 2
             guard let rep = NSBitmapImageRep(
                 bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8,
@@ -93,7 +94,9 @@ final class SVGZoomSharpener {
     private var document: SVGRenderer.Document?
     private var documentFailed = false
     private var loadTask: Task<Void, Never>?
-    private var renderTask: Task<Void, Never>?
+    /// Token of the one zoom render currently running (nil when idle); newer requests wait and supersede.
+    private var inFlightToken: Int?
+    private var needsRerender = false
     private var debounce: DispatchWorkItem?
     private var generation = 0
     private var observer: NSObjectProtocol?
@@ -107,12 +110,16 @@ final class SVGZoomSharpener {
     }()
 
     static let debounceSeconds: Double = 0.18
+    /// One serial lane for every zoom re-render in the app, so at most one region bitmap is drawn at a time.
+    private static let renderQueue = DispatchQueue(label: "AssetManager.SVGZoomRender", qos: .userInitiated)
 
     func attach(scrollView: NSScrollView, imageView: ClickableImageView) {
         self.scrollView = scrollView
         self.imageView = imageView
-        if overlayLayer.superlayer !== imageView.imageLayer {
-            imageView.imageLayer.addSublayer(overlayLayer)
+        // Sibling above the base image (not a sublayer), so the base can be masked out underneath it.
+        if let root = imageView.layer, overlayLayer.superlayer !== root {
+            overlayLayer.removeFromSuperlayer()
+            root.addSublayer(overlayLayer)
         }
         if observer == nil {
             observer = NotificationCenter.default.addObserver(
@@ -149,17 +156,17 @@ final class SVGZoomSharpener {
 
     private func reset() {
         loadTask?.cancel(); loadTask = nil
-        renderTask?.cancel(); renderTask = nil
+        inFlightToken = nil
+        needsRerender = false
         debounce?.cancel(); debounce = nil
         generation += 1
         document = nil
         documentFailed = false
         url = nil
         lastCheckerMagnification = .nan
+        if let base = imageView?.imageLayer { Self.removeTile(base: base, tile: overlayLayer) }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        overlayLayer.contents = nil
-        overlayLayer.isHidden = true
         imageView?.layer?.backgroundColor = nil
         CATransaction.commit()
     }
@@ -215,33 +222,71 @@ final class SVGZoomSharpener {
         guard let plan = SVGRenderer.regionPlan(
             contentSize: content, drawing: document.size, visible: visible, pointScale: mag * backing
         ) else { return }
+        // Only one render in flight: a newer request waits for it, then re-plans from the latest viewport.
+        guard inFlightToken == nil else {
+            needsRerender = true
+            return
+        }
         generation += 1
         let token = generation
-        renderTask?.cancel()
-        renderTask = Task { [weak self] in
-            let image = await SVGRenderer.runWithTimeout(SVGRenderer.timeoutSeconds) { () -> SendableCGImage? in
-                document.rasterize(pixelWidth: plan.pixelWidth, pixelHeight: plan.pixelHeight, drawRect: plan.drawRect)
-                    .map(SendableCGImage.init)
+        inFlightToken = token
+        needsRerender = false
+        Self.renderQueue.async { [weak self] in
+            let image = document.rasterize(
+                pixelWidth: plan.pixelWidth, pixelHeight: plan.pixelHeight, drawRect: plan.drawRect
+            ).map(SendableCGImage.init)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.inFlightToken == token else { return }
+                    self.inFlightToken = nil
+                    if self.needsRerender {
+                        self.needsRerender = false
+                        self.refresh()
+                        return
+                    }
+                    guard token == self.generation, let image, let base = self.imageView?.imageLayer else { return }
+                    Self.installTile(base: base, tile: self.overlayLayer, image: image.cgImage, frame: visible, scale: backing)
+                }
             }
-            guard let self, !Task.isCancelled, token == self.generation, let image else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            self.overlayLayer.contents = image.cgImage
-            self.overlayLayer.frame = visible
-            self.overlayLayer.contentsScale = backing
-            self.overlayLayer.isHidden = false
-            CATransaction.commit()
         }
     }
 
     private func hideOverlay() {
         generation += 1
-        renderTask?.cancel()
-        guard !overlayLayer.isHidden else { return }
+        needsRerender = false
+        if let base = imageView?.imageLayer { Self.removeTile(base: base, tile: overlayLayer) }
+    }
+
+    /// Shows the sharp tile at `frame` (base's superlayer coordinates) and cuts the same rect out of the base
+    /// with an even-odd mask, so every pixel is drawn once: semi-transparent fills keep their exact alpha
+    /// instead of doubling up (50% over 50% read as 75%).
+    static func installTile(base: CALayer, tile: CALayer, image: CGImage, frame: CGRect, scale: CGFloat) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        overlayLayer.isHidden = true
-        overlayLayer.contents = nil
+        tile.contents = image
+        tile.frame = frame
+        tile.contentsScale = scale
+        tile.isHidden = false
+        let hole = base.superlayer.map { base.convert(frame, from: $0) } ?? frame
+        let mask = (base.mask as? CAShapeLayer) ?? CAShapeLayer()
+        mask.frame = base.bounds
+        mask.fillRule = .evenOdd
+        mask.fillColor = CGColor(gray: 0, alpha: 1)
+        let path = CGMutablePath()
+        path.addRect(base.bounds)
+        path.addRect(hole)
+        mask.path = path
+        mask.actions = ["path": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        base.mask = mask
+        CATransaction.commit()
+    }
+
+    static func removeTile(base: CALayer, tile: CALayer) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        tile.isHidden = true
+        tile.contents = nil
+        if base.mask != nil { base.mask = nil }
         CATransaction.commit()
     }
 }

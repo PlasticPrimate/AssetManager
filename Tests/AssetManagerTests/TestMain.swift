@@ -5927,10 +5927,14 @@ struct AssetManagerTestMain {
             let forbiddenReceipt = DropReceiptKind.classify(.forbidden())
             let receiptOK = (addedReceipt == .added) && (alreadyReceipt == .alreadyPresent) && (forbiddenReceipt == nil)
 
+            // 6. Settle handoff duration always exceeds the board-return ease curve so touchdown never clips mid-straighten
+            let settleWindowOK = GridDragController.settleDuration > GridMotion.dragSettleDuration
+                && GridMotion.dragSettleDuration >= 0.38
+
             TestRunner.check(
-                boundaryOK && outerOK && innerOK && monotonic && exitMatchOK && gridExitOK && receiptOK,
-                "Sidebar drag boundary trigger (8pt hysteresis) and spring progress shrink monotonically to 64pt centered token under mouse, match left-edge external handoff, and classify drop receipts",
-                "boundary=\(boundaryOK) outer=\(outerOK) inner=\(innerOK) mono=\(monotonic) exit=\(exitMatchOK) gridExit=\(gridExitOK) receipt=\(receiptOK)"
+                boundaryOK && outerOK && innerOK && monotonic && exitMatchOK && gridExitOK && receiptOK && settleWindowOK,
+                "Sidebar drag boundary trigger (8pt hysteresis), spring progress, left-edge handoff, drop receipts, and board-settle timing hold",
+                "boundary=\(boundaryOK) outer=\(outerOK) inner=\(innerOK) mono=\(monotonic) exit=\(exitMatchOK) gridExit=\(gridExitOK) receipt=\(receiptOK) settle=\(settleWindowOK)"
             )
         }
     }

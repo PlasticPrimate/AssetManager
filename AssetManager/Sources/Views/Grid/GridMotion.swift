@@ -306,6 +306,14 @@ enum GridMotion {
         reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 1.0)
     }
 
+    /// Calm, zero-overshoot landing when releasing a carried card back onto the board (CSS ease, 400ms).
+    /// Replaces the snappy underdamped `reorderMotion` spring on release so the 1.5° lift tilt glides
+    /// smoothly to 0° all the way into touchdown instead of snapping straight mid-air (v0.5.338).
+    static let dragSettleDuration: Double = 0.40
+    static var dragSettle: Animation {
+        reduceMotion ? .linear(duration: 0) : .timingCurve(0.25, 0.1, 0.25, 1, duration: dragSettleDuration)
+    }
+
     /// Calm 160ms arrival fade when dropped items appear in a destination window.
     static var dropArrival: Animation {
         reduceMotion ? .easeOut(duration: 0.10) : .timingCurve(0.23, 1, 0.32, 1, duration: 0.16)

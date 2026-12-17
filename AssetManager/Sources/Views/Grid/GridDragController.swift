@@ -89,12 +89,13 @@ final class GridDragController {
     @ObservationIgnored var didCommit = false
     @ObservationIgnored var settleToken = UUID()
 
-    /// One shared motion for a drop: the carried tile gliding into its slot and the neighbours sliding over
-    /// use the exact same spring, so everything lands on the same frame.
+    /// Neighbours sliding aside during reorder stay brisk; the released card settling back onto the board
+    /// uses `GridMotion.dragSettle` (400ms CSS ease, zero overshoot) so the diagonal lift tilt straightens
+    /// seamlessly all the way into touchdown instead of snapping straight mid-air.
     static let reorderMotion = Animation.spring(response: 0.34, dampingFraction: 0.88)
-    static let settleAnimation = reorderMotion
-    /// When the real tile reappears under the carried copy (the spring is visually at rest by then).
-    static let settleDuration: Double = 0.5
+    static var settleAnimation: Animation { GridMotion.dragSettle }
+    /// When the real tile reappears under the carried copy (after `GridMotion.dragSettleDuration` finishes).
+    static let settleDuration: Double = 0.46
 
     var snapshotIDs: [String] = []
     var snapshotRatios: [CGFloat] = []

@@ -563,6 +563,25 @@ final class PDFReaderController {
         currentPageSizePoints = Self.rotatedPageSize(for: first)
     }
 
+    private func firstPageScreenMinX(in pdfView: AssetPDFView) -> CGFloat? {
+        guard let first = document?.page(at: 0) else { return nil }
+        return pdfView.convert(first.bounds(for: .cropBox), from: first).minX
+    }
+
+    /// When zoomed in / Fit Width the document scrolls sideways, and each mode lands on a different
+    /// horizontal offset; scroll once so Page 1 keeps the exact screen X it had before the toggle.
+    private func keepFirstPageScreenX(_ before: CGFloat?, in pdfView: AssetPDFView) {
+        guard let before, let after = firstPageScreenMinX(in: pdfView),
+              abs(after - before) > 0.25,
+              let scrollView = pdfView.documentView?.enclosingScrollView else { return }
+        let clip = scrollView.contentView
+        // Convert points, not a size: NSView size conversion drops the sign.
+        let dx = clip.convert(NSPoint(x: after, y: 0), from: pdfView).x
+            - clip.convert(NSPoint(x: before, y: 0), from: pdfView).x
+        clip.scroll(to: NSPoint(x: clip.bounds.origin.x + dx, y: clip.bounds.origin.y))
+        scrollView.reflectScrolledClipView(clip)
+    }
+
     /// Continuous Scroll uses no extra top inset (owner chose Apple Preview's behavior). An older
     /// centering inset left a large scrollable blank area above the cover and flashed black on toggle.
     fileprivate func clearScrollTopInset(in pdfView: AssetPDFView) {
@@ -584,6 +603,8 @@ final class PDFReaderController {
         let anchorPage = pdfView.currentPage ?? document?.page(at: anchorIndex)
         let onFirstSpread = anchorIndex == 0 || (pageLayout.isTwoUp && !displaysAsBook && anchorIndex == 1)
 
+        let firstPageXBefore = onFirstSpread ? firstPageScreenMinX(in: pdfView) : nil
+
         var changed = false
         if pdfView.displayMode != effectivePDFDisplayMode {
             pdfView.displayMode = effectivePDFDisplayMode
@@ -599,6 +620,7 @@ final class PDFReaderController {
         pdfView.layoutDocumentView()
         if onFirstSpread {
             scrollToTopOfFirstPage(in: pdfView)
+            keepFirstPageScreenX(firstPageXBefore, in: pdfView)
         } else {
             clearScrollTopInset(in: pdfView)
             if let anchorPage {
@@ -748,15 +770,88 @@ final class AssetPDFView: PDFView {
         backgroundColor = NSColor(StudioTheme.bgDarkroom)
         displayDirection = .vertical
         displaysPageBreaks = true
-        pageBreakMargins = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
+        pageBreakMargins = Self.pageBreakMargins(for: displayMode)
         interpolationQuality = .high
         autoScales = false
         minScaleFactor = 0.05
         maxScaleFactor = 20.0
     }
 
+    // MARK: Same Page 1 position in every display mode
+    //
+    // Toggling Continuous Scroll must not move Page 1 at all (owner rule). PDFKit lays pages out
+    // differently per mode: Single Page / Two Pages pad each page with *twice* the top/bottom
+    // `pageBreakMargins` (28pt above Page 1 vs 14pt in Continuous) and center a page that is shorter
+    // than the view. So non-continuous modes get half the top/bottom margins (left/right already line
+    // up) and a document shorter than the view is pinned to the top in every mode, which puts Page 1
+    // exactly where Continuous does. Both rules derive from the live
+    // display mode and geometry on every layout/scroll — nothing is stored, so nothing can go stale.
+
+    static let continuousPageBreakMargins = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
+
+    static func isContinuous(_ mode: PDFDisplayMode) -> Bool {
+        mode == .singlePageContinuous || mode == .twoUpContinuous
+    }
+
+    static func pageBreakMargins(for mode: PDFDisplayMode) -> NSEdgeInsets {
+        let m = continuousPageBreakMargins
+        return isContinuous(mode)
+            ? m
+            : NSEdgeInsets(top: m.top / 2, left: m.left, bottom: m.bottom / 2, right: m.right)
+    }
+
+    override var displayMode: PDFDisplayMode {
+        willSet {
+            let target = Self.pageBreakMargins(for: newValue)
+            let current = pageBreakMargins
+            if current.top != target.top || current.left != target.left
+                || current.bottom != target.bottom || current.right != target.right {
+                pageBreakMargins = target
+            }
+        }
+        didSet { pinShortDocumentToTop() }
+    }
+
+    private weak var observedClipView: NSClipView?
+
+    /// PDFKit centers a document shorter than the view (Single Page / Two Pages when zoomed out, or a
+    /// short PDF in Continuous); pin it to the top instead so Page 1 lands at the same spot in every
+    /// mode. Vertical scrolling is impossible in that state, so this never fights the user.
+    func pinShortDocumentToTop() {
+        guard let docView = documentView,
+              let scrollView = docView.enclosingScrollView else { return }
+        let clip = scrollView.contentView
+        observeClipBounds(clip)
+        let docFrame = docView.frame
+        guard docFrame.height < clip.bounds.height - 0.5 else { return }
+        let targetY = clip.isFlipped ? docFrame.minY : docFrame.maxY - clip.bounds.height
+        guard abs(clip.bounds.origin.y - targetY) > 0.25 else { return }
+        clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: targetY))
+        scrollView.reflectScrolledClipView(clip)
+    }
+
+    private func observeClipBounds(_ clip: NSClipView) {
+        guard observedClipView !== clip else { return }
+        if let old = observedClipView {
+            NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: old)
+        }
+        observedClipView = clip
+        clip.postsBoundsChangedNotifications = true
+        // PDFKit re-centers synchronously inside its own relayouts (zoom, resize); re-pin in the same turn.
+        // Selector-based observers are dropped automatically when this view deallocates.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(clipBoundsDidChange(_:)),
+            name: NSView.boundsDidChangeNotification, object: clip
+        )
+    }
+
+    @objc private func clipBoundsDidChange(_ note: Notification) {
+        pinShortDocumentToTop()
+    }
+
     override func layout() {
         super.layout()
+        pinShortDocumentToTop()
         onLayoutScaleUpdated?()
     }
 

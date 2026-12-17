@@ -1405,57 +1405,81 @@ struct AssetManagerTestMain {
 
             // Orthogonal Page Layout (Single / Two Pages) × Continuous Scroll toggle, no default Cover Page.
             // Continuous Scroll is Preview-style: zero top inset (no scrollable blank area above the cover,
-            // which an old centering inset grew to 200+pt after a zoom-out toggle), and right after toggling
-            // ON (same runloop turn) Page 1 is on screen under only PDFKit's own page-break margin.
+            // which an old centering inset grew to 200+pt after a zoom-out toggle). Toggling Continuous ON or
+            // OFF must not move Page 1 at all (owner rule): same rect (±0.5pt) in both modes, sitting under
+            // PDFKit's continuous 14pt page-break margin, at Fit Page / Fit Width / zoomed in & out, in Single
+            // and Two Pages, after a resize, and with the inset still 0 after repeated toggles.
             let layoutModesOK = PDFReaderPageLayout.singlePage.pdfDisplayMode(continuous: true) == .singlePageContinuous
                 && PDFReaderPageLayout.singlePage.pdfDisplayMode(continuous: false) == .singlePage
                 && PDFReaderPageLayout.twoPages.pdfDisplayMode(continuous: true) == .twoUpContinuous
                 && PDFReaderPageLayout.twoPages.pdfDisplayMode(continuous: false) == .twoUp
             let noCoverByDefault = !controller.displaysAsBook
             let page0 = controller.document!.page(at: 0)!
-            var continuousNoInsetLog: [String] = []
-            func continuousTopOK(_ label: String) -> Bool {
-                guard let scrollView = pdfView.documentView?.enclosingScrollView else {
-                    continuousNoInsetLog.append("\(label):noScroll"); return false
+            var page1PositionLog: [String] = []
+            func page1Rect() -> CGRect { pdfView.convert(page0.bounds(for: .cropBox), from: page0) }
+            func rectText(_ r: CGRect) -> String { String(format: "(%.1f,%.1f)", r.minX, pdfView.bounds.height - r.maxY) }
+            func sameSpot(_ a: CGRect, _ b: CGRect) -> Bool {
+                abs(a.minX - b.minX) <= 0.5 && abs(a.maxY - b.maxY) <= 0.5 && abs(a.width - b.width) <= 0.5
+            }
+            func page1StaysPut(_ label: String) -> Bool {
+                // Land at the top of Page 1 in Single/Two Pages first, then toggle ON and back OFF.
+                controller.continuousScroll = true
+                controller.continuousScroll = false
+                let off = page1Rect()
+                controller.continuousScroll = true
+                let on = page1Rect()
+                let inset = pdfView.documentView?.enclosingScrollView?.contentInsets.top ?? -1
+                let gapAbove = pdfView.bounds.height - on.maxY
+                let normalGap = 14 * pdfView.scaleFactor
+                controller.continuousScroll = false
+                let offAgain = page1Rect()
+                let ok = inset == 0
+                    && pdfView.bounds.intersects(on)
+                    && abs(gapAbove - normalGap) <= 0.5
+                    && sameSpot(off, on) && sameSpot(on, offAgain)
+                if !ok {
+                    page1PositionLog.append("\(label): off=\(rectText(off)) on=\(rectText(on)) offAgain=\(rectText(offAgain)) gap=\(String(format: "%.1f", gapAbove)) want=\(String(format: "%.1f", normalGap)) inset=\(inset)")
                 }
-                let r0 = pdfView.convert(page0.bounds(for: .cropBox), from: page0)
-                let gapAbove = pdfView.bounds.height - r0.maxY
-                let maxGap = pdfView.pageBreakMargins.top * pdfView.scaleFactor + 2
-                let ok = scrollView.contentInsets.top == 0
-                    && pdfView.bounds.intersects(r0)
-                    && gapAbove >= -1 && gapAbove <= maxGap
-                if !ok { continuousNoInsetLog.append("\(label):inset=\(scrollView.contentInsets.top) gap=\(Int(gapAbove)) max=\(Int(maxGap))") }
                 return ok
             }
             controller.pageLayout = .singlePage
-            controller.continuousScroll = false
-            controller.continuousScroll = true
-            var continuousNoInset = continuousTopOK("single")
+            controller.zoomToFitPage()
+            var page1Fixed = page1StaysPut("single fit")
+            controller.setRelativeZoom(0.5)
+            page1Fixed = page1StaysPut("single 0.5x") && page1Fixed
+            controller.setRelativeZoom(1.6)
+            page1Fixed = page1StaysPut("single 1.6x") && page1Fixed
+            controller.zoomToFitWidth()
+            page1Fixed = page1StaysPut("single fitWidth") && page1Fixed
 
+            controller.zoomToFitPage()
             controller.continuousScroll = false
             controller.pageLayout = .twoPages
             let preservesScrollToggle = !controller.continuousScroll && controller.effectivePDFDisplayMode == .twoUp
             controller.continuousScroll = true
             let twoUpContOK = controller.effectivePDFDisplayMode == .twoUpContinuous
-            continuousNoInset = continuousTopOK("twoUp") && continuousNoInset
+            controller.zoomToFitPage()
+            page1Fixed = page1StaysPut("twoUp fit") && page1Fixed
+            controller.setRelativeZoom(0.5)
+            page1Fixed = page1StaysPut("twoUp 0.5x") && page1Fixed
+            controller.zoomToFitWidth()
+            page1Fixed = page1StaysPut("twoUp fitWidth") && page1Fixed
             controller.pageLayout = .singlePage
 
-            // Inset must stay 0 across zoom-out toggles, fit changes, resizes and repeated toggles.
-            controller.setRelativeZoom(0.5)
-            controller.continuousScroll = false
-            controller.continuousScroll = true
-            continuousNoInset = continuousTopOK("zoomedOutToggle") && continuousNoInset
-            controller.zoomToFitWidth()
+            // Resize, then repeated toggles: still no shift and the inset never comes back.
             controller.zoomToFitPage()
             pdfView.setFrameSize(NSSize(width: 900, height: 900))
             pdfView.layoutSubtreeIfNeeded()
+            page1Fixed = page1StaysPut("resized 900x900") && page1Fixed
             pdfView.setFrameSize(NSSize(width: 900, height: 700))
             pdfView.layoutSubtreeIfNeeded()
             for _ in 0..<3 {
                 controller.continuousScroll = false
                 controller.continuousScroll = true
             }
-            continuousNoInset = continuousTopOK("repeated") && continuousNoInset
+            page1Fixed = page1StaysPut("repeated") && page1Fixed
+            controller.zoomToFitPage()
+            controller.continuousScroll = true
 
             // Whole-page fit on 900x700 viewport must fit 612x792 portrait height (~0.84x), never fit-width (~1.47x)
             let fitPageOK = !pdfView.autoScales && pdfView.scaleFactor > 0.70 && pdfView.scaleFactor < 0.96
@@ -1467,7 +1491,7 @@ struct AssetManagerTestMain {
                 && controller.documentAuthor == "Studio"
                 && controller.isSidebarVisible
                 && fitPageOK
-                && layoutModesOK && noCoverByDefault && preservesScrollToggle && twoUpContOK && continuousNoInset
+                && layoutModesOK && noCoverByDefault && preservesScrollToggle && twoUpContOK && page1Fixed
                 && PDFSidebarTab.allCases.map(\.label) == ["Pages", "Contents", "Files"]
 
             // Single-page PDF keeps sidebar closed by default; manual toggle overrides auto-open on later PDFs
@@ -1521,7 +1545,7 @@ struct AssetManagerTestMain {
             TestRunner.check(
                 loadedOK && sidebarAutoOK && atPage2 && clampedToLast && backToPage2 && rotateInMemoryOK && foundMatches && idx0 == 0 && idx1 == 1 && wrapped && searchClosed,
                 "PDFReaderController loads off-main, auto-opens sidebar for multi-page PDFs, navigates & clamps pages, rotates strictly in-memory (NAS-safe), and searches/wraps matches",
-                "load=\(loadedOK) contTop=\(continuousNoInsetLog) sidebar=\(sidebarAutoOK) nav=\(atPage2 && clampedToLast && backToPage2) rot=\(rotateInMemoryOK) search=\(foundMatches) idx=\(idx0)->\(idx1) wrap=\(wrapped) close=\(searchClosed)"
+                "load=\(loadedOK) page1=\(page1PositionLog) sidebar=\(sidebarAutoOK) nav=\(atPage2 && clampedToLast && backToPage2) rot=\(rotateInMemoryOK) search=\(foundMatches) idx=\(idx0)->\(idx1) wrap=\(wrapped) close=\(searchClosed)"
             )
         } catch {
             TestRunner.check(false, "Formats & PDF Reader test setup", "\(error)")

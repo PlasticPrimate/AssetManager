@@ -95,7 +95,11 @@ struct AssetManagerApp: App {
                 .keyboardShortcut("f", modifiers: .command)
 
                 Button("Toggle Sidebar") {
-                    library.isSidebarVisible.toggle()
+                    if library.lightboxAsset?.isPDF == true, let togglePDFSidebar = library.activePDFToggleSidebar {
+                        togglePDFSidebar()
+                    } else {
+                        library.isSidebarVisible.toggle()
+                    }
                 }
                 .keyboardShortcut("\\", modifiers: .command)
 

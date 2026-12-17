@@ -596,6 +596,11 @@ struct LightboxView: View {
         library.activePDFHasInputFocus = {
             controller.isPDFInputFocused()
         }
+        library.activePDFToggleSidebar = {
+            withAnimation(.easeOut(duration: 0.16)) {
+                controller.toggleSidebar()
+            }
+        }
     }
 
     private func clearActivePDFHooks() {
@@ -603,6 +608,7 @@ struct LightboxView: View {
         library.activePDFOpenSearch = nil
         library.activePDFDismissSearch = nil
         library.activePDFHasInputFocus = nil
+        library.activePDFToggleSidebar = nil
     }
 
     func setChromeless(_ active: Bool) {
@@ -652,13 +658,25 @@ struct LightboxView: View {
                 Spacer().frame(width: 68)
             }
 
-            StudioToolbarIconButton(isActive: false, width: 28, height: 26) {
-                library.closeLightbox()
-            } icon: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 12.5, weight: .semibold))
+            HStack(spacing: 4) {
+                StudioToolbarIconButton(isActive: false, width: 28, height: 26) {
+                    library.closeLightbox()
+                } icon: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 12.5, weight: .semibold))
+                }
+                .studioTooltip("Back to Library", shortcut: "Esc", alignment: .leading)
+
+                if asset.isPDF {
+                    StudioToolbarIconButton(isActive: pdfController.isSidebarVisible, width: 28, height: 26) {
+                        withAnimation(.easeOut(duration: 0.16)) { pdfController.toggleSidebar() }
+                    } icon: {
+                        Image(systemName: "sidebar.left")
+                            .font(.system(size: 13, weight: .regular))
+                    }
+                    .studioTooltip("Toggle Sidebar", shortcut: "⌘\\", alignment: .leading)
+                }
             }
-            .studioTooltip("Back to Library", shortcut: "Esc", alignment: .leading)
 
             // File Path Breadcrumb
             let path = displayPath

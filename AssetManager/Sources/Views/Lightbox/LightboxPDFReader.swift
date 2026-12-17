@@ -1321,13 +1321,6 @@ struct LightboxPDFTopControls: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            StudioToolbarIconButton(isActive: controller.isSidebarVisible) {
-                withAnimation(.easeOut(duration: 0.16)) { controller.toggleSidebar() }
-            } icon: {
-                Image(systemName: "sidebar.left").font(.system(size: 13, weight: .regular))
-            }
-            .studioTooltip("Toggle Sidebar", alignment: .trailing)
-
             if controller.pageCount > 0 {
                 PDFPageJumpPill(controller: controller)
             }

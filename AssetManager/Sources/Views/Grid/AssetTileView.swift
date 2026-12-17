@@ -446,7 +446,9 @@ struct GridAnimatedFrameView: View {
         let controller = AnimatedHoverController.shared
         if controller.playingID == id, let frame = controller.frame {
             ZStack(alignment: .topTrailing) {
-                Color.clear
+                // Opaque grid colour under each frame: see-through areas would otherwise show the still
+                // card underneath (a ghost of the first frame), so cover it with what a transparent still shows.
+                StudioTheme.bgCanvas
                     .overlay {
                         Image(decorative: frame, scale: 1)
                             .resizable()

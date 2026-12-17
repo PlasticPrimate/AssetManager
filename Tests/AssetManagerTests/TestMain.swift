@@ -808,6 +808,12 @@ struct AssetManagerTestMain {
                 && apngInfo?.frameCount == 3 && apngInfo?.isAnimated == true
                 && abs((apngInfo?.totalDuration ?? 0) - 0.5) < 0.02
                 && staticInfo?.frameCount == 1 && staticInfo?.isAnimated == false
+            // Files named `.apng` are found by the scanner and treated as animation candidates (were skipped).
+            let dotAPNG = URL(fileURLWithPath: "/tmp/x/loop.apng")
+            let apngExtOK = LibraryScanner.supportedExtensions.contains("apng")
+                && AssetMediaType.detect(from: dotAPNG) == .image
+                && AnimatedImage.candidateExtensions.contains("apng")
+            TestRunner.check(apngExtOK, "Files ending in .apng are scanned as animated-image candidates")
             TestRunner.check(
                 ok, "Animated GIF and APNG frame counts/timing are detected; a static GIF is not flagged",
                 "gif=\(String(describing: gifInfo)) apng=\(String(describing: apngInfo)) still=\(String(describing: staticInfo))"
@@ -945,7 +951,21 @@ struct AssetManagerTestMain {
             let startsAfterScroll = ctl.playingID == b.id
             ctl.noteScroll()
             let scrollStops = ctl.playingID == nil
+            // The card still under the pointer plays again once scrolling settles (no pointer move needed).
+            await settle()
+            let resumesAfterScroll = ctl.playingID == b.id
+            // A hover change mid-scroll survives later scroll events and starts once scrolling ends.
+            scrolling = true
+            ctl.hoverChanged(to: a)
+            ctl.noteScroll()
+            ctl.noteScroll()
+            await settle()
+            let heldDuringScroll = ctl.playingID == nil
+            scrolling = false
+            await settle()
+            let pendingSurvivesScroll = ctl.playingID == a.id
             // Reduce Motion: no hover auto-play.
+            ctl.hoverChanged(to: nil)
             reduce = true
             ctl.hoverChanged(to: a)
             await settle()
@@ -959,9 +979,10 @@ struct AssetManagerTestMain {
 
             TestRunner.check(
                 noneDuringDelay && bPlays && bStoppedAtOnce && aPlays && aKeeps && leaveStops
-                    && waitsWhileScrolling && startsAfterScroll && scrollStops && reduceOK && staticOK,
+                    && waitsWhileScrolling && startsAfterScroll && scrollStops && resumesAfterScroll
+                    && heldDuringScroll && pendingSurvivesScroll && reduceOK && staticOK,
                 "Hover-to-play runs only one card at a time, after a hover delay, never while scrolling or with Reduce Motion",
-                "delay=\(noneDuringDelay) b=\(bPlays) bStop=\(bStoppedAtOnce) a=\(aPlays) keep=\(aKeeps) leave=\(leaveStops) scrollWait=\(waitsWhileScrolling) afterScroll=\(startsAfterScroll) scrollStop=\(scrollStops) reduce=\(reduceOK) static=\(staticOK)"
+                "delay=\(noneDuringDelay) b=\(bPlays) bStop=\(bStoppedAtOnce) a=\(aPlays) keep=\(aKeeps) leave=\(leaveStops) scrollWait=\(waitsWhileScrolling) afterScroll=\(startsAfterScroll) scrollStop=\(scrollStops) resume=\(resumesAfterScroll) held=\(heldDuringScroll) pendingScroll=\(pendingSurvivesScroll) reduce=\(reduceOK) static=\(staticOK)"
             )
         }
 

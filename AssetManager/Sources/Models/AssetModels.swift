@@ -633,7 +633,7 @@ enum AssetMediaType: String, Codable, Sendable {
     static func detect(from url: URL) -> AssetMediaType {
         let ext = url.pathExtension.lowercased()
         switch ext {
-        case "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp", "avif",
+        case "jpg", "jpeg", "png", "apng", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp", "avif",
              "jxl", "exr", "hdr", "ico", "icns", "svg",
              "dng", "cr2", "cr3", "nef", "arw", "raf", "raw", "orf", "rw2", "pef", "srw", "crw":
             return .image

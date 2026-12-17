@@ -35,7 +35,7 @@ enum LibraryScanner {
     }
 
     static let supportedExtensions: Set<String> = [
-        "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp", "avif",
+        "jpg", "jpeg", "png", "apng", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp", "avif",
         "jxl", "exr", "hdr", "ico", "icns",
         "dng", "cr2", "cr3", "nef", "arw", "raf", "raw", "orf", "rw2", "pef", "srw", "crw",
         "mp4", "mov", "m4v", "mkv", "webm",

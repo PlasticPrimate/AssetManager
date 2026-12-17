@@ -8,7 +8,7 @@ import Observation
 /// `AnimatedHoverController`) and the Lightbox (`AnimatedLayerPlayer`).
 enum AnimatedImage {
     /// Extensions whose files may hold more than one frame. Static files of these types behave like any picture.
-    static let candidateExtensions: Set<String> = ["gif", "webp", "png"]
+    static let candidateExtensions: Set<String> = ["gif", "webp", "png", "apng"]
     /// Formats re-probed once for animation on upgrade (catalogs from before animation support have no frame count).
     /// PNG is left out on purpose: re-reading every PNG on a NAS is costly and APNG is rare; new or
     /// changed PNGs are probed at scan time and the Lightbox probes lazily on open.
@@ -207,6 +207,8 @@ final class AnimatedHoverController {
     private(set) var frame: CGImage?
 
     @ObservationIgnored private var pendingID: String?
+    /// The card under the pointer, kept so playback can resume once a scroll settles.
+    @ObservationIgnored private var hoverTarget: Target?
     @ObservationIgnored private var pendingTask: Task<Void, Never>?
     @ObservationIgnored private let clock = AnimatedPlaybackClock()
     @ObservationIgnored var isScrolling: @MainActor () -> Bool = { false }
@@ -223,10 +225,17 @@ final class AnimatedHoverController {
 
     /// The hovered card changed (nil: pointer left, or hover chrome is hidden).
     func hoverChanged(to target: Target?) {
+        hoverTarget = target
         if let target, target.id == playingID || target.id == pendingID { return }
         cancelPending()
         stop()
-        guard let target, !reduceMotion() else { return }
+        guard let target else { return }
+        arm(target)
+    }
+
+    /// Starts `target` after the hover delay, once the grid is not scrolling.
+    private func arm(_ target: Target) {
+        guard !reduceMotion() else { return }
         pendingID = target.id
         let delay = hoverDelaySeconds
         pendingTask = Task { [weak self] in
@@ -261,11 +270,13 @@ final class AnimatedHoverController {
         )
     }
 
-    /// The grid scrolled: stop at once (cheap no-op when nothing plays).
+    /// The grid scrolled: stop at once (cheap no-op when nothing plays). A pending start is kept, since it
+    /// already waits for scrolling to end; a stopped card re-arms so the card under the pointer plays again
+    /// when the scroll settles (cancelling here left it stopped until the pointer moved to another card).
     func noteScroll() {
-        guard playingID != nil || pendingID != nil else { return }
-        cancelPending()
+        guard playingID != nil else { return }
         stop()
+        if let hoverTarget { arm(hoverTarget) }
     }
 
     func stop() {

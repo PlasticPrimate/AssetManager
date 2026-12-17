@@ -96,6 +96,8 @@ final class PDFReaderController {
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var sidebarSettleTask: Task<Void, Never>?
     @ObservationIgnored private var suppressFitScaleUntil: CFAbsoluteTime = 0
+    @ObservationIgnored private var sidebarScaleLockedFactor: CGFloat?
+    @ObservationIgnored private var sidebarScaleAnchorAtTop: Bool = true
     @ObservationIgnored private var baseScaleFactor: CGFloat = 1.0
     @ObservationIgnored private var isFittedToPage: Bool = true
     @ObservationIgnored private(set) var hasRotatedPage: Bool = false
@@ -179,24 +181,86 @@ final class PDFReaderController {
         sidebarSettleTask = nil
 
         if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            // Defer PDFKit rescale until after the 180ms sidebar slide finishes so PDFKit never
-            // re-rasterizes the Retina PDF page 20+ times mid-animation (keeps both directions 120fps).
+            // Keep PDFKit's tile scale locked during the 180ms slide (avoiding 20+ tile rebuilds)
+            // while GPU-scaling `documentView.layer` on every frame so Single & Two Pages glide
+            // seamlessly into their new fitted size, then atomically swap to crisp tiles at settle.
+            if let pdfView {
+                beginSidebarScaleAnimation(in: pdfView)
+            }
             suppressFitScaleUntil = CFAbsoluteTimeGetCurrent() + 0.21
             withAnimation(.easeOut(duration: 0.18)) {
                 isSidebarVisible = visible
             }
             sidebarSettleTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(215))
+                try? await Task.sleep(for: .milliseconds(210))
                 guard let self, !Task.isCancelled, let pdfView = self.pdfView else { return }
-                self.suppressFitScaleUntil = 0
-                self.handleLayoutScaleUpdate(in: pdfView)
+                self.finishSidebarScaleAnimation(in: pdfView)
             }
         } else {
+            cancelSidebarScaleAnimation()
             var t = Transaction()
             t.disablesAnimations = true
             withTransaction(t) {
                 isSidebarVisible = visible
             }
+        }
+    }
+
+    func beginSidebarScaleAnimation(in pdfView: AssetPDFView) {
+        guard isFittedToPage, document != nil, pdfView.scaleFactor > 0.05 else { return }
+        if sidebarScaleLockedFactor == nil {
+            sidebarScaleLockedFactor = pdfView.scaleFactor
+            sidebarScaleAnchorAtTop = currentPageIndex == 0
+                || (pageLayout.isTwoUp && !displaysAsBook && currentPageIndex == 1)
+        }
+        suppressFitScaleUntil = CFAbsoluteTimeGetCurrent() + 0.21
+    }
+
+    func cancelSidebarScaleAnimation() {
+        sidebarSettleTask?.cancel()
+        sidebarSettleTask = nil
+        suppressFitScaleUntil = 0
+        sidebarScaleLockedFactor = nil
+        pdfView?.clearLiveSidebarScale()
+    }
+
+    func finishSidebarScaleAnimation(in pdfView: AssetPDFView) {
+        sidebarSettleTask?.cancel()
+        sidebarSettleTask = nil
+        suppressFitScaleUntil = 0
+        let wasLocked = sidebarScaleLockedFactor != nil
+        let anchorAtTop = sidebarScaleAnchorAtTop
+        sidebarScaleLockedFactor = nil
+
+        guard pdfView.bounds.width > 40, pdfView.bounds.height > 40,
+              let fit = fitPageScale(in: pdfView) else {
+            pdfView.clearLiveSidebarScale()
+            return
+        }
+        baseScaleFactor = fit
+        guard isFittedToPage, abs(pdfView.scaleFactor - fit) > 0.002 else {
+            pdfView.clearLiveSidebarScale()
+            return
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pdfView.clearLiveSidebarScale()
+        performProgrammaticZoom {
+            pdfView.autoScales = false
+            pdfView.scaleFactor = fit
+        }
+        pdfView.layoutDocumentView()
+        if anchorAtTop {
+            scrollToTopOfFirstPage(in: pdfView)
+        }
+        centerDocumentHorizontally(in: pdfView)
+        if wasLocked {
+            pdfView.installDisplayModeCover(for: activeCoverPages(in: pdfView))
+        }
+        CATransaction.commit()
+        if wasLocked {
+            pdfView.scheduleDisplayModeCoverRemoval()
         }
     }
 
@@ -211,6 +275,8 @@ final class PDFReaderController {
         searchTask?.cancel(); searchTask = nil
         sidebarSettleTask?.cancel(); sidebarSettleTask = nil
         suppressFitScaleUntil = 0
+        sidebarScaleLockedFactor = nil
+        pdfView?.clearLiveSidebarScale()
         clearDocumentState()
         documentURL = nil
         assetID = nil
@@ -262,12 +328,14 @@ final class PDFReaderController {
         currentPageIndex = clamped
         currentPageSizePoints = Self.rotatedPageSize(for: page)
         if !isFirstPageReady { isFirstPageReady = true }
+        cancelSidebarScaleAnimation()
         pdfView?.clearDisplayModeCover()
         pdfView?.go(to: page)
     }
 
     func goToOutlineItem(_ item: PDFOutlineItem) {
         if !isFirstPageReady { isFirstPageReady = true }
+        cancelSidebarScaleAnimation()
         pdfView?.clearDisplayModeCover()
         if let destination = item.destination, let pdfView {
             pdfView.go(to: destination)
@@ -298,6 +366,7 @@ final class PDFReaderController {
               let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) else { return }
         page.rotation = ((page.rotation + degrees) % 360 + 360) % 360
         hasRotatedPage = true
+        cancelSidebarScaleAnimation()
         pdfView.clearDisplayModeCover()
         pdfView.layoutDocumentView()
         currentPageSizePoints = Self.rotatedPageSize(for: page)
@@ -311,6 +380,7 @@ final class PDFReaderController {
     func zoomToFitPage() {
         guard let pdfView, document != nil else { return }
         if !isFirstPageReady { isFirstPageReady = true }
+        cancelSidebarScaleAnimation()
         pdfView.clearDisplayModeCover()
         isFittedToPage = true
         performProgrammaticZoom {
@@ -328,6 +398,7 @@ final class PDFReaderController {
         guard let pdfView,
               let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) else { return }
         if !isFirstPageReady { isFirstPageReady = true }
+        cancelSidebarScaleAnimation()
         pdfView.clearDisplayModeCover()
         if let fit = fitPageScale(in: pdfView) { baseScaleFactor = fit }
         let pageWidth = max(1, Self.rotatedPageSize(for: page).width)
@@ -347,6 +418,7 @@ final class PDFReaderController {
     func setRelativeZoom(_ scale: Double) {
         guard let pdfView, document != nil else { return }
         if !isFirstPageReady { isFirstPageReady = true }
+        cancelSidebarScaleAnimation()
         pdfView.clearDisplayModeCover()
         if isFittedToPage || baseScaleFactor <= 0.05, let fit = fitPageScale(in: pdfView) {
             baseScaleFactor = fit
@@ -642,10 +714,16 @@ final class PDFReaderController {
         }
     }
 
-    fileprivate func handleLayoutScaleUpdate(in pdfView: AssetPDFView) {
-        guard CFAbsoluteTimeGetCurrent() >= suppressFitScaleUntil else { return }
+    func handleLayoutScaleUpdate(in pdfView: AssetPDFView) {
         guard pdfView.bounds.width > 40, pdfView.bounds.height > 40,
               let fit = fitPageScale(in: pdfView) else { return }
+        if CFAbsoluteTimeGetCurrent() < suppressFitScaleUntil {
+            if isFittedToPage, let locked = sidebarScaleLockedFactor, locked > 0.05 {
+                let ratio = fit / locked
+                pdfView.applyLiveSidebarScale(ratio: ratio, anchorAtTop: sidebarScaleAnchorAtTop)
+            }
+            return
+        }
         baseScaleFactor = fit
         if isFittedToPage && abs(pdfView.scaleFactor - fit) > 0.002 {
             performProgrammaticZoom {
@@ -746,7 +824,8 @@ final class PDFReaderController {
         let isOnlyContinuousToggle = (wasTwoUp == pageLayout.isTwoUp) && !needsBookChange
         let firstPageXBefore = (isOnlyContinuousToggle && onFirstSpread) ? firstPageScreenMinX(in: pdfView) : nil
 
-        // Always clear any prior cover before re-laying out so an old layout's rect can never overlap the new one.
+        // Always clear any prior cover or live sidebar transform before re-laying out.
+        cancelSidebarScaleAnimation()
         pdfView.clearDisplayModeCover()
 
         CATransaction.begin()
@@ -792,32 +871,33 @@ final class PDFReaderController {
         // Install pixel-exact Display P3 cover layer(s) AT THE FINAL NEW PAGE RECTS inside the exact same
         // CATransaction: prevents white tile flashes on BOTH Continuous Scroll AND Single <-> Two Pages
         // with zero double-cover overlap and zero white edge slivers.
-        let coverPages: [PDFPage] = {
-            var pages: [PDFPage] = []
-            let primary = pdfView.currentPage ?? anchorPage
-            if let primary { pages.append(primary) }
-            if pageLayout.isTwoUp, let document, let primary {
-                let idx = document.index(for: primary)
-                if idx != NSNotFound {
-                    let partnerIdx: Int? = {
-                        if displaysAsBook {
-                            if idx == 0 { return nil }
-                            return idx % 2 == 1 ? idx + 1 : idx - 1
-                        } else {
-                            return idx % 2 == 0 ? idx + 1 : idx - 1
-                        }
-                    }()
-                    if let pIdx = partnerIdx, pIdx >= 0, pIdx < document.pageCount,
-                       let partner = document.page(at: pIdx), partner !== primary {
-                        pages.append(partner)
-                    }
-                }
-            }
-            return pages
-        }()
-        pdfView.installDisplayModeCover(for: coverPages)
+        pdfView.installDisplayModeCover(for: activeCoverPages(in: pdfView, fallback: anchorPage))
         CATransaction.commit()
         pdfView.scheduleDisplayModeCoverRemoval()
+    }
+
+    private func activeCoverPages(in pdfView: AssetPDFView, fallback: PDFPage? = nil) -> [PDFPage] {
+        var pages: [PDFPage] = []
+        let primary = pdfView.currentPage ?? fallback
+        if let primary { pages.append(primary) }
+        if pageLayout.isTwoUp, let document, let primary {
+            let idx = document.index(for: primary)
+            if idx != NSNotFound {
+                let partnerIdx: Int? = {
+                    if displaysAsBook {
+                        if idx == 0 { return nil }
+                        return idx % 2 == 1 ? idx + 1 : idx - 1
+                    } else {
+                        return idx % 2 == 0 ? idx + 1 : idx - 1
+                    }
+                }()
+                if let pIdx = partnerIdx, pIdx >= 0, pIdx < document.pageCount,
+                   let partner = document.page(at: pIdx), partner !== primary {
+                    pages.append(partner)
+                }
+            }
+        }
+        return pages
     }
 
     fileprivate func refreshBaseScaleIfAutoScaling() {
@@ -985,6 +1065,63 @@ final class AssetPDFView: PDFView {
     private var transitionCoverLayers: [CALayer] = []
     private var transitionCoverTask: Task<Void, Never>?
     private(set) var isShowingTransitionCover: Bool = false
+    /// Live GPU scale ratio applied to `documentView.layer` while the PDF sidebar slides open/closed.
+    private(set) var liveSidebarScaleRatio: CGFloat = 1.0
+    private var savedHasHorizontalScroller: Bool?
+
+    /// Smoothly GPU-scales `documentView.layer` on every frame of the sidebar slide animation
+    /// around the viewport's horizontal center (and top edge when on the first spread) without
+    /// changing `PDFView.scaleFactor` mid-flight, eliminating both tile stutter and end-of-slide pops.
+    func applyLiveSidebarScale(ratio: CGFloat, anchorAtTop: Bool) {
+        guard ratio.isFinite, ratio > 0.25, ratio < 4.0,
+              let docView = documentView,
+              let docLayer = docView.layer,
+              let root = layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        docLayer.transform = CATransform3DIdentity
+        if let scrollView = docView.enclosingScrollView {
+            if savedHasHorizontalScroller == nil {
+                savedHasHorizontalScroller = scrollView.hasHorizontalScroller
+                scrollView.hasHorizontalScroller = false
+            }
+            let clip = scrollView.contentView
+            let targetX = docView.frame.minX + (docView.frame.width - clip.bounds.width) * 0.5
+            let targetY = anchorAtTop
+                ? (clip.isFlipped ? docView.frame.minY : docView.frame.maxY - clip.bounds.height)
+                : clip.bounds.origin.y
+            clip.scroll(to: NSPoint(x: targetX, y: targetY))
+        }
+        if abs(ratio - 1.0) > 0.001 {
+            let pivotInRoot = CGPoint(x: bounds.width * 0.5, y: anchorAtTop ? bounds.height : bounds.height * 0.5)
+            let pivotInDoc = docLayer.convert(pivotInRoot, from: root)
+            let ax = docLayer.bounds.origin.x + docLayer.anchorPoint.x * docLayer.bounds.width
+            let ay = docLayer.bounds.origin.y + docLayer.anchorPoint.y * docLayer.bounds.height
+            let dx = pivotInDoc.x - ax
+            let dy = pivotInDoc.y - ay
+            var t = CATransform3DIdentity
+            t = CATransform3DTranslate(t, dx, dy, 0)
+            t = CATransform3DScale(t, ratio, ratio, 1)
+            t = CATransform3DTranslate(t, -dx, -dy, 0)
+            docLayer.transform = t
+        }
+        liveSidebarScaleRatio = ratio
+        CATransaction.commit()
+    }
+
+    func clearLiveSidebarScale() {
+        guard liveSidebarScaleRatio != 1.0 || savedHasHorizontalScroller != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        documentView?.layer?.transform = CATransform3DIdentity
+        if let saved = savedHasHorizontalScroller,
+           let scrollView = documentView?.enclosingScrollView {
+            scrollView.hasHorizontalScroller = saved
+        }
+        savedHasHorizontalScroller = nil
+        liveSidebarScaleRatio = 1.0
+        CATransaction.commit()
+    }
     /// Small cache of Display P3 Core Graphics page bitmaps so repeated toggles reuse artwork in <1ms.
     private var cachedPageSnapshots: [String: CGImage] = [:]
     private weak var cachedSnapshotDocument: PDFDocument?

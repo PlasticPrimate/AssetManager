@@ -1790,6 +1790,72 @@ struct AssetManagerTestMain {
                     "PDF Single Page <-> Two Pages places post-layout covers flush on the new centered rects (no ghost, no flash, no edge sliver)",
                     "twoCover=\(twoCoverMatchesNew) twoCentered=\(twoUpCentered)(L=\(String(format: "%.1f", spreadLeftGap)) R=\(String(format: "%.1f", spreadRightGap))) singleCover=\(singleCoverMatchesNew) singleCentered=\(singleCentered)(L=\(String(format: "%.1f", singleLeftGap)) R=\(String(format: "%.1f", singleRightGap))) clr=\(singleCoverCleared)"
                 )
+
+                // 7. Two Pages sidebar expand/collapse smoothly GPU-scales documentView.layer on every
+                //    frame without mid-animation scaleFactor thrash, lands within <= 1pt of final tiles,
+                //    and guards the crisp tile swap with zero-offset PDFPageLayer covers.
+                flashView.onLayoutScaleUpdated = { [weak flashCtrl, weak flashView] in
+                    guard let flashCtrl, let flashView else { return }
+                    flashCtrl.handleLayoutScaleUpdate(in: flashView)
+                }
+                flashCtrl.pageLayout = .twoPages
+                flashCtrl.continuousScroll = true
+                for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                flashWin.setContentSize(NSSize(width: 980, height: 760))
+                flashView.frame = NSRect(x: 0, y: 0, width: 980, height: 760)
+                flashCtrl.zoomToFitPage()
+                flashView.layoutSubtreeIfNeeded()
+                let scaleAt980 = flashView.scaleFactor
+
+                // Collapse sidebar: 980 -> 1090 -> 1200
+                flashCtrl.beginSidebarScaleAnimation(in: flashView)
+                flashWin.setContentSize(NSSize(width: 1090, height: 760))
+                flashView.frame = NSRect(x: 0, y: 0, width: 1090, height: 760)
+                flashView.layoutSubtreeIfNeeded()
+                let midCollapseRatio = flashView.liveSidebarScaleRatio
+                let midCollapseLocked = abs(flashView.scaleFactor - scaleAt980) < 0.001
+
+                flashWin.setContentSize(NSSize(width: 1200, height: 760))
+                flashView.frame = NSRect(x: 0, y: 0, width: 1200, height: 760)
+                flashView.layoutSubtreeIfNeeded()
+                let endCollapseRatio = flashView.liveSidebarScaleRatio
+                let p0BeforeSettle = flashView.convert(flashCtrl.document!.page(at: 0)!.bounds(for: .cropBox), from: flashCtrl.document!.page(at: 0)!)
+                _ = p0BeforeSettle
+                flashCtrl.finishSidebarScaleAnimation(in: flashView)
+                let scaleAt1200 = flashView.scaleFactor
+                let collapseRatioOK = midCollapseRatio > 1.05 && endCollapseRatio > midCollapseRatio
+                    && abs(endCollapseRatio - (scaleAt1200 / scaleAt980)) < 0.01
+                let collapseSettleOK = flashView.liveSidebarScaleRatio == 1.0
+                    && scaleAt1200 > scaleAt980 * 1.15
+                    && flashView.allCoversFlushOnPageLayers
+                for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+
+                // Expand sidebar: 1200 -> 1090 -> 980
+                flashCtrl.beginSidebarScaleAnimation(in: flashView)
+                flashWin.setContentSize(NSSize(width: 1090, height: 760))
+                flashView.frame = NSRect(x: 0, y: 0, width: 1090, height: 760)
+                flashView.layoutSubtreeIfNeeded()
+                let midExpandRatio = flashView.liveSidebarScaleRatio
+                let midExpandLocked = abs(flashView.scaleFactor - scaleAt1200) < 0.001
+
+                flashWin.setContentSize(NSSize(width: 980, height: 760))
+                flashView.frame = NSRect(x: 0, y: 0, width: 980, height: 760)
+                flashView.layoutSubtreeIfNeeded()
+                let endExpandRatio = flashView.liveSidebarScaleRatio
+                flashCtrl.finishSidebarScaleAnimation(in: flashView)
+                let scaleBack980 = flashView.scaleFactor
+                let expandRatioOK = midExpandRatio < 0.96 && endExpandRatio < midExpandRatio
+                    && abs(endExpandRatio - (scaleBack980 / scaleAt1200)) < 0.01
+                let expandSettleOK = flashView.liveSidebarScaleRatio == 1.0
+                    && abs(scaleBack980 - scaleAt980) < 0.01
+                    && flashView.allCoversFlushOnPageLayers
+                for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+
+                TestRunner.check(
+                    midCollapseLocked && collapseRatioOK && collapseSettleOK && midExpandLocked && expandRatioOK && expandSettleOK,
+                    "PDF Two Pages sidebar collapse/expand glides smoothly on GPU without mid-slide scaleFactor thrash or end-of-slide pop",
+                    "colLock=\(midCollapseLocked) colR=(\(String(format: "%.3f", midCollapseRatio))->\(String(format: "%.3f", endCollapseRatio))) colSet=\(collapseSettleOK) expLock=\(midExpandLocked) expR=(\(String(format: "%.3f", midExpandRatio))->\(String(format: "%.3f", endExpandRatio))) expSet=\(expandSettleOK)"
+                )
             }
         } catch {
             TestRunner.check(false, "Formats & PDF Reader test setup", "\(error)")

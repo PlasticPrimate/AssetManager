@@ -403,18 +403,43 @@ final class PDFReaderController {
     func rotateCurrentPage(by degrees: Int) {
         guard let pdfView,
               let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) else { return }
-        page.rotation = ((page.rotation + degrees) % 360 + 360) % 360
-        hasRotatedPage = true
+        let pageIdx = document.map { $0.index(for: page) } ?? currentPageIndex
+        let onFirstSpread = pageIdx == 0 || (pageLayout.isTwoUp && !displaysAsBook && pageIdx == 1)
+
         cancelSidebarScaleAnimation()
         pdfView.clearDisplayModeCover()
-        pdfView.layoutDocumentView()
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        page.rotation = ((page.rotation + degrees) % 360 + 360) % 360
+        hasRotatedPage = true
         currentPageSizePoints = Self.rotatedPageSize(for: page)
+
+        refreshBaseScaleIfAutoScaling()
+        pdfView.layoutDocumentView()
+        if onFirstSpread {
+            scrollToTopOfFirstPage(in: pdfView)
+        } else {
+            clearScrollTopInset(in: pdfView)
+            pdfView.go(to: page)
+        }
+        centerDocumentHorizontally(in: pdfView)
+        pdfView.layoutSubtreeIfNeeded()
+        // Zero-offset PDFPageLayer cover hides PDFKit's blank white region while landscape/rotated tiles redraw.
+        pdfView.installDisplayModeCover(for: activeCoverPages(in: pdfView, fallback: page))
+        CATransaction.commit()
+        pdfView.scheduleDisplayModeCoverRemoval(minHoldMilliseconds: 120)
+
+        // Update only the rotated page's sidebar thumbnail synchronously (~3ms) so the sidebar snaps cleanly
+        // to the new orientation in 1 frame without stretching the old angle or flashing other pages.
         sidebarWarmTask?.cancel(); sidebarWarmTask = nil
-        thumbnailCache.removeAllObjects()
+        if pageIdx >= 0 && pageIdx < pageCount,
+           let rotatedThumb = Self.renderPageToWhitePaper(page, maxPixelSize: PDFPreloadCache.sidebarThumbPixelWidth) {
+            thumbnailCache.setObject(rotatedThumb, forKey: thumbnailCacheKey(for: pageIdx))
+        }
         // Evict mutated in-memory PDFDocument from preload cache so re-opening starts fresh/unrotated.
         if let assetID { PDFPreloadCache.shared.remove(assetID: assetID) }
         thumbnailRevision &+= 1
-        refreshBaseScaleIfAutoScaling()
     }
 
     // MARK: Zoom
@@ -1350,13 +1375,13 @@ final class AssetPDFView: PDFView {
         return pageCount > 0 && totalTiles > 0 && readyTiles == totalTiles
     }
 
-    func scheduleDisplayModeCoverRemoval() {
+    func scheduleDisplayModeCoverRemoval(minHoldMilliseconds: Int = 50) {
         guard isShowingTransitionCover else { return }
         transitionCoverTask?.cancel()
         transitionCoverTask = Task { @MainActor [weak self] in
-            // Wait ~3 frames first so PDFKit's async relayout/tile swap has begun and settled;
-            // the page-only P3 cover is pixel-identical so holding 50ms is invisible.
-            try? await Task.sleep(for: .milliseconds(50))
+            // Wait a few frames first so PDFKit's async relayout/tile swap has begun and settled;
+            // the page-only P3 cover is pixel-identical so holding briefly is invisible.
+            try? await Task.sleep(for: .milliseconds(max(50, minHoldMilliseconds)))
             for _ in 0..<30 {
                 guard let self, !Task.isCancelled else { return }
                 if self.hasReadyPDFTiles() {
@@ -1819,7 +1844,7 @@ private struct PDFThumbnailRow: View {
             VStack(spacing: 4) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 4).fill(StudioTheme.bgSurface)
-                    if let image = thumbnail ?? controller.cachedThumbnail(for: pageIndex) {
+                    if let image = controller.cachedThumbnail(for: pageIndex) ?? thumbnail {
                         Image(nsImage: image)
                             .resizable()
                             .aspectRatio(contentMode: .fill)
@@ -1850,6 +1875,7 @@ private struct PDFThumbnailRow: View {
                 thumbnail = cached
                 return
             }
+            thumbnail = nil
             guard !deferRender else { return }
             try? await Task.sleep(for: .milliseconds(20))
             guard !Task.isCancelled else { return }

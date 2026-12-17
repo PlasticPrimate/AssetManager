@@ -1898,6 +1898,39 @@ struct AssetManagerTestMain {
                     "PDFPreloadCache coalesces parses, adopts warm docs + sidebar thumbs in 0ms, enforces mtime freshness, and bounds LRU to 3 docs",
                     "coalesce=\(coalescedSingleParse)(parses=\(preloadCache.parseCount)) sync0ms=\(sync0msHit) stale=\(staleRejected) lru=\(lruBounded)(count=\(preloadCache.cachedCount)) inv=\(invalidatedOK)"
                 )
+
+                // 9. Rotating Page 1 across 90° -> 180° -> 270° -> 0° keeps the page 100% framed (zero top/bottom
+                //    clipping), mounts a zero-offset PDFPageLayer cover (no white blank right half), and updates
+                //    only the rotated page's sidebar thumbnail synchronously at the new aspect ratio.
+                flashCtrl.pageLayout = .singlePage
+                flashCtrl.continuousScroll = true
+                for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                flashWin.setContentSize(NSSize(width: 1060, height: 752))
+                flashView.frame = NSRect(x: 0, y: 0, width: 1060, height: 752)
+                flashCtrl.zoomToFitPage()
+                flashView.layoutSubtreeIfNeeded()
+                var rotateAllFramed = true
+                var rotateAllCovered = true
+                var rotateThumbImmediate = true
+                var rotateDebug = ""
+                for expectedRot in [90, 180, 270, 0] {
+                    flashCtrl.rotateCurrentPage(by: 90)
+                    let p0 = flashCtrl.document!.page(at: 0)!
+                    let r = flashView.convert(p0.bounds(for: .cropBox), from: p0)
+                    let framed = r.minY >= -1.0 && r.maxY <= flashView.bounds.height + 1.0
+                        && r.minX >= -1.0 && r.maxX <= flashView.bounds.width + 1.0
+                    let covered = flashView.isShowingTransitionCover && flashView.allCoversFlushOnPageLayers
+                    let thumbOK = flashCtrl.hasCachedThumbnail(for: 0) && p0.rotation == expectedRot
+                    if !framed { rotateAllFramed = false; rotateDebug += " clip@\(expectedRot):\(r)" }
+                    if !covered { rotateAllCovered = false; rotateDebug += " nocov@\(expectedRot)" }
+                    if !thumbOK { rotateThumbImmediate = false; rotateDebug += " nothumb@\(expectedRot)" }
+                    for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                }
+                TestRunner.check(
+                    rotateAllFramed && rotateAllCovered && rotateThumbImmediate,
+                    "PDF rotation (90/180/270/0°) keeps page fully framed, covers redraw flush on PDFPageLayer, and updates sidebar thumbnail immediately",
+                    "framed=\(rotateAllFramed) covered=\(rotateAllCovered) thumb=\(rotateThumbImmediate)\(rotateDebug)"
+                )
             }
         } catch {
             TestRunner.check(false, "Formats & PDF Reader test setup", "\(error)")

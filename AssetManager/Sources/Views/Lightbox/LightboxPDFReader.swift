@@ -221,6 +221,7 @@ final class PDFReaderController {
     private func clearDocumentState() {
         thumbnailCache.removeAllObjects()
         performProgrammaticZoom {
+            pdfView?.clearDisplayModeCover()
             pdfView?.highlightedSelections = nil
             pdfView?.clearSelection()
             pdfView?.autoScales = false
@@ -255,10 +256,12 @@ final class PDFReaderController {
         guard let page = document.page(at: clamped) else { return }
         currentPageIndex = clamped
         currentPageSizePoints = Self.rotatedPageSize(for: page)
+        pdfView?.clearDisplayModeCover()
         pdfView?.go(to: page)
     }
 
     func goToOutlineItem(_ item: PDFOutlineItem) {
+        pdfView?.clearDisplayModeCover()
         if let destination = item.destination, let pdfView {
             pdfView.go(to: destination)
             if let page = destination.page, let document {
@@ -288,6 +291,7 @@ final class PDFReaderController {
               let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) else { return }
         page.rotation = ((page.rotation + degrees) % 360 + 360) % 360
         hasRotatedPage = true
+        pdfView.clearDisplayModeCover()
         pdfView.layoutDocumentView()
         currentPageSizePoints = Self.rotatedPageSize(for: page)
         thumbnailCache.removeAllObjects()
@@ -682,17 +686,23 @@ final class PDFReaderController {
         let onFirstSpread = anchorIndex == 0 || (pageLayout.isTwoUp && !displaysAsBook && anchorIndex == 1)
 
         let firstPageXBefore = onFirstSpread ? firstPageScreenMinX(in: pdfView) : nil
+        let needsModeChange = pdfView.displayMode != effectivePDFDisplayMode
+        let needsBookChange = pdfView.displaysAsBook != displaysAsBook
+        guard needsModeChange || needsBookChange else { return }
 
-        var changed = false
-        if pdfView.displayMode != effectivePDFDisplayMode {
+        // Freeze the currently rendered page(s) in an overlay layer before PDFKit tears down its
+        // `PDFPageLayer`s on `displayMode` change (which otherwise flashes black for 1–30 frames while
+        // `PDFTilePool` re-rasterizes asynchronously).
+        pdfView.installDisplayModeCover()
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if needsModeChange {
             pdfView.displayMode = effectivePDFDisplayMode
-            changed = true
         }
-        if pdfView.displaysAsBook != displaysAsBook {
+        if needsBookChange {
             pdfView.displaysAsBook = displaysAsBook
-            changed = true
         }
-        guard changed else { return }
 
         refreshBaseScaleIfAutoScaling()
         pdfView.layoutDocumentView()
@@ -705,13 +715,15 @@ final class PDFReaderController {
                 pdfView.go(to: anchorPage)
             }
         }
+        CATransaction.commit()
+        pdfView.scheduleDisplayModeCoverRemoval()
     }
 
     fileprivate func refreshBaseScaleIfAutoScaling() {
         guard let pdfView, pdfView.bounds.width > 40, pdfView.bounds.height > 40,
               let fit = fitPageScale(in: pdfView) else { return }
         baseScaleFactor = fit
-        if isFittedToPage {
+        if isFittedToPage, abs(pdfView.scaleFactor - fit) > 0.002 {
             performProgrammaticZoom {
                 pdfView.autoScales = false
                 pdfView.scaleFactor = fit
@@ -845,6 +857,7 @@ final class AssetPDFView: PDFView {
     }
 
     private func configureStudioDark() {
+        wantsLayer = true
         backgroundColor = NSColor(StudioTheme.bgDarkroom)
         displayDirection = .vertical
         displaysPageBreaks = true
@@ -853,6 +866,107 @@ final class AssetPDFView: PDFView {
         autoScales = false
         minScaleFactor = 0.05
         maxScaleFactor = 20.0
+    }
+
+    // MARK: Freeze-frame cover across displayMode switches
+    //
+    // Changing `PDFView.displayMode` makes PDFKit tear down `PDFPageLayer`s and re-rasterize tiles
+    // asynchronously on `PDFTilePool`. Whenever that misses a vsync (especially on Page > 1 or heavy
+    // cover PDFs), the screen flashes solid darkroom black. Holding a snapshot of the current layer
+    // until the new tiles report `contents != nil` eliminates the flash completely.
+
+    private let transitionCoverLayer: CALayer = {
+        let layer = CALayer()
+        layer.zPosition = 1000
+        layer.isHidden = true
+        layer.actions = [
+            "contents": NSNull(), "bounds": NSNull(), "position": NSNull(),
+            "frame": NSNull(), "hidden": NSNull(), "opacity": NSNull()
+        ]
+        return layer
+    }()
+    private var transitionCoverTask: Task<Void, Never>?
+    private(set) var isShowingTransitionCover: Bool = false
+
+    func installDisplayModeCover() {
+        // Keep an already-visible cover during rapid consecutive clicks so we never snapshot a half-drawn frame.
+        guard !isShowingTransitionCover,
+              bounds.width > 10, bounds.height > 10,
+              let root = layer else { return }
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let pw = max(1, Int((bounds.width * scale).rounded()))
+        let ph = max(1, Int((bounds.height * scale).rounded()))
+        guard pw <= 8192, ph <= 8192,
+              let ctx = CGContext(
+                data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return }
+        transitionCoverLayer.isHidden = true
+        ctx.scaleBy(x: scale, y: scale)
+        root.render(in: ctx)
+        guard let snapshot = ctx.makeImage() else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if transitionCoverLayer.superlayer !== root {
+            transitionCoverLayer.removeFromSuperlayer()
+            root.addSublayer(transitionCoverLayer)
+        }
+        transitionCoverLayer.contentsScale = scale
+        transitionCoverLayer.frame = bounds
+        transitionCoverLayer.contents = snapshot
+        transitionCoverLayer.isHidden = false
+        CATransaction.commit()
+        isShowingTransitionCover = true
+    }
+
+    func hasReadyPDFTiles() -> Bool {
+        guard let root = layer else { return false }
+        var pageCount = 0
+        var totalTiles = 0
+        var readyTiles = 0
+        func walk(_ l: CALayer) {
+            if l === transitionCoverLayer { return }
+            let name = String(describing: type(of: l))
+            if name == "PDFPageLayer" { pageCount += 1 }
+            if name.contains("Tile") {
+                totalTiles += 1
+                if l.contents != nil { readyTiles += 1 }
+            }
+            for sub in l.sublayers ?? [] { walk(sub) }
+        }
+        walk(root)
+        return pageCount > 0 && totalTiles > 0 && readyTiles == totalTiles
+    }
+
+    func scheduleDisplayModeCoverRemoval() {
+        guard isShowingTransitionCover else { return }
+        transitionCoverTask?.cancel()
+        transitionCoverTask = Task { @MainActor [weak self] in
+            // Wait one vsync first so PDFKit's async relayout/tile swap has begun (never drop on stale 0ms tiles).
+            try? await Task.sleep(for: .milliseconds(20))
+            for _ in 0..<30 {
+                guard let self, !Task.isCancelled else { return }
+                if self.hasReadyPDFTiles() {
+                    self.clearDisplayModeCover()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            self?.clearDisplayModeCover()
+        }
+    }
+
+    func clearDisplayModeCover() {
+        transitionCoverTask?.cancel()
+        transitionCoverTask = nil
+        guard isShowingTransitionCover || !transitionCoverLayer.isHidden || transitionCoverLayer.contents != nil else { return }
+        isShowingTransitionCover = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        transitionCoverLayer.isHidden = true
+        transitionCoverLayer.contents = nil
+        CATransaction.commit()
     }
 
     // MARK: Same Page 1 position in every display mode
@@ -933,6 +1047,12 @@ final class AssetPDFView: PDFView {
 
     override func layout() {
         super.layout()
+        if isShowingTransitionCover {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            transitionCoverLayer.frame = bounds
+            CATransaction.commit()
+        }
         pinShortDocumentToTop()
         onLayoutScaleUpdated?()
     }
@@ -1033,6 +1153,7 @@ struct PDFViewRepresentable: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: AssetPDFView, coordinator: Coordinator) {
         coordinator.detach()
+        nsView.clearDisplayModeCover()
         nsView.onStepAsset = nil
         nsView.onEscape = nil
         nsView.isSearchOpen = nil

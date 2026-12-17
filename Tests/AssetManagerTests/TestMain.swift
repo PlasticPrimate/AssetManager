@@ -2241,6 +2241,232 @@ struct AssetManagerTestMain {
                     "PDF zoom preserves near-100% pinch & tiny slider drags, keeps Two Pages centered across Continuous toggle, and clamps dark tile padding without affecting white text PDFs",
                     "pinch=\(pinchUpHeld)/\(pinchDownHeld) tiny=\(tinyDragCommitted) twoX=\(twoUpContAligned)(\(String(format: "%.2f", twoContX))/\(String(format: "%.2f", twoNonContX))) darkPad=\(String(describing: darkTilePad)) whitePad=\(String(describing: whiteTilePad))"
                 )
+
+                // 13. Isolated background PDFPageCache, byte budgets, asymmetric 4-color edge strip accuracy,
+                //     fast cached blit at reading scale vs sharp live vector fallback at deep zoom, and rotation invalidation.
+                let asymURL = tmp.appendingPathComponent("AsymEdges12.pdf")
+                do {
+                    var box = CGRect(x: 0, y: 0, width: 400, height: 600)
+                    let pdfData = NSMutableData()
+                    if let consumer = CGDataConsumer(data: pdfData as CFMutableData),
+                       let ctx = CGContext(consumer: consumer, mediaBox: &box, nil) {
+                        for _ in 0..<12 {
+                            ctx.beginPDFPage(nil)
+                            // Dark interior
+                            ctx.setFillColor(CGColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1))
+                            ctx.fill(box)
+                            // Asymmetric colored border bands: Left=Blue, Right=Yellow, Top=Red, Bottom=Green
+                            ctx.setFillColor(CGColor(red: 0.05, green: 0.15, blue: 0.90, alpha: 1))
+                            ctx.fill(CGRect(x: 0, y: 0, width: 20, height: 600)) // Left
+                            ctx.setFillColor(CGColor(red: 0.95, green: 0.85, blue: 0.05, alpha: 1))
+                            ctx.fill(CGRect(x: 380, y: 0, width: 20, height: 600)) // Right
+                            ctx.setFillColor(CGColor(red: 0.90, green: 0.10, blue: 0.10, alpha: 1))
+                            ctx.fill(CGRect(x: 0, y: 580, width: 400, height: 20)) // Top (PDF y-up)
+                            ctx.setFillColor(CGColor(red: 0.10, green: 0.85, blue: 0.15, alpha: 1))
+                            ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 20)) // Bottom
+                            ctx.endPDFPage()
+                        }
+                        ctx.closePDF()
+                        try? (pdfData as Data).write(to: asymURL)
+                    }
+                }
+                let asymData = try Data(contentsOf: asymURL)
+                let tightCache = PDFPageCache(
+                    url: asymURL,
+                    sourceData: asymData,
+                    pageCount: 12,
+                    initialFullLongEdgePx: 1200,
+                    maxFullBytes: 12 * 1024 * 1024, // Forces distance-based byte eviction on 12 pages
+                    maxPreviewBytes: 2 * 1024 * 1024 // Forces preview saturation & verifies zero oscillation
+                )
+                tightCache.start()
+                for _ in 0..<60 {
+                    let s = tightCache.stats
+                    if s.fullCount >= 2 && s.stripCount >= 6 { break }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                let tightStats = tightCache.stats
+                let byteBudgetHeld = tightStats.fullBytes <= tightCache.maxFullBytes
+                    && tightStats.previewBytes <= tightCache.maxPreviewBytes
+                    && tightStats.fullCount >= 2
+                    && tightStats.stripCount >= 4
+
+                // Verify lookupForDraw gates on BOTH pixel dimensions (returns image at reading scale, nil at 4x zoom while keeping strips)
+                let readingLookup = tightCache.lookupForDraw(pageIndex: 0, rotation: 0, requiredPixelWidth: 600, requiredPixelHeight: 900)
+                let deepZoomLookup = tightCache.lookupForDraw(pageIndex: 0, rotation: 0, requiredPixelWidth: 2400, requiredPixelHeight: 3600)
+                let scaleGatingOK = readingLookup.image != nil && readingLookup.strips != nil
+                    && deepZoomLookup.image == nil && deepZoomLookup.strips != nil
+
+                // Verify asymmetric edge strips match exact sides (Left=Blue, Right=Yellow, Top=Red, Bottom=Green)
+                func stripRGB(_ img: CGImage, x: Int, y: Int) -> (r: Int, g: Int, b: Int) {
+                    let rep = NSBitmapImageRep(cgImage: img)
+                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return (0, 0, 0) }
+                    return (Int((c.redComponent * 255).rounded()), Int((c.greenComponent * 255).rounded()), Int((c.blueComponent * 255).rounded()))
+                }
+                var stripsAlignedOK = false
+                if let s = readingLookup.strips {
+                    let lC = stripRGB(s.left, x: 0, y: s.left.height / 2)
+                    let rC = stripRGB(s.right, x: 0, y: s.right.height / 2)
+                    let tC = stripRGB(s.top, x: s.top.width / 2, y: 0)
+                    let bC = stripRGB(s.bottom, x: s.bottom.width / 2, y: 0)
+                    stripsAlignedOK = (lC.b > 180 && lC.b > lC.r + 100)
+                        && (rC.r > 190 && rC.g > 170 && rC.r > rC.b + 100)
+                        && (tC.r > 180 && tC.r > tC.g + 100)
+                        && (bC.g > 170 && bC.g > bC.r + 80)
+                }
+
+                // Verify rotation invalidation regenerates strips for 90° (old Left/Blue becomes new Top/Blue!)
+                tightCache.invalidatePage(0, newRotation: 90)
+                for _ in 0..<40 {
+                    if tightCache.lookupForDraw(pageIndex: 0, rotation: 90, requiredPixelWidth: 600, requiredPixelHeight: 400).strips != nil { break }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                let rot90Lookup = tightCache.lookupForDraw(pageIndex: 0, rotation: 90, requiredPixelWidth: 600, requiredPixelHeight: 400)
+                var rot90StripOK = false
+                if let s90 = rot90Lookup.strips {
+                    // Rotating 90° CW moves original Left (Blue) -> Top
+                    let t90 = stripRGB(s90.top, x: s90.top.width / 2, y: 0)
+                    rot90StripOK = s90.rotation == 90 && t90.b > 180 && t90.r < 60
+                }
+
+                // Verify finite worker termination under tight byte budgets (no endless re-render oscillation!)
+                for _ in 0..<80 {
+                    if !tightCache.workerStatsForTesting.isRunning { break }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                let settledWorker1 = tightCache.workerStatsForTesting
+                try? await Task.sleep(for: .milliseconds(100))
+                let settledWorker2 = tightCache.workerStatsForTesting
+                let noEndlessLoopOK = !settledWorker2.isRunning
+                    && settledWorker1.fullRenders == settledWorker2.fullRenders
+                    && settledWorker1.previewRenders == settledWorker2.previewRenders
+                    && settledWorker2.fullRenders <= 14
+                    && settledWorker2.previewRenders <= 14
+
+                // Verify memory pressure trimming drops distant pages cleanly while keeping active page
+                tightCache.trimForMemoryPressure(aggressive: true)
+                let pressureTrimOK = tightCache.stats.fullBytes <= tightCache.maxFullBytes / 4 + 6 * 1024 * 1024
+                tightCache.cancel()
+
+                // Verify live AssetPDFView actually hits cached fast-path at Fit Page and vector path at 4x zoom
+                let fastCtrl = PDFReaderController()
+                let fastWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 800), styleMask: [.titled], backing: .buffered, defer: false)
+                fastWin.isReleasedWhenClosed = false
+                let fastView = AssetPDFView(frame: NSRect(x: 0, y: 0, width: 900, height: 800))
+                fastWin.contentView = fastView
+                fastCtrl.pdfView = fastView
+                fastCtrl.load(url: asymURL, assetID: asymURL.path)
+                for _ in 0..<50 where fastCtrl.isLoading { try? await Task.sleep(for: .milliseconds(20)) }
+                if let doc = fastCtrl.document {
+                    fastView.document = doc
+                    if let pc = fastCtrl.pageCache { fastView.attachPageCache(pc, for: doc) }
+                }
+                fastCtrl.zoomToFitPage()
+                for _ in 0..<60 {
+                    if (fastCtrl.pageCache?.stats.fullCount ?? 0) >= 3 { break }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                // Force a fresh redraw at Fit scale (triggers cached fast-path) and at 4.0x (triggers vector fallback)
+                fastCtrl.setRelativeZoom(0.92)
+                for _ in 0..<40 where fastView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                try? await Task.sleep(for: .milliseconds(120))
+                let afterReadingDraws = fastView.drawCountersForTesting
+                fastCtrl.setRelativeZoom(4.0)
+                for _ in 0..<40 where fastView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                try? await Task.sleep(for: .milliseconds(140))
+                let afterDeepZoomDraws = fastView.drawCountersForTesting
+                let fastAndVectorPathsOK = afterReadingDraws.cached > 0
+                    && afterReadingDraws.cachedStrips > 0
+                    && afterDeepZoomDraws.vector > afterReadingDraws.vector
+
+                TestRunner.check(
+                    byteBudgetHeld && scaleGatingOK && stripsAlignedOK && rot90StripOK && noEndlessLoopOK && pressureTrimOK && fastAndVectorPathsOK,
+                    "Isolated PDFPageCache honors byte budgets & finite termination, clamps asymmetric rotated edge strips accurately, and switches cleanly between cached blit and live vector zoom",
+                    "budget=\(byteBudgetHeld)(full=\(tightStats.fullCount)/\(tightStats.fullBytes)) gate=\(scaleGatingOK) strips=\(stripsAlignedOK) rot90=\(rot90StripOK) finite=\(noEndlessLoopOK)(\(settledWorker2)) trim=\(pressureTrimOK) draw=\(afterReadingDraws)->\(afterDeepZoomDraws)"
+                )
+
+                // 14. Zoom-to-scroll stability invariants:
+                //     (a) Zooming out after sideways panning at 300% centers horizontally cleanly (no sideways snap),
+                //     (b) Full 50% <-> 1200% live zoom drag ratios (24x / 1/24x) stay live without freezing,
+                //     (c) User scrolling immediately interrupts a stale post-zoom transition cover synchronously,
+                //     (d) Window resize while manually zoomed syncs reported relative zoom percentage,
+                //     (e) Scroll previews clear cleanly once native PDFKit tiles settle.
+                fastCtrl.setRelativeZoom(3.0)
+                for _ in 0..<40 where fastView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                fastView.layoutSubtreeIfNeeded()
+                // Pan horizontally off-center at 300% zoom
+                if let scrollView = fastView.documentView?.enclosingScrollView {
+                    let clip = scrollView.contentView
+                    let docW = fastView.documentView?.frame.width ?? 0
+                    let maxScrollX = max(0, docW - clip.bounds.width)
+                    if maxScrollX > 40 {
+                        clip.scroll(to: NSPoint(x: maxScrollX * 0.85, y: clip.bounds.origin.y))
+                        scrollView.reflectScrolledClipView(clip)
+                    }
+                }
+                fastCtrl.beginLiveZoomDrag()
+                fastCtrl.updateLiveZoomDrag(relativeScale: 1.0)
+                let panOutPreviewMidX = fastView.transitionCoverFrames.first?.midX ?? -999
+                fastCtrl.finishLiveZoomDrag(finalRelativeScale: 1.0)
+                let panOutSettledMidX = fastView.convert(fastCtrl.document!.page(at: 0)!.bounds(for: .cropBox), from: fastCtrl.document!.page(at: 0)!).midX
+                let horizontalZoomClampOK = abs(panOutPreviewMidX - panOutSettledMidX) <= 3.0
+                for _ in 0..<40 where fastView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+
+                // (b) Extreme slider ratios (24x and 1/24x) stay live instead of freezing
+                fastCtrl.setRelativeZoom(0.5)
+                for _ in 0..<40 where fastView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                fastCtrl.beginLiveZoomDrag()
+                fastCtrl.updateLiveZoomDrag(relativeScale: 12.0)
+                let extremeUpLive = abs(fastView.liveZoomScaleRatio - 24.0) < 0.25
+                fastCtrl.cancelLiveZoomDrag()
+
+                fastCtrl.setRelativeZoom(12.0)
+                for _ in 0..<40 where fastView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                fastCtrl.beginLiveZoomDrag()
+                fastCtrl.updateLiveZoomDrag(relativeScale: 0.5)
+                let extremeDownLive = abs(fastView.liveZoomScaleRatio - (1.0 / 24.0)) < 0.01
+                fastCtrl.cancelLiveZoomDrag()
+
+                // (c) Scrolling immediately clears a stale transition cover synchronously
+                fastCtrl.zoomToFitPage()
+                for _ in 0..<40 where fastView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                fastView.installTransitionCurtain()
+                let coverUpBeforeScroll = fastView.isShowingTransitionCover
+                if let scrollView = fastView.documentView?.enclosingScrollView {
+                    let clip = scrollView.contentView
+                    clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: clip.bounds.origin.y + 180))
+                    scrollView.reflectScrolledClipView(clip)
+                }
+                let scrollClearedCoverSync = coverUpBeforeScroll && !fastView.isShowingTransitionCover
+
+                // (d) Manual zoom percentage syncs when viewport resizes
+                fastCtrl.setRelativeZoom(1.5)
+                for _ in 0..<40 where fastView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                var reportedAfterResize: Double?
+                fastCtrl.onRelativeZoomChanged = { reportedAfterResize = $0 }
+                fastView.frame = NSRect(x: 0, y: 0, width: 650, height: 600)
+                fastCtrl.handleLayoutScaleUpdate(in: fastView)
+                let resizeSyncedZoom = reportedAfterResize != nil && abs((reportedAfterResize ?? 1.5) - 1.5) > 0.1
+                fastCtrl.onRelativeZoomChanged = nil
+
+                // (e) Jumping to a distant page + immediate zoom drag/cancel leaves zero stuck scroll previews
+                //     and PDFPreloadCache retains only the bounded initial sidebar slice (<= defaultSidebarWarmCount).
+                fastCtrl.goToPage(10)
+                fastView.beginZoomCurtain()
+                fastView.clearLiveZoomScale()
+                for _ in 0..<40 where !fastView.activeScrollPreviewPageIndices.isEmpty {
+                    try? await Task.sleep(for: .milliseconds(20))
+                }
+                let preloadEntryThumbCount = PDFPreloadCache.shared.syncEntry(for: asymURL.path, url: asymURL)?.thumbnails.count ?? 0
+                let scrollPreviewsCleared = fastView.activeScrollPreviewPageIndices.isEmpty
+                    && preloadEntryThumbCount <= PDFPreloadCache.defaultSidebarWarmCount
+                fastCtrl.reset()
+
+                TestRunner.check(
+                    horizontalZoomClampOK && extremeUpLive && extremeDownLive && scrollClearedCoverSync && resizeSyncedZoom && scrollPreviewsCleared,
+                    "PDF zoom-to-scroll clamps panned zoom-out horizontally, supports 50%<->1200% drags, interrupts stale covers on scroll, syncs resize zoom %, and clears scroll previews",
+                    "horiz=\(horizontalZoomClampOK)(p=\(String(format: "%.1f", panOutPreviewMidX)) s=\(String(format: "%.1f", panOutSettledMidX))) extreme=\(extremeUpLive)/\(extremeDownLive) scrollInt=\(scrollClearedCoverSync) resizeSync=\(resizeSyncedZoom)(\(String(describing: reportedAfterResize))) prevClr=\(scrollPreviewsCleared)"
+                )
             }
         } catch {
             TestRunner.check(false, "Formats & PDF Reader test setup", "\(error)")

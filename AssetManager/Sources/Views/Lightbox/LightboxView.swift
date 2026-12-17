@@ -724,8 +724,12 @@ struct LightboxView: View {
         let factor = stepIn ? 1.18 : (1.0 / 1.18)
         let next = min(12.0, max(0.5, zoomScale * factor))
         let snapped = abs(next - 1.0) < 0.05 ? 1.0 : next
-        withAnimation(.easeOut(duration: 0.16)) {
+        if asset.isPDF {
             zoomScale = snapped
+        } else {
+            withAnimation(.easeOut(duration: 0.16)) {
+                zoomScale = snapped
+            }
         }
     }
 

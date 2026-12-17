@@ -13,6 +13,10 @@ final class PDFPreloadedEntry {
     let url: URL
     let dateModified: Date?
     let document: PDFDocument
+    /// Immutable source bytes for the active document (when <= 128 MiB) so NAS/disk I/O never
+    /// stalls scrolling and `PDFPageCache` can build an isolated background `PDFDocument(data:)`
+    /// sharing the same bytes with <1 MiB overhead. Cleared on background LRU entries.
+    var sourceData: Data?
     let pageCount: Int
     let title: String?
     let author: String?
@@ -25,6 +29,7 @@ final class PDFPreloadedEntry {
         url: URL,
         dateModified: Date?,
         document: PDFDocument,
+        sourceData: Data? = nil,
         title: String?,
         author: String?,
         firstPageSizePoints: CGSize,
@@ -35,6 +40,7 @@ final class PDFPreloadedEntry {
         self.url = url
         self.dateModified = dateModified
         self.document = document
+        self.sourceData = sourceData
         self.pageCount = document.pageCount
         self.title = title
         self.author = author
@@ -101,13 +107,19 @@ final class PDFPreloadCache {
     }
 
     /// Parses (or joins an in-flight parse of) a PDF off-main and stores it in the bounded LRU cache.
+    /// When `loadBytesIntoMemory` is true (active reader open), files up to `PDFPageCache.maxActiveFileBytes`
+    /// (128 MiB) are read once into immutable `Data` so scrolling never stalls on NAS/disk reads.
     func loadDocument(
         url: URL,
         assetID: String,
         dateModified: Date? = nil,
-        priority: TaskPriority = .userInitiated
+        priority: TaskPriority = .userInitiated,
+        loadBytesIntoMemory: Bool = false
     ) async -> PDFDocumentLoadOutcome {
         if let hit = syncEntry(for: assetID, url: url, dateModified: dateModified) {
+            if loadBytesIntoMemory {
+                trimSourceDataExcept(assetID: assetID)
+            }
             return .ready(hit)
         }
         if let inflight = inFlightLoads[assetID],
@@ -117,12 +129,20 @@ final class PDFPreloadCache {
         }
 
         let task = Task<PDFDocumentLoadOutcome, Never>(priority: priority) { [weak self] in
-            let boxed = await Task.detached(priority: priority) {
-                SendablePDFBox(value: PDFDocument(url: url))
+            let maxBytes = PDFPageCache.maxActiveFileBytes
+            let parsed = await Task.detached(priority: priority) { () -> (doc: SendablePDFBox<PDFDocument?>, data: Data?) in
+                if loadBytesIntoMemory,
+                   let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                   size > 0, size <= maxBytes,
+                   let data = try? Data(contentsOf: url),
+                   let doc = PDFDocument(data: data) {
+                    return (SendablePDFBox(value: doc), data)
+                }
+                return (SendablePDFBox(value: PDFDocument(url: url)), nil)
             }.value
             guard let self else { return .failed }
             self.parseCount += 1
-            guard let doc = boxed.value else { return .failed }
+            guard let doc = parsed.doc.value else { return .failed }
             if doc.isLocked { return .locked }
             guard doc.pageCount > 0 else { return .failed }
 
@@ -131,11 +151,15 @@ final class PDFPreloadCache {
                 url: url,
                 dateModified: dateModified,
                 document: doc,
+                sourceData: parsed.data,
                 title: PDFReaderController.trimmedAttribute(doc, key: .titleAttribute),
                 author: PDFReaderController.trimmedAttribute(doc, key: .authorAttribute),
                 firstPageSizePoints: PDFReaderController.rotatedPageSize(for: doc.page(at: 0)),
                 outlineItems: PDFReaderController.flattenOutline(doc.outlineRoot, in: doc)
             )
+            if loadBytesIntoMemory {
+                self.trimSourceDataExcept(assetID: assetID)
+            }
             self.store(entry)
             return .ready(entry)
         }
@@ -146,6 +170,14 @@ final class PDFPreloadCache {
             inFlightLoads.removeValue(forKey: assetID)
         }
         return outcome
+    }
+
+    /// Releases raw `sourceData` on all cached entries except the active document so only one
+    /// PDF's immutable byte buffer (<= 128 MiB) is retained in RAM at a time.
+    func trimSourceDataExcept(assetID activeID: String?) {
+        for (id, entry) in entries where id != activeID {
+            entry.sourceData = nil
+        }
     }
 
     /// Quietly warms a PDF document AND its first visible sidebar page thumbnails off-main.
@@ -159,7 +191,7 @@ final class PDFPreloadCache {
     ) async -> PDFPreloadedEntry? {
         guard !Task.isCancelled else { return nil }
         guard case .ready(let entry) = await loadDocument(
-            url: url, assetID: assetID, dateModified: dateModified, priority: priority
+            url: url, assetID: assetID, dateModified: dateModified, priority: priority, loadBytesIntoMemory: false
         ) else { return nil }
         guard !Task.isCancelled else { return entry }
         if sidebarThumbCount > 0, entry.pageCount > 1 {
@@ -168,7 +200,9 @@ final class PDFPreloadCache {
         return entry
     }
 
-    /// Serially renders the first `count` sidebar thumbnails off-main without blocking UI/HeroZoom.
+    /// Serially renders the first `count` sidebar thumbnails off-main using an ISOLATED worker
+    /// `PDFDocument` (never touching `entry.document` from background threads per Apple's CGPDFDocument
+    /// thread-safety requirement).
     func warmSidebarThumbnails(
         for entry: PDFPreloadedEntry,
         count: Int = PDFPreloadCache.defaultSidebarWarmCount,
@@ -176,29 +210,49 @@ final class PDFPreloadCache {
     ) async {
         let limit = min(count, entry.pageCount)
         guard limit > 0 else { return }
-        let pixelWidth = Self.sidebarThumbPixelWidth
+        var missing: [Int] = []
         for index in 0..<limit {
-            if Task.isCancelled { return }
             if let existing = entry.thumbnails[index] {
                 onRendered?(index, existing)
-                continue
+            } else {
+                missing.append(index)
             }
-            guard let page = entry.document.page(at: index) else { continue }
-            let boxedPage = SendablePDFBox(value: page)
-            let rendered = await Task.detached(priority: .utility) {
-                PDFReaderController.renderPageToWhitePaper(boxedPage.value, maxPixelSize: pixelWidth)
-                    .map(SendableImage.init)
-            }.value?.nsImage
-            if Task.isCancelled { return }
-            if let rendered {
-                entry.thumbnails[index] = rendered
-                onRendered?(index, rendered)
+        }
+        guard !missing.isEmpty else { return }
+
+        let url = entry.url
+        let sourceData = entry.sourceData
+        let pixelWidth = Self.sidebarThumbPixelWidth
+
+        let renderedPairs = await Task.detached(priority: .utility) { () -> [(Int, SendableImage)] in
+            guard let workerDoc = sourceData.flatMap({ PDFDocument(data: $0) }) ?? PDFDocument(url: url) else {
+                return []
             }
-            await Task.yield()
+            var out: [(Int, SendableImage)] = []
+            for idx in missing {
+                if Task.isCancelled { break }
+                autoreleasepool {
+                    if let page = workerDoc.page(at: idx),
+                       let img = PDFReaderController.renderPageToWhitePaper(page, maxPixelSize: pixelWidth) {
+                        out.append((idx, SendableImage(nsImage: img)))
+                    }
+                }
+            }
+            return out
+        }.value
+
+        guard !Task.isCancelled else { return }
+        for (idx, wrapped) in renderedPairs {
+            entry.thumbnails[idx] = wrapped.nsImage
+            onRendered?(idx, wrapped.nsImage)
         }
     }
 
     func storeThumbnail(_ image: NSImage, for assetID: String, pageIndex: Int) {
+        // Only retain the initial visible sidebar slice in the preload dictionary so scrolling
+        // through 200-page PDFs never grows an uncapped thumbnail map; deeper pages stay bounded
+        // inside PDFReaderController's cost-capped NSCache and PDFPageCache's 32 MiB preview budget.
+        guard pageIndex >= 0 && pageIndex < Self.defaultSidebarWarmCount else { return }
         entries[assetID]?.thumbnails[pageIndex] = image
     }
 

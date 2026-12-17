@@ -145,8 +145,8 @@ struct LightboxView: View {
                                         .animation(nil, value: deferStageMount)
                                 }
 
-                                // Subtle Left / Right Navigation Chevrons
-                                if !isChromeless && !isCropping {
+                                // Subtle Left / Right Navigation Chevrons (photos/videos only — PDFs are a self-contained reader)
+                                if !asset.isPDF && !isChromeless && !isCropping {
                                     let hideChevrons = isClosingViewer || deferHeavyOpenChrome
                                     HStack {
                                         navButton("chevron.left") {
@@ -674,6 +674,9 @@ struct LightboxView: View {
         library.activePDFToggleSidebar = {
             controller.toggleSidebar()
         }
+        library.activePDFStepPage = { delta in
+            controller.stepPage(by: delta)
+        }
         let currentAsset = asset
         let lib = library
         library.activePDFCloseSnapshot = {
@@ -700,6 +703,7 @@ struct LightboxView: View {
         library.activePDFDismissSearch = nil
         library.activePDFHasInputFocus = nil
         library.activePDFToggleSidebar = nil
+        library.activePDFStepPage = nil
         library.activePDFCloseSnapshot = nil
     }
 
@@ -1016,9 +1020,8 @@ struct LightboxView: View {
                 coverImage: pdfCover,
                 fallbackPageSize: pdfFallbackSize,
                 showDelayedSpinner: showDelayedSpinner,
-                onStepAsset: { delta in
-                    library.endHeroZoomNow()
-                    library.stepLightbox(by: delta)
+                onStepPage: { delta in
+                    pdfController.stepPage(by: delta)
                 },
                 onEscape: {
                     if pdfController.isPageJumpEditing {

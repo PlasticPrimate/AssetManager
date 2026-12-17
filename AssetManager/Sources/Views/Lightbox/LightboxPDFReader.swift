@@ -284,7 +284,10 @@ final class PDFReaderController {
     private func computeTargetFullLongEdgePx(in pdfView: AssetPDFView?) -> Int {
         guard let pdfView, pdfView.bounds.width > 40, pdfView.bounds.height > 40 else { return 1600 }
         let backing = pdfView.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let fitLongPt = max(pdfView.bounds.width - 128, pdfView.bounds.height - 40)
+        let fitLongPt = max(
+            pdfView.bounds.width - AssetPDFView.fitPageHorizontalPadding,
+            pdfView.bounds.height - AssetPDFView.fitPageVerticalPadding
+        )
         // Add ~15% headroom above Fit Page so gentle zoom-ins and crisp Retina edges stay on the fast cache.
         let desired = Int((fitLongPt * backing * 1.15).rounded())
         return max(PDFPageCache.minFullLongEdgePx, min(PDFPageCache.maxFullLongEdgePx, desired))
@@ -493,6 +496,35 @@ final class PDFReaderController {
         goToPage(currentPageIndex - 1)
     }
 
+    /// Apple Preview-style Left/Right arrow navigation inside a self-contained PDF:
+    /// returns `false` when zoomed wider than the viewport so PDFView pans horizontally instead,
+    /// otherwise turns one page (or one spread in Two Pages mode) and clamps cleanly at ends.
+    @discardableResult
+    func stepPage(by delta: Int) -> Bool {
+        guard delta != 0, let pdfView, pageCount > 0 else { return true }
+        if let docView = pdfView.documentView,
+           let clip = docView.enclosingScrollView?.contentView,
+           docView.frame.width > clip.bounds.width + 1.0 {
+            return false
+        }
+        if !isFirstPageReady { isFirstPageReady = true }
+        cancelSidebarScaleAnimation()
+        cancelLiveZoomDrag()
+        pdfView.clearDisplayModeCover()
+        if delta > 0 {
+            if pdfView.canGoToNextPage {
+                pdfView.goToNextPage(nil)
+                handlePageChanged(in: pdfView)
+            }
+        } else {
+            if pdfView.canGoToPreviousPage {
+                pdfView.goToPreviousPage(nil)
+                handlePageChanged(in: pdfView)
+            }
+        }
+        return true
+    }
+
     func rotateCurrentPage(by degrees: Int) {
         guard let pdfView,
               let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) else { return }
@@ -574,8 +606,8 @@ final class PDFReaderController {
         cancelLiveZoomDrag()
         if let fit = fitPageScale(in: pdfView) { baseScaleFactor = fit }
         let pageWidth = max(1, Self.rotatedPageSize(for: page).width)
-        let targetContentW = pageLayout.isTwoUp ? (pageWidth * 2 + 24) : pageWidth
-        let visibleWidth = max(120, pdfView.bounds.width - 48)
+        let targetContentW = pageLayout.isTwoUp ? (pageWidth * 2 + 32) : pageWidth
+        let visibleWidth = max(120, pdfView.bounds.width - AssetPDFView.fitPageHorizontalPadding)
         let targetScale = max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, visibleWidth / targetContentW))
         isFittedToPage = false
         let shouldCurtain = pdfView.window != nil && pdfView.bounds.width > 40
@@ -1278,7 +1310,7 @@ final class PDFReaderController {
 
     /// Computes whole-page fit scale (like Apple Preview) with balanced darkroom breathing room
     /// around the page (`40pt` vertical so Page 1 sits centered and Page 2 stays cleanly below the
-    /// fold at Fit Page) and `128pt` horizontal clearance for the left/right navigation chevrons.
+    /// fold at Fit Page; `48pt` horizontal since PDFs omit the folder navigation chevrons).
     private func fitPageScale(in pdfView: AssetPDFView) -> CGFloat? {
         guard pdfView.bounds.width > 40, pdfView.bounds.height > 40,
               let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) ?? document?.page(at: 0) else {
@@ -1286,11 +1318,11 @@ final class PDFReaderController {
         }
         let pageSize = Self.rotatedPageSize(for: page)
         guard pageSize.width > 1, pageSize.height > 1 else { return nil }
-        let padH: CGFloat = 128
-        let padV: CGFloat = 40
+        let padH: CGFloat = AssetPDFView.fitPageHorizontalPadding
+        let padV: CGFloat = AssetPDFView.fitPageVerticalPadding
         let availW = max(120, pdfView.bounds.width - padH)
         let availH = max(120, pdfView.bounds.height - padV)
-        let contentW = pageLayout.isTwoUp ? (pageSize.width * 2 + 24) : pageSize.width
+        let contentW = pageLayout.isTwoUp ? (pageSize.width * 2 + 32) : pageSize.width
         let scale = min(availW / contentW, availH / pageSize.height)
         guard scale.isFinite, scale > 0.05 else { return nil }
         return max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, scale))
@@ -1362,7 +1394,12 @@ final class PDFReaderController {
 
 @MainActor
 final class AssetPDFView: PDFView {
-    var onStepAsset: ((Int) -> Void)?
+    /// Shared Fit-Page stage padding used by both `PDFReaderController.fitPageScale` and
+    /// `HeroZoom.pdfFittedRect` so opening/closing PDFs always land at 0.0px alignment.
+    nonisolated static let fitPageHorizontalPadding: CGFloat = 48
+    nonisolated static let fitPageVerticalPadding: CGFloat = 40
+
+    var onStepPage: ((Int) -> Bool)?
     var onEscape: (() -> Void)?
     var isSearchOpen: (() -> Bool)?
     var onCloseSearch: (() -> Void)?
@@ -2733,11 +2770,11 @@ final class AssetPDFView: PDFView {
             }
         }
 
-        // Unmodified Left / Right switch assets in the folder (not swallowed by PDFView),
+        // Self-contained PDF reader: unmodified Left / Right turn pages (or pan horizontally when zoomed),
         // unless an NSTextView field editor inside a PDF form currently owns input.
         if semanticMods.isEmpty && !(window?.firstResponder is NSTextView) {
-            if event.keyCode == 123 { onStepAsset?(-1); return }
-            if event.keyCode == 124 { onStepAsset?(1); return }
+            if event.keyCode == 123, onStepPage?(-1) == true { return }
+            if event.keyCode == 124, onStepPage?(1) == true { return }
         }
 
         // Up / Down / Page Up / Page Down / Home / End navigate PDF pages natively.
@@ -2748,7 +2785,7 @@ final class AssetPDFView: PDFView {
 struct PDFViewRepresentable: NSViewRepresentable {
     let controller: PDFReaderController
     let zoomScale: Double
-    let onStepAsset: (Int) -> Void
+    let onStepPage: (Int) -> Bool
     let onEscape: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(controller: controller) }
@@ -2757,7 +2794,7 @@ struct PDFViewRepresentable: NSViewRepresentable {
         let view = AssetPDFView()
         view.displayMode = controller.effectivePDFDisplayMode
         view.displaysAsBook = controller.displaysAsBook
-        view.onStepAsset = onStepAsset
+        view.onStepPage = onStepPage
         view.onEscape = onEscape
         view.isSearchOpen = { [weak controller] in controller?.isSearchVisible ?? false }
         view.onCloseSearch = { [weak controller] in controller?.closeSearch() }
@@ -2784,7 +2821,7 @@ struct PDFViewRepresentable: NSViewRepresentable {
     func updateNSView(_ pdfView: AssetPDFView, context: Context) {
         context.coordinator.controller = controller
         if controller.pdfView !== pdfView { controller.pdfView = pdfView }
-        pdfView.onStepAsset = onStepAsset
+        pdfView.onStepPage = onStepPage
         pdfView.onEscape = onEscape
 
         let currentDocID = controller.document.map(ObjectIdentifier.init)
@@ -2820,7 +2857,7 @@ struct PDFViewRepresentable: NSViewRepresentable {
         nsView.clearDisplayModeCover()
         nsView.clearScrollPreviews()
         nsView.detachPageCache()
-        nsView.onStepAsset = nil
+        nsView.onStepPage = nil
         nsView.onEscape = nil
         nsView.isSearchOpen = nil
         nsView.onCloseSearch = nil
@@ -2888,7 +2925,7 @@ struct LightboxPDFStageView: View {
     var coverImage: NSImage? = nil
     var fallbackPageSize: CGSize? = nil
     var showDelayedSpinner: Bool = false
-    var onStepAsset: (Int) -> Void = { _ in }
+    var onStepPage: (Int) -> Bool = { _ in true }
     var onEscape: () -> Void = {}
 
     var body: some View {
@@ -2899,7 +2936,7 @@ struct LightboxPDFStageView: View {
                 PDFViewRepresentable(
                     controller: controller,
                     zoomScale: zoomScale,
-                    onStepAsset: onStepAsset,
+                    onStepPage: onStepPage,
                     onEscape: onEscape
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

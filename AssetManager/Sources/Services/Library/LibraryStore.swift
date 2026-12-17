@@ -321,6 +321,7 @@ final class LibraryStore {
     @ObservationIgnored var activePDFDismissSearch: (@MainActor () -> Bool)?
     @ObservationIgnored var activePDFHasInputFocus: (@MainActor () -> Bool)?
     @ObservationIgnored var activePDFToggleSidebar: (@MainActor () -> Void)?
+    @ObservationIgnored var activePDFStepPage: (@MainActor (Int) -> Bool)?
     @ObservationIgnored var activePDFCloseSnapshot: (@MainActor () -> (rect: CGRect, image: NSImage)?)?
     var isSidebarVisible: Bool = true
     /// In macOS full screen the traffic lights only show in macOS's slide-down bar, so the room kept

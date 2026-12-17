@@ -2460,12 +2460,27 @@ struct AssetManagerTestMain {
                 let preloadEntryThumbCount = PDFPreloadCache.shared.syncEntry(for: asymURL.path, url: asymURL)?.thumbnails.count ?? 0
                 let scrollPreviewsCleared = fastView.activeScrollPreviewPageIndices.isEmpty
                     && preloadEntryThumbCount <= PDFPreloadCache.defaultSidebarWarmCount
+                // (f) Self-contained PDF Left/Right arrows turn pages at Fit Page, clamp at ends, and yield to
+                //     native horizontal panning when zoomed wider than the viewport.
+                fastCtrl.pageLayout = .singlePage
+                fastCtrl.continuousScroll = false
+                for _ in 0..<40 where fastView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                fastCtrl.zoomToFitPage()
+                for _ in 0..<40 where fastView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                fastCtrl.goToPage(0)
+                let clampAtStartHandled = fastCtrl.stepPage(by: -1) && fastCtrl.currentPageIndex == 0
+                let stepForwardOK = fastCtrl.stepPage(by: 1) && fastCtrl.currentPageIndex == 1
+                let stepBackwardOK = fastCtrl.stepPage(by: -1) && fastCtrl.currentPageIndex == 0
+                fastCtrl.setRelativeZoom(3.5)
+                for _ in 0..<40 where fastView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                fastView.layoutSubtreeIfNeeded()
+                let zoomedYieldsToPan = !fastCtrl.stepPage(by: 1)
                 fastCtrl.reset()
 
                 TestRunner.check(
-                    horizontalZoomClampOK && extremeUpLive && extremeDownLive && scrollClearedCoverSync && resizeSyncedZoom && scrollPreviewsCleared,
-                    "PDF zoom-to-scroll clamps panned zoom-out horizontally, supports 50%<->1200% drags, interrupts stale covers on scroll, syncs resize zoom %, and clears scroll previews",
-                    "horiz=\(horizontalZoomClampOK)(p=\(String(format: "%.1f", panOutPreviewMidX)) s=\(String(format: "%.1f", panOutSettledMidX))) extreme=\(extremeUpLive)/\(extremeDownLive) scrollInt=\(scrollClearedCoverSync) resizeSync=\(resizeSyncedZoom)(\(String(describing: reportedAfterResize))) prevClr=\(scrollPreviewsCleared)"
+                    horizontalZoomClampOK && extremeUpLive && extremeDownLive && scrollClearedCoverSync && resizeSyncedZoom && scrollPreviewsCleared && clampAtStartHandled && stepForwardOK && stepBackwardOK && zoomedYieldsToPan,
+                    "PDF zoom-to-scroll clamps panned zoom-out horizontally, supports 50%<->1200% drags, interrupts stale covers on scroll, syncs resize zoom %, clears scroll previews, and turns pages with Left/Right arrows",
+                    "horiz=\(horizontalZoomClampOK)(p=\(String(format: "%.1f", panOutPreviewMidX)) s=\(String(format: "%.1f", panOutSettledMidX))) extreme=\(extremeUpLive)/\(extremeDownLive) scrollInt=\(scrollClearedCoverSync) resizeSync=\(resizeSyncedZoom)(\(String(describing: reportedAfterResize))) prevClr=\(scrollPreviewsCleared) keys=\(clampAtStartHandled)/\(stepForwardOK)/\(stepBackwardOK)/\(zoomedYieldsToPan)"
                 )
             }
         } catch {

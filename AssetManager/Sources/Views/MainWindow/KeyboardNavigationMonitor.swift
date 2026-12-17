@@ -237,17 +237,14 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                 }
             }
 
-            // PDF Lightbox ← / → always step to previous/next file in the folder (text fields already exited above).
+            // Self-contained PDF reader: ← / → turn pages (or pass through to pan when zoomed wide),
+            // never stepping out to another folder file (text fields already exited above).
             if isInLightbox && library.lightboxAsset?.isPDF == true {
                 switch event.keyCode {
                 case 123: // Left Arrow
-                    library.endHeroZoomNow()
-                    library.stepLightbox(by: -1)
-                    return true
+                    return library.activePDFStepPage?(-1) ?? true
                 case 124: // Right Arrow
-                    library.endHeroZoomNow()
-                    library.stepLightbox(by: 1)
-                    return true
+                    return library.activePDFStepPage?(1) ?? true
                 default:
                     return false
                 }

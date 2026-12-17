@@ -195,17 +195,32 @@ extension LibraryStore {
         }
         if movedLibraryFolders { persistLibrarySidebar() }
         markBoardChangedAfterRename(newPath)
-        if selectedAssetID == oldPath { selectedAssetID = newPath }
-        if lightboxAssetID == oldPath { lightboxAssetID = newPath }
+        core.forEachSession { session in
+            let hadSingle = (session.selectedAssetID == oldPath)
+            let hadInSet = session.selectedAssetIDs.contains(oldPath)
+            let hadAnchor = (session.selectionAnchorID == oldPath)
+            if hadSingle || hadInSet || hadAnchor {
+                session.isUpdatingSelectionSet = true
+                if hadInSet {
+                    session.selectedAssetIDs.remove(oldPath)
+                    session.selectedAssetIDs.insert(newPath)
+                }
+                if hadSingle { session.selectedAssetID = newPath }
+                if hadAnchor { session.selectionAnchorID = newPath }
+                session.isUpdatingSelectionSet = false
+            }
+            if session.lightboxAssetID == oldPath { session.lightboxAssetID = newPath }
+        }
     }
 
     func persistCustomOrder() {
         orderSaveTask?.cancel()
         let snapshot = customOrderByView
-        orderSaveTask = Task { [weak self] in
+        let sharedCore = core
+        orderSaveTask = Task { [weak sharedCore] in
             try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled, let self else { return }
-            self.catalog.saveCustomOrder(snapshot)
+            guard !Task.isCancelled, let sharedCore else { return }
+            sharedCore.catalog.saveCustomOrder(snapshot)
         }
     }
 
@@ -215,54 +230,28 @@ extension LibraryStore {
 
     /// Invalidates every per-view filtered list cache when underlying asset/root data mutates.
     func invalidateFilteredData() {
-        dataVersion &+= 1
-        filteredCacheLRU.removeAll(keepingCapacity: true)
-        listVersion = nextListVersionID
-        nextListVersionID &+= 1
-        cachedListVersion = -1
+        core.invalidateFilteredData()
     }
 
     /// Scoped invalidation when `favoritePaths` changes: preserves all non-Favorites folder caches
     /// and avoids re-sorting or re-laying out the active grid when viewing another folder.
     func invalidateFilteredFavorites() {
-        filteredCacheLRU.removeAll { $0.key.viewKey == "favorites" }
-        if selection == .favorites {
-            listVersion = nextListVersionID
-            nextListVersionID &+= 1
-            cachedListVersion = -1
-        }
+        core.invalidateFilteredFavorites()
     }
 
     /// Scoped invalidation when `libraryFolders` changes: preserves disk/device/All Assets caches.
     func invalidateFilteredLibraryFolders() {
-        filteredCacheLRU.removeAll { $0.key.viewKey.hasPrefix(Self.libraryFolderViewPrefix) }
-        if case .libraryFolder = selection {
-            listVersion = nextListVersionID
-            nextListVersionID &+= 1
-            cachedListVersion = -1
-        }
+        core.invalidateFilteredLibraryFolders()
     }
 
     /// Scoped invalidation when `customOrderByView` changes: only affects `.custom` sorted views.
     func invalidateFilteredCustomOrder() {
-        filteredCacheLRU.removeAll { $0.key.sortOrder == .custom }
-        if sortOrder == .custom {
-            listVersion = nextListVersionID
-            nextListVersionID &+= 1
-            cachedListVersion = -1
-        }
+        core.invalidateFilteredCustomOrder()
     }
 
     /// Scoped invalidation when `customNamesByPath` changes: only affects Name sorts or active searches.
     func invalidateFilteredCustomNames() {
-        filteredCacheLRU.removeAll {
-            $0.key.sortOrder == .nameAsc || $0.key.sortOrder == .nameDesc || !$0.key.searchQuery.isEmpty
-        }
-        if sortOrder == .nameAsc || sortOrder == .nameDesc || !searchQuery.isEmpty {
-            listVersion = nextListVersionID
-            nextListVersionID &+= 1
-            cachedListVersion = -1
-        }
+        core.invalidateFilteredCustomNames()
     }
 
     /// Restores a cached `listVersion` + sorted list in O(1) when returning to a recently visited
@@ -314,6 +303,7 @@ extension LibraryStore {
         if case .libraryFolder = selection { _ = libraryFolders }
         if sortOrder == .custom { _ = customOrderByView }
         if sortOrder == .nameAsc || sortOrder == .nameDesc || !searchQuery.isEmpty { _ = customNamesByPath }
+        if sortOrder.kind == .color { _ = core.colorSortVersion }
         if cachedListVersion == listVersion { return cachedList }
         let list = buildFilteredAssets()
         cachedList = list

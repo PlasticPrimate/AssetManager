@@ -254,8 +254,10 @@ extension LibraryStore {
         if hidden {
             hiddenBuiltIns.insert(kind.rawValue)
             let wasSelected = (selection == kind.selection)
-            if wasSelected {
-                selection = .allAssets
+            core.forEachSession { session in
+                if session.selection == kind.selection {
+                    session.selection = .allAssets
+                }
             }
             persistLibrarySidebar()
             showToast("Hidden \(label)", icon: "eye.slash", undoLabel: "Undo") { [weak self] in
@@ -317,8 +319,10 @@ extension LibraryStore {
         libraryFolders.removeAll { toDelete.contains($0.id) }
         libraryTopLevelOrder.removeAll { deletedKeys.contains($0) }
         expandedLibraryFolderIDs.subtract(toDelete)
-        if wasSelected {
-            selection = .allAssets
+        core.forEachSession { session in
+            if case .libraryFolder(let activeID) = session.selection, toDelete.contains(activeID) {
+                session.selection = .allAssets
+            }
         }
         persistLibrarySidebar()
         persistExpandedLibraryFolders()
@@ -603,37 +607,7 @@ extension LibraryStore {
     }
 
     func reconcileLibraryTopLevelOrder() {
-        let topFolderIDs = Set(libraryFolders.filter { $0.parentID == nil }.map(\.id))
-        var seen = Set<String>()
-        var cleaned: [String] = []
-        for key in libraryTopLevelOrder {
-            guard !seen.contains(key), let item = LibrarySidebarItemID(persistenceKey: key) else { continue }
-            switch item {
-            case .builtIn:
-                seen.insert(key)
-                cleaned.append(key)
-            case .folder(let id):
-                if topFolderIDs.contains(id) {
-                    seen.insert(key)
-                    cleaned.append(key)
-                }
-            }
-        }
-        for kind in BuiltInLibraryKind.allCases {
-            let key = LibrarySidebarItemID.builtIn(kind).persistenceKey
-            if !seen.contains(key) {
-                seen.insert(key)
-                cleaned.append(key)
-            }
-        }
-        for folder in libraryFolders where folder.parentID == nil {
-            let key = LibrarySidebarItemID.folder(folder.id).persistenceKey
-            if !seen.contains(key) {
-                seen.insert(key)
-                cleaned.append(key)
-            }
-        }
-        libraryTopLevelOrder = cleaned
+        core.reconcileLibraryTopLevelOrder()
     }
 
     func persistLibrarySidebar() {

@@ -9,7 +9,7 @@ extension GridDragController {
 
     private func startEdgeScrolling() {
         stopEdgeScrolling()
-        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        guard let window = hostWindow ?? NSApp.keyWindow ?? NSApp.mainWindow else { return }
         // One step per screen refresh, in step with the display (a plain timer drifts against the
         // refresh and judders). Common run-loop modes: the system drag runs its own tracking loop.
         let target = EdgeScrollLinkTarget { [weak self] dt in self?.edgeScrollTick(dt: dt) }
@@ -87,6 +87,7 @@ extension GridDragController {
         image: NSImage?,
         grab: CGPoint
     ) {
+        hostWindow = library.hostWindow
         draggedAssetIDs = draggedIDs.isEmpty ? [itemID] : draggedIDs
         let items = library.filteredAssets
         let columns = library.renderedGridColumns

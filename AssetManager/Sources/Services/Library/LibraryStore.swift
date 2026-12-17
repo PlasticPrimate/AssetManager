@@ -33,58 +33,345 @@ struct ToastNotice: Identifiable, Equatable {
     let isError: Bool
 }
 
+/// Optional launch configuration when spawning a new independent window (`⌘N`, `⌘`-click folder,
+/// or right-click → "Open in New Window"). Each instance carries a unique `id` so repeated opens
+/// of the same folder or PDF always spawn a fresh window rather than focusing an existing one.
+struct WindowLaunchRequest: Codable, Hashable, Sendable {
+    var id: UUID = UUID()
+    var selection: SidebarSelection? = nil
+    var openAssetID: String? = nil
+
+    init(id: UUID = UUID(), selection: SidebarSelection? = nil, openAssetID: String? = nil) {
+        self.id = id
+        self.selection = selection
+        self.openAssetID = openAssetID
+    }
+}
+
+/// Per-window session facade backed by a shared `LibraryCore`.
+///
+/// Every open window owns its own `LibraryStore` (independent folder/view, search, sort, layout,
+/// thumbnail size, selection, Lightbox/PDF reader, HeroZoom, sidebar/inspector, menus, toasts,
+/// drag controller, and hover-play controller) while forwarding shared library data, catalog
+/// persistence, scans, and `.board` sync to `core`.
 @MainActor
 @Observable
 final class LibraryStore {
-    var roots: [StorageRoot] = [] {
-        didSet {
-            devicesVersion &+= 1
-            rootsContentVersion &+= 1
-            invalidateFilteredData()
-            syncLocalFolderWatcher()
-        }
-    }
-    /// Cached online/offline status per storage root, updated off the main thread so SwiftUI views never
-    /// issue synchronous SMB `stat()` calls while rendering the sidebar, toolbar, or inspector.
-    var rootReachability: [UUID: Bool] = [:] {
-        didSet { devicesVersion &+= 1 }
-    }
-    var subfoldersByRoot: [UUID: [FolderNode]] = [:]
-    var allAssets: [AssetItem] = [] {
-        didSet {
-            invalidateFilteredData()
-            allAssetsContentVersion &+= 1
-            assetsVersion &+= 1
-        }
-    }
-    var favoritePaths: Set<String> = [] {
-        didSet {
-            favoriteCountVersion &+= 1
-            invalidateFilteredFavorites()
-        }
-    }
-    /// In-app soft trash paths persisted in `catalog.sqlite`. Hidden from normal views until restored
-    /// or explicitly emptied. Originals are read for verification and left in place until Empty Trash.
-    var trashedPaths: Set<String> = [] {
-        didSet {
-            invalidateFilteredData()
-            trashedContentVersion &+= 1
-            assetsVersion &+= 1
-        }
-    }
-    /// Frozen disk-identity snapshots captured when each path entered Trash (never overwritten by scans).
-    @ObservationIgnored var trashedSnapshotsByPath: [String: TrashFileSnapshot] = [:]
-    @ObservationIgnored var trashFingerprintTask: Task<Void, Never>?
-    @ObservationIgnored var onTrashSnapshotPersisted: ((String) -> Void)?
-    /// True while the Trash grid is playing its gentle lift-and-fade Restore All animation.
-    var isRestoringAllTrash: Bool = false
     nonisolated static let nasReadOnlyDefaultsKey = "AssetManager.NASReadOnly.v1"
-    /// ON by default: prevents Empty Trash from deleting original files on SMB/NAS shares.
-    var nasReadOnly: Bool = (UserDefaults.standard.object(forKey: LibraryStore.nasReadOnlyDefaultsKey) as? Bool) ?? true {
-        didSet {
-            UserDefaults.standard.set(nasReadOnly, forKey: Self.nasReadOnlyDefaultsKey)
-        }
+    static let libraryFolderViewPrefix = "libfolder:"
+
+    @ObservationIgnored let sessionID = UUID()
+    @ObservationIgnored let core: LibraryCore
+    @ObservationIgnored weak var hostWindow: NSWindow?
+
+    // MARK: - Shared Library Forwarding (Observation-Selective via `core`)
+
+    var roots: [StorageRoot] {
+        get { core.roots }
+        set { core.roots = newValue }
     }
+    var rootReachability: [UUID: Bool] {
+        get { core.rootReachability }
+        set { core.rootReachability = newValue }
+    }
+    var subfoldersByRoot: [UUID: [FolderNode]] {
+        get { core.subfoldersByRoot }
+        set { core.subfoldersByRoot = newValue }
+    }
+    var allAssets: [AssetItem] {
+        get { core.allAssets }
+        set { core.allAssets = newValue }
+    }
+    var favoritePaths: Set<String> {
+        get { core.favoritePaths }
+        set { core.favoritePaths = newValue }
+    }
+    var trashedPaths: Set<String> {
+        get { core.trashedPaths }
+        set { core.trashedPaths = newValue }
+    }
+    var trashedSnapshotsByPath: [String: TrashFileSnapshot] {
+        get { core.trashedSnapshotsByPath }
+        set { core.trashedSnapshotsByPath = newValue }
+    }
+    var trashFingerprintTask: Task<Void, Never>? {
+        get { core.trashFingerprintTask }
+        set { core.trashFingerprintTask = newValue }
+    }
+    var onTrashSnapshotPersisted: ((String) -> Void)? {
+        get { core.onTrashSnapshotPersisted }
+        set { core.onTrashSnapshotPersisted = newValue }
+    }
+    var isRestoringAllTrash: Bool {
+        get { core.isRestoringAllTrash }
+        set { core.isRestoringAllTrash = newValue }
+    }
+    var nasReadOnly: Bool {
+        get { core.nasReadOnly }
+        set { core.nasReadOnly = newValue }
+    }
+    var activeScans: Int {
+        get { core.activeScans }
+        set { core.activeScans = newValue }
+    }
+    var isScanning: Bool { core.isScanning }
+    var scanProgress: ScanProgress? {
+        get { core.scanProgress }
+        set { core.scanProgress = newValue }
+    }
+    var previewPrep: PreviewPrepProgress? {
+        get { core.previewPrep }
+        set { core.previewPrep = newValue }
+    }
+    var previewPrepTask: Task<Void, Never>? {
+        get { core.previewPrepTask }
+        set { core.previewPrepTask = newValue }
+    }
+    var microWarmTask: Task<Void, Never>? {
+        get { core.microWarmTask }
+        set { core.microWarmTask = newValue }
+    }
+    var colorKeyByPath: [String: UInt32] {
+        get { core.colorKeyByPath }
+        set { core.colorKeyByPath = newValue }
+    }
+    var colorWarmTask: Task<Void, Never>? {
+        get { core.colorWarmTask }
+        set { core.colorWarmTask = newValue }
+    }
+    var scanToken: Int {
+        get { core.scanToken }
+        set { core.scanToken = newValue }
+    }
+    var scanGenerationByRoot: [UUID: Int] {
+        get { core.scanGenerationByRoot }
+        set { core.scanGenerationByRoot = newValue }
+    }
+    var customDeviceNames: [String: String] {
+        get { core.customDeviceNames }
+        set { core.customDeviceNames = newValue }
+    }
+    var collapsedDeviceIDs: Set<String> {
+        get { core.collapsedDeviceIDs }
+        set { core.collapsedDeviceIDs = newValue }
+    }
+    var isSidebarLibraryExpanded: Bool {
+        get { core.isSidebarLibraryExpanded }
+        set { core.isSidebarLibraryExpanded = newValue }
+    }
+    var isSidebarSourcesExpanded: Bool {
+        get { core.isSidebarSourcesExpanded }
+        set { core.isSidebarSourcesExpanded = newValue }
+    }
+    var expandedFolderPaths: Set<String> {
+        get { core.expandedFolderPaths }
+        set { core.expandedFolderPaths = newValue }
+    }
+    var libraryFolders: [LibraryFolder] {
+        get { core.libraryFolders }
+        set { core.libraryFolders = newValue }
+    }
+    var libraryTopLevelOrder: [String] {
+        get { core.libraryTopLevelOrder }
+        set { core.libraryTopLevelOrder = newValue }
+    }
+    var builtInCustomNames: [String: String] {
+        get { core.builtInCustomNames }
+        set { core.builtInCustomNames = newValue }
+    }
+    var hiddenBuiltIns: Set<String> {
+        get { core.hiddenBuiltIns }
+        set { core.hiddenBuiltIns = newValue }
+    }
+    var expandedLibraryFolderIDs: Set<UUID> {
+        get { core.expandedLibraryFolderIDs }
+        set { core.expandedLibraryFolderIDs = newValue }
+    }
+    var draggingLibraryItemKey: String? {
+        get { core.draggingLibraryItemKey }
+        set { core.draggingLibraryItemKey = newValue }
+    }
+    var customOrderByView: [String: [String]] {
+        get { core.customOrderByView }
+        set { core.customOrderByView = newValue }
+    }
+    var customNamesByPath: [String: String] {
+        get { core.customNamesByPath }
+        set { core.customNamesByPath = newValue }
+    }
+    var columnMemory: [String: [String: Int]] {
+        get { core.columnMemory }
+        set { core.columnMemory = newValue }
+    }
+    var mosaicRoles: [String: [String: Int]] {
+        get { core.mosaicRoles }
+        set { core.mosaicRoles = newValue }
+    }
+    var viewSettings: [String: StoredViewSettings] {
+        get { core.viewSettings }
+        set { core.viewSettings = newValue }
+    }
+    var orderSaveTask: Task<Void, Never>? {
+        get { core.orderSaveTask }
+        set { core.orderSaveTask = newValue }
+    }
+    var catalog: CatalogStore { core.catalog }
+    var dataVersion: Int {
+        get { core.dataVersion }
+        set { core.dataVersion = newValue }
+    }
+    var nextListVersionID: Int {
+        get { core.nextListVersionID }
+        set { core.nextListVersionID = newValue }
+    }
+    var filteredCacheLRU: [FilteredCacheEntry] {
+        get { core.filteredCacheLRU }
+        set { core.filteredCacheLRU = newValue }
+    }
+    var columnMemoryVersion: Int {
+        get { core.columnMemoryVersion }
+        set { core.columnMemoryVersion = newValue }
+    }
+    var mosaicRolesVersion: Int {
+        get { core.mosaicRolesVersion }
+        set { core.mosaicRolesVersion = newValue }
+    }
+    var assetsVersion: Int {
+        get { core.assetsVersion }
+        set { core.assetsVersion = newValue }
+    }
+    var allAssetsContentVersion: Int {
+        get { core.allAssetsContentVersion }
+        set { core.allAssetsContentVersion = newValue }
+    }
+    var trashedContentVersion: Int {
+        get { core.trashedContentVersion }
+        set { core.trashedContentVersion = newValue }
+    }
+    var rootsContentVersion: Int {
+        get { core.rootsContentVersion }
+        set { core.rootsContentVersion = newValue }
+    }
+    var lookupAllAssetsVersion: Int {
+        get { core.lookupAllAssetsVersion }
+        set { core.lookupAllAssetsVersion = newValue }
+    }
+    var lookupCountsVersion: (Int, Int, Int) {
+        get { core.lookupCountsVersion }
+        set { core.lookupCountsVersion = newValue }
+    }
+    var cachedByID: [String: AssetItem] {
+        get { core.cachedByID }
+        set { core.cachedByID = newValue }
+    }
+    var cachedAssetsByRoot: [UUID: [AssetItem]] {
+        get { core.cachedAssetsByRoot }
+        set { core.cachedAssetsByRoot = newValue }
+    }
+    var cachedAssetsByParentFolder: [String: [AssetItem]] {
+        get { core.cachedAssetsByParentFolder }
+        set { core.cachedAssetsByParentFolder = newValue }
+    }
+    var cachedCountByRoot: [UUID: Int] {
+        get { core.cachedCountByRoot }
+        set { core.cachedCountByRoot = newValue }
+    }
+    var cachedCountByFolder: [String: Int] {
+        get { core.cachedCountByFolder }
+        set { core.cachedCountByFolder = newValue }
+    }
+    var cachedTrashedCount: Int {
+        get { core.cachedTrashedCount }
+        set { core.cachedTrashedCount = newValue }
+    }
+    var favoriteCountVersion: Int {
+        get { core.favoriteCountVersion }
+        set { core.favoriteCountVersion = newValue }
+    }
+    var cachedFavoriteCountKey: (Int, Int) {
+        get { core.cachedFavoriteCountKey }
+        set { core.cachedFavoriteCountKey = newValue }
+    }
+    var cachedFavoriteCount: Int {
+        get { core.cachedFavoriteCount }
+        set { core.cachedFavoriteCount = newValue }
+    }
+    var libraryFoldersCountVersion: Int {
+        get { core.libraryFoldersCountVersion }
+        set { core.libraryFoldersCountVersion = newValue }
+    }
+    var cachedLibraryFolderCountsKey: (Int, Int) {
+        get { core.cachedLibraryFolderCountsKey }
+        set { core.cachedLibraryFolderCountsKey = newValue }
+    }
+    var cachedLibraryFolderCounts: [UUID: Int] {
+        get { core.cachedLibraryFolderCounts }
+        set { core.cachedLibraryFolderCounts = newValue }
+    }
+    var boardFileMetaByKey: [String: [String: BoardFileMeta]] {
+        get { core.boardFileMetaByKey }
+        set { core.boardFileMetaByKey = newValue }
+    }
+    var didCompleteSmallCopyPrep: Bool {
+        get { core.didCompleteSmallCopyPrep }
+        set { core.didCompleteSmallCopyPrep = newValue }
+    }
+    var volumeRefreshTask: Task<Void, Never>? {
+        get { core.volumeRefreshTask }
+        set { core.volumeRefreshTask = newValue }
+    }
+    var devicesVersion: Int {
+        get { core.devicesVersion }
+        set { core.devicesVersion = newValue }
+    }
+    var cachedDevicesVersion: Int {
+        get { core.cachedDevicesVersion }
+        set { core.cachedDevicesVersion = newValue }
+    }
+    var cachedDevices: [StorageDevice] {
+        get { core.cachedDevices }
+        set { core.cachedDevices = newValue }
+    }
+    var boardStamps: [String: [String: BoardStamp]] {
+        get { core.boardStamps }
+        set { core.boardStamps = newValue }
+    }
+    var boardWriteTasks: [String: Task<Void, Never>] {
+        get { core.boardWriteTasks }
+        set { core.boardWriteTasks = newValue }
+    }
+    var boardTimer: Timer? {
+        get { core.boardTimer }
+        set { core.boardTimer = newValue }
+    }
+    var boardClock: Double {
+        get { core.boardClock }
+        set { core.boardClock = newValue }
+    }
+    var dirtyBoardKeys: Set<String> {
+        get { core.dirtyBoardKeys }
+        set { core.dirtyBoardKeys = newValue }
+    }
+    var boardFileName: String { core.boardFileName }
+    var isMonitoringEnabled: Bool {
+        get { core.isMonitoringEnabled }
+        set { core.isMonitoringEnabled = newValue }
+    }
+    var localFolderWatcher: LocalFolderWatcher? {
+        get { core.localFolderWatcher }
+        set { core.localFolderWatcher = newValue }
+    }
+    var volumeObservers: [NSObjectProtocol] {
+        get { core.volumeObservers }
+        set { core.volumeObservers = newValue }
+    }
+    var appActiveObserver: NSObjectProtocol? {
+        get { core.appActiveObserver }
+        set { core.appActiveObserver = newValue }
+    }
+
+    // MARK: - Per-Window Navigation, Layout, Sort & Search State
+
     /// Remembers the last non-utility folder/view so closing Settings or Downloads (`×`) returns right back to it.
     @ObservationIgnored var lastLibrarySelection: SidebarSelection = .allAssets
 
@@ -98,6 +385,7 @@ final class LibraryStore {
                 if oldValue != .downloads && oldValue != .settings {
                     lastLibrarySelection = oldValue
                 }
+                hasLocalViewSettingsOverride = false
                 pendingOpenWaitTask?.cancel()
                 pendingOpenWaitTask = nil
                 isSortMenuOpen = false
@@ -111,45 +399,44 @@ final class LibraryStore {
                 resolveFilteredListVersion()
                 gridRevealToken += 1
                 syncBoard()
-                // Kick off top-of-folder thumbnail preheat immediately on the click tick.
                 let items = filteredAssets
                 if !items.isEmpty {
                     let visible = Array(items.prefix(28))
                     let ahead = Array(items.dropFirst(28).prefix(84))
-                    ThumbnailCache.shared.updateRollingSmallPreheat(visible: visible, ahead: ahead)
+                    updateVisiblePreheat(visible: visible, ahead: ahead)
                 }
             }
         }
     }
+
     var viewMode: GridViewMode = .masonry {
         didSet {
             guard oldValue != viewMode, !isApplyingViewSettings else { return }
+            hasLocalViewSettingsOverride = true
             drag.keepTopCardAcrossMode?(oldValue)
-            saveViewSettings()
+            saveViewSettings(mode: viewMode)
         }
     }
 
-    // MARK: Layout and Sort per folder
-
-    /// Each folder and view remembers its own Layout and Sort, like Finder's per-folder view options
-    /// (owner, v0.5.154). Sort is strictly per-folder: folders never explicitly sorted default to
-    /// `.dateNewest` instead of inheriting the previous folder's sort.
-    @ObservationIgnored var viewSettings: [String: StoredViewSettings] = [:]
-    /// True while a folder's saved Layout and Sort are put back: no glide, and nothing saved.
+    /// True while a folder's saved Layout, Sort, and Size are put back: no glide, and nothing saved.
     @ObservationIgnored var isApplyingViewSettings = false
+    /// Set when the user explicitly customizes layout/sort/size in this window so background `.board`
+    /// sync won't clobber an independently configured multi-window view while it stays open.
+    @ObservationIgnored var hasLocalViewSettingsOverride = false
 
     func applyViewSettings() {
         guard selection != .downloads && selection != .settings else { return }
         let saved = viewSettings[currentViewKey]
         let targetSort = saved.flatMap { AssetSortOrder(rawValue: $0.sort) } ?? .dateNewest
         let targetMode = saved.flatMap { GridViewMode(rawValue: $0.mode) }
+        let targetStep = saved?.gridSizeStep.map { min(max($0.rounded(), 1), 7) }
         isApplyingViewSettings = true
-        // The folder's own fade-in shows the change; the layout glide would move the old folder's cards.
         var quiet = Transaction()
         quiet.disablesAnimations = true
         withTransaction(quiet) {
             if let targetMode { viewMode = targetMode }
             sortOrder = targetSort
+            if let targetStep { gridSizeStep = targetStep }
         }
         isApplyingViewSettings = false
         if sortOrder.kind == .color {
@@ -157,9 +444,24 @@ final class LibraryStore {
         }
     }
 
-    func saveViewSettings() {
-        guard !isApplyingViewSettings else { return }
-        viewSettings[currentViewKey] = StoredViewSettings(mode: viewMode.rawValue, sort: sortOrder.rawValue)
+    /// Persists ONLY the property explicitly changed by this window, preserving other saved fields
+    /// so independent windows on the same folder never overwrite each other's unrelated settings.
+    func saveViewSettings(
+        mode: GridViewMode? = nil,
+        sort: AssetSortOrder? = nil,
+        gridSizeStep step: Double? = nil
+    ) {
+        guard !isApplyingViewSettings, selection != .downloads && selection != .settings else { return }
+        let key = currentViewKey
+        var entry = viewSettings[key] ?? StoredViewSettings(
+            mode: viewMode.rawValue,
+            sort: sortOrder.rawValue,
+            gridSizeStep: gridSizeStep
+        )
+        if let mode { entry.mode = mode.rawValue }
+        if let sort { entry.sort = sort.rawValue }
+        if let step { entry.gridSizeStep = min(max(step.rounded(), 1), 7) }
+        viewSettings[key] = entry
         markBoardChanged([.settings])
         persistViewSettings()
     }
@@ -167,6 +469,7 @@ final class LibraryStore {
     func persistViewSettings() {
         catalog.saveViewSettings(viewSettings)
     }
+
     var isSortMenuOpen = false {
         didSet {
             if isSortMenuOpen {
@@ -193,13 +496,22 @@ final class LibraryStore {
     /// Changes whenever the user picks a sort or opens another folder, in the same update as the
     /// new order, so the tiles hide and replay their entrance without a flash of the new layout.
     var gridRevealToken = 0
+    /// Incremented when cross-window/sidebar drops land in this window so new items arrive smoothly.
+    var dropArrivalToken = 0
+
+    func noteDropArrival() {
+        dropArrivalToken &+= 1
+    }
     var sortOrder: AssetSortOrder = .dateNewest {
         didSet {
             if !isApplyingViewSettings {
                 resolveFilteredListVersion()
                 persistUIState()
             }
-            if oldValue != sortOrder { saveViewSettings() }
+            if oldValue != sortOrder, !isApplyingViewSettings {
+                hasLocalViewSettingsOverride = true
+                saveViewSettings(sort: sortOrder)
+            }
         }
     }
     var sidebarWidth: CGFloat = 240
@@ -207,6 +519,9 @@ final class LibraryStore {
     var searchQuery: String = "" {
         didSet { resolveFilteredListVersion() }
     }
+
+    // MARK: - Per-Window Selection & Preload
+
     @ObservationIgnored var selectionPreloadTask: Task<Void, Never>?
     @ObservationIgnored var selectionAnchorID: String?
     @ObservationIgnored var isUpdatingSelectionSet = false
@@ -232,9 +547,6 @@ final class LibraryStore {
     }
 
     /// Quietly warms the selected card into RAM so click 2 of a double-click (or Space) opens at 0 ms.
-    /// - Photos: reads full-res only for local-drive images; for NAS items, only warms an already-saved local SSD copy.
-    /// - PDFs: warms the selected PDF + first visible sidebar thumbnails immediately on local SSD, or after a
-    ///   220 ms dwell debounce on NAS so rapid arrow-keying across a folder reads zero files over SMB.
     func preloadSelectedAssetIfLocal(pdfCache: PDFPreloadCache? = nil) {
         selectionPreloadTask?.cancel()
         selectionPreloadTask = nil
@@ -282,6 +594,9 @@ final class LibraryStore {
         }
         return true
     }
+
+    // MARK: - Per-Window Lightbox, HeroZoom & PDF Hooks
+
     var lightboxAssetID: String? {
         didSet {
             if lightboxAssetID != nil {
@@ -298,44 +613,24 @@ final class LibraryStore {
             if pendingHeroOpen?.assetID != lightboxAssetID { pendingHeroOpen = nil }
         }
     }
-    /// The picture zooming between a card and the viewer (HeroZoom.swift). Changes only at the
-    /// start, a turn-around and the end of a flight, never per frame.
     var heroZoom: HeroZoom?
-    /// Higher-res texture upgraded pre-flight before `HeroZoomLayer` lifts off (locked once in flight).
     var heroZoomImage: NSImage?
-    /// The picture in flight, so the viewer hides its own copy. Cards don't watch this (see HeroCardGap).
     var heroHiddenID: String?
-    /// In-flight open preload started at click time so local SSD / cached 1,600px copies sharpen mid-zoom.
     @ObservationIgnored var heroPreloadTask: Task<Void, Never>?
-    /// Bounded (≤150ms) pre-zoom wait for local-drive images so the open animation starts at full resolution.
     @ObservationIgnored var pendingOpenWaitTask: Task<Void, Never>?
-    /// Grid scroll position when a closing flight began; scrolling away from it ends the flight.
     @ObservationIgnored var heroScrollStart: CGFloat?
     var pendingHeroOpen: PendingHeroOpen?
-    /// Written by the viewer so a close knows where its picture is. Not watched by any view.
     @ObservationIgnored var lightboxStageFrame: CGRect?
-    /// The exact image currently displayed in the viewer, keyed by asset ID, so closing always
-    /// flies the sharp on-screen texture even if `fullImageCache` evicted it. Not watched by any view.
     @ObservationIgnored var activeLightboxImage: (assetID: String, image: NSImage)?
     var lightboxIsChromeless = false
-    /// Synced from `PDFReaderController.isSidebarVisible` so the single persistent top-left sidebar
-    /// button stays rock-steady (zero flash) when entering or leaving a PDF.
     var isPDFSidebarVisible: Bool? = nil
-    /// Single source of truth for the pinned top-left sidebar toggle: stays continuously visible
-    /// across Grid <-> PDF Lightbox transitions (zero blink/flash) while hiding for photos/videos
-    /// and Total Full Screen chromeless mode.
     var isSidebarToggleVisible: Bool {
         guard lightboxAssetID != nil else { return true }
         return lightboxAsset?.isPDF == true && !lightboxIsChromeless
     }
-    /// Zoomed in, cropping or rotated: the picture isn't at its plain fitted spot, so close fades instead.
     @ObservationIgnored var lightboxBlocksZoomBack = false
-    /// Last Lightbox arrow-step direction (+1 forward, -1 backward, 0 initial open / filmstrip jump)
-    /// used to bias parallel neighbor preloading toward where the user is actually browsing.
     @ObservationIgnored var lightboxStepDirection: Int = 0
-    /// True while Lightbox crop overlay is open so Space doesn't accidentally dismiss the viewer.
     @ObservationIgnored var isLightboxCropping = false
-    /// Active PDF reader hooks registered by `LightboxView` while displaying a PDF.
     @ObservationIgnored var activePDFCopySelectedText: (@MainActor () -> Bool)?
     @ObservationIgnored var activePDFOpenSearch: (@MainActor () -> Void)?
     @ObservationIgnored var activePDFDismissSearch: (@MainActor () -> Bool)?
@@ -343,13 +638,12 @@ final class LibraryStore {
     @ObservationIgnored var activePDFToggleSidebar: (@MainActor () -> Void)?
     @ObservationIgnored var activePDFStepPage: (@MainActor (Int) -> Bool)?
     @ObservationIgnored var activePDFCloseSnapshot: (@MainActor () -> (rect: CGRect, image: NSImage)?)?
+
+    // MARK: - Per-Window Chrome, Triggers, Resize & Controllers
+
     var isSidebarVisible: Bool = true
-    /// In macOS full screen the traffic lights only show in macOS's slide-down bar, so the room kept
-    /// for them at the top left is given back to the interface. Set as the transition starts.
     var isWindowFullScreen = false
-    /// Where the sidebar button sits: just right of the traffic lights, or at the edge in full screen.
     var sidebarButtonLeading: CGFloat { isWindowFullScreen ? 16 : 82 }
-    /// Room the top bars keep at the left for the traffic lights + sidebar button (sidebar hidden).
     var topBarLeadingClearance: CGFloat { sidebarButtonLeading + 20 }
     var isInspectorVisible: Bool = false {
         didSet {
@@ -358,33 +652,18 @@ final class LibraryStore {
             }
         }
     }
-    /// Scans in progress (several can overlap, e.g. a download finishing during a refresh).
-    var activeScans = 0
-    var isScanning: Bool { activeScans > 0 }
-    /// Progress of the latest scan. Only the loading screen watches this.
-    var scanProgress: ScanProgress?
-    /// Progress of making small copies ahead of time. Only the slim bar watches this.
-    var previewPrep: PreviewPrepProgress?
-    @ObservationIgnored var previewPrepTask: Task<Void, Never>?
-    @ObservationIgnored var microWarmTask: Task<Void, Never>?
-    @ObservationIgnored var colorKeyByPath: [String: UInt32] = [:]
-    @ObservationIgnored var colorWarmTask: Task<Void, Never>?
-    @ObservationIgnored var scanToken = 0
-    /// Per-root scan generation so an older slow scan can never replace a newer scan's results.
-    @ObservationIgnored var scanGenerationByRoot: [UUID: Int] = [:]
+
     var focusSearchTrigger: Int = 0
     var pendingSearchFocus: Bool = false
+    var focusDownloadURLTrigger: Int = 0
     var keyboardNavTrigger: Int = 0
     var lightboxZoomTrigger: Int = 0
     var pendingLightboxZoomDelta: Double = 0
-    /// Live grid width, updated on every frame while the sidebar/Inspector slide. Deliberately not
-    /// observed: the cards must not rebuild on every frame of those animations (that made them sluggish).
+
     @ObservationIgnored var gridLayoutWidth: CGFloat = 1000 {
         didSet { schedulePreviewWidthUpdate() }
     }
-    /// The grid width once it has stopped changing; cards pick their preview size from this.
     var previewLayoutWidth: CGFloat = 1000
-    /// True while the user is actively dragging a window edge so settled preview width waits for release.
     @ObservationIgnored var isWindowLiveResizing = false
     @ObservationIgnored var previewWidthTask: Task<Void, Never>?
     @ObservationIgnored var hasMeasuredGridWidth = false
@@ -415,44 +694,23 @@ final class LibraryStore {
             }
         }
     }
+
     var renderedGridColumns: Int = 4
-    /// Pointer position when arrow-key navigation last moved the selection. While the pointer stays there,
-    /// tiles scrolling underneath it don't light up their hover state (no flashing).
     @ObservationIgnored var hoverFrozenAt: NSPoint?
-    /// Shared so the lifted tile can be drawn at window level (above sidebar/inspector), not clipped by the grid.
     let drag = GridDragController()
+    let hoverController = AnimatedHoverController()
+    /// Per-window grid frame lookup (replaces static global `TileFrames`).
+    @ObservationIgnored var gridVisibleFrameProvider: ((String) -> CGRect?)?
+    @ObservationIgnored var gridClipRectProvider: (() -> CGRect?)?
+    /// Wired by the window's scene host so menus and ⌘-clicks can open a new independent window.
+    @ObservationIgnored var openInNewWindow: ((WindowLaunchRequest) -> Void)?
     var lastSelectionPreservingTap: TimeInterval = 0
     var renamingAsset: AssetItem?
     var renamingDevice: StorageDevice?
     var libraryFolderEditor: LibraryFolderEditorRequest?
-    var customDeviceNames: [String: String] = [:] {
-        didSet { devicesVersion &+= 1 }
-    }
-    var collapsedDeviceIDs: Set<String> = []
-    var isSidebarLibraryExpanded: Bool = true
-    var isSidebarSourcesExpanded: Bool = true
-    /// Preserves the sidebar scroll offset across sidebar hide/show toggles without triggering view rebuilds.
     @ObservationIgnored var sidebarScrollOffsetY: CGFloat = 0
-    var expandedFolderPaths: Set<String> = []
-    var libraryFolders: [LibraryFolder] = [] {
-        didSet {
-            libraryFoldersCountVersion &+= 1
-            invalidateFilteredLibraryFolders()
-        }
-    }
-    var libraryTopLevelOrder: [String] = BuiltInLibraryKind.allCases.map {
-        LibrarySidebarItemID.builtIn($0).persistenceKey
-    }
-    var builtInCustomNames: [String: String] = [:]
-    var hiddenBuiltIns: Set<String> = []
-    var expandedLibraryFolderIDs: Set<UUID> = []
-    @ObservationIgnored var draggingLibraryItemKey: String?
-    var customOrderByView: [String: [String]] = [:] {
-        didSet { invalidateFilteredCustomOrder() }
-    }
-    var customNamesByPath: [String: String] = [:] {
-        didSet { invalidateFilteredCustomNames() }
-    }
+
+    // MARK: - Per-Window Filtered List Pointer & Cache Types
 
     struct FilteredCacheKey: Hashable {
         let dataVersion: Int
@@ -467,136 +725,48 @@ final class LibraryStore {
         let items: [AssetItem]
     }
 
-    // Saved results, so the sorted list and lookups aren't rebuilt on every read or folder switch.
-    // `dataVersion` bumps only when underlying asset/folder/order data mutates; switching sidebar
-    // folders restores a cached `listVersion` so both `filteredAssets` and `GridDragController`'s
-    // layout LRU hit in O(1) with zero main-thread re-sort or re-layout.
-    @ObservationIgnored var dataVersion = 0
-    @ObservationIgnored var nextListVersionID = 1
     @ObservationIgnored var listVersion = 0
-    @ObservationIgnored var filteredCacheLRU: [FilteredCacheEntry] = []
-    @ObservationIgnored var columnMemoryVersion = 0
-    @ObservationIgnored var mosaicRolesVersion = 0
     @ObservationIgnored var cachedListVersion = -1
     @ObservationIgnored var cachedList: [AssetItem] = []
-    @ObservationIgnored var assetsVersion = 0
-    @ObservationIgnored var allAssetsContentVersion = 0
-    @ObservationIgnored var trashedContentVersion = 0
-    @ObservationIgnored var rootsContentVersion = 0
-    @ObservationIgnored var lookupAllAssetsVersion = -1
-    @ObservationIgnored var lookupCountsVersion: (Int, Int, Int) = (-1, -1, -1)
-    @ObservationIgnored var cachedByID: [String: AssetItem] = [:]
-    @ObservationIgnored var cachedAssetsByRoot: [UUID: [AssetItem]] = [:]
-    @ObservationIgnored var cachedAssetsByParentFolder: [String: [AssetItem]] = [:]
-    @ObservationIgnored var cachedCountByRoot: [UUID: Int] = [:]
-    @ObservationIgnored var cachedCountByFolder: [String: Int] = [:]
-    @ObservationIgnored var cachedTrashedCount = 0
-    @ObservationIgnored var favoriteCountVersion = 0
-    @ObservationIgnored var cachedFavoriteCountKey: (Int, Int) = (-1, -1)
-    @ObservationIgnored var cachedFavoriteCount = 0
-    @ObservationIgnored var libraryFoldersCountVersion = 0
-    @ObservationIgnored var cachedLibraryFolderCountsKey: (Int, Int) = (-1, -1)
-    @ObservationIgnored var cachedLibraryFolderCounts: [UUID: Int] = [:]
-    @ObservationIgnored var boardFileMetaByKey: [String: [String: BoardFileMeta]] = [:]
-    @ObservationIgnored var didCompleteSmallCopyPrep = false
-    @ObservationIgnored var volumeRefreshTask: Task<Void, Never>?
-    @ObservationIgnored var devicesVersion = 0
-    @ObservationIgnored var cachedDevicesVersion = -1
-    @ObservationIgnored var cachedDevices: [StorageDevice] = []
+
+    func invalidateLocalFilteredList() {
+        listVersion = core.allocateListVersion()
+        cachedListVersion = -1
+    }
 
     func rebuildLookupsIfNeeded() {
-        _ = allAssets // keep screens that read the lookups updating when files change
-        _ = trashedPaths
-        if lookupAllAssetsVersion != allAssetsContentVersion {
-            var byID: [String: AssetItem] = [:]
-            var byRoot: [UUID: [AssetItem]] = [:]
-            var byParent: [String: [AssetItem]] = [:]
-            byID.reserveCapacity(allAssets.count)
-            byRoot.reserveCapacity(roots.count)
-            for item in allAssets {
-                let path = item.id
-                byID[path] = item
-                byRoot[item.rootID, default: []].append(item)
-                if let slash = path.lastIndex(of: "/"), slash > path.startIndex {
-                    let parent = String(path[..<slash])
-                    byParent[parent, default: []].append(item)
-                }
-            }
-            cachedByID = byID
-            cachedAssetsByRoot = byRoot
-            cachedAssetsByParentFolder = byParent
-            lookupAllAssetsVersion = allAssetsContentVersion
-        }
-
-        let countsKey = (allAssetsContentVersion, trashedContentVersion, rootsContentVersion)
-        guard lookupCountsVersion != countsKey else { return }
-
-        var counts: [UUID: Int] = [:]
-        counts.reserveCapacity(cachedAssetsByRoot.count)
-        for (rootID, items) in cachedAssetsByRoot where !items.isEmpty {
-            counts[rootID] = items.count
-        }
-
-        var trashedCountTotal = 0
-        var trashedByParent: [String: Int] = [:]
-        if !trashedPaths.isEmpty {
-            for path in trashedPaths {
-                guard let item = cachedByID[path] else { continue }
-                trashedCountTotal += 1
-                let next = (counts[item.rootID] ?? 0) - 1
-                if next > 0 {
-                    counts[item.rootID] = next
-                } else {
-                    counts.removeValue(forKey: item.rootID)
-                }
-                if let slash = path.lastIndex(of: "/"), slash > path.startIndex {
-                    let parent = String(path[..<slash])
-                    trashedByParent[parent, default: 0] += 1
-                }
-            }
-        }
-
-        var rootPathByID: [UUID: String] = [:]
-        var rootPrefixByID: [UUID: String] = [:]
-        for root in roots {
-            let norm = StorageDeviceResolver.normalizePath(root.path)
-            rootPathByID[root.id] = norm
-            rootPrefixByID[root.id] = norm + "/"
-        }
-
-        // Propagate active direct parent folder counts up ancestor chains once per unique folder.
-        var folderCounts: [String: Int] = [:]
-        for (parent, items) in cachedAssetsByParentFolder {
-            let activeCount = items.count - (trashedByParent[parent] ?? 0)
-            guard activeCount > 0,
-                  let rootID = items.first?.rootID,
-                  let rootPath = rootPathByID[rootID],
-                  let rootPrefix = rootPrefixByID[rootID] else { continue }
-            var cursor = parent[...]
-            var guardDepth = 0
-            while guardDepth < 64 {
-                if cursor == rootPath[...] { break }
-                if !cursor.hasPrefix(rootPrefix) { break }
-                folderCounts[String(cursor), default: 0] += activeCount
-                guard let slash = cursor.lastIndex(of: "/"), slash > cursor.startIndex else { break }
-                cursor = cursor[..<slash]
-                guardDepth += 1
-            }
-        }
-
-        cachedCountByRoot = counts
-        cachedCountByFolder = folderCounts
-        cachedTrashedCount = trashedCountTotal
-        lookupCountsVersion = countsKey
+        core.rebuildLookupsIfNeeded()
     }
+
+    func updateVisiblePreheat(visible: [AssetItem], ahead: [AssetItem]) {
+        core.updateVisiblePreheat(sessionID: sessionID, visible: visible, ahead: ahead)
+    }
+
+    // MARK: - Per-Window Toast & Size Step
+
     var activeToast: ToastNotice?
-    var orderSaveTask: Task<Void, Never>?
     var toastUndoAction: (@MainActor () -> Void)?
     var toastDismissTask: Task<Void, Never>?
+
     /// Discrete thumbnail size step (1 = 8 columns smallest ... 7 = 2 columns largest).
-    var gridSizeStep: Double = 5
+    var gridSizeStep: Double = 5 {
+        didSet {
+            guard oldValue != gridSizeStep, !isApplyingViewSettings else { return }
+            hasLocalViewSettingsOverride = true
+            if !isSizeSliderDragging {
+                saveViewSettings(gridSizeStep: gridSizeStep)
+            }
+        }
+    }
     /// True while the size slider is held: the grid rearranges only when it pauses or is let go.
-    var isSizeSliderDragging = false
+    var isSizeSliderDragging = false {
+        didSet {
+            if oldValue == true && !isSizeSliderDragging && !isApplyingViewSettings {
+                hasLocalViewSettingsOverride = true
+                saveViewSettings(gridSizeStep: gridSizeStep)
+            }
+        }
+    }
 
     func showToast(
         _ message: String,
@@ -655,85 +825,63 @@ final class LibraryStore {
         min(max(9 - Int(gridSizeStep.rounded()), 2), 8)
     }
 
-    @ObservationIgnored let catalog: CatalogStore
-    @ObservationIgnored nonisolated(unsafe) var volumeObservers: [NSObjectProtocol] = []
-    @ObservationIgnored nonisolated(unsafe) var appActiveObserver: NSObjectProtocol?
-    @ObservationIgnored nonisolated(unsafe) var localFolderWatcher: LocalFolderWatcher?
-    @ObservationIgnored nonisolated(unsafe) var memoryPressureSource: DispatchSourceMemoryPressure?
-    @ObservationIgnored var isMonitoringEnabled = false
-
     func handleMemoryPressure(critical: Bool) {
-        if critical {
-            filteredCacheLRU.removeAll(keepingCapacity: false)
-        } else {
-            let activeKey = FilteredCacheKey(
-                dataVersion: dataVersion,
-                viewKey: currentViewKey,
-                sortOrder: sortOrder,
-                searchQuery: ""
-            )
-            if let current = filteredCacheLRU.first(where: { $0.key == activeKey }) {
-                filteredCacheLRU = [current]
-            } else {
-                filteredCacheLRU.removeAll(keepingCapacity: false)
-            }
-        }
+        core.handleMemoryPressure(critical: critical)
     }
 
-    init(catalog: CatalogStore = CatalogStore(), startMonitoring: Bool = true) {
-        self.catalog = catalog
-        self.catalog.onWriteError = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.showToast("Couldn't save changes to catalog", icon: "exclamationmark.triangle", isError: true)
-            }
-        }
+    // MARK: - Initializers & Teardown
 
-        let pressureSource = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
-        pressureSource.setEventHandler { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, let source = self.memoryPressureSource else { return }
-                self.handleMemoryPressure(critical: source.data.contains(.critical))
-            }
-        }
-        pressureSource.resume()
-        self.memoryPressureSource = pressureSource
+    /// Primary initializer: binds a new independent window session to a shared `LibraryCore`.
+    init(core: LibraryCore, launchRequest: WindowLaunchRequest? = nil) {
+        self.core = core
+        self.sidebarWidth = core.defaultSidebarWidth
+        self.inspectorWidth = core.defaultInspectorWidth
+        self.listVersion = core.allocateListVersion()
 
         isApplyingViewSettings = true
-        loadPersistedState()
+        self.sortOrder = core.defaultSortOrder
+        if let requestedSelection = launchRequest?.selection {
+            self.selection = requestedSelection
+        }
         isApplyingViewSettings = false
+
         applyViewSettings()
-        guard startMonitoring else { return }
-        isMonitoringEnabled = true
-        setupVolumeMonitoring()
-        setupLocalFolderWatcher()
-        // Start decoding the first screenful of saved SSD thumbnails into RAM immediately, and warm
-        // ~112px micro-thumbnails for the entire library in the background (100% local SSD, zero NAS reads)
-        // so even rapid scrollbar drags never show a wall of placeholders.
-        let initialPreheat = Array(filteredAssets.prefix(40))
-        if !initialPreheat.isEmpty {
-            Task.detached(priority: .userInitiated) {
-                await ThumbnailCache.shared.preheatSmallThumbnails(for: initialPreheat, highPriority: true)
-            }
+        resolveFilteredListVersion()
+
+        if let openID = launchRequest?.openAssetID {
+            self.selectedAssetID = openID
+            self.lightboxAssetID = openID
         }
-        warmMicroThumbnails()
-        Task { await refreshAll() }
-        startBoardSync()
+
+        core.registerSession(self)
     }
 
-    deinit {
-        memoryPressureSource?.cancel()
-        memoryPressureSource = nil
-        boardTimer?.invalidate()
-        localFolderWatcher?.stop()
-        for obs in volumeObservers {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
-        }
-        if let appActiveObserver {
-            NotificationCenter.default.removeObserver(appActiveObserver)
-        }
+    /// Backwards-compatible standalone initializer (used by all unit tests and isolated fixtures).
+    convenience init(catalog: CatalogStore = CatalogStore(), startMonitoring: Bool = true) {
+        let isolatedCore = LibraryCore(catalog: catalog, startMonitoring: startMonitoring)
+        self.init(core: isolatedCore, launchRequest: nil)
     }
 
-    static let libraryFolderViewPrefix = "libfolder:"
+    /// Releases per-window tasks, timers, and registrations when a window closes.
+    func closeSession() {
+        selectionPreloadTask?.cancel()
+        selectionPreloadTask = nil
+        heroPreloadTask?.cancel()
+        heroPreloadTask = nil
+        pendingOpenWaitTask?.cancel()
+        pendingOpenWaitTask = nil
+        previewWidthTask?.cancel()
+        previewWidthTask = nil
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        hoverController.hoverChanged(to: nil)
+        if core.dragCoordinator.activeDrag?.sourceSessionID == sessionID {
+            core.dragCoordinator.finishDrag(accepted: false)
+        }
+        drag.endDrag()
+        endHeroZoomNow()
+        core.unregisterSession(self)
+    }
 
     var currentViewKey: String {
         switch selection {
@@ -748,45 +896,5 @@ final class LibraryStore {
         case .root(let id): return "root:\(id.uuidString)"
         case .folder(let url, _): return "folder:\(url.path)"
         }
-    }
-
-    // MARK: - Board sync, Masonry column memory, and Mosaic role state
-
-    /// When each kind of arrangement was last changed, per view, by this Mac or adopted from another.
-    @ObservationIgnored var boardStamps: [String: [String: BoardStamp]] = [:]
-    @ObservationIgnored var boardWriteTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored var boardReadInFlight = false
-    @ObservationIgnored var boardSyncPending = false
-    @ObservationIgnored nonisolated(unsafe) var boardTimer: Timer?
-    /// Newest time seen, so a Mac whose clock runs behind still stamps its changes as newer.
-    @ObservationIgnored var boardClock: Double = 0
-    /// Views whose `.board` write failed (e.g. NAS offline) so they retry automatically once the NAS reconnects.
-    @ObservationIgnored var dirtyBoardKeys: Set<String> = []
-
-    /// This Mac's file name in every `.board` folder, made once and kept.
-    @ObservationIgnored let boardFileName: String = {
-        let defaultsKey = "AssetManager.BoardMacID.v1"
-        if let saved = UserDefaults.standard.string(forKey: defaultsKey) { return "mac-\(saved).json" }
-        let made = String(UUID().uuidString.prefix(8)).lowercased()
-        UserDefaults.standard.set(made, forKey: defaultsKey)
-        return "mac-\(made).json"
-    }()
-
-    // MARK: Remembered Masonry columns
-
-    /// Masonry with Custom sort remembers each picture's column (per view and column count), so moving
-    /// a picture only changes the column it left and the one it joined; shortest-column-first alone
-    /// reshuffled whole columns after every move. New pictures go in the shorter nearest column. Another
-    /// column count deals pictures out afresh; Tidy Columns forgets the memory for this view.
-    var columnMemory: [String: [String: Int]] = [:] {
-        didSet { columnMemoryVersion &+= 1 }
-    }
-
-    // MARK: Mosaic sizes chosen with − and +
-
-    /// Mosaic: sizes chosen with the card's − and + buttons (0 small, 1 medium, 2 big), per view like the
-    /// custom order. The size stays with the picture wherever it's moved.
-    var mosaicRoles: [String: [String: Int]] = [:] {
-        didSet { mosaicRolesVersion &+= 1 }
     }
 }

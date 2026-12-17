@@ -48,7 +48,7 @@ extension LibraryStore {
                 }
             }
 
-            if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            if let window = self.hostWindow ?? NSApp.keyWindow ?? NSApp.mainWindow {
                 panel.beginSheetModal(for: window, completionHandler: completion)
             } else {
                 panel.begin(completionHandler: completion)
@@ -234,15 +234,39 @@ extension LibraryStore {
         roots.removeAll { $0.id == root.id }
         subfoldersByRoot.removeValue(forKey: root.id)
         allAssets.removeAll { $0.rootID == root.id }
-        if let sel = selectedAssetID, removedIDs.contains(sel) {
-            selectedAssetID = nil
-        }
-        if let lb = lightboxAssetID, removedIDs.contains(lb) {
-            endHeroZoomNow()
-            lightboxAssetID = nil
-        }
-        if shouldResetSelection {
-            selection = .allAssets
+        core.forEachSession { session in
+            let remainingSel = session.selectedAssetIDs.subtracting(removedIDs)
+            if remainingSel.isEmpty {
+                session.clearSelection()
+            } else if remainingSel != session.selectedAssetIDs {
+                session.isUpdatingSelectionSet = true
+                session.selectedAssetIDs = remainingSel
+                if let primary = session.selectedAssetID, removedIDs.contains(primary) {
+                    session.selectedAssetID = remainingSel.first
+                }
+                if let anchor = session.selectionAnchorID, removedIDs.contains(anchor) {
+                    session.selectionAnchorID = session.selectedAssetID
+                }
+                session.isUpdatingSelectionSet = false
+            }
+            if let lb = session.lightboxAssetID, removedIDs.contains(lb) {
+                session.endHeroZoomNow()
+                session.lightboxAssetID = nil
+            }
+            let resetSession: Bool
+            switch session.selection {
+            case .root(let id) where id == root.id:
+                resetSession = true
+            case .folder(_, let rootID) where rootID == root.id:
+                resetSession = true
+            case .device(let devID) where devID == removedDeviceID && remainingOnSameDevice.isEmpty:
+                resetSession = true
+            default:
+                resetSession = false
+            }
+            if resetSession {
+                session.selection = .allAssets
+            }
         }
         persistRoots()
         catalog.saveAssets([], forRootIDs: [root.id], subfolders: subfoldersByRoot)

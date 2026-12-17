@@ -288,4 +288,23 @@ enum GridMotion {
     private static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     /// A column change's scale and crossfade: quick and calm, no overshoot (iPhone Photos' is about 0.3s).
     static let crossfade = Animation.spring(response: 0.34, dampingFraction: 1)
+
+    /// Emil Kowalski strong ease-out (140ms) for sidebar target highlights, destination outlines,
+    /// and bottom-center drop action pills. Instantaneous / fade-only under Reduce Motion.
+    static var dragHighlight: Animation {
+        reduceMotion ? .easeOut(duration: 0.10) : .timingCurve(0.23, 1, 0.32, 1, duration: 0.14)
+    }
+
+    /// Card pickup elevation (180ms strong ease-out). Disabled under Reduce Motion.
+    static var dragPickup: Animation? {
+        reduceMotion ? nil : .timingCurve(0.23, 1, 0.32, 1, duration: 0.18)
+    }
+
+    /// Calm 160ms arrival fade when dropped items appear in a destination window.
+    static var dropArrival: Animation {
+        reduceMotion ? .easeOut(duration: 0.10) : .timingCurve(0.23, 1, 0.32, 1, duration: 0.16)
+    }
+
+    /// Spring-loaded hover dwell before expanding a collapsed sidebar folder (macOS standard).
+    static let springLoadDwellMilliseconds: Int = 650
 }

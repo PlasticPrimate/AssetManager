@@ -152,11 +152,12 @@ extension LibraryStore {
         )
         if !inputs.isEmpty {
             let previous = trashFingerprintTask
-            trashFingerprintTask = Task { @MainActor [weak self] in
+            let sharedCore = core
+            trashFingerprintTask = Task { @MainActor [weak sharedCore] in
                 await previous?.value
                 for (id, url, st) in inputs {
                     guard !Task.isCancelled else { break }
-                    guard self?.trashedSnapshotsByPath[id]?.contentHash == pending else { continue }
+                    guard sharedCore?.trashedSnapshotsByPath[id]?.contentHash == pending else { continue }
                     let snapshot = await Task.detached(priority: .utility) { () -> TrashFileSnapshot? in
                         if skipNetworkReadOnly,
                            (try? url.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) == false {
@@ -165,26 +166,33 @@ extension LibraryStore {
                         return TrashFileSnapshot.capture(at: url, initial: st)
                     }.value
                     guard !Task.isCancelled else { break }
-                    guard self?.trashedSnapshotsByPath[id]?.contentHash == pending else { continue }
-                    self?.trashedSnapshotsByPath[id] = snapshot
-                    self?.catalog.upsertTrashedPath(id, snapshot: snapshot)
-                    self?.onTrashSnapshotPersisted?(id)
+                    guard sharedCore?.trashedSnapshotsByPath[id]?.contentHash == pending else { continue }
+                    sharedCore?.trashedSnapshotsByPath[id] = snapshot
+                    sharedCore?.catalog.upsertTrashedPath(id, snapshot: snapshot)
+                    sharedCore?.onTrashSnapshotPersisted?(id)
                 }
             }
         }
 
-        // Clear trashed items from active selection / Lightbox.
-        let remaining = selectedAssetIDs.subtracting(addedIDs)
-        if remaining.isEmpty {
-            clearSelection()
-        } else {
-            selectedAssetIDs = remaining
-            if let primary = selectedAssetID, addedIDs.contains(primary) {
-                selectedAssetID = remaining.first
+        // Clear trashed items from active selection / Lightbox across every open window.
+        core.forEachSession { session in
+            let remaining = session.selectedAssetIDs.subtracting(addedIDs)
+            if remaining.isEmpty {
+                session.clearSelection()
+            } else if remaining != session.selectedAssetIDs {
+                session.isUpdatingSelectionSet = true
+                session.selectedAssetIDs = remaining
+                if let primary = session.selectedAssetID, addedIDs.contains(primary) {
+                    session.selectedAssetID = remaining.first
+                }
+                if let anchor = session.selectionAnchorID, addedIDs.contains(anchor) {
+                    session.selectionAnchorID = session.selectedAssetID
+                }
+                session.isUpdatingSelectionSet = false
             }
-        }
-        if let activeLB = lightboxAssetID, addedIDs.contains(activeLB) {
-            closeLightbox()
+            if let activeLB = session.lightboxAssetID, addedIDs.contains(activeLB) {
+                session.closeLightbox()
+            }
         }
 
         let label = fresh.count == 1 ? "Moved to Trash" : "Moved \(fresh.count) items to Trash"
@@ -213,10 +221,24 @@ extension LibraryStore {
         trashedPaths.subtract(ids)
         for id in ids { trashedSnapshotsByPath.removeValue(forKey: id) }
         catalog.removeTrashedPaths(Array(ids))
-        let remaining = selectedAssetIDs.subtracting(ids)
-        if remaining.isEmpty { clearSelection() } else { selectedAssetIDs = remaining }
-        if let activeLB = lightboxAssetID, ids.contains(activeLB) {
-            closeLightbox()
+        core.forEachSession { session in
+            let remaining = session.selectedAssetIDs.subtracting(ids)
+            if remaining.isEmpty {
+                session.clearSelection()
+            } else if remaining != session.selectedAssetIDs {
+                session.isUpdatingSelectionSet = true
+                session.selectedAssetIDs = remaining
+                if let primary = session.selectedAssetID, ids.contains(primary) {
+                    session.selectedAssetID = remaining.first
+                }
+                if let anchor = session.selectionAnchorID, ids.contains(anchor) {
+                    session.selectionAnchorID = session.selectedAssetID
+                }
+                session.isUpdatingSelectionSet = false
+            }
+            if let activeLB = session.lightboxAssetID, ids.contains(activeLB) {
+                session.closeLightbox()
+            }
         }
         showToast(
             ids.count == 1 ? "Restored from Trash" : "Restored \(ids.count) items",
@@ -247,11 +269,19 @@ extension LibraryStore {
             return
         }
         isRestoringAllTrash = true
-        Task { @MainActor [weak self] in
+        let sharedCore = core
+        Task { @MainActor [weak sharedCore] in
             try? await Task.sleep(for: .milliseconds(230))
-            guard let self else { return }
-            self.restoreAllTrash()
-            self.isRestoringAllTrash = false
+            guard let sharedCore else { return }
+            defer { sharedCore.isRestoringAllTrash = false }
+            if let driver = sharedCore.preferredToastSession ?? sharedCore.activeSessions.first {
+                driver.restoreAllTrash()
+            } else if !sharedCore.trashedPaths.isEmpty {
+                let ids = Array(sharedCore.trashedPaths)
+                sharedCore.trashedPaths.removeAll()
+                sharedCore.trashedSnapshotsByPath.removeAll()
+                sharedCore.catalog.removeTrashedPaths(ids)
+            }
         }
     }
 
@@ -481,6 +511,12 @@ extension LibraryStore {
         confirmed plan: TrashPreflightSummary,
         liveVolumeIsLocalOverride: Bool?? = nil
     ) async -> EmptyTrashResult {
+        guard !core.isEmptyingTrash else {
+            return EmptyTrashResult(localRemoved: 0, nasRemoved: 0, nasSkippedReadOnly: plan.nasSkippedReadOnlyItems.count, refusedForSafety: plan.refusedCount, failed: 0)
+        }
+        core.isEmptyingTrash = true
+        defer { core.isEmptyingTrash = false }
+
         let approvedNAS = Set(plan.nasItems.map(\.id))
         let candidates = (plan.localItems + plan.nasItems).filter {
             trashedPaths.contains($0.id) && plan.verifiedSnapshots[$0.id] == trashedSnapshotsByPath[$0.id]
@@ -576,10 +612,24 @@ extension LibraryStore {
             allAssets.removeAll { outcome.removedIDs.contains($0.id) }
             catalog.deleteAssets(paths: removedList)
 
-            let remainingSel = selectedAssetIDs.subtracting(outcome.removedIDs)
-            if remainingSel.isEmpty { clearSelection() } else { selectedAssetIDs = remainingSel }
-            if let activeLB = lightboxAssetID, outcome.removedIDs.contains(activeLB) {
-                closeLightbox()
+            core.forEachSession { session in
+                let remainingSel = session.selectedAssetIDs.subtracting(outcome.removedIDs)
+                if remainingSel.isEmpty {
+                    session.clearSelection()
+                } else if remainingSel != session.selectedAssetIDs {
+                    session.isUpdatingSelectionSet = true
+                    session.selectedAssetIDs = remainingSel
+                    if let primary = session.selectedAssetID, outcome.removedIDs.contains(primary) {
+                        session.selectedAssetID = remainingSel.first
+                    }
+                    if let anchor = session.selectionAnchorID, outcome.removedIDs.contains(anchor) {
+                        session.selectionAnchorID = session.selectedAssetID
+                    }
+                    session.isUpdatingSelectionSet = false
+                }
+                if let activeLB = session.lightboxAssetID, outcome.removedIDs.contains(activeLB) {
+                    session.closeLightbox()
+                }
             }
         }
 

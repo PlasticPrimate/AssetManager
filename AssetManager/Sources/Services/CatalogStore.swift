@@ -5,6 +5,13 @@ import SQLite3
 struct StoredViewSettings: Codable, Sendable, Equatable {
     var mode: String
     var sort: String
+    var gridSizeStep: Double? = nil
+
+    init(mode: String, sort: String, gridSizeStep: Double? = nil) {
+        self.mode = mode
+        self.sort = sort
+        self.gridSizeStep = gridSizeStep
+    }
 }
 
 struct TrashedAssetRecord: Sendable, Equatable {

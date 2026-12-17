@@ -97,6 +97,8 @@ final class PDFReaderController {
     var isFirstPageReady: Bool = false
     var hasOutline: Bool { !outlineItems.isEmpty }
 
+    @ObservationIgnored let readerID = UUID()
+    @ObservationIgnored private weak var activePreloadCache: PDFPreloadCache?
     @ObservationIgnored let viewModeFrameBox = StudioDropdownFrameBox()
     @ObservationIgnored var onRelativeZoomChanged: ((Double) -> Void)?
     @ObservationIgnored weak var pdfView: AssetPDFView?
@@ -193,22 +195,25 @@ final class PDFReaderController {
         animateSidebarOpen: Bool,
         preloadCache: PDFPreloadCache
     ) {
-        self.document = entry.document
-        self.pageCount = entry.pageCount
+        let isolatedDoc = preloadCache.checkoutDocument(for: entry, readerID: readerID)
+        let activeBytes = preloadCache.activeSourceData(for: entry.assetID) ?? entry.sourceData
+        self.activePreloadCache = preloadCache
+        self.document = isolatedDoc
+        self.pageCount = isolatedDoc.pageCount
         self.currentPageIndex = 0
         self.documentTitle = entry.title
         self.documentAuthor = entry.author
         self.currentPageSizePoints = entry.firstPageSizePoints
         self.outlineItems = entry.outlineItems
         if self.sidebarTab == .outline && self.outlineItems.isEmpty { self.sidebarTab = .thumbnails }
-        self.thumbnailSlots = (0..<entry.pageCount).map { idx in
+        self.thumbnailSlots = (0..<isolatedDoc.pageCount).map { idx in
             PDFThumbnailSlot(image: entry.thumbnails[idx])
         }
         for (pageIndex, thumb) in entry.thumbnails {
             self.thumbnailCache.setObject(thumb, forKey: self.thumbnailCacheKey(for: pageIndex))
         }
         if !self.hasUserToggledSidebar {
-            let shouldShow = entry.pageCount > 1
+            let shouldShow = isolatedDoc.pageCount > 1
             if self.isSidebarVisible != shouldShow {
                 self.setSidebarVisible(shouldShow, animated: shouldShow ? animateSidebarOpen : false)
             }
@@ -233,13 +238,13 @@ final class PDFReaderController {
         let initialFullPx = computeTargetFullLongEdgePx(in: pdfView)
         let cacheWorker = PDFPageCache(
             url: entry.url,
-            sourceData: entry.sourceData,
-            pageCount: entry.pageCount,
+            sourceData: activeBytes,
+            pageCount: isolatedDoc.pageCount,
             initialFullLongEdgePx: initialFullPx
         )
         for (pageIndex, thumb) in entry.thumbnails {
             if let cg = thumb.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                let rot = entry.document.page(at: pageIndex)?.rotation ?? 0
+                let rot = isolatedDoc.page(at: pageIndex)?.rotation ?? 0
                 cacheWorker.seedPreview(pageIndex: pageIndex, image: cg, rotation: rot)
             }
         }
@@ -256,32 +261,31 @@ final class PDFReaderController {
                 if pageIndex >= 0 && pageIndex < self.thumbnailSlots.count {
                     self.thumbnailSlots[pageIndex].image = thumbImg
                 }
-                if pageIndex < PDFPreloadCache.defaultSidebarWarmCount {
+                if !self.hasRotatedPage, pageIndex < PDFPreloadCache.defaultSidebarWarmCount {
                     preloadCache?.storeThumbnail(thumbImg, for: expectedID, pageIndex: pageIndex)
                 }
             }
             self.pdfView?.handleBackgroundPageReady(pageIndex: pageIndex)
         }
         self.pageCache = cacheWorker
-        if let pdfView, pdfView.document === entry.document {
-            pdfView.attachPageCache(cacheWorker, for: entry.document)
+        if let pdfView, pdfView.document === isolatedDoc {
+            pdfView.attachPageCache(cacheWorker, for: isolatedDoc)
         }
         cacheWorker.start()
 
         // If this entry came from a speculative grid preload (`sourceData == nil`), quietly read its
         // bytes once off-main (<= 128 MiB) and upgrade `cacheWorker` to the 3-worker in-memory pool.
-        if entry.sourceData == nil {
+        if activeBytes == nil {
             let fileURL = entry.url
             let maxBytes = PDFPageCache.maxActiveFileBytes
-            sourceDataUpgradeTask = Task { [weak self, weak cacheWorker, weak preloadCache, weak entry] in
+            sourceDataUpgradeTask = Task { [weak self, weak cacheWorker, weak preloadCache] in
                 let loaded = await Task.detached(priority: .userInitiated) { () -> Data? in
                     guard let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
                           size > 0, size <= maxBytes else { return nil }
                     return try? Data(contentsOf: fileURL)
                 }.value
                 guard let self, !Task.isCancelled, self.assetID == expectedID, let loaded else { return }
-                entry?.sourceData = loaded
-                preloadCache?.trimSourceDataExcept(assetID: expectedID)
+                preloadCache?.updateActiveSourceData(loaded, for: expectedID)
                 cacheWorker?.upgradeSourceData(loaded)
             }
         }
@@ -453,6 +457,10 @@ final class PDFReaderController {
     }
 
     private func clearDocumentState() {
+        if let prevID = assetID {
+            activePreloadCache?.releaseDocument(assetID: prevID, readerID: readerID, wasMutated: hasRotatedPage)
+        }
+        activePreloadCache = nil
         firstPageReadyTask?.cancel(); firstPageReadyTask = nil
         sidebarWarmTask?.cancel(); sidebarWarmTask = nil
         thumbnailBumpTask?.cancel(); thumbnailBumpTask = nil
@@ -607,8 +615,11 @@ final class PDFReaderController {
                 }
             }
         }
-        // Evict mutated in-memory PDFDocument from preload cache so re-opening starts fresh/unrotated.
-        if let assetID { PDFPreloadCache.shared.remove(assetID: assetID) }
+        // Detach only if this reader owned the warm shared PDFDocument so other windows and future
+        // opens stay unrotated while preserving active source bytes.
+        if let assetID {
+            (activePreloadCache ?? PDFPreloadCache.shared).markReaderMutated(assetID: assetID, readerID: readerID)
+        }
         thumbnailRevision &+= 1
     }
 
@@ -881,7 +892,7 @@ final class PDFReaderController {
 
     func isPDFInputFocused() -> Bool {
         if isPageJumpEditing { return true }
-        return NSApp.keyWindow?.firstResponder is NSTextView
+        return (pdfView?.window ?? NSApp.keyWindow)?.firstResponder is NSTextView
     }
 
     static var pageJumpAnimation: Animation? {
@@ -1325,8 +1336,8 @@ final class PDFReaderController {
         // Fast 0ms path: reuse image already rendered by the isolated background page cache.
         if let ready = pageCache?.sidebarImage(pageIndex: pageIndex, rotation: rot) {
             thumbnailCache.setObject(ready, forKey: key)
-            if let assetID {
-                PDFPreloadCache.shared.storeThumbnail(ready, for: assetID, pageIndex: pageIndex)
+            if !hasRotatedPage, let assetID {
+                (activePreloadCache ?? PDFPreloadCache.shared).storeThumbnail(ready, for: assetID, pageIndex: pageIndex)
             }
             return ready
         }
@@ -1345,8 +1356,8 @@ final class PDFReaderController {
         }.value?.nsImage
         guard let rendered, assetID == expectedID else { return nil }
         thumbnailCache.setObject(rendered, forKey: key)
-        if let assetID {
-            PDFPreloadCache.shared.storeThumbnail(rendered, for: assetID, pageIndex: pageIndex)
+        if !hasRotatedPage, let assetID {
+            (activePreloadCache ?? PDFPreloadCache.shared).storeThumbnail(rendered, for: assetID, pageIndex: pageIndex)
         }
         return rendered
     }

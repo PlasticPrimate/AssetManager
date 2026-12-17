@@ -127,7 +127,7 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                 return true
             }
             // Never hijack keystrokes while typing in Search or Download Center text fields
-            if NSApp.keyWindow?.firstResponder is NSTextView {
+            if hostView?.window?.firstResponder is NSTextView {
                 return false
             }
             guard library.selection != .downloads && library.selection != .settings else { return false }

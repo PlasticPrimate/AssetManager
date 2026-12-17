@@ -172,6 +172,9 @@ extension LibraryStore {
     }
 
     func persistUIState() {
+        core.defaultSortOrder = sortOrder
+        core.defaultSidebarWidth = sidebarWidth
+        core.defaultInspectorWidth = inspectorWidth
         catalog.saveUIState(PersistedUIState(
             sortOrder: sortOrder.rawValue,
             sidebarWidth: Double(sidebarWidth),
@@ -212,8 +215,10 @@ extension LibraryStore {
             var expansionChanged = false
             var namesChanged = false
             for (oldID, newID) in migratedIDs {
-                if case .device(let currentID) = selection, currentID == oldID {
-                    selection = .device(newID)
+                core.forEachSession { session in
+                    if case .device(let currentID) = session.selection, currentID == oldID {
+                        session.selection = .device(newID)
+                    }
                 }
                 if collapsedDeviceIDs.remove(oldID) != nil {
                     collapsedDeviceIDs.insert(newID)

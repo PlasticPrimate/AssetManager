@@ -6,36 +6,10 @@ private final class ToolbarButtonFrames {
     var layout: CGRect = .zero
 }
 
-/// Scopes macOS full-screen and live-resize notifications to the main app window (ignoring AVPlayerView full-screen).
-private struct WindowLifecycleModifier: ViewModifier {
-    let library: LibraryStore
-
-    private static func isMainAppWindow(_ window: NSWindow?) -> Bool {
-        guard let window, !(window is NSPanel), window.sheetParent == nil else { return false }
-        let className = NSStringFromClass(type(of: window))
-        return !className.contains("AVFullScreen") && !className.contains("AVPlayer")
-    }
-
-    func body(content: Content) -> some View {
-        content
-            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { note in
-                if Self.isMainAppWindow(note.object as? NSWindow) { library.isWindowFullScreen = true }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { note in
-                if Self.isMainAppWindow(note.object as? NSWindow) { library.isWindowFullScreen = false }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willStartLiveResizeNotification)) { note in
-                if Self.isMainAppWindow(note.object as? NSWindow) { library.beginWindowLiveResize() }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndLiveResizeNotification)) { _ in
-                if library.isWindowLiveResizing { library.endWindowLiveResize() }
-            }
-    }
-}
-
 struct MainWindowView: View {
     @Bindable var library: LibraryStore
     @Bindable var downloads: DownloadManager
+    let windowRegistry: WindowRegistry
     /// Sort and Layout buttons' positions (global), read only when a menu opens (never invalidates body on resize).
     @ViewState private var buttonFrames = ToolbarButtonFrames()
 
@@ -86,7 +60,7 @@ struct MainWindowView: View {
         .animation(.easeOut(duration: 0.18), value: library.isSidebarVisible)
         .preferredColorScheme(.dark)
         .background(WindowChromeConfigurator(topBarHeight: 48))
-        .modifier(WindowLifecycleModifier(library: library))
+        .background(WindowHostBridge(library: library, registry: windowRegistry))
         .background(KeyboardNavigationMonitor(library: library))
         .background {
             Group {
@@ -103,15 +77,6 @@ struct MainWindowView: View {
         }
         .sheet(item: $library.libraryFolderEditor) { request in
             LibraryFolderEditorSheet(request: request, library: library)
-        }
-        .onAppear {
-            let store = library
-            downloads.onDownloadCompleted = { [weak store] folder in
-                Task { @MainActor in
-                    await store?.refresh(containing: folder)
-                    store?.showToast("Download saved to library", icon: "arrow.down.circle.fill")
-                }
-            }
         }
     }
 

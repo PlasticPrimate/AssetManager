@@ -331,6 +331,12 @@ struct SidebarView: View {
                 }
             )
             .contextMenu {
+                if let openNew = library.openInNewWindow {
+                    Button("Open in New Window") {
+                        openNew(WindowLaunchRequest(selection: .device(device.id)))
+                    }
+                    Divider()
+                }
                 Button("Rename Device…") {
                     library.renamingDevice = device
                 }
@@ -366,6 +372,12 @@ struct SidebarView: View {
                         }
                     )
                     .contextMenu {
+                        if let openNew = library.openInNewWindow {
+                            Button("Open in New Window") {
+                                openNew(WindowLaunchRequest(selection: .root(root.id)))
+                            }
+                            Divider()
+                        }
                         Button("Reveal in Finder") {
                             NSWorkspace.shared.open(root.url)
                         }
@@ -406,6 +418,12 @@ struct SidebarView: View {
                                     }
                                 )
                                 .contextMenu {
+                                    if let openNew = library.openInNewWindow {
+                                        Button("Open in New Window") {
+                                            openNew(WindowLaunchRequest(selection: .folder(folder.url, rootID: root.id)))
+                                        }
+                                        Divider()
+                                    }
                                     Button("Reveal in Finder") {
                                         NSWorkspace.shared.open(folder.url)
                                     }
@@ -460,7 +478,11 @@ private struct SidebarTreeRow: View {
             }
 
             Button {
-                library.selection = selectionTarget
+                if NSEvent.modifierFlags.contains(.command), let openNew = library.openInNewWindow {
+                    openNew(WindowLaunchRequest(selection: selectionTarget))
+                } else {
+                    library.selection = selectionTarget
+                }
             } label: {
                 HStack(spacing: 7) {
                     Image(systemName: icon)
@@ -517,6 +539,7 @@ private struct LibrarySidebarRowView: View {
 
     @ViewState private var isHovered: Bool = false
     @ViewState private var dropPlacement: LibraryStore.LibraryDropPlacement? = nil
+    @ViewState private var springLoadTask: Task<Void, Never>? = nil
 
     private var title: String {
         switch row.kind {
@@ -600,9 +623,15 @@ private struct LibrarySidebarRowView: View {
             }
 
             Button {
+                let target: SidebarSelection
                 switch row.kind {
-                case .builtIn(let kind): library.selection = kind.selection
-                case .folder(let folder): library.selection = .libraryFolder(folder.id)
+                case .builtIn(let kind): target = kind.selection
+                case .folder(let folder): target = .libraryFolder(folder.id)
+                }
+                if NSEvent.modifierFlags.contains(.command), let openNew = library.openInNewWindow {
+                    openNew(WindowLaunchRequest(selection: target))
+                } else {
+                    library.selection = target
                 }
             } label: {
                 HStack(spacing: showChevronSlot ? 7 : 8) {
@@ -646,9 +675,10 @@ private struct LibrarySidebarRowView: View {
         .overlay {
             if dropPlacement == .into {
                 RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                    .stroke(StudioTheme.accentFocus.opacity(0.65), lineWidth: 1.5)
+                    .stroke(StudioTheme.accentFocus.opacity(0.70), lineWidth: 1.5)
             }
         }
+        .animation(GridMotion.dragHighlight, value: dropPlacement)
         .overlay(alignment: .top) {
             if dropPlacement == .before {
                 Rectangle()
@@ -670,19 +700,34 @@ private struct LibrarySidebarRowView: View {
         .onHover { hovering in
             isHovered = hovering
         }
+        .onDisappear {
+            springLoadTask?.cancel()
+            springLoadTask = nil
+        }
         .onDrag {
             library.draggingLibraryItemKey = row.id
-            return NSItemProvider(item: row.id as NSString, typeIdentifier: UTType.librarySidebarItem.identifier)
+            let provider = NSItemProvider()
+            let payload = Data(row.id.utf8)
+            provider.registerDataRepresentation(
+                forTypeIdentifier: UTType.librarySidebarItem.identifier,
+                visibility: .ownProcess
+            ) { completion in
+                completion(payload, nil)
+                return nil
+            }
+            return provider
         }
         .onDrop(
             of: [.assetManagerID, .librarySidebarItem],
             delegate: LibraryRowDropDelegate(
                 targetKey: row.id,
                 targetKind: row.kind,
+                hasChildren: row.hasChildren,
                 acceptsAssetDrop: acceptsAssetDrop,
                 allowsNestDrop: allowsNestDrop,
                 library: library,
-                dropPlacement: $dropPlacement
+                dropPlacement: $dropPlacement,
+                springLoadTask: $springLoadTask
             )
         )
         .contextMenu {
@@ -694,6 +739,12 @@ private struct LibrarySidebarRowView: View {
     private var rowContextMenu: some View {
         switch row.kind {
         case .builtIn(let kind):
+            if let openNew = library.openInNewWindow {
+                Button("Open in New Window") {
+                    openNew(WindowLaunchRequest(selection: kind.selection))
+                }
+                Divider()
+            }
             Button("Rename…") {
                 library.libraryFolderEditor = LibraryFolderEditorRequest(mode: .renameBuiltIn(kind))
             }
@@ -738,6 +789,12 @@ private struct LibrarySidebarRowView: View {
             }
 
         case .folder(let folder):
+            if let openNew = library.openInNewWindow {
+                Button("Open in New Window") {
+                    openNew(WindowLaunchRequest(selection: .libraryFolder(folder.id)))
+                }
+                Divider()
+            }
             Button("New Subfolder…") {
                 library.libraryFolderEditor = LibraryFolderEditorRequest(
                     mode: .create(parentID: folder.id, initialAssetPath: nil)
@@ -780,14 +837,51 @@ private struct LibrarySidebarRowView: View {
 private struct LibraryRowDropDelegate: DropDelegate {
     let targetKey: String
     let targetKind: SidebarView.VisibleLibraryRow.Kind
+    let hasChildren: Bool
     let acceptsAssetDrop: Bool
     let allowsNestDrop: Bool
     let library: LibraryStore
     @Binding var dropPlacement: LibraryStore.LibraryDropPlacement?
+    @Binding var springLoadTask: Task<Void, Never>?
+
+    private var assetDestination: CrossWindowDropDestination? {
+        switch targetKind {
+        case .folder(let folder):
+            return .libraryFolder(id: folder.id, name: folder.name)
+        case .builtIn(.favorites):
+            return .favorites(title: library.builtInTitle(for: .favorites))
+        case .builtIn:
+            return nil
+        }
+    }
+
+    private func scheduleSpringLoadIfNeeded() {
+        guard hasChildren,
+              case .folder(let folder) = targetKind,
+              !library.isLibraryFolderExpanded(folder.id),
+              springLoadTask == nil else { return }
+        let folderID = folder.id
+        let store = library
+        springLoadTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(GridMotion.springLoadDwellMilliseconds))
+            guard !Task.isCancelled else { return }
+            if !store.isLibraryFolderExpanded(folderID) {
+                withAnimation(GridMotion.dragHighlight) {
+                    store.toggleLibraryFolderExpanded(folderID)
+                }
+            }
+        }
+    }
+
+    private func cancelSpringLoad() {
+        springLoadTask?.cancel()
+        springLoadTask = nil
+    }
 
     func validateDrop(info: DropInfo) -> Bool {
         if info.hasItemsConforming(to: [.assetManagerID]) {
-            return acceptsAssetDrop && library.drag.draggingID != nil
+            guard acceptsAssetDrop, let dest = assetDestination else { return false }
+            return library.core.dragCoordinator.resolve(destination: dest, in: library).isAllowed
         }
         if info.hasItemsConforming(to: [.librarySidebarItem]) {
             return library.draggingLibraryItemKey != nil
@@ -797,12 +891,22 @@ private struct LibraryRowDropDelegate: DropDelegate {
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
         if info.hasItemsConforming(to: [.assetManagerID]) {
-            guard acceptsAssetDrop, library.drag.draggingID != nil else {
+            guard acceptsAssetDrop, let dest = assetDestination else {
+                cancelSpringLoad()
                 dropPlacement = nil
                 return DropProposal(operation: .forbidden)
             }
+            let coordinator = library.core.dragCoordinator
+            let action = coordinator.resolve(destination: dest, in: library)
+            guard action.isAllowed else {
+                cancelSpringLoad()
+                dropPlacement = nil
+                return DropProposal(operation: .forbidden)
+            }
+            coordinator.noteHoveredWindow(library.sessionID)
             dropPlacement = .into
-            return DropProposal(operation: .copy)
+            scheduleSpringLoadIfNeeded()
+            return DropProposal(operation: action.dropOperation)
         }
 
         if info.hasItemsConforming(to: [.librarySidebarItem]),
@@ -811,38 +915,38 @@ private struct LibraryRowDropDelegate: DropDelegate {
             if let candidate,
                library.canMoveLibrarySidebarItem(key: draggedKey, targetKey: targetKey, placement: candidate) {
                 dropPlacement = candidate
+                if candidate == .into {
+                    scheduleSpringLoadIfNeeded()
+                } else {
+                    cancelSpringLoad()
+                }
                 return DropProposal(operation: .move)
             }
+            cancelSpringLoad()
             dropPlacement = nil
             return DropProposal(operation: .forbidden)
         }
 
+        cancelSpringLoad()
         dropPlacement = nil
         return DropProposal(operation: .forbidden)
     }
 
     func dropExited(info: DropInfo) {
+        cancelSpringLoad()
         dropPlacement = nil
+        library.core.dragCoordinator.clearHoveredWindow(library.sessionID)
     }
 
     func performDrop(info: DropInfo) -> Bool {
         let currentPlacement = dropPlacement
+        cancelSpringLoad()
         dropPlacement = nil
 
         if info.hasItemsConforming(to: [.assetManagerID]),
-           let assetID = library.drag.draggingID,
-           acceptsAssetDrop {
-            let carriedIDs = library.drag.draggedAssetIDs.isEmpty ? [assetID] : library.drag.draggedAssetIDs
-            library.drag.completeSidebarDrop()
-            switch targetKind {
-            case .folder(let folder):
-                library.addAssets(carriedIDs, toLibraryFolder: folder.id)
-            case .builtIn(.favorites):
-                library.addFavoritesByPaths(carriedIDs)
-            case .builtIn:
-                return false
-            }
-            return true
+           acceptsAssetDrop,
+           let dest = assetDestination {
+            return library.core.dragCoordinator.performDrop(destination: dest, in: library)
         }
 
         if info.hasItemsConforming(to: [.librarySidebarItem]),
@@ -1105,7 +1209,7 @@ private struct SidebarSearchBar: View {
     private func deactivateSearch() {
         isSearchFocused = false
         isSearchActive = false
-        NSApp.keyWindow?.makeFirstResponder(nil)
+        (library.hostWindow ?? NSApp.keyWindow)?.makeFirstResponder(nil)
     }
 }
 
@@ -1150,6 +1254,7 @@ private struct SidebarTrashButton: View {
     var body: some View {
         let count = library.trashedCount
         let isActive = library.selection == .trash
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         Button {
             library.selection = .trash
         } label: {
@@ -1162,8 +1267,8 @@ private struct SidebarTrashButton: View {
                         glyphSize: 16.5,
                         isDropTargeted: isDropTargeted
                     ))
-                    .scaleEffect(isDropTargeted ? 1.06 : 1.0)
-                    .animation(.easeOut(duration: 0.14), value: isDropTargeted)
+                    .scaleEffect(isDropTargeted && !reduceMotion ? 1.03 : 1.0)
+                    .animation(GridMotion.dragHighlight, value: isDropTargeted)
 
                 if count > 0 {
                     SidebarFooterIcon.badge(StudioTheme.textSecondary)
@@ -1173,29 +1278,47 @@ private struct SidebarTrashButton: View {
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
         .help(count > 0 ? "Trash (\(count) \(count == 1 ? "item" : "items"))" : "Trash")
-        .onDrop(of: [.assetManagerID], isTargeted: $isDropTargeted) { providers in
-            guard library.selection != .trash else { return false }
-            // Prefer the live multi-drag selection set if dragging from the grid.
-            if let dragged = library.drag.draggingID {
-                let ids: [String]
-                if library.selectedAssetIDs.count > 1 && library.selectedAssetIDs.contains(dragged) {
-                    ids = Array(library.selectedAssetIDs)
-                } else {
-                    ids = [dragged]
-                }
-                library.drag.endDrag()
-                library.moveToTrash(assetIDs: ids)
-                return true
-            }
-            guard let provider = providers.first else { return false }
-            provider.loadObject(ofClass: NSString.self) { obj, _ in
-                guard let id = obj as? String else { return }
-                Task { @MainActor in
-                    library.moveToTrash(assetIDs: [id])
-                }
-            }
-            return true
+        .onDrop(
+            of: [.assetManagerID],
+            delegate: SidebarTrashDropDelegate(library: library, isDropTargeted: $isDropTargeted)
+        )
+    }
+}
+
+@MainActor
+private struct SidebarTrashDropDelegate: DropDelegate {
+    let library: LibraryStore
+    @Binding var isDropTargeted: Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        guard info.hasItemsConforming(to: [.assetManagerID]) else { return false }
+        return library.core.dragCoordinator.resolve(destination: .trash, in: library).isAllowed
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard info.hasItemsConforming(to: [.assetManagerID]) else {
+            isDropTargeted = false
+            return DropProposal(operation: .forbidden)
         }
+        let coordinator = library.core.dragCoordinator
+        let action = coordinator.resolve(destination: .trash, in: library)
+        guard action.isAllowed else {
+            isDropTargeted = false
+            return DropProposal(operation: .forbidden)
+        }
+        coordinator.noteHoveredWindow(library.sessionID)
+        isDropTargeted = true
+        return DropProposal(operation: action.dropOperation)
+    }
+
+    func dropExited(info: DropInfo) {
+        isDropTargeted = false
+        library.core.dragCoordinator.clearHoveredWindow(library.sessionID)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isDropTargeted = false
+        return library.core.dragCoordinator.performDrop(destination: .trash, in: library)
     }
 }
 

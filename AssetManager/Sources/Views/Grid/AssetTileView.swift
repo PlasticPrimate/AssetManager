@@ -308,6 +308,7 @@ struct GridHoverOverlay: View {
                         // Hovered animated card: its live frames sit over the still card (one card at a time),
                         // with the selection ring and name bar redrawn on top when it's selected.
                         GridAnimatedFrameView(
+                            controller: library.hoverController,
                             id: target.id,
                             badge: item.badgeText,
                             name: isSelected ? library.displayName(for: item) : nil,
@@ -398,13 +399,13 @@ struct GridHoverOverlay: View {
         .allowsHitTesting(false)
         .onAppear {
             let drag = dragController
-            AnimatedHoverController.shared.isScrolling = { [weak drag] in drag?.isScrollingActively ?? false }
+            library.hoverController.isScrolling = { [weak drag] in drag?.isScrollingActively ?? false }
         }
         .onDisappear {
-            AnimatedHoverController.shared.hoverChanged(to: nil)
+            library.hoverController.hoverChanged(to: nil)
         }
         .onChange(of: hoverPlay, initial: true) { _, newTarget in
-            AnimatedHoverController.shared.hoverChanged(to: newTarget)
+            library.hoverController.hoverChanged(to: newTarget)
         }
     }
 }
@@ -434,6 +435,7 @@ struct CardFormatBadge: View {
 /// playback never re-evaluates `GridHoverOverlay` or `GridContent`. Draws nothing until the first
 /// frame is decoded (the still card shows through) and again once playback stops.
 struct GridAnimatedFrameView: View {
+    let controller: AnimatedHoverController
     let id: String
     let badge: String?
     /// Set only for a selected card, whose own name bar and ring would otherwise be covered.
@@ -442,7 +444,6 @@ struct GridAnimatedFrameView: View {
     let nameTrailing: CGFloat
 
     var body: some View {
-        let controller = AnimatedHoverController.shared
         if controller.playingID == id, let frame = controller.frame {
             ZStack(alignment: .topTrailing) {
                 // Opaque grid colour under each frame: see-through areas would otherwise show the still

@@ -183,7 +183,7 @@ struct DownloadCenterView: View {
         .onDisappear {
             library.dismissActiveDropdown = nil
         }
-        .onChange(of: downloads.focusURLInputTrigger) { _, _ in
+        .onChange(of: library.focusDownloadURLTrigger) { _, _ in
             focusedField = .url
         }
     }

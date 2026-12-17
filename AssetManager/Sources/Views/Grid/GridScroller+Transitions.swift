@@ -82,7 +82,7 @@ extension GridScroller {
         }
         if dir < 0 { aheadItems.reverse() } else { behindItems.reverse() }
         aheadItems.append(contentsOf: behindItems)
-        ThumbnailCache.shared.updateRollingSmallPreheat(visible: visibleItems, ahead: aheadItems)
+        library.updateVisiblePreheat(visible: visibleItems, ahead: aheadItems)
     }
 
     /// Window or side panel resize: the cards reflow, and the grid scrolls so the top card (the

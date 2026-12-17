@@ -197,12 +197,14 @@ extension LibraryStore {
         let targetIDs = Set(targets.map(\.id))
         let existingAssets = allAssets.filter { targetIDs.contains($0.rootID) }
         let existingSubfolders = subfoldersByRoot.filter { targetIDs.contains($0.key) }
+        let emptySessionIDs = Set(core.activeSessions.filter { $0.filteredAssets.isEmpty }.map(\.sessionID))
         let wasEmpty = filteredAssets.isEmpty
 
-        let reporter = ScanReporter { [weak self] progress in
-            Task { @MainActor in
-                guard let self, self.scanToken == token else { return }
-                self.scanProgress = progress
+        let sharedCore = core
+        let reporter = ScanReporter { [weak sharedCore] progress in
+            Task { @MainActor [weak sharedCore] in
+                guard let sharedCore, sharedCore.scanToken == token else { return }
+                sharedCore.scanProgress = progress
             }
         }
         let scanned = await Task.detached(priority: .userInitiated) {
@@ -388,7 +390,11 @@ extension LibraryStore {
             }
         }
         if scanToken == token { scanProgress = nil }
-        if wasEmpty, !filteredAssets.isEmpty { gridRevealToken += 1 }
+        core.forEachSession { session in
+            if emptySessionIDs.contains(session.sessionID), !session.filteredAssets.isEmpty {
+                session.gridRevealToken += 1
+            }
+        }
         if didAssetsChange || anyRootBecameReachable || !didCompleteSmallCopyPrep {
             didCompleteSmallCopyPrep = false
             prepareSmallCopies()
@@ -593,8 +599,9 @@ extension LibraryStore {
         let visibleSnapshot = filteredAssets
         let allSnapshot = allAssets
         guard !allSnapshot.isEmpty || !visibleSnapshot.isEmpty else { return }
+        let sharedCore = core
         // Build the deduplicated priority list off the main thread (O(1) COW snapshot on `@MainActor`).
-        microWarmTask = Task.detached(priority: .userInitiated) { [weak self] in
+        microWarmTask = Task.detached(priority: .userInitiated) { [weak sharedCore] in
             var seen = Set<String>()
             seen.reserveCapacity(allSnapshot.count)
             var ordered: [AssetItem] = []
@@ -608,8 +615,10 @@ extension LibraryStore {
             guard !Task.isCancelled, !ordered.isEmpty else { return }
             await ThumbnailCache.shared.warmMicroThumbnails(for: ordered)
             guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                self?.warmColorSortKeys()
+            await MainActor.run { [weak sharedCore] in
+                guard let sharedCore,
+                      let driver = sharedCore.preferredToastSession ?? sharedCore.activeSessions.first else { return }
+                driver.warmColorSortKeys()
             }
         }
     }
@@ -627,7 +636,8 @@ extension LibraryStore {
            allSnapshot.allSatisfy({ existingColors[$0.id] != nil }) {
             return
         }
-        colorWarmTask = Task.detached(priority: .utility) { [weak self] in
+        let sharedCore = core
+        colorWarmTask = Task.detached(priority: .utility) { [weak sharedCore] in
             var seen = Set<String>()
             var missing: [AssetItem] = []
             for item in visibleSnapshot where existingColors[item.id] == nil && seen.insert(item.id).inserted {
@@ -639,13 +649,11 @@ extension LibraryStore {
             guard !Task.isCancelled, !missing.isEmpty else { return }
             let extracted = await ThumbnailCache.shared.extractColorKeys(for: missing)
             guard !Task.isCancelled, !extracted.isEmpty else { return }
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.colorKeyByPath.merge(extracted) { _, new in new }
-                self.catalog.saveAssetColors(extracted)
-                if self.sortOrder.kind == .color {
-                    self.invalidateFilteredData()
-                }
+            await MainActor.run { [weak sharedCore] in
+                guard let sharedCore else { return }
+                sharedCore.colorKeyByPath.merge(extracted) { _, new in new }
+                sharedCore.catalog.saveAssetColors(extracted)
+                sharedCore.invalidateFilteredColorSort()
             }
         }
     }
@@ -657,7 +665,8 @@ extension LibraryStore {
         let visibleSnapshot = filteredAssets
         let allSnapshot = allAssets
         let size = ThumbnailCache.smallTier
-        previewPrepTask = Task { [weak self] in
+        let sharedCore = core
+        previewPrepTask = Task { @MainActor [weak sharedCore] in
             let missing = await Task.detached(priority: .utility) {
                 var seen = Set<String>()
                 seen.reserveCapacity(allSnapshot.count)
@@ -672,15 +681,15 @@ extension LibraryStore {
                 let existingFiles = ThumbnailCache.shared.savedDiskFilenames()
                 return prepItems.filter { !ThumbnailCache.shared.hasSavedCopy(for: $0, size: size, in: existingFiles) }
             }.value
-            guard let self, !Task.isCancelled else { return }
+            guard let sharedCore, !Task.isCancelled else { return }
             guard !missing.isEmpty else {
-                self.previewPrep = nil
+                sharedCore.previewPrep = nil
                 if allRootsReachable {
-                    self.didCompleteSmallCopyPrep = true
+                    sharedCore.didCompleteSmallCopyPrep = true
                 }
                 return
             }
-            self.previewPrep = PreviewPrepProgress(done: 0, total: missing.count)
+            sharedCore.previewPrep = PreviewPrepProgress(done: 0, total: missing.count)
             var done = 0
             var hadFailure = false
             await withTaskGroup(of: Bool.self) { group in
@@ -694,7 +703,7 @@ extension LibraryStore {
                     if Task.isCancelled { group.cancelAll(); break }
                     done += 1
                     if done % 5 == 0 || done == missing.count {
-                        self.previewPrep = PreviewPrepProgress(done: done, total: missing.count)
+                        sharedCore.previewPrep = PreviewPrepProgress(done: done, total: missing.count)
                     }
                     if next < missing.count {
                         let item = missing[next]; next += 1
@@ -703,9 +712,9 @@ extension LibraryStore {
                 }
             }
             if !Task.isCancelled {
-                self.previewPrep = nil
+                sharedCore.previewPrep = nil
                 if allRootsReachable && !hadFailure {
-                    self.didCompleteSmallCopyPrep = true
+                    sharedCore.didCompleteSmallCopyPrep = true
                 }
             }
         }

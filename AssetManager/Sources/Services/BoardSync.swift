@@ -24,6 +24,13 @@ struct Stamped<Value: Codable & Sendable>: Codable, Sendable {
 struct BoardSettings: Codable, Sendable, Equatable {
     var mode: String
     var sort: String
+    var gridSizeStep: Double? = nil
+
+    init(mode: String, sort: String, gridSizeStep: Double? = nil) {
+        self.mode = mode
+        self.sort = sort
+        self.gridSizeStep = gridSizeStep
+    }
 }
 
 /// One Mac's file. Pictures are named by their path inside the folder, so the file still fits when

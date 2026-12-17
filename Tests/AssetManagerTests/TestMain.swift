@@ -5389,5 +5389,340 @@ struct AssetManagerTestMain {
         } catch {
             TestRunner.check(false, "Subfolder refresh / Stage 2 test setup", "\(error)")
         }
+
+        // 39. Multi-window independence, per-property settings merge, and live cross-window sync
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-multiwin-\(UUID().uuidString)")
+            let rootDir = tmp.appendingPathComponent("Root", isDirectory: true)
+            let catDir = tmp.appendingPathComponent("cat", isDirectory: true)
+            try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: catDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+
+            let suiteName = "am.test.multiwin.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suiteName)!
+            defer { defs.removePersistentDomain(forName: suiteName) }
+
+            let core = LibraryCore(catalog: CatalogStore(directory: catDir, userDefaults: defs), startMonitoring: false)
+            let root = StorageRoot(storedID: UUID(), name: "Root", path: rootDir.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)
+            let makeAsset: (String) -> AssetItem = { name in
+                let url = rootDir.appendingPathComponent(name)
+                try? Data("img".utf8).write(to: url)
+                return AssetItem(
+                    url: url, rootID: root.id, filename: name, fileExtension: "png",
+                    mediaType: .image, fileSize: 100, dateModified: Date(), dateAdded: Date(),
+                    pixelWidth: 800, pixelHeight: 600,
+                    durationSeconds: nil, sourceURL: nil, sourceTool: nil
+                )
+            }
+            let a1 = makeAsset("alpha.png")
+            let a2 = makeAsset("beta.png")
+            let a3 = makeAsset("gamma.png")
+            core.roots = [root]
+            core.allAssets = [a1, a2, a3]
+
+            let winA = LibraryStore(core: core)
+            let winB = LibraryStore(core: core, launchRequest: WindowLaunchRequest(selection: .root(root.id)))
+            let winC = LibraryStore(core: core)
+
+            // Independent per-window navigation, search, layout, sort, size, selection, and Lightbox
+            winA.selection = .root(root.id)
+            winA.searchQuery = "alpha"
+            winA.viewMode = .uniform
+            winA.gridSizeStep = 3
+            winA.selectSingleAsset(a1.id)
+            winA.lightboxAssetID = a1.id
+
+            winB.sortOrder = .nameDesc
+            winB.selectSingleAsset(a2.id)
+            winB.lightboxAssetID = a2.id
+
+            let independentOK = winA.filteredAssets.count == 1
+                && winB.filteredAssets.count == 3
+                && winA.viewMode == .uniform && winB.viewMode == .masonry
+                && winA.sortOrder == .dateNewest && winB.sortOrder == .nameDesc
+                && winA.gridSizeStep == 3 && winB.gridSizeStep == 5
+                && winA.lightboxAssetID == a1.id && winB.lightboxAssetID == a2.id
+                && winA.listVersion != winB.listVersion
+
+            // Per-property persistence: winA saved mode+step, winB saved sort; neither clobbered the other
+            let savedSettings = core.viewSettings["root:\(root.id.uuidString)"]
+            let perPropOK = savedSettings?.mode == GridViewMode.uniform.rawValue
+                && savedSettings?.sort == AssetSortOrder.nameDesc.rawValue
+                && savedSettings?.gridSizeStep == 3
+
+            // Scoped live sync: starring in winA updates winB (on Favorites) without invalidating winC (on All Assets)
+            winA.searchQuery = ""
+            winB.selection = .favorites
+            winC.selection = .allAssets
+            _ = winC.filteredAssets
+            let winCVersionBeforeFav = winC.listVersion
+            winA.toggleFavorite(a1)
+            let favSyncOK = winB.filteredAssets.map(\.id) == [a1.id]
+                && winC.listVersion == winCVersionBeforeFav
+
+            // Rename in winA updates winB's selection + lightbox
+            winB.selection = .allAssets
+            winB.selectSingleAsset(a2.id)
+            winB.lightboxAssetID = a2.id
+            let renamedURL = rootDir.appendingPathComponent("beta_renamed.png")
+            winA.renameAsset(a2, to: "beta_renamed")
+            let renameSyncOK = winB.selectedAssetID == renamedURL.path
+                && winB.lightboxAssetID == renamedURL.path
+
+            // Trash in winA clears winB's selection and closes Lightbox
+            winB.selectSingleAsset(a1.id)
+            winB.lightboxAssetID = a1.id
+            winA.moveToTrash([a1])
+            let trashSyncOK = winB.selectedAssetID == nil && winB.lightboxAssetID == nil
+
+            // Deleting a Library folder in winA resets winB's selection to .allAssets
+            winA.createLibraryFolder(name: "Moods")
+            let moodID = core.libraryFolders.first!.id
+            winB.selection = .libraryFolder(moodID)
+            winA.deleteLibraryFolder(moodID)
+            let folderDeleteSyncOK = winB.selection == .allAssets
+
+            winA.closeSession()
+            let closeCleanupOK = core.activeSessions.count == 2
+                && !core.activeSessions.contains(where: { $0.sessionID == winA.sessionID })
+
+            // Pending Trash SHA-256 fingerprint and debounced custom-order save must finish even if the initiating window closes immediately
+            var transientWin: LibraryStore? = LibraryStore(core: core)
+            transientWin?.customOrderByView["all"] = [a3.id, renamedURL.path]
+            transientWin?.persistCustomOrder()
+            transientWin?.moveToTrash([a3])
+            transientWin?.closeSession()
+            transientWin = nil
+            await core.trashFingerprintTask?.value
+            try? await Task.sleep(for: .milliseconds(180))
+            core.flushPendingWrites()
+            let reloadedAfterClose = core.catalog.loadSnapshot()
+            let closeSurvivesSavesOK = (core.trashedSnapshotsByPath[a3.id]?.contentHash.hasPrefix("full-sha256:") == true)
+                && (reloadedAfterClose.customOrderByView["all"] == [a3.id, renamedURL.path])
+
+            TestRunner.check(
+                independentOK && perPropOK && favSyncOK && renameSyncOK && trashSyncOK && folderDeleteSyncOK && closeCleanupOK && closeSurvivesSavesOK,
+                "Multi-window sessions keep independent views/layouts/listVersions, merge per-property settings, live-sync edits, and complete pending saves/Trash hashes after window close",
+                "indep=\(independentOK) prop=\(perPropOK) fav=\(favSyncOK) ren=\(renameSyncOK) trash=\(trashSyncOK) del=\(folderDeleteSyncOK) close=\(closeCleanupOK) survive=\(closeSurvivesSavesOK)"
+            )
+        } catch {
+            TestRunner.check(false, "Multi-window independence test setup", "\(error)")
+        }
+
+        // 40. WindowRegistry strict menu routing (no fallback when panel/sheet is key)
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-winreg-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let suiteName = "am.test.winreg.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suiteName)!
+            defer { defs.removePersistentDomain(forName: suiteName) }
+
+            let core = LibraryCore(catalog: CatalogStore(directory: tmp, userDefaults: defs), startMonitoring: false)
+            let s1 = LibraryStore(core: core)
+            let s2 = LibraryStore(core: core)
+            let w1 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled, .closable], backing: .buffered, defer: true)
+            let w2 = NSWindow(contentRect: NSRect(x: 40, y: 40, width: 800, height: 600), styleMask: [.titled, .closable], backing: .buffered, defer: true)
+            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 200), styleMask: [.titled], backing: .buffered, defer: true)
+
+            let registry = WindowRegistry()
+            registry.register(window: w1, session: s1)
+            registry.register(window: w2, session: s2)
+
+            let route1 = registry.resolveTargetSession(keyWindow: w1, mainWindow: w1) === s1
+            let route2 = registry.resolveTargetSession(keyWindow: w2, mainWindow: w2) === s2
+            let panelBlocked = registry.resolveTargetSession(keyWindow: panel, mainWindow: w1) == nil
+            let countBefore = registry.openWindowCount
+            registry.windowWillClose(w1)
+            let countAfter = registry.openWindowCount
+            let closedUnregistered = registry.session(for: w1) == nil && registry.session(for: w2) === s2
+
+            TestRunner.check(
+                route1 && route2 && panelBlocked && countBefore == 2 && countAfter == 1 && closedUnregistered,
+                "WindowRegistry routes commands strictly to the active library window, blocks panels, and cleans up on close",
+                "r1=\(route1) r2=\(route2) panel=\(panelBlocked) before=\(countBefore) after=\(countAfter) clean=\(closedUnregistered)"
+            )
+        } catch {
+            TestRunner.check(false, "WindowRegistry test setup", "\(error)")
+        }
+
+        // 41. Multi-window PDF isolation: distinct PDFDocuments, isolated rotation, reference-counted sourceData
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-pdf-multiwin-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+
+            let pdfA = tmp.appendingPathComponent("docA.pdf")
+            let pdfB = tmp.appendingPathComponent("docB.pdf")
+            func writeTwoPagePDF(to url: URL) throws {
+                var box = CGRect(x: 0, y: 0, width: 300, height: 400)
+                guard let ctx = CGContext(url as CFURL, mediaBox: &box, nil) else {
+                    throw NSError(domain: "PDFTest", code: 1)
+                }
+                for _ in 0..<2 {
+                    ctx.beginPDFPage(nil)
+                    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+                    ctx.fill(box)
+                    ctx.endPDFPage()
+                }
+                ctx.closePDF()
+            }
+            try writeTwoPagePDF(to: pdfA)
+            try writeTwoPagePDF(to: pdfB)
+
+            let cache = PDFPreloadCache(maxEntries: 3)
+            let reader1 = PDFReaderController()
+            let reader2 = PDFReaderController()
+            let reader3 = PDFReaderController()
+
+            _ = await cache.loadDocument(url: pdfA, assetID: pdfA.path, loadBytesIntoMemory: true)
+            reader1.load(url: pdfA, assetID: pdfA.path, animateSidebarOpen: false, preloadCache: cache)
+            reader2.load(url: pdfA, assetID: pdfA.path, animateSidebarOpen: false, preloadCache: cache)
+
+            let distinctDocs = reader1.document != nil && reader2.document != nil && reader1.document !== reader2.document
+            let twoActive = cache.activeReaderCount(for: pdfA.path) == 2
+
+            // Rotating page 0 in reader2 must NOT rotate reader1's page 0
+            reader2.document?.page(at: 0)?.rotation = 90
+            cache.markReaderMutated(assetID: pdfA.path, readerID: reader2.readerID)
+            let rotationIsolated = (reader1.document?.page(at: 0)?.rotation == 0)
+                && (reader2.document?.page(at: 0)?.rotation == 90)
+
+            // Opening a second PDF in reader3 must NOT strip active sourceData for pdfA
+            _ = await cache.loadDocument(url: pdfB, assetID: pdfB.path, loadBytesIntoMemory: true)
+            reader3.load(url: pdfB, assetID: pdfB.path, animateSidebarOpen: false, preloadCache: cache)
+            let sourceDataPreserved = cache.activeSourceData(for: pdfA.path) != nil
+                && cache.activeSourceData(for: pdfB.path) != nil
+
+            reader1.reset()
+            reader2.reset()
+            reader3.reset()
+            let releasedCleanly = cache.activeReaderCount(for: pdfA.path) == 0
+                && cache.activeReaderCount(for: pdfB.path) == 0
+
+            TestRunner.check(
+                distinctDocs && twoActive && rotationIsolated && sourceDataPreserved && releasedCleanly,
+                "Multi-window PDF reader checks out distinct PDFDocuments, isolates rotation, and reference-counts active source bytes",
+                "distinct=\(distinctDocs) two=\(twoActive) rot=\(rotationIsolated) bytes=\(sourceDataPreserved) rel=\(releasedCleanly)"
+            )
+        } catch {
+            TestRunner.check(false, "Multi-window PDF isolation test setup", "\(error)")
+        }
+
+        // 42. Cross-window & inter-folder ActiveDragCoordinator + destination resolver
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-xdrag-\(UUID().uuidString)")
+            let rootDir = tmp.appendingPathComponent("Root", isDirectory: true)
+            let catDir = tmp.appendingPathComponent("cat", isDirectory: true)
+            try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: catDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let suiteName = "am.test.xdrag.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suiteName)!
+            defer { defs.removePersistentDomain(forName: suiteName) }
+
+            let core = LibraryCore(catalog: CatalogStore(directory: catDir, userDefaults: defs), startMonitoring: false)
+            let root = StorageRoot(storedID: UUID(), name: "Root", path: rootDir.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)
+            let items: [AssetItem] = (1...3).map { i in
+                let url = rootDir.appendingPathComponent("p\(i).png")
+                try? Data("x".utf8).write(to: url)
+                return AssetItem(
+                    url: url, rootID: root.id, filename: "p\(i).png", fileExtension: "png",
+                    mediaType: .image, fileSize: 100, dateModified: Date(), dateAdded: Date(),
+                    pixelWidth: 400, pixelHeight: 400,
+                    durationSeconds: nil, sourceURL: nil, sourceTool: nil
+                )
+            }
+            core.roots = [root]
+            core.allAssets = items
+
+            let winA = LibraryStore(core: core)
+            let winB = LibraryStore(core: core)
+            winA.createLibraryFolder(name: "References")
+            let refID = core.libraryFolders.first!.id
+
+            let coord = core.dragCoordinator
+
+            // Single-item drag: same-window grid reorders; cross-window Library/Favorites/Trash resolve accurately; forbidden views reject
+            coord.beginDrag(orderedAssetIDs: [items[0].id], leadAssetID: items[0].id, sourceSession: winA)
+            let sameGrid = coord.resolve(
+                destination: .gridCanvas(targetSessionID: winA.sessionID, targetSelection: .allAssets, targetSearchActive: false),
+                in: winA
+            )
+            let crossLib = coord.resolve(
+                destination: .gridCanvas(targetSessionID: winB.sessionID, targetSelection: .libraryFolder(refID), targetSearchActive: false),
+                in: winB
+            )
+            let crossFav = coord.resolve(
+                destination: .gridCanvas(targetSessionID: winB.sessionID, targetSelection: .favorites, targetSearchActive: false),
+                in: winB
+            )
+            let crossTrash = coord.resolve(
+                destination: .gridCanvas(targetSessionID: winB.sessionID, targetSelection: .trash, targetSearchActive: false),
+                in: winB
+            )
+            let crossAllForbidden = !coord.resolve(
+                destination: .gridCanvas(targetSessionID: winB.sessionID, targetSelection: .allAssets, targetSearchActive: false),
+                in: winB
+            ).isAllowed
+            let crossSearchForbidden = !coord.resolve(
+                destination: .gridCanvas(targetSessionID: winB.sessionID, targetSelection: .libraryFolder(refID), targetSearchActive: true),
+                in: winB
+            ).isAllowed
+            let crossSourceForbidden = !coord.resolve(
+                destination: .gridCanvas(targetSessionID: winB.sessionID, targetSelection: .root(root.id), targetSearchActive: false),
+                in: winB
+            ).isAllowed
+            coord.finishDrag(accepted: false)
+
+            // Multi-drag (3 items): blocks own-grid reorder, clears source target on hovering winB, adds to folder once, idempotent finish
+            winA.drag.targetIndex = 2
+            coord.beginDrag(orderedAssetIDs: items.map(\.id), leadAssetID: items[0].id, sourceSession: winA)
+            let multiOwnBlocked = !coord.resolve(
+                destination: .gridCanvas(targetSessionID: winA.sessionID, targetSelection: .allAssets, targetSearchActive: false),
+                in: winA
+            ).isAllowed
+            coord.noteHoveredWindow(winB.sessionID)
+            let clearedSourceTarget = winA.drag.targetIndex == nil
+            let multiCrossAction = coord.resolve(
+                destination: .gridCanvas(targetSessionID: winB.sessionID, targetSelection: .libraryFolder(refID), targetSearchActive: false),
+                in: winB
+            )
+            let droppedOnce = coord.performDrop(
+                destination: .gridCanvas(targetSessionID: winB.sessionID, targetSelection: .libraryFolder(refID), targetSearchActive: false),
+                in: winB
+            )
+            let duplicateDropRejected = !coord.performDrop(
+                destination: .gridCanvas(targetSessionID: winB.sessionID, targetSelection: .libraryFolder(refID), targetSearchActive: false),
+                in: winB
+            )
+            let addedAllThree = core.libraryFolders.first(where: { $0.id == refID })?.assetPaths.count == 3
+            let activeCleared = coord.activeDrag == nil
+
+            // Source in Trash cannot drag onto Trash
+            winA.moveToTrash([items[0]])
+            winA.selection = .trash
+            coord.beginDrag(orderedAssetIDs: [items[0].id], leadAssetID: items[0].id, sourceSession: winA)
+            let trashToTrashBlocked = !coord.resolve(destination: .trash, in: winB).isAllowed
+            coord.finishDrag(accepted: false)
+
+            let singleOK = sameGrid.kind == .reorderSourceGrid
+                && crossLib.pillLabel == "Add to References" && crossLib.dropOperation == .copy
+                && crossFav.pillLabel == "Add to Favorites" && crossFav.dropOperation == .copy
+                && crossTrash.pillLabel == "Move to Trash" && crossTrash.dropOperation == .move
+                && crossAllForbidden && crossSearchForbidden && crossSourceForbidden
+            let multiOK = multiOwnBlocked && clearedSourceTarget
+                && multiCrossAction.pillLabel == "Add 3 to References"
+                && droppedOnce && duplicateDropRejected && addedAllThree && activeCleared && trashToTrashBlocked
+
+            TestRunner.check(
+                singleOK && multiOK,
+                "ActiveDragCoordinator resolves same-window reorder vs cross-window collection/Favorites/Trash drops, blocks forbidden/source-folder targets, and finishes exactly once",
+                "single=\(singleOK) multi=\(multiOK)"
+            )
+        } catch {
+            TestRunner.check(false, "Cross-window drag coordinator test setup", "\(error)")
+        }
     }
 }

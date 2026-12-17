@@ -530,7 +530,7 @@ struct TrashFileSnapshot: Codable, Equatable, Sendable {
     }
 }
 
-enum SidebarSelection: Hashable, Sendable {
+enum SidebarSelection: Hashable, Codable, Sendable {
     case allAssets
     case recent
     case favorites

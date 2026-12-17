@@ -106,48 +106,58 @@ extension LibraryStore {
     }
 
     /// Writes a second after the last change, so a burst of changes is one write to the NAS.
+    /// Captures `core` weakly so closing the editing window within 1s never drops the pending write.
     func scheduleBoardWrite(_ key: String) {
         boardWriteTasks[key]?.cancel()
-        boardWriteTasks[key] = Task { @MainActor [weak self] in
+        let sharedCore = core
+        let folder = boardFolder(for: key)
+        guard let folder else { return }
+        boardWriteTasks[key] = Task { @MainActor [weak sharedCore] in
             try? await Task.sleep(for: .seconds(1))
-            guard !Task.isCancelled, let self, let folder = self.boardFolder(for: key) else { return }
-            let file = self.boardFile(for: key, folder: folder)
-            let name = self.boardFileName
-            let ok = await Task.detached(priority: .utility) { BoardIO.write(file, named: name, folder: folder) }.value
+            guard !Task.isCancelled, let sharedCore else { return }
+            let driver = sharedCore.preferredToastSession ?? sharedCore.activeSessions.first
+            let targetFolder = driver?.boardFolder(for: key) ?? folder
+            let file = Self.buildBoardFile(for: key, folder: targetFolder, in: sharedCore)
+            let name = sharedCore.boardFileName
+            let ok = await Task.detached(priority: .utility) { BoardIO.write(file, named: name, folder: targetFolder) }.value
             if ok {
-                self.dirtyBoardKeys.remove(key)
+                sharedCore.dirtyBoardKeys.remove(key)
             } else {
-                self.dirtyBoardKeys.insert(key)
+                sharedCore.dirtyBoardKeys.insert(key)
             }
         }
     }
 
     /// This Mac's arrangement of a view, with paths made relative to the folder.
     func boardFile(for key: String, folder: URL) -> BoardFile {
+        Self.buildBoardFile(for: key, folder: folder, in: core)
+    }
+
+    private static func buildBoardFile(for key: String, folder: URL, in core: LibraryCore) -> BoardFile {
         let prefix = folder.path.hasSuffix("/") ? folder.path : folder.path + "/"
         func rel(_ path: String) -> String? { path.hasPrefix(prefix) ? String(path.dropFirst(prefix.count)) : nil }
-        let stamps = boardStamps[key] ?? [:]
+        let stamps = core.boardStamps[key] ?? [:]
         var file = BoardFile()
-        if let st = stamps[BoardKind.settings.rawValue], let v = viewSettings[key] {
-            file.settings = Stamped(stamp: st, value: BoardSettings(mode: v.mode, sort: v.sort))
+        if let st = stamps[BoardKind.settings.rawValue], let v = core.viewSettings[key] {
+            file.settings = Stamped(stamp: st, value: BoardSettings(mode: v.mode, sort: v.sort, gridSizeStep: v.gridSizeStep))
         }
         if let st = stamps[BoardKind.order.rawValue] {
-            file.order = Stamped(stamp: st, value: (customOrderByView[key] ?? []).compactMap(rel))
+            file.order = Stamped(stamp: st, value: (core.customOrderByView[key] ?? []).compactMap(rel))
         }
         if let st = stamps[BoardKind.columns.rawValue] {
             var cols: [String: [String: Int]] = [:]
-            for (memKey, memory) in columnMemory {
+            for (memKey, memory) in core.columnMemory {
                 guard let count = Self.columnMemoryColumnCount(memKey: memKey, viewKey: key) else { continue }
                 cols[count] = Dictionary(memory.compactMap { k, v in rel(k).map { ($0, v) } }, uniquingKeysWith: { a, _ in a })
             }
             file.columns = Stamped(stamp: st, value: cols)
         }
         if let st = stamps[BoardKind.mosaic.rawValue] {
-            let chosen = mosaicRoles[key] ?? [:]
+            let chosen = core.mosaicRoles[key] ?? [:]
             file.mosaic = Stamped(stamp: st, value: Dictionary(chosen.compactMap { k, v in rel(k).map { ($0, v) } }, uniquingKeysWith: { a, _ in a }))
         }
         if let st = stamps[BoardKind.favorites.rawValue] {
-            file.favorites = Stamped(stamp: st, value: favoritePaths.compactMap(rel).sorted())
+            file.favorites = Stamped(stamp: st, value: core.favoritePaths.compactMap(rel).sorted())
         }
         return file
     }
@@ -167,66 +177,86 @@ extension LibraryStore {
         return nil
     }
 
-    /// Checks the open folder for changes from the other Mac every few seconds, and when the app comes
-    /// back to the front. (A Mac isn't told when a file on the NAS changes, so it has to look.)
+    /// Checks open folders across all windows for changes from another Mac every few seconds, and when
+    /// the app comes back to the front. Captures `core` weakly so closing Window 1 never stops syncing Window 2.
     func startBoardSync() {
-        boardTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard NSApp?.isActive ?? false, let self else { return }
-                guard Self.shouldPollBoardPeriodically(for: self.boardRoot(for: self.currentViewKey)?.kind) else { return }
-                self.syncBoard(forceRead: false)
+        let sharedCore = core
+        boardTimer?.invalidate()
+        boardTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak sharedCore] _ in
+            Task { @MainActor [weak sharedCore] in
+                guard NSApp?.isActive ?? false, let sharedCore else { return }
+                let sessions = sharedCore.activeSessions
+                guard let driver = sharedCore.preferredToastSession ?? sessions.first else { return }
+                var seenKeys = Set<String>()
+                for session in sessions {
+                    let key = session.currentViewKey
+                    guard seenKeys.insert(key).inserted else { continue }
+                    guard Self.shouldPollBoardPeriodically(for: driver.boardRoot(for: key)?.kind) else { continue }
+                    driver.syncBoard(forceRead: false, key: key)
+                }
             }
         }
         boardTimer?.tolerance = 1.5
-        appActiveObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            // Check local bookmarks and poll `.board/` metadata on app focus so folders moved in
-            // Finder or edited on another Mac update right away without re-reading unchanged JSON.
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                await self.remapRemountedVolumesAsync()
-                self.syncBoard(forceRead: false)
+        if let existing = appActiveObserver {
+            NotificationCenter.default.removeObserver(existing)
+        }
+        appActiveObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak sharedCore] _ in
+            Task { @MainActor [weak sharedCore] in
+                guard let sharedCore,
+                      let driver = sharedCore.preferredToastSession ?? sharedCore.activeSessions.first else { return }
+                await driver.remapRemountedVolumesAsync()
+                var seenKeys = Set<String>()
+                for session in sharedCore.activeSessions {
+                    let key = session.currentViewKey
+                    guard seenKeys.insert(key).inserted else { continue }
+                    driver.syncBoard(forceRead: false, key: key)
+                }
             }
         }
     }
 
-    /// Reads the open folder's `.board` files and takes any newer arrangement from another Mac.
-    func syncBoard(forceRead: Bool = true) {
-        let key = currentViewKey
-        guard drag.draggingID == nil, heroZoom == nil,
+    /// True if any open window currently displaying `key` is mid-drag or mid-HeroZoom.
+    private func isAnyWindowBusy(forViewKey key: String) -> Bool {
+        core.activeSessions.contains { session in
+            session.currentViewKey == key && (session.drag.draggingID != nil || session.heroZoom != nil)
+        }
+    }
+
+    /// Reads the folder's `.board` files and takes any newer arrangement from another Mac.
+    func syncBoard(forceRead: Bool = true, key overrideKey: String? = nil) {
+        let key = overrideKey ?? currentViewKey
+        guard !isAnyWindowBusy(forViewKey: key),
               let folder = boardFolder(for: key) else { return }
         if let root = boardRoot(for: key), !isRootAccessible(root) {
             return
         }
-        if boardReadInFlight {
-            boardSyncPending = true
+        if core.boardReadInFlightKeys.contains(key) {
+            core.boardSyncPendingKeys.insert(key)
             return
         }
-        boardReadInFlight = true
-        boardSyncPending = false
+        core.boardReadInFlightKeys.insert(key)
+        core.boardSyncPendingKeys.remove(key)
         let ownName = boardFileName
         let prevMetas = boardFileMetaByKey[key] ?? [:]
-        Task { @MainActor [weak self] in
+        let sharedCore = core
+        Task { @MainActor [weak sharedCore] in
             let poll = await Task.detached(priority: .utility) {
                 BoardIO.poll(folder: folder, ownFileName: ownName, previousMetas: prevMetas, forceRead: forceRead)
             }.value
-            guard let self else { return }
-            self.boardReadInFlight = false
-            // Never treat an unreachable/offline folder as missing `.board/` (avoids infinite offline write loop).
+            guard let sharedCore else { return }
+            sharedCore.boardReadInFlightKeys.remove(key)
+            guard let driver = sharedCore.preferredToastSession ?? sharedCore.activeSessions.first else { return }
             guard poll.folderReachable else { return }
-            // Re-check after the NAS read returns: never pull cards out from under a drag or zoom,
-            // and ONLY record `boardFileMetaByKey[key]` after `mergeBoard` actually applies the poll
-            // so a deferred drag/zoom never marks an unapplied edit from another Mac as seen.
-            if self.drag.draggingID == nil, self.heroZoom == nil {
-                self.boardFileMetaByKey[key] = poll.metas
-                self.mergeBoard(poll.files, hasOwnFile: poll.hasOwnFile, key: key, folder: folder)
+            if !driver.isAnyWindowBusy(forViewKey: key) {
+                sharedCore.boardFileMetaByKey[key] = poll.metas
+                driver.mergeBoard(poll.files, hasOwnFile: poll.hasOwnFile, key: key, folder: folder)
             } else {
-                self.boardSyncPending = true
+                sharedCore.boardSyncPendingKeys.insert(key)
             }
-            if self.boardSyncPending, self.drag.draggingID == nil, self.heroZoom == nil {
-                self.boardSyncPending = false
-                if self.currentViewKey != key {
-                    self.syncBoard(forceRead: true)
-                }
+            if sharedCore.boardSyncPendingKeys.remove(key) != nil,
+               !driver.isAnyWindowBusy(forViewKey: key),
+               sharedCore.activeSessions.contains(where: { $0.currentViewKey == key }) {
+                driver.syncBoard(forceRead: true, key: key)
             }
         }
     }
@@ -248,16 +278,27 @@ extension LibraryStore {
             boardClock = max(boardClock, stamp.at)
             return true
         }
-        var changedOnScreen = false
+        var revealTargetView = false
+        var revealFavorites = false
+        let openSessionsCount = core.activeSessions.count
         if let s = newest({ $0.settings }), adopt(.settings, s.stamp) {
-            viewSettings[key] = StoredViewSettings(mode: s.value.mode, sort: s.value.sort)
+            let preservedStep = s.value.gridSizeStep ?? viewSettings[key]?.gridSizeStep
+            viewSettings[key] = StoredViewSettings(mode: s.value.mode, sort: s.value.sort, gridSizeStep: preservedStep)
             persistViewSettings()
-            if key == currentViewKey { applyViewSettings(); changedOnScreen = true }
+            core.forEachSession { session in
+                guard session.currentViewKey == key else { return }
+                // Don't clobber an open window whose layout/sort/size was customized independently
+                // while multiple windows are open; single-window and newly navigated windows adopt normally.
+                if openSessionsCount <= 1 || !session.hasLocalViewSettingsOverride {
+                    session.applyViewSettings()
+                    session.gridRevealToken += 1
+                }
+            }
         }
         if let s = newest({ $0.order }), adopt(.order, s.stamp) {
             customOrderByView[key] = s.value.map(full)
             persistCustomOrder()
-            changedOnScreen = changedOnScreen || key == currentViewKey
+            revealTargetView = true
         }
         if let s = newest({ $0.columns }), adopt(.columns, s.stamp) {
             for memKey in columnMemory.keys where Self.columnMemoryColumnCount(memKey: memKey, viewKey: key) != nil {
@@ -267,12 +308,12 @@ extension LibraryStore {
                 columnMemory["\(key)|\(count)"] = Dictionary(memory.map { (full($0.key), $0.value) }, uniquingKeysWith: { a, _ in a })
             }
             persistColumnMemory()
-            changedOnScreen = changedOnScreen || key == currentViewKey
+            revealTargetView = true
         }
         if let s = newest({ $0.mosaic }), adopt(.mosaic, s.stamp) {
             mosaicRoles[key] = Dictionary(s.value.map { (full($0.key), $0.value) }, uniquingKeysWith: { a, _ in a })
             persistMosaicRoles()
-            changedOnScreen = changedOnScreen || key == currentViewKey
+            revealTargetView = true
         }
         if let s = newest({ $0.favorites }), adopt(.favorites, s.stamp) {
             var next = favoritePaths.filter { !$0.hasPrefix(prefix) }
@@ -285,7 +326,8 @@ extension LibraryStore {
                 favoritePaths = next
                 catalog.addFavorites(added)
                 catalog.removeFavorites(removed)
-                changedOnScreen = changedOnScreen || key == currentViewKey || selection == .favorites
+                revealTargetView = true
+                revealFavorites = true
             }
         }
         // Retry any earlier offline write once the folder is reachable again.
@@ -320,7 +362,12 @@ extension LibraryStore {
             boardStamps[key] = stamps
             persistBoardStamps()
         }
-        // A change from the other Mac fades in like a new sort.
-        if changedOnScreen { gridRevealToken += 1 }
+        if revealTargetView || revealFavorites {
+            core.forEachSession { session in
+                if (revealTargetView && session.currentViewKey == key) || (revealFavorites && session.selection == .favorites) {
+                    session.gridRevealToken += 1
+                }
+            }
+        }
     }
 }

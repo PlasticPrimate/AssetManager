@@ -12,14 +12,14 @@ struct GridInteractionOverlay: NSViewRepresentable {
         let view = GridInteractionNSView()
         view.library = library
         view.contentInset = contentInset
-        TileFrames.registerGrid(view)
+        library.registerGridFrameProvider(view)
         return view
     }
 
     func updateNSView(_ nsView: GridInteractionNSView, context: Context) {
         nsView.library = library
         nsView.contentInset = contentInset
-        TileFrames.registerGrid(nsView)
+        library.registerGridFrameProvider(nsView)
     }
 
     static func dismantleNSView(_ nsView: GridInteractionNSView, coordinator: ()) {
@@ -39,6 +39,7 @@ struct GridInteractionOverlay: NSViewRepresentable {
         private var showingExternalPreview = false
         private var compactSnapshot: NSImage?
         private var compactSize: NSSize = NSSize(width: 112, height: 112)
+        private var compactCanvasSize: NSSize = NSSize(width: 112, height: 112)
         private var liveWidthCache: (width: CGFloat, listVersion: Int, mode: GridViewMode, cols: Int, colMemVer: Int, rolesVer: Int, frames: [CGRect])?
 
         // Marquee (rubber-band) selection rendered directly on a GPU CALayer (zero SwiftUI rebuilds per pixel).
@@ -521,26 +522,43 @@ struct GridInteractionOverlay: NSViewRepresentable {
                 : [item]
             let rawThumb = library.drag.dragImage(for: item)
             compactSize = GridDragController.compactPreviewSize(tileWidth: frame.width, aspectRatio: item.aspectRatio)
-            compactSnapshot = Self.renderTileSnapshot(
-                image: rawThumb,
-                size: compactSize,
+            let companionThumbs: [NSImage?] = carriedItems
+                .filter { $0.id != item.id }
+                .prefix(2)
+                .map { library.drag.dragImage(for: $0) }
+            let renderedStack = Self.renderDragStackSnapshot(
+                leadImage: rawThumb,
+                companionImages: companionThumbs,
+                totalCount: carriedItems.count,
+                cardSize: compactSize,
                 cornerRadius: 6
             )
+            compactSnapshot = renderedStack.image
+            compactCanvasSize = renderedStack.canvasSize
 
             let localStart = convert(startPt, from: nil)
             let grab = CGPoint(x: localStart.x - frame.minX, y: localStart.y - frame.minY)
+            let carriedIDs = carriedItems.map(\.id)
             library.drag.beginDrag(
                 itemID: item.id,
-                draggedIDs: carriedItems.map(\.id),
+                draggedIDs: carriedIDs,
                 library: library,
                 image: rawThumb,
                 grab: grab
             )
+            library.core.dragCoordinator.beginDrag(
+                orderedAssetIDs: carriedIDs,
+                leadAssetID: item.id,
+                sourceSession: library
+            )
             library.drag.dragDelta = CGSize(width: dx, height: -dy)
             if library.drag.isOutsideWindow { library.drag.isOutsideWindow = false }
 
+            // Place the pressed lead item first so index 0 carries the composite stack image while
+            // trailing items stay transparent and preserve every original `.fileURL` for Finder/apps.
+            let orderedForPasteboard: [AssetItem] = [item] + carriedItems.filter { $0.id != item.id }
             let local = convert(event.locationInWindow, from: nil)
-            let draggingItems: [NSDraggingItem] = carriedItems.map { carried in
+            let draggingItems: [NSDraggingItem] = orderedForPasteboard.map { carried in
                 let pbItem = NSPasteboardItem()
                 pbItem.setString(carried.url.absoluteString, forType: .fileURL)
                 pbItem.setString(carried.id, forType: .assetManagerID)
@@ -663,6 +681,11 @@ struct GridInteractionOverlay: NSViewRepresentable {
                     let cardImage = library.drag.bestZoomImage(for: item)
                     library.openLightboxZooming(item, cardImage: cardImage)
                 })
+                if let openNew = library.openInNewWindow {
+                    menu.addItem(GridActionMenuItem(title: "Open in New Window") {
+                        openNew(WindowLaunchRequest(selection: library.selection, openAssetID: item.id))
+                    })
+                }
                 menu.addItem(GridActionMenuItem(title: "Restore from Trash") {
                     library.restoreFromTrash([item])
                 })
@@ -679,6 +702,11 @@ struct GridInteractionOverlay: NSViewRepresentable {
                 let cardImage = library.drag.bestZoomImage(for: item)
                 library.openLightboxZooming(item, cardImage: cardImage)
             })
+            if let openNew = library.openInNewWindow {
+                menu.addItem(GridActionMenuItem(title: "Open in New Window") {
+                    openNew(WindowLaunchRequest(selection: library.selection, openAssetID: item.id))
+                })
+            }
             if library.viewMode == .mosaic, library.hasChosenMosaicRole(item) {
                 menu.addItem(GridActionMenuItem(title: "Automatic Size") {
                     let change = { library.resetMosaicRole(item) }
@@ -738,7 +766,12 @@ struct GridInteractionOverlay: NSViewRepresentable {
         }
 
         func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
-            let isOutsideWindow = !(window?.frame.contains(screenPoint) ?? false)
+            let ownWindowNumber = window?.windowNumber ?? -1
+            let topWindowNumber = NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0)
+            let inOwnBounds = window?.frame.contains(screenPoint) ?? false
+            // Account for overlapping windows: if another window is on top under the pointer,
+            // treat the pointer as outside this source window so the composite stack hands off cleanly.
+            let isOutsideWindow = !inOwnBounds || (topWindowNumber > 0 && topWindowNumber != ownWindowNumber)
             if let library {
                 library.drag.dragDelta = CGSize(
                     width: screenPoint.x - startScreenPoint.x,
@@ -746,6 +779,10 @@ struct GridInteractionOverlay: NSViewRepresentable {
                 )
                 if library.drag.isOutsideWindow != isOutsideWindow {
                     library.drag.isOutsideWindow = isOutsideWindow
+                    if isOutsideWindow {
+                        library.drag.clearTarget()
+                        library.drag.stopEdgeScrolling()
+                    }
                 }
             }
 
@@ -757,10 +794,10 @@ struct GridInteractionOverlay: NSViewRepresentable {
                 for: nil,
                 classes: [NSPasteboardItem.self],
                 searchOptions: [:]
-            ) { draggingItem, _, _ in
-                if isOutsideWindow, let compact = self.compactSnapshot {
-                    let w = self.compactSize.width
-                    let h = self.compactSize.height
+            ) { draggingItem, idx, _ in
+                if isOutsideWindow, idx == 0, let compact = self.compactSnapshot {
+                    let w = self.compactCanvasSize.width
+                    let h = self.compactCanvasSize.height
                     draggingItem.setDraggingFrame(
                         NSRect(x: screenPoint.x - w * 0.5, y: screenPoint.y - h * 0.5, width: w, height: h),
                         contents: compact
@@ -791,42 +828,124 @@ struct GridInteractionOverlay: NSViewRepresentable {
             pressedCard = nil
             mouseDownPoint = nil
             didStartDrag = false
+            library?.core.dragCoordinator.finishDrag(accepted: false)
             library?.drag.dragSessionEnded(operation: operation)
         }
 
-        /// Renders a crisp aspect-fill rounded tile snapshot at exact 1:1 size for the drag session.
-        private static func renderTileSnapshot(image: NSImage?, size: NSSize, cornerRadius: CGFloat) -> NSImage {
-            let safeW = max(24, size.width)
-            let safeH = max(24, size.height)
-            let targetSize = NSSize(width: safeW, height: safeH)
-            let rendered = NSImage(size: targetSize)
+        /// Renders one composite cross-window/external drag preview:
+        /// - Single item: crisp rounded card matching the shrunk lifted tile.
+        /// - Multi-item: 2–3 card fanned deck + accent count pill badge so trailing `NSDraggingItem`s
+        ///   can stay transparent while preserving every `.fileURL` for Finder and external apps.
+        private static func renderDragStackSnapshot(
+            leadImage: NSImage?,
+            companionImages: [NSImage?],
+            totalCount: Int,
+            cardSize: NSSize,
+            cornerRadius: CGFloat
+        ) -> (image: NSImage, canvasSize: NSSize) {
+            let safeW = max(24, cardSize.width)
+            let safeH = max(24, cardSize.height)
+            let isMulti = totalCount > 1
+            let padX: CGFloat = isMulti ? 18 : 2
+            let padY: CGFloat = isMulti ? 16 : 2
+            let canvasSize = NSSize(width: safeW + padX * 2, height: safeH + padY * 2)
+
+            let rendered = NSImage(size: canvasSize)
             rendered.lockFocus()
             defer { rendered.unlockFocus() }
 
-            let rect = NSRect(origin: .zero, size: targetSize)
-            let path = NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius)
-            path.addClip()
+            func drawCard(_ image: NSImage?, center: NSPoint, angleDegrees: CGFloat, darkenAlpha: CGFloat, borderAlpha: CGFloat) {
+                NSGraphicsContext.saveGraphicsState()
+                let transform = NSAffineTransform()
+                transform.translateX(by: center.x, yBy: center.y)
+                if angleDegrees != 0 {
+                    transform.rotate(byDegrees: angleDegrees)
+                }
+                transform.concat()
 
-            NSColor(red: 0.094, green: 0.094, blue: 0.11, alpha: 1.0).setFill()
-            rect.fill()
+                let rect = NSRect(x: -safeW * 0.5, y: -safeH * 0.5, width: safeW, height: safeH)
+                let path = NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius)
+                path.addClip()
 
-            if let image, image.size.width > 0, image.size.height > 0 {
-                let scale = max(safeW / image.size.width, safeH / image.size.height)
-                let drawW = image.size.width * scale
-                let drawH = image.size.height * scale
-                let drawRect = NSRect(
-                    x: (safeW - drawW) / 2,
-                    y: (safeH - drawH) / 2,
-                    width: drawW,
-                    height: drawH
-                )
-                image.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                NSColor(red: 0.094, green: 0.094, blue: 0.11, alpha: 1.0).setFill()
+                rect.fill()
+
+                if let image, image.size.width > 0, image.size.height > 0 {
+                    let scale = max(safeW / image.size.width, safeH / image.size.height)
+                    let drawW = image.size.width * scale
+                    let drawH = image.size.height * scale
+                    let drawRect = NSRect(
+                        x: -drawW * 0.5,
+                        y: -drawH * 0.5,
+                        width: drawW,
+                        height: drawH
+                    )
+                    image.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                }
+                if darkenAlpha > 0 {
+                    NSColor.black.withAlphaComponent(darkenAlpha).setFill()
+                    rect.fill()
+                }
+                NSColor(white: 1.0, alpha: borderAlpha).setStroke()
+                path.lineWidth = 1.5
+                path.stroke()
+                NSGraphicsContext.restoreGraphicsState()
             }
 
-            NSColor(white: 1.0, alpha: 0.35).setStroke()
-            path.lineWidth = 2
-            path.stroke()
-            return rendered
+            let center = NSPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            if isMulti {
+                let fanSpecs: [(dx: CGFloat, dy: CGFloat, angle: CGFloat, darken: CGFloat)] = [
+                    (dx: 7, dy: 4, angle: reduceMotion ? 0 : -4.2, darken: 0.22),
+                    (dx: -6, dy: 2, angle: reduceMotion ? 0 : 3.6, darken: 0.12)
+                ]
+                for idx in stride(from: min(companionImages.count, fanSpecs.count) - 1, through: 0, by: -1) {
+                    let spec = fanSpecs[idx]
+                    drawCard(
+                        companionImages[idx],
+                        center: NSPoint(x: center.x + spec.dx, y: center.y + spec.dy),
+                        angleDegrees: spec.angle,
+                        darkenAlpha: spec.darken,
+                        borderAlpha: 0.18
+                    )
+                }
+            }
+
+            drawCard(leadImage, center: center, angleDegrees: 0, darkenAlpha: 0, borderAlpha: 0.35)
+
+            if isMulti {
+                let text = "\(totalCount)" as NSString
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                    .foregroundColor: NSColor.black
+                ]
+                let textSize = text.size(withAttributes: attrs)
+                let pillW = max(20, ceil(textSize.width) + 12)
+                let pillH: CGFloat = 18
+                let leadMaxX = center.x + safeW * 0.5
+                let leadMaxY = center.y + safeH * 0.5
+                let pillRect = NSRect(
+                    x: leadMaxX - pillW - 5,
+                    y: leadMaxY - pillH - 5,
+                    width: pillW,
+                    height: pillH
+                )
+                let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: pillH * 0.5, yRadius: pillH * 0.5)
+                NSColor(red: 0.94, green: 0.94, blue: 0.96, alpha: 0.98).setFill()
+                pillPath.fill()
+                NSColor.black.withAlphaComponent(0.18).setStroke()
+                pillPath.lineWidth = 0.75
+                pillPath.stroke()
+                text.draw(
+                    at: NSPoint(
+                        x: pillRect.midX - textSize.width * 0.5,
+                        y: pillRect.midY - textSize.height * 0.5
+                    ),
+                    withAttributes: attrs
+                )
+            }
+
+            return (rendered, canvasSize)
         }
     }
 }
@@ -836,18 +955,31 @@ struct GridReorderDropDelegate: DropDelegate {
     let controller: GridDragController
     let library: LibraryStore
 
+    private var isSameWindowDrag: Bool {
+        if let active = library.core.dragCoordinator.activeDrag {
+            return active.sourceSessionID == library.sessionID
+        }
+        return controller.draggingID != nil
+    }
+
+    func validateDrop(info: DropInfo) -> Bool {
+        // Cross-window drags bubble up to `AssetGridContainer`'s full-viewport cross-window target.
+        isSameWindowDrag
+    }
+
     func dropEntered(info: DropInfo) {
-        guard !controller.isMultiDrag else { return }
+        guard isSameWindowDrag, !controller.isMultiDrag else { return }
+        library.core.dragCoordinator.noteHoveredWindow(library.sessionID)
         controller.updateDrop(at: info.location)
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        guard controller.draggingID != nil else {
+        guard isSameWindowDrag, controller.draggingID != nil else {
             return DropProposal(operation: .forbidden)
         }
         if controller.isMultiDrag {
-            // Multi-drag targets sidebar folders or external apps; dropping back on the grid
-            // cancels cleanly and fans the group back to their original slots without reordering.
+            // Multi-drag targets sidebar folders, other windows, or external apps; dropping back
+            // on the source grid cancels cleanly and fans the group back without reordering.
             return DropProposal(operation: .move)
         }
         controller.updateDrop(at: info.location)
@@ -859,9 +991,10 @@ struct GridReorderDropDelegate: DropDelegate {
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        if controller.isMultiDrag { return false }
+        guard isSameWindowDrag, !controller.isMultiDrag else { return false }
         // No target (dropped back on its own slot): the drag session ends as failed and the tile flies home.
         guard let drop = controller.commitDrop() else { return false }
+        library.core.dragCoordinator.finishDrag(accepted: false)
         withAnimation(GridDragController.reorderMotion) {
             library.applyOrder(drop.newOrder, columns: drop.columns, columnCount: drop.columnCount)
         }
@@ -969,6 +1102,7 @@ private struct LiftedTile: View {
     }
 
     var body: some View {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let settling = controller.settleTarget != nil
         // Pointer position inside this layer.
         let pointer = CGPoint(
@@ -1024,7 +1158,7 @@ private struct LiftedTile: View {
                     image: comp.image,
                     homeRect: homeRect,
                     targetRect: targetRect,
-                    targetRotation: comp.stackRotation,
+                    targetRotation: reduceMotion ? 0 : comp.stackRotation,
                     stackDepth: idx,
                     tucksUnderDeck: comp.tucksUnderDeck,
                     gatherProgress: gatherProgress,
@@ -1062,8 +1196,8 @@ private struct LiftedTile: View {
                 }
             }
             .shadow(color: .black.opacity(lifted ? 0.45 * (1 - p) : 0.0), radius: lifted ? 22 : 4, y: lifted ? 14 : 2)
-            .rotationEffect(.degrees(lifted ? 1.5 * (1 - p) : 0))
-            .scaleEffect(lifted ? 1 + 0.04 * (1 - p) : 1, anchor: anchor)
+            .rotationEffect(.degrees(lifted && !reduceMotion ? 1.5 * (1 - p) : 0))
+            .scaleEffect(lifted && !reduceMotion ? 1 + 0.04 * (1 - p) : 1, anchor: anchor)
             .offset(x: globalOrigin.x - layerOrigin.x, y: globalOrigin.y - layerOrigin.y)
         }
         // Outside the window macOS shows the file preview; by then this copy is the same size and spot.
@@ -1079,13 +1213,19 @@ private struct LiftedTile: View {
             }
         }
         .onAppear {
-            withAnimation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.18)) { raised = true }
-            withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) { gatherProgress = 1 }
-            gatherSettleTask?.cancel()
-            gatherSettleTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(420))
-                guard !Task.isCancelled, controller.settleTarget == nil else { return }
+            if reduceMotion {
+                raised = true
+                gatherProgress = 1
                 gatherSettled = true
+            } else {
+                withAnimation(GridMotion.dragPickup) { raised = true }
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) { gatherProgress = 1 }
+                gatherSettleTask?.cancel()
+                gatherSettleTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(420))
+                    guard !Task.isCancelled, controller.settleTarget == nil else { return }
+                    gatherSettled = true
+                }
             }
         }
         .onDisappear {
@@ -1097,7 +1237,11 @@ private struct LiftedTile: View {
                 gatherSettleTask?.cancel()
                 gatherSettleTask = nil
                 gatherSettled = false
-                withAnimation(GridDragController.settleAnimation) { gatherProgress = 0 }
+                if reduceMotion {
+                    gatherProgress = 0
+                } else {
+                    withAnimation(GridDragController.settleAnimation) { gatherProgress = 0 }
+                }
             }
         }
     }

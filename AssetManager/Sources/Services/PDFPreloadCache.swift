@@ -85,6 +85,11 @@ final class PDFPreloadCache {
     private var lruOrder: [String] = []
     private var inFlightLoads: [String: (url: URL, dateModified: Date?, task: Task<PDFDocumentLoadOutcome, Never>)] = [:]
     private var thumbWarmTasks: [String: Task<Void, Never>] = [:]
+    /// Reference-counted active reader checkouts per `assetID` so multiple windows opening the same
+    /// PDF never share one mutable `PDFDocument` and active document bytes stay alive across windows.
+    private var activeReadersByAssetID: [String: Set<UUID>] = [:]
+    private var warmDocumentOwnerByAssetID: [String: UUID] = [:]
+    private var activeSourceDataByAssetID: [String: Data] = [:]
 
     /// Count of actual `PDFDocument(url:)` parses performed (exposed for deterministic coalescing tests).
     private(set) var parseCount: Int = 0
@@ -94,6 +99,72 @@ final class PDFPreloadCache {
     }
 
     var cachedCount: Int { entries.count }
+
+    func activeReaderCount(for assetID: String) -> Int {
+        activeReadersByAssetID[assetID]?.count ?? 0
+    }
+
+    func activeSourceData(for assetID: String) -> Data? {
+        activeSourceDataByAssetID[assetID] ?? entries[assetID]?.sourceData
+    }
+
+    /// Checks out a `PDFDocument` for an active reader window:
+    /// - The first reader claims the warm `entry.document` at 0ms.
+    /// - Any concurrent reader opening the same PDF receives its own distinct `PDFDocument` built
+    ///   from shared immutable bytes (or URL), preventing cross-window PDFKit mutation/crashes.
+    func checkoutDocument(for entry: PDFPreloadedEntry, readerID: UUID) -> PDFDocument {
+        let id = entry.assetID
+        activeReadersByAssetID[id, default: []].insert(readerID)
+        if let data = entry.sourceData {
+            activeSourceDataByAssetID[id] = data
+        }
+        if warmDocumentOwnerByAssetID[id] == nil || warmDocumentOwnerByAssetID[id] == readerID {
+            warmDocumentOwnerByAssetID[id] = readerID
+            return entry.document
+        }
+        let bytes = activeSourceDataByAssetID[id] ?? entry.sourceData
+        if let bytes, let fresh = PDFDocument(data: bytes) {
+            return fresh
+        }
+        if let fresh = PDFDocument(url: entry.url) {
+            return fresh
+        }
+        return entry.document
+    }
+
+    /// Upgrades immutable source bytes for an active PDF while keeping all other active windows'
+    /// bytes intact (trimming only idle background LRU entries).
+    func updateActiveSourceData(_ data: Data, for assetID: String) {
+        if activeReadersByAssetID[assetID]?.isEmpty == false {
+            activeSourceDataByAssetID[assetID] = data
+        }
+        entries[assetID]?.sourceData = data
+        trimSourceDataExcept(assetID: assetID)
+    }
+
+    /// Detaches a mutated warm `PDFDocument` (e.g. rotated in-memory) so future opens start fresh
+    /// and unrotated, without disturbing any other active window's `PDFDocument` or `sourceData`.
+    func markReaderMutated(assetID: String, readerID: UUID) {
+        guard warmDocumentOwnerByAssetID[assetID] == readerID else { return }
+        warmDocumentOwnerByAssetID.removeValue(forKey: assetID)
+        remove(assetID: assetID)
+    }
+
+    /// Releases a reader's checkout when closing a PDF or switching documents.
+    func releaseDocument(assetID: String, readerID: UUID, wasMutated: Bool) {
+        if warmDocumentOwnerByAssetID[assetID] == readerID {
+            warmDocumentOwnerByAssetID.removeValue(forKey: assetID)
+            if wasMutated {
+                remove(assetID: assetID)
+            }
+        }
+        activeReadersByAssetID[assetID]?.remove(readerID)
+        if activeReadersByAssetID[assetID]?.isEmpty == true {
+            activeReadersByAssetID.removeValue(forKey: assetID)
+            activeSourceDataByAssetID.removeValue(forKey: assetID)
+            entries[assetID]?.sourceData = nil
+        }
+    }
 
     /// Fast 0ms synchronous cache lookup; refreshes LRU recency on hit and evicts stale URL/mtime entries.
     func syncEntry(for assetID: String, url: URL, dateModified: Date? = nil) -> PDFPreloadedEntry? {
@@ -172,10 +243,10 @@ final class PDFPreloadCache {
         return outcome
     }
 
-    /// Releases raw `sourceData` on all cached entries except the active document so only one
-    /// PDF's immutable byte buffer (<= 128 MiB) is retained in RAM at a time.
+    /// Releases raw `sourceData` on idle cached entries while preserving bytes for every active
+    /// PDF currently open in any window.
     func trimSourceDataExcept(assetID activeID: String?) {
-        for (id, entry) in entries where id != activeID {
+        for (id, entry) in entries where id != activeID && (activeReadersByAssetID[id]?.isEmpty ?? true) {
             entry.sourceData = nil
         }
     }
@@ -273,6 +344,9 @@ final class PDFPreloadCache {
         inFlightLoads.removeAll()
         entries.removeAll()
         lruOrder.removeAll()
+        activeReadersByAssetID.removeAll()
+        warmDocumentOwnerByAssetID.removeAll()
+        activeSourceDataByAssetID.removeAll()
     }
 
     private func store(_ entry: PDFPreloadedEntry) {

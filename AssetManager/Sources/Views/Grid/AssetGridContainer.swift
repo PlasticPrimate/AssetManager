@@ -5,6 +5,8 @@ struct AssetGridContainer: View {
     @ViewState private var renderedColumns: Int = 4
     /// The view shown before this update; it still holds the old value while a folder switch is drawn.
     @ViewState private var shownSelection: SidebarSelection?
+    @ViewState private var crossWindowDropAction: ResolvedDropAction? = nil
+    @ViewState private var dropArrivalOpacity: Double = 1.0
     private var dragController: GridDragController { library.drag }
 
     var body: some View {
@@ -35,18 +37,42 @@ struct AssetGridContainer: View {
                     ColumnCommitObserver(library: library, renderedColumns: $renderedColumns)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                    if library.core.dragCoordinator.activeDrag?.sourceSessionID == library.sessionID {
+                        library.core.dragCoordinator.finishDrag(accepted: false)
+                    }
                     if dragController.draggingID != nil {
                         dragController.endDrag()
                     }
                 }
             }
         }
+        .opacity(dropArrivalOpacity)
         .background(StudioTheme.bgCanvas)
+        .overlay {
+            CrossWindowDropOverlay(action: crossWindowDropAction, reduceMotion: reduceMotion)
+        }
+        .onDrop(
+            of: [.assetManagerID],
+            delegate: CrossWindowGridDropDelegate(
+                library: library,
+                activeDropAction: $crossWindowDropAction
+            )
+        )
         .animation(
             Self.fadesTrashEmptyState(from: shownSelection, to: library.selection) ? .easeOut(duration: 0.2) : nil,
             value: isTrashEmpty
         )
-        .onChange(of: library.selection, initial: true) { _, selection in shownSelection = selection }
+        .onChange(of: library.selection, initial: true) { _, selection in
+            shownSelection = selection
+            crossWindowDropAction = nil
+        }
+        .onChange(of: library.dropArrivalToken) { _, _ in
+            guard !reduceMotion else { return }
+            dropArrivalOpacity = 0.86
+            withAnimation(GridMotion.dropArrival) {
+                dropArrivalOpacity = 1.0
+            }
+        }
     }
 
     /// Restore All's lift. Reduce Motion keeps the fade and drops the movement.
@@ -674,5 +700,129 @@ struct GridContent: View, Equatable {
         if dragController.settledContentHeight != height {
             dragController.settledContentHeight = height
         }
+    }
+}
+
+/// Full-viewport destination grid outline + bottom-center floating action pill shown when dragging
+/// items from another window onto a collection, Favorites, or Trash grid canvas (Emil Kowalski
+/// 140ms strong ease-out, never scaling from 0, zero layout shift, full Reduce Motion parity).
+private struct CrossWindowDropOverlay: View {
+    let action: ResolvedDropAction?
+    let reduceMotion: Bool
+
+    var body: some View {
+        let active = (action?.isAllowed == true) ? action : nil
+        ZStack(alignment: .bottom) {
+            if active != nil {
+                RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                    .stroke(StudioTheme.accentFocus.opacity(0.65), lineWidth: 1.5)
+                    .padding(6)
+                    .transition(.opacity)
+            }
+
+            if let active, let label = active.pillLabel {
+                HStack(spacing: 8) {
+                    if let icon = active.pillIcon {
+                        Image(systemName: icon)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(StudioTheme.accentFocus)
+                    }
+                    Text(label)
+                        .font(StudioTheme.ui(12.5, weight: .medium))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(
+                    Capsule()
+                        .fill(StudioTheme.bgSurface.opacity(0.96))
+                        .overlay(
+                            Capsule()
+                                .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                        )
+                        .shadow(color: Color.black.opacity(0.45), radius: 14, y: 6)
+                )
+                .padding(.bottom, 22)
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .opacity.combined(with: .scale(scale: 0.96))
+                )
+            }
+        }
+        .animation(GridMotion.dragHighlight, value: active)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Full-viewport cross-window grid drop delegate covering populated grids, empty states, padding,
+/// and margins. Same-window drags are handled by the inner `GridReorderDropDelegate`.
+@MainActor
+private struct CrossWindowGridDropDelegate: DropDelegate {
+    let library: LibraryStore
+    @Binding var activeDropAction: ResolvedDropAction?
+
+    private var destination: CrossWindowDropDestination {
+        .gridCanvas(
+            targetSessionID: library.sessionID,
+            targetSelection: library.selection,
+            targetSearchActive: !library.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        )
+    }
+
+    private func resolvedCrossWindowAction() -> ResolvedDropAction? {
+        let coordinator = library.core.dragCoordinator
+        guard let active = coordinator.activeDrag,
+              active.sourceSessionID != library.sessionID else {
+            return nil
+        }
+        return coordinator.resolve(destination: destination, in: library)
+    }
+
+    func validateDrop(info: DropInfo) -> Bool {
+        guard info.hasItemsConforming(to: [.assetManagerID]),
+              let action = resolvedCrossWindowAction() else {
+            return false
+        }
+        return action.isAllowed
+    }
+
+    func dropEntered(info: DropInfo) {
+        updateTarget(info: info)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        updateTarget(info: info)
+    }
+
+    @discardableResult
+    private func updateTarget(info: DropInfo) -> DropProposal {
+        guard info.hasItemsConforming(to: [.assetManagerID]),
+              let action = resolvedCrossWindowAction(),
+              action.isAllowed else {
+            if activeDropAction != nil { activeDropAction = nil }
+            return DropProposal(operation: .forbidden)
+        }
+        library.core.dragCoordinator.noteHoveredWindow(library.sessionID)
+        if activeDropAction != action {
+            activeDropAction = action
+        }
+        return DropProposal(operation: action.dropOperation)
+    }
+
+    func dropExited(info: DropInfo) {
+        activeDropAction = nil
+        library.core.dragCoordinator.clearHoveredWindow(library.sessionID)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        activeDropAction = nil
+        guard info.hasItemsConforming(to: [.assetManagerID]),
+              let active = library.core.dragCoordinator.activeDrag,
+              active.sourceSessionID != library.sessionID else {
+            return false
+        }
+        return library.core.dragCoordinator.performDrop(destination: destination, in: library)
     }
 }

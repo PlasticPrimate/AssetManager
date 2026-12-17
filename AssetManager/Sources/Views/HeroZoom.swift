@@ -246,6 +246,42 @@ protocol GridCardFrameProviding: AnyObject {
 }
 
 extension LibraryStore {
+    /// Registers this window's single grid interaction view so HeroZoom reads card frames strictly
+    /// from its own window (never colliding with another open window).
+    func registerGridFrameProvider(_ view: NSView & GridCardFrameProviding) {
+        gridVisibleFrameProvider = { [weak view] id in
+            guard let view,
+                  let content = view.window?.contentView,
+                  let cardRect = view.cardFrameInGrid(for: id) else { return nil }
+            let r = view.convert(cardRect, to: nil)
+            let frame = CGRect(x: r.minX, y: content.bounds.height - r.maxY, width: r.width, height: r.height)
+            let gridArea = view.gridViewportInWindow
+                ?? CGRect(x: 0, y: 48, width: content.bounds.width, height: content.bounds.height - 48)
+            let shown = frame.intersection(gridArea)
+            guard !shown.isNull, shown.width * shown.height >= frame.width * frame.height * 0.05 else { return nil }
+            return frame
+        }
+        gridClipRectProvider = { [weak view] in
+            guard let view, let content = view.window?.contentView else { return nil }
+            return view.gridViewportInWindow
+                ?? CGRect(x: 0, y: 48, width: content.bounds.width, height: content.bounds.height - 48)
+        }
+    }
+
+    func visibleGridCardFrame(for id: String) -> CGRect? {
+        if let provider = gridVisibleFrameProvider {
+            return provider(id)
+        }
+        return TileFrames.visibleFrame(for: id)
+    }
+
+    var visibleGridClipArea: CGRect? {
+        if let provider = gridClipRectProvider {
+            return provider()
+        }
+        return TileFrames.gridClipArea
+    }
+
     /// Open the viewer zooming out of the picture's card (fades instead if the card isn't on screen).
     /// For local-drive images not yet in RAM, waits briefly (up to 150 ms) for full-res decode before
     /// launching the zoom so the animation carries the sharp 3,200 px photo from Frame 0.
@@ -293,7 +329,7 @@ extension LibraryStore {
                ?? ThumbnailCache.shared.syncPreviewImage(for: item)
                ?? cardImage
                ?? ThumbnailCache.shared.cachedMicroThumbnail(for: item),
-           let from = TileFrames.visibleFrame(for: itemID) {
+           let from = visibleGridCardFrame(for: itemID) {
             let aspect = HeroZoom.aspectRatio(for: item, fallbackImage: image)
             let pdfPageSize: CGSize? = item.isPDF ? {
                 if let w = item.pixelWidth, let h = item.pixelHeight, w > 0, h > 0 {
@@ -316,7 +352,7 @@ extension LibraryStore {
                     flightID: UUID(), assetID: itemID, image: image,
                     fromRect: from, fromCornerRadius: StudioTheme.radiusCard,
                     rect: from, cornerRadius: StudioTheme.radiusCard,
-                    cardRect: from, cardClipRect: TileFrames.gridClipArea,
+                    cardRect: from, cardClipRect: visibleGridClipArea,
                     titleText: displayName(for: item), token: mountToken,
                     isAnimated: false, isOpening: true
                 )
@@ -403,7 +439,7 @@ extension LibraryStore {
         var launchedCloseFlight = false
         if HeroZoom.isAllowed, !lightboxBlocksZoomBack,
            let asset = lightboxAsset, asset.mediaType != .video {
-            if let to = TileFrames.visibleFrame(for: id) {
+            if let to = visibleGridCardFrame(for: id) {
                 let closeTitle = displayName(for: asset)
                 if heroZoom?.assetID == id {
                     let zoom = heroZoom!
@@ -485,7 +521,7 @@ extension LibraryStore {
                 flightID: UUID(), assetID: assetID, image: image,
                 fromRect: from, fromCornerRadius: startCorner,
                 rect: to, cornerRadius: corner,
-                cardRect: cardRect, cardClipRect: TileFrames.gridClipArea,
+                cardRect: cardRect, cardClipRect: visibleGridClipArea,
                 titleText: titleText, token: token, isAnimated: true, isOpening: isOpening
             )
             heroHiddenID = assetID

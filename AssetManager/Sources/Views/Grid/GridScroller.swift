@@ -73,7 +73,7 @@ struct GridScroller: View {
                         dragController.lastScrollEventTime = ProcessInfo.processInfo.systemUptime
                     }
                     // No animation plays while the grid scrolls (no-op when nothing plays).
-                    AnimatedHoverController.shared.noteScroll()
+                    library.hoverController.noteScroll()
                 }
                 dragController.scrollOffsetY = value.x
                 if !library.isWindowLiveResizing,

@@ -98,66 +98,7 @@ extension LibraryStore {
 
     /// Cleans up any legacy overlapping roots (parent + child both saved), keeping the outermost parent.
     func deduplicateOverlappingRoots() {
-        var kept: [StorageRoot] = []
-        var absorbedChildIDs = Set<UUID>()
-        var remapToParent: [UUID: UUID] = [:]
-
-        // Sort shortest path first so parents are always visited before children.
-        let sorted = roots.sorted { StorageDeviceResolver.normalizePath($0.path).count < StorageDeviceResolver.normalizePath($1.path).count }
-        for root in sorted {
-            let norm = StorageDeviceResolver.normalizePath(root.path)
-            if let parent = kept.first(where: {
-                let p = StorageDeviceResolver.normalizePath($0.path)
-                return p == norm || StorageDeviceResolver.isPath(norm, inside: p)
-            }) {
-                absorbedChildIDs.insert(root.id)
-                remapToParent[root.id] = parent.id
-            } else {
-                kept.append(root)
-            }
-        }
-
-        guard !absorbedChildIDs.isEmpty else { return }
-        roots = kept
-        for cid in absorbedChildIDs { subfoldersByRoot.removeValue(forKey: cid) }
-        var seen = Set<String>()
-        var droppedDuplicate = false
-        allAssets = allAssets.compactMap { item in
-            guard seen.insert(item.id).inserted else {
-                droppedDuplicate = true
-                return nil
-            }
-            guard let newRootID = remapToParent[item.rootID] else { return item }
-            return AssetItem(
-                url: item.url,
-                rootID: newRootID,
-                filename: item.filename,
-                fileExtension: item.fileExtension,
-                mediaType: item.mediaType,
-                fileSize: item.fileSize,
-                dateModified: item.dateModified,
-                dateAdded: item.dateAdded,
-                pixelWidth: item.pixelWidth,
-                pixelHeight: item.pixelHeight,
-                durationSeconds: item.durationSeconds,
-                pageCount: item.pageCount,
-                frameCount: item.frameCount,
-                sourceURL: item.sourceURL,
-                sourceTool: item.sourceTool,
-                metadataProbed: item.metadataProbed,
-                cachedPath: item.id
-            )
-        }
-        if droppedDuplicate {
-            persistRoots()
-            catalog.replaceAllAssets(allAssets, subfolders: subfoldersByRoot)
-        } else {
-            for (oldID, newID) in remapToParent {
-                catalog.reassignRoot(from: oldID, to: newID)
-            }
-            persistRoots()
-            catalog.saveSubfolders(subfoldersByRoot)
-        }
+        core.deduplicateOverlappingRoots()
     }
 
     /// Checks all source roots off the main thread:
@@ -376,21 +317,23 @@ extension LibraryStore {
             uniquingKeysWith: { a, b in a.merging(b) { $0.at >= $1.at ? $0 : $1 } }
         )
         expandedFolderPaths = Set(expandedFolderPaths.map(rebase))
-        let prevSelectedID = selectedAssetID
-        let prevSelectedIDs = selectedAssetIDs
-        let prevAnchorID = selectionAnchorID
-        if case .folder(let url, let rootID) = selection {
-            let np = rebase(url.path)
-            if np != url.path {
-                selection = .folder(URL(fileURLWithPath: np, isDirectory: true), rootID: rootID)
+        core.forEachSession { session in
+            let prevSelectedID = session.selectedAssetID
+            let prevSelectedIDs = session.selectedAssetIDs
+            let prevAnchorID = session.selectionAnchorID
+            if case .folder(let url, let rootID) = session.selection {
+                let np = rebase(url.path)
+                if np != url.path {
+                    session.selection = .folder(URL(fileURLWithPath: np, isDirectory: true), rootID: rootID)
+                }
             }
+            session.isUpdatingSelectionSet = true
+            session.selectedAssetID = prevSelectedID.map(rebase)
+            session.selectedAssetIDs = Set(prevSelectedIDs.map(rebase))
+            session.selectionAnchorID = prevAnchorID.map(rebase)
+            session.isUpdatingSelectionSet = false
+            if let lb = session.lightboxAssetID { session.lightboxAssetID = rebase(lb) }
         }
-        isUpdatingSelectionSet = true
-        selectedAssetID = prevSelectedID.map(rebase)
-        selectedAssetIDs = Set(prevSelectedIDs.map(rebase))
-        selectionAnchorID = prevAnchorID.map(rebase)
-        isUpdatingSelectionSet = false
-        if let lb = lightboxAssetID { lightboxAssetID = rebase(lb) }
 
         orderSaveTask?.cancel()
         orderSaveTask = nil
@@ -433,12 +376,7 @@ extension LibraryStore {
 
     /// Flushes debounced saves and waits for pending SQLite transactions before app termination.
     func flushPendingWrites() {
-        if orderSaveTask != nil {
-            orderSaveTask?.cancel()
-            orderSaveTask = nil
-            catalog.saveCustomOrder(customOrderByView)
-        }
-        catalog.flush()
+        core.flushPendingWrites()
     }
 
     func persistRoots() {
@@ -770,24 +708,28 @@ extension LibraryStore {
                 persistSidebarExpansion()
             }
 
-            if case .folder(let url, let rootID) = selection {
-                let oldDir = StorageDeviceResolver.normalizePath(url.path)
-                if let newDir = folderMap[oldDir] {
-                    selection = .folder(URL(fileURLWithPath: newDir, isDirectory: true), rootID: rootID)
+            core.forEachSession { session in
+                if case .folder(let url, let rootID) = session.selection {
+                    let oldDir = StorageDeviceResolver.normalizePath(url.path)
+                    if let newDir = folderMap[oldDir] {
+                        session.selection = .folder(URL(fileURLWithPath: newDir, isDirectory: true), rootID: rootID)
+                    }
                 }
             }
         }
 
-        // 6. Active selection & lightbox
-        let prevSelectedID = selectedAssetID
-        let prevSelectedIDs = selectedAssetIDs
-        let prevAnchorID = selectionAnchorID
-        isUpdatingSelectionSet = true
-        selectedAssetID = prevSelectedID.map(mapFile)
-        selectedAssetIDs = Set(prevSelectedIDs.map(mapFile))
-        selectionAnchorID = prevAnchorID.map(mapFile)
-        isUpdatingSelectionSet = false
-        if let lb = lightboxAssetID { lightboxAssetID = mapFile(lb) }
+        // 6. Active selection & lightbox across all open windows
+        core.forEachSession { session in
+            let prevSelectedID = session.selectedAssetID
+            let prevSelectedIDs = session.selectedAssetIDs
+            let prevAnchorID = session.selectionAnchorID
+            session.isUpdatingSelectionSet = true
+            session.selectedAssetID = prevSelectedID.map(mapFile)
+            session.selectedAssetIDs = Set(prevSelectedIDs.map(mapFile))
+            session.selectionAnchorID = prevAnchorID.map(mapFile)
+            session.isUpdatingSelectionSet = false
+            if let lb = session.lightboxAssetID { session.lightboxAssetID = mapFile(lb) }
+        }
 
         if favChanged {
             markBoardFavoritesChanged(forPaths: touchedFavPaths)
@@ -797,23 +739,24 @@ extension LibraryStore {
     func setupLocalFolderWatcher() {
         guard isMonitoringEnabled else { return }
         if localFolderWatcher == nil {
-            localFolderWatcher = LocalFolderWatcher(onDetailedChanges: { [weak self] changedRootIDs, changedFoldersByRoot, rootMoved in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
+            let sharedCore = core
+            localFolderWatcher = LocalFolderWatcher(onDetailedChanges: { [weak sharedCore] changedRootIDs, changedFoldersByRoot, rootMoved in
+                Task { @MainActor [weak sharedCore] in
+                    guard let sharedCore,
+                          let driver = sharedCore.preferredToastSession ?? sharedCore.activeSessions.first else { return }
                     if rootMoved {
-                        await self.remapRemountedVolumesAsync()
+                        await driver.remapRemountedVolumesAsync()
                     }
-                    let targets = self.roots.filter { changedRootIDs.contains($0.id) && $0.kind == .local }
+                    let targets = sharedCore.roots.filter { changedRootIDs.contains($0.id) && $0.kind == .local }
                     guard !targets.isEmpty else { return }
                     if rootMoved {
-                        await self.refresh(roots: targets)
+                        await driver.refresh(roots: targets)
                         return
                     }
                     var fullRootTargets: [StorageRoot] = []
                     var folderTargets: [(root: StorageRoot, folders: [String])] = []
                     for root in targets {
                         if let folders = changedFoldersByRoot[root.id], !folders.isEmpty, folders.count <= 4 {
-                            // Prune redundant nested subfolders when an ancestor folder is also queued.
                             let sorted = folders.sorted { $0.count < $1.count }
                             var minimal: [String] = []
                             for f in sorted {
@@ -821,9 +764,6 @@ extension LibraryStore {
                                     minimal.append(f)
                                 }
                             }
-                            // Only run a single-subfolder scan when all changes live inside ONE subtree;
-                            // when 2+ disjoint folders change (e.g. a cross-folder move in Finder), scan the
-                            // root together so `reconcileMovedAssets` preserves Favorites/Library/custom metadata.
                             if minimal.count == 1 {
                                 folderTargets.append((root, minimal))
                             } else {
@@ -834,11 +774,11 @@ extension LibraryStore {
                         }
                     }
                     if !fullRootTargets.isEmpty {
-                        await self.refresh(roots: fullRootTargets)
+                        await driver.refresh(roots: fullRootTargets)
                     }
                     for entry in folderTargets {
                         for folder in entry.folders {
-                            await self.refresh(folderPath: folder, in: entry.root)
+                            await driver.refresh(folderPath: folder, in: entry.root)
                         }
                     }
                 }
@@ -848,11 +788,7 @@ extension LibraryStore {
     }
 
     func syncLocalFolderWatcher() {
-        guard isMonitoringEnabled, let watcher = localFolderWatcher else { return }
-        let localTargets = roots
-            .filter { $0.kind == .local }
-            .map { LocalFolderWatcher.WatchedRoot(id: $0.id, path: $0.path) }
-        watcher.update(roots: localTargets)
+        core.syncLocalFolderWatcher()
     }
 
     /// Evaluates off the main thread which roots are actually impacted by mounted/unmounted volume
@@ -900,19 +836,21 @@ extension LibraryStore {
     func setupVolumeMonitoring() {
         let nc = NSWorkspace.shared.notificationCenter
         let batch = PendingVolumeBatch()
+        let sharedCore = core
 
-        let scheduleDebouncedRefresh: @Sendable (_ volumePath: String?) -> Void = { [weak self] volumePath in
+        let scheduleDebouncedRefresh: @Sendable (_ volumePath: String?) -> Void = { [weak sharedCore] volumePath in
             batch.record(volumePath)
-            Task { @MainActor in
-                guard let self else { return }
-                self.volumeRefreshTask?.cancel()
-                self.volumeRefreshTask = Task { @MainActor [weak self] in
+            Task { @MainActor [weak sharedCore] in
+                guard let sharedCore else { return }
+                sharedCore.volumeRefreshTask?.cancel()
+                sharedCore.volumeRefreshTask = Task { @MainActor [weak sharedCore] in
                     try? await Task.sleep(for: .milliseconds(600))
-                    guard !Task.isCancelled, let self else { return }
+                    guard !Task.isCancelled, let sharedCore else { return }
+                    guard let driver = sharedCore.preferredToastSession ?? sharedCore.activeSessions.first else { return }
                     let drained = batch.drain()
 
-                    let snapshotRoots = self.roots
-                    let cachedReachability = self.rootReachability
+                    let snapshotRoots = sharedCore.roots
+                    let cachedReachability = sharedCore.rootReachability
                     guard !snapshotRoots.isEmpty else { return }
 
                     let check = await Task.detached(priority: .userInitiated) {
@@ -925,17 +863,17 @@ extension LibraryStore {
                     }.value
                     guard !Task.isCancelled else { return }
 
-                    for (id, online) in check.liveReachability where self.rootReachability[id] != online {
-                        self.rootReachability[id] = online
+                    for (id, online) in check.liveReachability where sharedCore.rootReachability[id] != online {
+                        sharedCore.rootReachability[id] = online
                     }
                     guard !check.affectedIDs.isEmpty else { return }
 
                     if check.needsRemap {
-                        await self.remapRemountedVolumesAsync()
+                        await driver.remapRemountedVolumesAsync()
                     }
-                    let affectedRoots = self.roots.filter { check.affectedIDs.contains($0.id) }
+                    let affectedRoots = sharedCore.roots.filter { check.affectedIDs.contains($0.id) }
                     guard !affectedRoots.isEmpty else { return }
-                    await self.refresh(roots: affectedRoots)
+                    await driver.refresh(roots: affectedRoots)
                 }
             }
         }

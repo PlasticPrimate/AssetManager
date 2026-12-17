@@ -706,6 +706,7 @@ final class GridDragController {
     @ObservationIgnored var grabPoint: CGPoint = .zero
     @ObservationIgnored var edgeLink: CADisplayLink?
     @ObservationIgnored var edgeLinkTarget: EdgeScrollLinkTarget?
+    @ObservationIgnored weak var hostWindow: NSWindow?
     @ObservationIgnored var edgeEnteredAt: TimeInterval?
     @ObservationIgnored var edgeDirection: CGFloat = 0
     /// Smoothed scroll speed (points per second, signed), eased toward the target each frame.

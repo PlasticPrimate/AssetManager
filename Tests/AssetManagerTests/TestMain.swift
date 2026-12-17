@@ -2083,6 +2083,54 @@ struct AssetManagerTestMain {
                     "PDF curtain covers 4+ visible pages, handles rapid triple-rotate safely, and shared Display P3 renderer keeps dark edges pure and text paper white",
                     "fourPlus=\(coversFourPlusPages)(cnt=\(sixView.transitionCoverFrames.count)) rapid=\(rapidRotNoAnims)/\(rapidRotCleared) p3=\(isDisplayP3) darkEdge=\(darkEdgeClean) whitePaper=\(textWhitePaper)"
                 )
+
+                // 11. Live zoom-slider drag glides smoothly via GPU curtain without mid-drag scaleFactor
+                //     thrash or edge strobing, lands within <=2pt of PDFKit's settled position on both
+                //     zoom-out (top-clamped) and zoom-in (center-pivoted), and swaps cleanly to crisp tiles.
+                sixCtrl.pageLayout = .singlePage
+                sixCtrl.continuousScroll = true
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                sixCtrl.zoomToFitPage()
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                sixView.layoutSubtreeIfNeeded()
+                let fitScaleBeforeDrag = sixView.scaleFactor
+
+                // Zoom OUT drag (1.0 -> 0.6): top-clamped GPU glide matches release settle
+                sixCtrl.beginLiveZoomDrag()
+                let zoomOutCurtainUp = sixView.isLiveZoomCurtainActive && sixView.isCurtainOpaqueViewportCovering
+                sixCtrl.updateLiveZoomDrag(relativeScale: 0.6)
+                let zoomOutLocked = abs(sixView.scaleFactor - fitScaleBeforeDrag) < 0.001
+                    && abs(sixView.liveZoomScaleRatio - 0.6) < 0.01
+                let zoomOutPreviewFrame = sixView.transitionCoverFrames.first ?? .zero
+                sixCtrl.finishLiveZoomDrag(finalRelativeScale: 0.6)
+                let zoomOutSettledRect = sixView.convert(sixCtrl.document!.page(at: 0)!.bounds(for: .cropBox), from: sixCtrl.document!.page(at: 0)!)
+                let zoomOutAligned = abs(zoomOutPreviewFrame.midY - zoomOutSettledRect.midY) <= 2.5
+                    && abs(zoomOutPreviewFrame.width - zoomOutSettledRect.width) <= 2.0
+                    && !sixView.hasRunningPageAnimations()
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                let zoomOutCleared = !sixView.isShowingTransitionCover && !sixView.isLiveZoomCurtainActive
+
+                // Zoom IN drag (from Fit 1.0 -> 1.8): center-pivoted GPU glide matches release settle
+                sixCtrl.zoomToFitPage()
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                sixCtrl.beginLiveZoomDrag()
+                sixCtrl.updateLiveZoomDrag(relativeScale: 1.8)
+                let zoomInLocked = abs(sixView.scaleFactor - fitScaleBeforeDrag) < 0.001
+                    && abs(sixView.liveZoomScaleRatio - 1.8) < 0.01
+                let zoomInPreviewFrame = sixView.transitionCoverFrames.first ?? .zero
+                sixCtrl.finishLiveZoomDrag(finalRelativeScale: 1.8)
+                let zoomInSettledRect = sixView.convert(sixCtrl.document!.page(at: 0)!.bounds(for: .cropBox), from: sixCtrl.document!.page(at: 0)!)
+                let zoomInAligned = abs(zoomInPreviewFrame.midY - zoomInSettledRect.midY) <= 2.5
+                    && abs(zoomInPreviewFrame.width - zoomInSettledRect.width) <= 2.0
+                    && !sixView.hasRunningPageAnimations()
+                for _ in 0..<50 where sixView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                let zoomInCleared = !sixView.isShowingTransitionCover && !sixView.isLiveZoomCurtainActive
+
+                TestRunner.check(
+                    zoomOutCurtainUp && zoomOutLocked && zoomOutAligned && zoomOutCleared && zoomInLocked && zoomInAligned && zoomInCleared,
+                    "PDF zoom-slider drag glides smoothly via GPU curtain with zero mid-drag tile rebuilds, aligns on zoom-out and zoom-in release, and clears cleanly",
+                    "outUp=\(zoomOutCurtainUp) outLock=\(zoomOutLocked) outAlign=\(zoomOutAligned)(p=\(zoomOutPreviewFrame.midY) s=\(zoomOutSettledRect.midY)) outClr=\(zoomOutCleared) inLock=\(zoomInLocked) inAlign=\(zoomInAligned)(p=\(zoomInPreviewFrame.midY) s=\(zoomInSettledRect.midY)) inClr=\(zoomInCleared)"
+                )
             }
         } catch {
             TestRunner.check(false, "Formats & PDF Reader test setup", "\(error)")

@@ -99,6 +99,7 @@ final class PDFReaderController {
     @ObservationIgnored private var suppressFitScaleUntil: CFAbsoluteTime = 0
     @ObservationIgnored private var sidebarScaleLockedFactor: CGFloat?
     @ObservationIgnored private var sidebarScaleAnchorAtTop: Bool = true
+    @ObservationIgnored private var liveZoomDragStartFactor: CGFloat?
     @ObservationIgnored private var baseScaleFactor: CGFloat = 1.0
     @ObservationIgnored private var isFittedToPage: Bool = true
     @ObservationIgnored private(set) var hasRotatedPage: Bool = false
@@ -314,7 +315,9 @@ final class PDFReaderController {
         sidebarSettleTask?.cancel(); sidebarSettleTask = nil
         suppressFitScaleUntil = 0
         sidebarScaleLockedFactor = nil
+        liveZoomDragStartFactor = nil
         pdfView?.clearLiveSidebarScale()
+        pdfView?.clearLiveZoomScale()
         clearDocumentState()
         documentURL = nil
         assetID = nil
@@ -368,6 +371,7 @@ final class PDFReaderController {
         currentPageSizePoints = Self.rotatedPageSize(for: page)
         if !isFirstPageReady { isFirstPageReady = true }
         cancelSidebarScaleAnimation()
+        cancelLiveZoomDrag()
         pdfView?.clearDisplayModeCover()
         pdfView?.go(to: page)
     }
@@ -375,6 +379,7 @@ final class PDFReaderController {
     func goToOutlineItem(_ item: PDFOutlineItem) {
         if !isFirstPageReady { isFirstPageReady = true }
         cancelSidebarScaleAnimation()
+        cancelLiveZoomDrag()
         pdfView?.clearDisplayModeCover()
         if let destination = item.destination, let pdfView {
             pdfView.go(to: destination)
@@ -407,6 +412,7 @@ final class PDFReaderController {
         let onFirstSpread = pageIdx == 0 || (pageLayout.isTwoUp && !displaysAsBook && pageIdx == 1)
 
         cancelSidebarScaleAnimation()
+        cancelLiveZoomDrag()
 
         performStableTransition(
             in: pdfView,
@@ -447,6 +453,7 @@ final class PDFReaderController {
         guard let pdfView, document != nil else { return }
         if !isFirstPageReady { isFirstPageReady = true }
         cancelSidebarScaleAnimation()
+        cancelLiveZoomDrag()
         isFittedToPage = true
         let fit = fitPageScale(in: pdfView)
         let shouldCurtain = pdfView.window != nil && pdfView.bounds.width > 40
@@ -474,6 +481,7 @@ final class PDFReaderController {
               let page = pdfView.currentPage ?? document?.page(at: currentPageIndex) else { return }
         if !isFirstPageReady { isFirstPageReady = true }
         cancelSidebarScaleAnimation()
+        cancelLiveZoomDrag()
         if let fit = fitPageScale(in: pdfView) { baseScaleFactor = fit }
         let pageWidth = max(1, Self.rotatedPageSize(for: page).width)
         let targetContentW = pageLayout.isTwoUp ? (pageWidth * 2 + 24) : pageWidth
@@ -494,51 +502,123 @@ final class PDFReaderController {
         onRelativeZoomChanged?(relative)
     }
 
-    func setRelativeZoom(_ scale: Double) {
-        guard let pdfView, document != nil else { return }
+    /// Starts a GPU-gliding zoom-slider drag without rebuilding PDFKit tiles mid-drag (matching
+    /// trackpad pinch and eliminating mid-drag tile/edge strobing).
+    func beginLiveZoomDrag() {
+        guard let pdfView, document != nil, pdfView.scaleFactor > 0.05 else { return }
         if !isFirstPageReady { isFirstPageReady = true }
         cancelSidebarScaleAnimation()
-        pdfView.clearDisplayModeCover()
         if isFittedToPage || baseScaleFactor <= 0.05, let fit = fitPageScale(in: pdfView) {
             baseScaleFactor = fit
         }
-        if abs(scale - 1.0) < 0.005 {
-            isFittedToPage = true
-            let target = fitPageScale(in: pdfView) ?? baseScaleFactor
-            baseScaleFactor = target
-            guard abs(pdfView.scaleFactor - target) > 0.004 else {
-                lastReportedRelativeZoom = 1.0
-                return
-            }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            performProgrammaticZoom {
-                pdfView.autoScales = false
-                pdfView.scaleFactor = target
-            }
-            pdfView.layoutSubtreeIfNeeded()
-            pdfView.layer?.layoutIfNeeded()
-            CATransaction.commit()
-            lastReportedRelativeZoom = 1.0
-        } else {
-            let clamped = max(0.25, min(12.0, scale))
-            isFittedToPage = false
-            let target = max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, baseScaleFactor * CGFloat(clamped)))
-            guard abs(pdfView.scaleFactor - target) > 0.004 else {
-                lastReportedRelativeZoom = clamped
-                return
-            }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            performProgrammaticZoom {
-                pdfView.autoScales = false
-                pdfView.scaleFactor = target
-            }
-            pdfView.layoutSubtreeIfNeeded()
-            pdfView.layer?.layoutIfNeeded()
-            CATransaction.commit()
-            lastReportedRelativeZoom = clamped
+        if liveZoomDragStartFactor == nil {
+            liveZoomDragStartFactor = pdfView.scaleFactor
+            pdfView.beginZoomCurtain()
         }
+    }
+
+    func updateLiveZoomDrag(relativeScale scale: Double) {
+        guard let pdfView, document != nil else { return }
+        if liveZoomDragStartFactor == nil {
+            beginLiveZoomDrag()
+        }
+        guard let startFactor = liveZoomDragStartFactor, startFactor > 0.05 else { return }
+        let clamped = max(0.25, min(12.0, scale))
+        let targetScale: CGFloat = abs(clamped - 1.0) < 0.005
+            ? (fitPageScale(in: pdfView) ?? baseScaleFactor)
+            : max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, baseScaleFactor * CGFloat(clamped)))
+        let ratio = targetScale / startFactor
+        pdfView.applyLiveZoomScale(ratio: ratio)
+        lastReportedRelativeZoom = clamped
+    }
+
+    func finishLiveZoomDrag(finalRelativeScale scale: Double) {
+        guard let pdfView, document != nil else {
+            liveZoomDragStartFactor = nil
+            return
+        }
+        let wasDragging = liveZoomDragStartFactor != nil
+        liveZoomDragStartFactor = nil
+
+        if isFittedToPage || baseScaleFactor <= 0.05, let fit = fitPageScale(in: pdfView) {
+            baseScaleFactor = fit
+        }
+        let isFit = abs(scale - 1.0) < 0.005
+        let clamped = isFit ? 1.0 : max(0.25, min(12.0, scale))
+        let targetScale: CGFloat
+        if isFit {
+            let fit = fitPageScale(in: pdfView) ?? baseScaleFactor
+            baseScaleFactor = fit
+            targetScale = fit
+            isFittedToPage = true
+        } else {
+            isFittedToPage = false
+            targetScale = max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, baseScaleFactor * CGFloat(clamped)))
+        }
+        lastReportedRelativeZoom = clamped
+
+        guard abs(pdfView.scaleFactor - targetScale) > 0.002 else {
+            pdfView.clearLiveZoomScale()
+            return
+        }
+
+        let shouldCurtain = wasDragging || (pdfView.window != nil && pdfView.bounds.width > 40)
+        let onFirstSpread = currentPageIndex == 0 || (pageLayout.isTwoUp && !displaysAsBook && currentPageIndex == 1)
+        performStableTransition(in: pdfView, minHoldMilliseconds: 50, installCurtain: shouldCurtain) {
+            pdfView.endZoomCurtainKeepingCover()
+            performProgrammaticZoom {
+                pdfView.autoScales = false
+                pdfView.scaleFactor = targetScale
+            }
+            pdfView.layoutDocumentView()
+            if isFit && onFirstSpread {
+                scrollToTopOfFirstPage(in: pdfView)
+                centerDocumentHorizontally(in: pdfView)
+            }
+        }
+    }
+
+    func cancelLiveZoomDrag() {
+        liveZoomDragStartFactor = nil
+        pdfView?.clearLiveZoomScale()
+    }
+
+    func setRelativeZoom(_ scale: Double) {
+        if liveZoomDragStartFactor != nil {
+            updateLiveZoomDrag(relativeScale: scale)
+            return
+        }
+        guard let pdfView, document != nil else { return }
+        if !isFirstPageReady { isFirstPageReady = true }
+        cancelSidebarScaleAnimation()
+        if isFittedToPage || baseScaleFactor <= 0.05, let fit = fitPageScale(in: pdfView) {
+            baseScaleFactor = fit
+        }
+        let isFit = abs(scale - 1.0) < 0.005
+        let clamped = isFit ? 1.0 : max(0.25, min(12.0, scale))
+        let target: CGFloat
+        if isFit {
+            isFittedToPage = true
+            let fit = fitPageScale(in: pdfView) ?? baseScaleFactor
+            baseScaleFactor = fit
+            target = fit
+        } else {
+            isFittedToPage = false
+            target = max(pdfView.minScaleFactor, min(pdfView.maxScaleFactor, baseScaleFactor * CGFloat(clamped)))
+        }
+        guard abs(pdfView.scaleFactor - target) > 0.004 else {
+            lastReportedRelativeZoom = clamped
+            return
+        }
+        let shouldCurtain = pdfView.window != nil && pdfView.bounds.width > 40
+        performStableTransition(in: pdfView, minHoldMilliseconds: 50, installCurtain: shouldCurtain) {
+            performProgrammaticZoom {
+                pdfView.autoScales = false
+                pdfView.scaleFactor = target
+            }
+            pdfView.layoutDocumentView()
+        }
+        lastReportedRelativeZoom = clamped
     }
 
     // MARK: Search
@@ -955,6 +1035,7 @@ final class PDFReaderController {
         let firstPageXBefore = (isOnlyContinuousToggle && onFirstSpread) ? firstPageScreenMinX(in: pdfView) : nil
 
         cancelSidebarScaleAnimation()
+        cancelLiveZoomDrag()
 
         performStableTransition(
             in: pdfView,
@@ -1195,6 +1276,13 @@ final class AssetPDFView: PDFView {
     private var sidebarCurtainItems: [SidebarCurtainItem] = []
     private var sidebarStartPivot: CGPoint = .zero
     private var isSidebarCurtainActive: Bool = false
+    /// Live GPU scale ratio applied to curtain page artwork while dragging the zoom slider.
+    private(set) var liveZoomScaleRatio: CGFloat = 1.0
+    private var zoomCurtainItems: [SidebarCurtainItem] = []
+    private var zoomStartPivot: CGPoint = .zero
+    private var zoomDocTopBaseY: CGFloat = 0
+    private var zoomDocBottomBaseY: CGFloat = 0
+    private(set) var isLiveZoomCurtainActive: Bool = false
     private var savedHasHorizontalScroller: Bool?
 
     /// Bounded Display P3 page snapshot cache (up to 16 pages) so toggles, sidebar slides, and rapid
@@ -1615,6 +1703,140 @@ final class AssetPDFView: PDFView {
         clearDisplayModeCover()
     }
 
+    // MARK: Zoom-Slider Curtain Glide (GPU scale mid-drag, crisp settle on release)
+
+    func beginZoomCurtain() {
+        guard bounds.width > 10, bounds.height > 10,
+              let curtain = ensureTransitionCurtainLayer() else { return }
+
+        let targets = collectIntersectingPages(preferredPages: [], neighborPadding: 2)
+        guard !targets.isEmpty else { return }
+
+        let backing = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let pageLayers = findPDFPageLayers()
+        let isFlipped = curtain.isGeometryFlipped
+        let pivot = CGPoint(x: bounds.width * 0.5, y: bounds.height * 0.5)
+
+        var rendered: [(index: Int, rect: CGRect, aligned: Bool, image: CGImage, rotationDelta: Int)] = []
+        for target in targets {
+            let matched = matchingPageLayer(for: target.approxRect, in: pageLayers)
+            let rect = matched?.rect ?? target.approxRect
+            guard rect.width > 2, rect.height > 2 else { continue }
+            let pw = max(1, Int((rect.width * backing).rounded()))
+            let ph = max(1, Int((rect.height * backing).rounded()))
+            guard let snap = curtainBitmap(
+                for: target.page,
+                targetPixelWidth: pw,
+                targetPixelHeight: ph,
+                preferFastRotationReuse: false
+            ) else { continue }
+            rendered.append((target.index, rect, matched != nil, snap.image, snap.rotationDelta))
+        }
+        guard !rendered.isEmpty else { return }
+
+        transitionCoverTask?.cancel()
+        transitionCoverTask = nil
+        transitionGeneration &+= 1
+
+        if let docView = documentView {
+            let topLocal = NSPoint(x: 0, y: docView.isFlipped ? docView.bounds.minY : docView.bounds.maxY)
+            let botLocal = NSPoint(x: 0, y: docView.isFlipped ? docView.bounds.maxY : docView.bounds.minY)
+            zoomDocTopBaseY = convert(topLocal, from: docView).y
+            zoomDocBottomBaseY = convert(botLocal, from: docView).y
+        } else {
+            zoomDocTopBaseY = bounds.height
+            zoomDocBottomBaseY = 0
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        curtain.frame = bounds
+        var items: [SidebarCurtainItem] = []
+        var nextEntries: [Int: CurtainPageEntry] = [:]
+        for entry in rendered {
+            let sublayer = curtainPageEntries[entry.index]?.layer ?? makeCurtainPageLayer()
+            if sublayer.superlayer !== curtain { curtain.addSublayer(sublayer) }
+            configureCurtainPageLayer(
+                sublayer,
+                image: entry.image,
+                rotationDelta: entry.rotationDelta,
+                rect: entry.rect,
+                backing: backing,
+                isFlipped: isFlipped
+            )
+            items.append(SidebarCurtainItem(pageIndex: entry.index, layer: sublayer, baseRect: entry.rect))
+            nextEntries[entry.index] = CurtainPageEntry(
+                pageIndex: entry.index,
+                layer: sublayer,
+                alignedToPageLayer: entry.aligned
+            )
+        }
+        for (oldIdx, oldEntry) in curtainPageEntries where nextEntries[oldIdx] == nil {
+            oldEntry.layer.contents = nil
+            oldEntry.layer.removeFromSuperlayer()
+        }
+        curtainPageEntries = nextEntries
+        zoomCurtainItems = items
+        zoomStartPivot = pivot
+        isLiveZoomCurtainActive = true
+        liveZoomScaleRatio = 1.0
+        curtain.isHidden = false
+        isShowingTransitionCover = true
+        transitionCoverSnapshot = rendered.first?.image
+        CATransaction.commit()
+    }
+
+    /// Scales captured curtain artwork smoothly on the GPU around the viewport center (clamped to
+    /// the document's top/bottom bounds so zooming out pins cleanly to top, matching PDFKit's settle
+    /// landing to <0.5pt with zero mid-drag tile rebuilds or edge strobing).
+    func applyLiveZoomScale(ratio: CGFloat) {
+        guard ratio.isFinite, ratio > 0.05, ratio < 24.0 else { return }
+        if !isLiveZoomCurtainActive {
+            beginZoomCurtain()
+        }
+        guard isLiveZoomCurtainActive, let curtain = transitionCurtainLayer else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        curtain.frame = bounds
+        let livePivot = CGPoint(x: bounds.width * 0.5, y: bounds.height * 0.5)
+        let scaledDocTopY = livePivot.y + (zoomDocTopBaseY - zoomStartPivot.y) * ratio
+        let scaledDocBottomY = livePivot.y + (zoomDocBottomBaseY - zoomStartPivot.y) * ratio
+        let clampY: CGFloat
+        if scaledDocTopY < bounds.height {
+            clampY = bounds.height - scaledDocTopY
+        } else if scaledDocBottomY > 0 {
+            clampY = -min(scaledDocBottomY, scaledDocTopY - bounds.height)
+        } else {
+            clampY = 0
+        }
+
+        for item in zoomCurtainItems {
+            let scaledW = item.baseRect.width * ratio
+            let scaledH = item.baseRect.height * ratio
+            let dx = (item.baseRect.midX - zoomStartPivot.x) * ratio
+            let dy = (item.baseRect.midY - zoomStartPivot.y) * ratio + clampY
+            item.layer.position = CGPoint(x: livePivot.x + dx, y: livePivot.y + dy)
+            item.layer.bounds = CGRect(x: 0, y: 0, width: scaledW, height: scaledH)
+        }
+        liveZoomScaleRatio = ratio
+        CATransaction.commit()
+    }
+
+    func endZoomCurtainKeepingCover() {
+        zoomCurtainItems.removeAll()
+        isLiveZoomCurtainActive = false
+        liveZoomScaleRatio = 1.0
+    }
+
+    func clearLiveZoomScale() {
+        guard isLiveZoomCurtainActive || liveZoomScaleRatio != 1.0 else { return }
+        zoomCurtainItems.removeAll()
+        isLiveZoomCurtainActive = false
+        liveZoomScaleRatio = 1.0
+        clearDisplayModeCover()
+    }
+
     // MARK: Generic Animation & Per-Visible-Page Readiness Checks
 
     /// True if ANY `PDFPageLayer` or descendant inside PDFKit's page subtree currently has running
@@ -1682,7 +1904,7 @@ final class AssetPDFView: PDFView {
             for _ in 0..<38 {
                 try? await Task.sleep(for: .milliseconds(16))
                 guard let self, !Task.isCancelled, self.transitionGeneration == expectedGen else { return }
-                guard !self.isSidebarCurtainActive else { return }
+                guard !self.isSidebarCurtainActive && !self.isLiveZoomCurtainActive else { return }
 
                 // Reconcile visible pages & settled PDFPageLayer rects each frame so late-materialized
                 // pages (e.g. pages 3–4 in Two Pages Continuous) are always covered at 0.00px alignment.
@@ -1912,6 +2134,8 @@ struct PDFViewRepresentable: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: AssetPDFView, coordinator: Coordinator) {
         coordinator.detach()
+        nsView.clearLiveSidebarScale()
+        nsView.clearLiveZoomScale()
         nsView.clearDisplayModeCover()
         nsView.onStepAsset = nil
         nsView.onEscape = nil

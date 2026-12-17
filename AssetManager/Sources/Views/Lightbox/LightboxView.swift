@@ -533,7 +533,11 @@ struct LightboxView: View {
                 return
             }
             lastReportedPDFZoom = nil
-            pdfController.setRelativeZoom(newScale)
+            if isSlidingZoom {
+                pdfController.updateLiveZoomDrag(relativeScale: newScale)
+            } else {
+                pdfController.setRelativeZoom(newScale)
+            }
         }
         .onDisappear {
             // Only clear stage frame if no replacement Lightbox is already active (prevents rapid close->open race).
@@ -804,6 +808,14 @@ struct LightboxView: View {
                             value: logZoomBinding,
                             range: -1.0...log2(12.0),
                             onEditingChanged: { editing in
+                                if asset.isPDF {
+                                    if editing {
+                                        pdfController.beginLiveZoomDrag()
+                                    } else {
+                                        let finalScale = abs(zoomScale - 1.0) < 0.03 ? 1.0 : zoomScale
+                                        pdfController.finishLiveZoomDrag(finalRelativeScale: finalScale)
+                                    }
+                                }
                                 withAnimation(.easeOut(duration: 0.12)) {
                                     isSlidingZoom = editing
                                     if !editing, abs(zoomScale - 1.0) < 0.03 {

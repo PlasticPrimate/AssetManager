@@ -421,6 +421,22 @@ final class PDFReaderController {
         return NSApp.keyWindow?.firstResponder is NSTextView
     }
 
+    static var pageJumpAnimation: Animation? {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            ? nil
+            : .spring(duration: 0.22, bounce: 0.0)
+    }
+
+    func setPageJumpEditing(_ editing: Bool) {
+        guard isPageJumpEditing != editing else { return }
+        withAnimation(Self.pageJumpAnimation) {
+            isPageJumpEditing = editing
+        }
+        if !editing {
+            focusPDFViewIfNeeded()
+        }
+    }
+
     func focusPDFViewIfNeeded() {
         guard let pdfView, let window = pdfView.window else { return }
         if window.firstResponder !== pdfView {
@@ -1330,60 +1346,75 @@ private struct PDFPageJumpPill: View {
     @ViewState private var isHovered: Bool = false
     @FocusState private var isFieldFocused: Bool
 
+    private var compactInputWidth: CGFloat {
+        let digits = max(1, String(controller.currentPageIndex + 1).count)
+        return CGFloat(digits) * 7.0 + 2
+    }
+
+    private var expandedInputWidth: CGFloat {
+        let maxDigits = max(2, String(controller.pageCount).count)
+        return max(34, CGFloat(maxDigits) * 7.5 + 14)
+    }
+
     var body: some View {
-        if controller.isPageJumpEditing {
-            HStack(spacing: 4) {
-                TextField("", text: $inputText)
-                    .textFieldStyle(.plain)
-                    .font(StudioTheme.mono(11, weight: .medium))
-                    .foregroundStyle(StudioTheme.textPrimary)
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 34)
-                    .focused($isFieldFocused)
-                    .onSubmit { commitPageJump() }
-                    .onKeyPress(.escape) {
-                        cancelPageJump()
-                        return .handled
-                    }
-                Text("/ \(controller.pageCount)")
-                    .font(StudioTheme.mono(11))
-                    .monospacedDigit()
-                    .foregroundStyle(StudioTheme.textMuted)
+        let isEditing = controller.isPageJumpEditing
+        let strokeColor: Color = isEditing ? StudioTheme.borderStrong : StudioTheme.borderHairline
+        let fillColor: Color = (!isEditing && isHovered) ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface
+
+        HStack(spacing: 4) {
+            ZStack(alignment: .trailing) {
+                if isEditing {
+                    TextField("", text: $inputText)
+                        .textFieldStyle(.plain)
+                        .font(StudioTheme.mono(11, weight: .medium))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                        .multilineTextAlignment(.trailing)
+                        .focused($isFieldFocused)
+                        .onSubmit { commitPageJump() }
+                        .onKeyPress(.escape) {
+                            cancelPageJump()
+                            return .handled
+                        }
+                        .onAppear {
+                            hasReceivedFocus = false
+                            inputText = "\(controller.currentPageIndex + 1)"
+                            DispatchQueue.main.async { isFieldFocused = true }
+                        }
+                        .onChange(of: isFieldFocused) { _, focused in
+                            if focused { hasReceivedFocus = true } else if hasReceivedFocus { cancelPageJump() }
+                        }
+                        .transition(.opacity)
+                } else {
+                    Text("\(controller.currentPageIndex + 1)")
+                        .font(StudioTheme.mono(11))
+                        .monospacedDigit()
+                        .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                        .transition(.opacity)
+                }
             }
-            .padding(.horizontal, 8)
-            .frame(height: 26)
-            .background(
-                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                    .fill(StudioTheme.bgSurface)
-                    .overlay(RoundedRectangle(cornerRadius: StudioTheme.radiusControl).stroke(StudioTheme.borderStrong, lineWidth: 1))
-            )
-            .onAppear {
-                hasReceivedFocus = false
-                inputText = "\(controller.currentPageIndex + 1)"
-                DispatchQueue.main.async { isFieldFocused = true }
-            }
-            .onChange(of: isFieldFocused) { _, focused in
-                if focused { hasReceivedFocus = true } else if hasReceivedFocus { cancelPageJump() }
-            }
-        } else {
-            Button { controller.isPageJumpEditing = true } label: {
-                Text("\(controller.currentPageIndex + 1) / \(controller.pageCount)")
-                    .font(StudioTheme.mono(11))
-                    .monospacedDigit()
-                    .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                    .padding(.horizontal, 8)
-                    .frame(height: 26)
-                    .background(
-                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                            .fill(isHovered ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
-                            .overlay(RoundedRectangle(cornerRadius: StudioTheme.radiusControl).stroke(StudioTheme.borderHairline, lineWidth: 1))
-                    )
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .onHover { isHovered = $0 }
-            .studioTooltip("Jump to Page", alignment: .trailing)
+            .frame(width: isEditing ? expandedInputWidth : compactInputWidth, alignment: .trailing)
+
+            Text("/ \(controller.pageCount)")
+                .font(StudioTheme.mono(11))
+                .monospacedDigit()
+                .foregroundStyle(isEditing ? StudioTheme.textMuted : (isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary))
+                .fixedSize()
         }
+        .padding(.horizontal, isEditing ? 10 : 8)
+        .frame(height: 26)
+        .background(
+            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                .fill(fillColor)
+                .overlay(RoundedRectangle(cornerRadius: StudioTheme.radiusControl).stroke(strokeColor, lineWidth: 1))
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard !isEditing else { return }
+            controller.setPageJumpEditing(true)
+        }
+        .onHover { isHovered = $0 }
+        .studioTooltip("Jump to Page", alignment: .trailing)
+        .animation(PDFReaderController.pageJumpAnimation, value: isEditing)
     }
 
     private func commitPageJump() {
@@ -1396,7 +1427,7 @@ private struct PDFPageJumpPill: View {
     private func cancelPageJump() {
         hasReceivedFocus = false
         isFieldFocused = false
-        controller.isPageJumpEditing = false
+        controller.setPageJumpEditing(false)
     }
 }
 

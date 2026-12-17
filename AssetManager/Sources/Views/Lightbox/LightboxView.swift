@@ -533,8 +533,7 @@ struct LightboxView: View {
             Group {
                 Button("") {
                     if asset.isPDF && pdfController.isPageJumpEditing {
-                        pdfController.isPageJumpEditing = false
-                        pdfController.focusPDFViewIfNeeded()
+                        pdfController.setPageJumpEditing(false)
                     } else if asset.isPDF && pdfController.isSearchVisible {
                         pdfController.closeSearch()
                     } else if asset.isPDF && pdfController.isViewModeMenuOpen {
@@ -624,8 +623,7 @@ struct LightboxView: View {
         }
         library.activePDFDismissSearch = {
             if controller.isPageJumpEditing {
-                controller.isPageJumpEditing = false
-                controller.focusPDFViewIfNeeded()
+                controller.setPageJumpEditing(false)
                 return true
             }
             if controller.isSearchVisible {
@@ -940,8 +938,7 @@ struct LightboxView: View {
                 },
                 onEscape: {
                     if pdfController.isPageJumpEditing {
-                        pdfController.isPageJumpEditing = false
-                        pdfController.focusPDFViewIfNeeded()
+                        pdfController.setPageJumpEditing(false)
                     } else if pdfController.isSearchVisible {
                         pdfController.closeSearch()
                     } else if pdfController.isViewModeMenuOpen {

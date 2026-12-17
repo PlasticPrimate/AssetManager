@@ -424,7 +424,7 @@ final class PDFReaderController {
     static var pageJumpAnimation: Animation? {
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             ? nil
-            : .spring(duration: 0.22, bounce: 0.0)
+            : .easeInOut(duration: 0.20)
     }
 
     func setPageJumpEditing(_ editing: Bool) {
@@ -1346,14 +1346,16 @@ private struct PDFPageJumpPill: View {
     @ViewState private var isHovered: Bool = false
     @FocusState private var isFieldFocused: Bool
 
-    private var compactInputWidth: CGFloat {
-        let digits = max(1, String(controller.currentPageIndex + 1).count)
-        return CGFloat(digits) * 7.0 + 2
+    private var extraExpandWidth: CGFloat {
+        let currentDigits = max(1, String(controller.currentPageIndex + 1).count)
+        let maxDigits = max(2, String(controller.pageCount).count)
+        let digitRoom = CGFloat(max(0, maxDigits - currentDigits)) * 7.0
+        return max(18, digitRoom + 14)
     }
 
-    private var expandedInputWidth: CGFloat {
-        let maxDigits = max(2, String(controller.pageCount).count)
-        return max(34, CGFloat(maxDigits) * 7.5 + 14)
+    private var fieldOverlayWidth: CGFloat {
+        let currentDigits = max(1, String(controller.currentPageIndex + 1).count)
+        return CGFloat(currentDigits) * 7.0 + extraExpandWidth + 2
     }
 
     var body: some View {
@@ -1361,14 +1363,27 @@ private struct PDFPageJumpPill: View {
         let strokeColor: Color = isEditing ? StudioTheme.borderStrong : StudioTheme.borderHairline
         let fillColor: Color = (!isEditing && isHovered) ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface
 
-        HStack(spacing: 4) {
-            ZStack(alignment: .trailing) {
+        HStack(spacing: 2) {
+            HStack(spacing: 0) {
+                Color.clear
+                    .frame(width: isEditing ? extraExpandWidth : 0, height: 1)
+
+                Text("\(controller.currentPageIndex + 1)")
+                    .font(StudioTheme.mono(11))
+                    .monospacedDigit()
+                    .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                    .padding(.trailing, 2)
+                    .opacity(isEditing ? 0 : 1)
+                    .transaction { $0.animation = nil }
+            }
+            .overlay(alignment: .trailing) {
                 if isEditing {
                     TextField("", text: $inputText)
                         .textFieldStyle(.plain)
-                        .font(StudioTheme.mono(11, weight: .medium))
+                        .font(StudioTheme.mono(11))
                         .foregroundStyle(StudioTheme.textPrimary)
                         .multilineTextAlignment(.trailing)
+                        .frame(width: fieldOverlayWidth, alignment: .trailing)
                         .focused($isFieldFocused)
                         .onSubmit { commitPageJump() }
                         .onKeyPress(.escape) {
@@ -1383,24 +1398,18 @@ private struct PDFPageJumpPill: View {
                         .onChange(of: isFieldFocused) { _, focused in
                             if focused { hasReceivedFocus = true } else if hasReceivedFocus { cancelPageJump() }
                         }
-                        .transition(.opacity)
-                } else {
-                    Text("\(controller.currentPageIndex + 1)")
-                        .font(StudioTheme.mono(11))
-                        .monospacedDigit()
-                        .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                        .transition(.opacity)
+                        .transaction { $0.animation = nil }
                 }
             }
-            .frame(width: isEditing ? expandedInputWidth : compactInputWidth, alignment: .trailing)
 
             Text("/ \(controller.pageCount)")
                 .font(StudioTheme.mono(11))
                 .monospacedDigit()
                 .foregroundStyle(isEditing ? StudioTheme.textMuted : (isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary))
                 .fixedSize()
+                .transaction { $0.animation = nil }
         }
-        .padding(.horizontal, isEditing ? 10 : 8)
+        .padding(.horizontal, 8)
         .frame(height: 26)
         .background(
             RoundedRectangle(cornerRadius: StudioTheme.radiusControl)

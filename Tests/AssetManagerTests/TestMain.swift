@@ -1717,8 +1717,13 @@ struct AssetManagerTestMain {
                     let botColor = rep.colorAt(x: rep.pixelsWide / 2, y: Int(Double(rep.pixelsHigh) * 0.75))?.usingColorSpace(.sRGB)
                     let topIsRed = (topColor?.redComponent ?? 0) > 0.65 && (topColor?.blueComponent ?? 1) < 0.35
                     let botIsBlue = (botColor?.blueComponent ?? 0) > 0.65 && (botColor?.redComponent ?? 1) < 0.35
-                    artworkOK = isPageOnly && topIsRed && botIsBlue
-                    artDebug = "w=\(rep.pixelsWide)x\(rep.pixelsHigh) pageOnly=\(isPageOnly) top=\(String(describing: topColor)) bot=\(String(describing: botColor))"
+                    // Verify outermost bottom-left & top-left pixels are colored artwork, NEVER a 1px white sliver!
+                    let blCorner = rep.colorAt(x: 0, y: rep.pixelsHigh - 1)?.usingColorSpace(.sRGB)
+                    let tlCorner = rep.colorAt(x: 0, y: 0)?.usingColorSpace(.sRGB)
+                    let noWhiteSliver = (blCorner?.blueComponent ?? 0) > 0.65 && (blCorner?.redComponent ?? 1) < 0.35
+                        && (tlCorner?.redComponent ?? 0) > 0.65 && (tlCorner?.blueComponent ?? 1) < 0.35
+                    artworkOK = isPageOnly && topIsRed && botIsBlue && noWhiteSliver
+                    artDebug = "w=\(rep.pixelsWide)x\(rep.pixelsHigh) pageOnly=\(isPageOnly) noSliver=\(noWhiteSliver) bl=\(String(describing: blCorner))"
                 }
                 let page2BelowFold: Bool = {
                     guard let p1 = flashCtrl.document?.page(at: 1) else { return false }
@@ -1744,32 +1749,41 @@ struct AssetManagerTestMain {
                     "onInst=\(coverInstalledSync) art=\(artworkOK)(\(artDebug)) p2Below=\(page2BelowFold) onClr=\(coverClearedAuto) offInst=\(offInstalledSync) offClr=\(offClearedAuto) ready=\(flashView.hasReadyPDFTiles())"
                 )
 
-                // 6. Single Page <-> Two Pages must NEVER leave a double-cover ghost or shove pages off-center
+                // 6. Single Page <-> Two Pages installs post-layout covers AT THE NEW CENTERED RECTS
+                //    (zero double-cover overlap, zero white tile flash) and keeps spreads & pages centered.
                 flashCtrl.continuousScroll = true
                 for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
                 flashCtrl.zoomToFitPage()
                 flashCtrl.pageLayout = .twoPages
-                let noCoverOnTwoUp = !flashView.isShowingTransitionCover
                 flashView.layoutSubtreeIfNeeded()
                 let p0Two = flashView.convert(flashCtrl.document!.page(at: 0)!.bounds(for: .cropBox), from: flashCtrl.document!.page(at: 0)!)
                 let p1Two = flashView.convert(flashCtrl.document!.page(at: 1)!.bounds(for: .cropBox), from: flashCtrl.document!.page(at: 1)!)
+                let twoCoverFrames = flashView.transitionCoverFrames
+                let twoCoverMatchesNew = twoCoverFrames.count == 2
+                    && abs(twoCoverFrames[0].minX - p0Two.minX) <= 0.5 && abs(twoCoverFrames[0].width - p0Two.width) <= 0.5
+                    && abs(twoCoverFrames[1].minX - p1Two.minX) <= 0.5 && abs(twoCoverFrames[1].width - p1Two.width) <= 0.5
                 let spreadLeftGap = p0Two.minX
                 let spreadRightGap = flashView.bounds.width - p1Two.maxX
                 let twoUpCentered = p0Two.minX > 10 && p1Two.maxX < flashView.bounds.width - 10
                     && abs(spreadLeftGap - spreadRightGap) <= 4.0
+                for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
 
                 flashCtrl.pageLayout = .singlePage
-                let noCoverOnSingle = !flashView.isShowingTransitionCover
                 flashView.layoutSubtreeIfNeeded()
                 let p0Single = flashView.convert(flashCtrl.document!.page(at: 0)!.bounds(for: .cropBox), from: flashCtrl.document!.page(at: 0)!)
+                let singleCoverFrames = flashView.transitionCoverFrames
+                let singleCoverMatchesNew = singleCoverFrames.count == 1
+                    && abs(singleCoverFrames[0].minX - p0Single.minX) <= 0.5 && abs(singleCoverFrames[0].width - p0Single.width) <= 0.5
                 let singleLeftGap = p0Single.minX
                 let singleRightGap = flashView.bounds.width - p0Single.maxX
                 let singleCentered = abs(singleLeftGap - singleRightGap) <= 4.0
+                for _ in 0..<50 where flashView.isShowingTransitionCover { try? await Task.sleep(for: .milliseconds(20)) }
+                let singleCoverCleared = !flashView.isShowingTransitionCover
 
                 TestRunner.check(
-                    noCoverOnTwoUp && twoUpCentered && noCoverOnSingle && singleCentered,
-                    "PDF Single Page <-> Two Pages never shows a double-cover ghost and keeps spreads & pages horizontally centered",
-                    "noCoverTwo=\(noCoverOnTwoUp) twoCentered=\(twoUpCentered)(L=\(String(format: "%.1f", spreadLeftGap)) R=\(String(format: "%.1f", spreadRightGap))) noCoverSingle=\(noCoverOnSingle) singleCentered=\(singleCentered)(L=\(String(format: "%.1f", singleLeftGap)) R=\(String(format: "%.1f", singleRightGap)))"
+                    twoCoverMatchesNew && twoUpCentered && singleCoverMatchesNew && singleCentered && singleCoverCleared,
+                    "PDF Single Page <-> Two Pages places post-layout covers flush on the new centered rects (no ghost, no flash, no edge sliver)",
+                    "twoCover=\(twoCoverMatchesNew) twoCentered=\(twoUpCentered)(L=\(String(format: "%.1f", spreadLeftGap)) R=\(String(format: "%.1f", spreadRightGap))) singleCover=\(singleCoverMatchesNew) singleCentered=\(singleCentered)(L=\(String(format: "%.1f", singleLeftGap)) R=\(String(format: "%.1f", singleRightGap))) clr=\(singleCoverCleared)"
                 )
             }
         } catch {

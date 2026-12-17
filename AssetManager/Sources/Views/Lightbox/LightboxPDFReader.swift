@@ -746,36 +746,23 @@ final class PDFReaderController {
         let isOnlyContinuousToggle = (wasTwoUp == pageLayout.isTwoUp) && !needsBookChange
         let firstPageXBefore = (isOnlyContinuousToggle && onFirstSpread) ? firstPageScreenMinX(in: pdfView) : nil
 
-        if isOnlyContinuousToggle {
-            // Freeze only the active page(s) in pixel-snapped P3 cover layers when toggling Continuous Scroll
-            // (where the page stays at the exact same size & spot) so PDFKit's async tile swap never flashes.
-            let anchorPages: [PDFPage] = {
-                var pages: [PDFPage] = []
-                if let primary = anchorPage { pages.append(primary) }
-                if pageLayout.isTwoUp, let document {
-                    let partnerIdx: Int? = {
-                        if displaysAsBook {
-                            if anchorIndex == 0 { return nil }
-                            return anchorIndex % 2 == 1 ? anchorIndex + 1 : anchorIndex - 1
-                        } else {
-                            return anchorIndex % 2 == 0 ? anchorIndex + 1 : anchorIndex - 1
-                        }
-                    }()
-                    if let pIdx = partnerIdx, pIdx >= 0, pIdx < document.pageCount,
-                       let partner = document.page(at: pIdx), partner !== anchorPage {
-                        pages.append(partner)
-                    }
-                }
-                return pages
-            }()
-            pdfView.installDisplayModeCover(for: anchorPages)
-        } else {
-            // Single Page <-> Two Pages changes page sizes and positions: never freeze the old layout on top.
-            pdfView.clearDisplayModeCover()
-        }
+        // Always clear any prior cover before re-laying out so an old layout's rect can never overlap the new one.
+        pdfView.clearDisplayModeCover()
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+
+        // When shrinking into Two Pages at Fit Page, apply the smaller fit scale BEFORE changing displayMode
+        // so the 2-page spread is never transiently wider than the viewport (prevents bottom-left horizontal scroller flash).
+        let targetFit = fitPageScale(in: pdfView)
+        if !isOnlyContinuousToggle, isFittedToPage, let fit = targetFit, fit < pdfView.scaleFactor - 0.002 {
+            baseScaleFactor = fit
+            performProgrammaticZoom {
+                pdfView.autoScales = false
+                pdfView.scaleFactor = fit
+            }
+        }
+
         if needsModeChange {
             pdfView.displayMode = effectivePDFDisplayMode
         }
@@ -801,10 +788,36 @@ final class PDFReaderController {
                 centerDocumentHorizontally(in: pdfView)
             }
         }
+
+        // Install pixel-exact Display P3 cover layer(s) AT THE FINAL NEW PAGE RECTS inside the exact same
+        // CATransaction: prevents white tile flashes on BOTH Continuous Scroll AND Single <-> Two Pages
+        // with zero double-cover overlap and zero white edge slivers.
+        let coverPages: [PDFPage] = {
+            var pages: [PDFPage] = []
+            let primary = pdfView.currentPage ?? anchorPage
+            if let primary { pages.append(primary) }
+            if pageLayout.isTwoUp, let document, let primary {
+                let idx = document.index(for: primary)
+                if idx != NSNotFound {
+                    let partnerIdx: Int? = {
+                        if displaysAsBook {
+                            if idx == 0 { return nil }
+                            return idx % 2 == 1 ? idx + 1 : idx - 1
+                        } else {
+                            return idx % 2 == 0 ? idx + 1 : idx - 1
+                        }
+                    }()
+                    if let pIdx = partnerIdx, pIdx >= 0, pIdx < document.pageCount,
+                       let partner = document.page(at: pIdx), partner !== primary {
+                        pages.append(partner)
+                    }
+                }
+            }
+            return pages
+        }()
+        pdfView.installDisplayModeCover(for: coverPages)
         CATransaction.commit()
-        if isOnlyContinuousToggle {
-            pdfView.scheduleDisplayModeCoverRemoval()
-        }
+        pdfView.scheduleDisplayModeCoverRemoval()
     }
 
     fileprivate func refreshBaseScaleIfAutoScaling() {
@@ -976,15 +989,17 @@ final class AssetPDFView: PDFView {
     private var cachedPageSnapshots: [String: CGImage] = [:]
     private weak var cachedSnapshotDocument: PDFDocument?
 
-    /// Exposes the first active freeze-frame image for offline pixel verification in `TestMain`.
+    /// Exposes the first active freeze-frame image and its placed frame for offline pixel verification in `TestMain`.
     private(set) var transitionCoverSnapshot: CGImage?
+    var transitionCoverFrames: [CGRect] { transitionCoverLayers.map(\.frame) }
 
-    private static func snappedRect(_ rect: CGRect, scale: CGFloat) -> CGRect {
-        let snap: (CGFloat) -> CGFloat = { ($0 * scale).rounded() / scale }
-        let minX = snap(rect.minX)
-        let maxX = snap(rect.maxX)
-        let minY = snap(rect.minY)
-        let maxY = snap(rect.maxY)
+    /// Rounds a clipped rect strictly INWARD to Retina pixels so `pageRect` always covers 100% of
+    /// `coverFrame` with zero exposed white margin at the bottom-left or any other edge.
+    private static func inwardSnappedRect(_ rect: CGRect, scale: CGFloat) -> CGRect {
+        let minX = ceil(rect.minX * scale) / scale
+        let maxX = floor(rect.maxX * scale) / scale
+        let minY = ceil(rect.minY * scale) / scale
+        let maxY = floor(rect.maxY * scale) / scale
         return CGRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
     }
 
@@ -1006,6 +1021,7 @@ final class AssetPDFView: PDFView {
         for page: PDFPage,
         pageRect: CGRect,
         coverFrame: CGRect,
+        isFullPage: Bool,
         scale: CGFloat,
         colorSpace: CGColorSpace
     ) -> CGImage? {
@@ -1016,10 +1032,10 @@ final class AssetPDFView: PDFView {
         let pw = max(1, Int((coverFrame.width * scale).rounded()))
         let ph = max(1, Int((coverFrame.height * scale).rounded()))
         guard pw <= 4096, ph <= 4096 else { return nil }
-        let dx = Int(((pageRect.minX - coverFrame.minX) * scale).rounded())
-        let dy = Int(((pageRect.minY - coverFrame.minY) * scale).rounded())
-        let rw = Int((pageRect.width * scale).rounded())
-        let rh = Int((pageRect.height * scale).rounded())
+        let dx = isFullPage ? 0 : Int(((pageRect.minX - coverFrame.minX) * scale).rounded())
+        let dy = isFullPage ? 0 : Int(((pageRect.minY - coverFrame.minY) * scale).rounded())
+        let rw = isFullPage ? pw : Int((pageRect.width * scale).rounded())
+        let rh = isFullPage ? ph : Int((pageRect.height * scale).rounded())
         let csName = (colorSpace.name as String?) ?? "rgb"
         let key = "\(ObjectIdentifier(page).hashValue):\(page.rotation):\(pw)x\(ph):\(dx),\(dy):\(rw)x\(rh):\(csName)"
         if let hit = cachedPageSnapshots[key] { return hit }
@@ -1037,21 +1053,25 @@ final class AssetPDFView: PDFView {
         ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [1, 1, 1, 1]) ?? CGColor(red: 1, green: 1, blue: 1, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: pw, height: ph))
         ctx.saveGState()
-        ctx.scaleBy(x: scale, y: scale)
-        ctx.translateBy(x: pageRect.minX - coverFrame.minX, y: pageRect.minY - coverFrame.minY)
-        ctx.scaleBy(x: pageRect.width / size.width, y: pageRect.height / size.height)
+        if isFullPage {
+            // Draw edge-to-edge into 0..pw × 0..ph with zero sub-pixel offset so dark full-bleed covers
+            // never expose a 1px white bottom-left sliver.
+            ctx.scaleBy(x: CGFloat(pw) / size.width, y: CGFloat(ph) / size.height)
+        } else {
+            ctx.scaleBy(x: scale, y: scale)
+            ctx.translateBy(x: pageRect.minX - coverFrame.minX, y: pageRect.minY - coverFrame.minY)
+            ctx.scaleBy(x: pageRect.width / size.width, y: pageRect.height / size.height)
+        }
         page.draw(with: .cropBox, to: ctx)
         ctx.restoreGState()
         guard let img = ctx.makeImage() else { return nil }
-        if cachedPageSnapshots.count >= 6 { cachedPageSnapshots.removeAll(keepingCapacity: true) }
+        if cachedPageSnapshots.count >= 8 { cachedPageSnapshots.removeAll(keepingCapacity: true) }
         cachedPageSnapshots[key] = img
         return img
     }
 
     func installDisplayModeCover(for anchorPages: [PDFPage]? = nil) {
-        // Keep an already-visible cover during rapid consecutive clicks so we never snapshot a half-drawn frame.
-        guard !isShowingTransitionCover,
-              bounds.width > 10, bounds.height > 10,
+        guard bounds.width > 10, bounds.height > 10,
               let root = layer else { return }
         let pages = (anchorPages?.isEmpty == false) ? anchorPages! : visiblePages
         guard !pages.isEmpty else { return }
@@ -1068,9 +1088,16 @@ final class AssetPDFView: PDFView {
             let pageRect = convert(page.bounds(for: .cropBox), from: page)
             let visible = pageRect.intersection(bounds)
             guard !visible.isNull, visible.width > 2, visible.height > 2 else { continue }
-            let coverFrame = Self.snappedRect(visible, scale: scale)
+            let isFullPage = abs(visible.minX - pageRect.minX) < 0.5
+                && abs(visible.maxX - pageRect.maxX) < 0.5
+                && abs(visible.minY - pageRect.minY) < 0.5
+                && abs(visible.maxY - pageRect.maxY) < 0.5
+            // Unclipped pages sit at the exact `pageRect` (100% flush with `PDFPageLayer`, zero overhang);
+            // clipped (zoomed) pages snap strictly inward so artwork covers 100% of the bitmap.
+            let coverFrame = isFullPage ? pageRect : Self.inwardSnappedRect(visible, scale: scale)
             guard let img = cachedPageSliceBitmap(
-                for: page, pageRect: pageRect, coverFrame: coverFrame, scale: scale, colorSpace: colorSpace
+                for: page, pageRect: pageRect, coverFrame: coverFrame,
+                isFullPage: isFullPage, scale: scale, colorSpace: colorSpace
             ) else { continue }
             let cover = makeCoverLayer()
             cover.contentsScale = scale

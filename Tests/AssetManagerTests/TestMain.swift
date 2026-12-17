@@ -2477,10 +2477,36 @@ struct AssetManagerTestMain {
                 let zoomedYieldsToPan = !fastCtrl.stepPage(by: 1)
                 fastCtrl.reset()
 
+                // (g) Single persistent sidebar toggle stays continuously visible across Grid <-> PDF (zero flash)
+                //     while hiding for non-PDF Lightbox assets and chromeless mode.
+                let sbCat = CatalogStore(directory: tmp.appendingPathComponent("pdf-sb-cat-\(UUID().uuidString)", isDirectory: true))
+                let sbLib = LibraryStore(catalog: sbCat, startMonitoring: false)
+                let pdfAssetItem = AssetItem(
+                    url: asymURL, rootID: UUID(), filename: asymURL.lastPathComponent, fileExtension: "pdf",
+                    mediaType: .image, fileSize: 100, dateModified: Date(), dateAdded: Date(),
+                    pixelWidth: 400, pixelHeight: 600, durationSeconds: nil, pageCount: 12, sourceURL: nil, sourceTool: nil
+                )
+                let jpgAssetItem = AssetItem(
+                    url: tmp.appendingPathComponent("photo.jpg"), rootID: UUID(), filename: "photo.jpg", fileExtension: "jpg",
+                    mediaType: .image, fileSize: 100, dateModified: Date(), dateAdded: Date(),
+                    pixelWidth: 800, pixelHeight: 600, durationSeconds: nil, sourceURL: nil, sourceTool: nil
+                )
+                sbLib.allAssets = [pdfAssetItem, jpgAssetItem]
+                let sbInGrid = sbLib.isSidebarToggleVisible
+                sbLib.lightboxAssetID = pdfAssetItem.id
+                let sbInPDF = sbLib.isSidebarToggleVisible
+                sbLib.lightboxIsChromeless = true
+                let sbHiddenInChromeless = !sbLib.isSidebarToggleVisible
+                sbLib.lightboxAssetID = jpgAssetItem.id
+                let sbHiddenInPhoto = !sbLib.isSidebarToggleVisible
+                sbLib.lightboxAssetID = nil
+                let sbBackInGrid = sbLib.isSidebarToggleVisible && !sbLib.lightboxIsChromeless
+                let sidebarNoFlashOK = sbInGrid && sbInPDF && sbHiddenInChromeless && sbHiddenInPhoto && sbBackInGrid
+
                 TestRunner.check(
-                    horizontalZoomClampOK && extremeUpLive && extremeDownLive && scrollClearedCoverSync && resizeSyncedZoom && scrollPreviewsCleared && clampAtStartHandled && stepForwardOK && stepBackwardOK && zoomedYieldsToPan,
-                    "PDF zoom-to-scroll clamps panned zoom-out horizontally, supports 50%<->1200% drags, interrupts stale covers on scroll, syncs resize zoom %, clears scroll previews, and turns pages with Left/Right arrows",
-                    "horiz=\(horizontalZoomClampOK)(p=\(String(format: "%.1f", panOutPreviewMidX)) s=\(String(format: "%.1f", panOutSettledMidX))) extreme=\(extremeUpLive)/\(extremeDownLive) scrollInt=\(scrollClearedCoverSync) resizeSync=\(resizeSyncedZoom)(\(String(describing: reportedAfterResize))) prevClr=\(scrollPreviewsCleared) keys=\(clampAtStartHandled)/\(stepForwardOK)/\(stepBackwardOK)/\(zoomedYieldsToPan)"
+                    horizontalZoomClampOK && extremeUpLive && extremeDownLive && scrollClearedCoverSync && resizeSyncedZoom && scrollPreviewsCleared && clampAtStartHandled && stepForwardOK && stepBackwardOK && zoomedYieldsToPan && sidebarNoFlashOK,
+                    "PDF zoom-to-scroll clamps panned zoom-out horizontally, supports 50%<->1200% drags, interrupts stale covers on scroll, syncs resize zoom %, clears scroll previews, turns pages with Left/Right arrows, and keeps sidebar toggle steady across Grid<->PDF",
+                    "horiz=\(horizontalZoomClampOK)(p=\(String(format: "%.1f", panOutPreviewMidX)) s=\(String(format: "%.1f", panOutSettledMidX))) extreme=\(extremeUpLive)/\(extremeDownLive) scrollInt=\(scrollClearedCoverSync) resizeSync=\(resizeSyncedZoom)(\(String(describing: reportedAfterResize))) prevClr=\(scrollPreviewsCleared) keys=\(clampAtStartHandled)/\(stepForwardOK)/\(stepBackwardOK)/\(zoomedYieldsToPan) sb=\(sidebarNoFlashOK)"
                 )
             }
         } catch {

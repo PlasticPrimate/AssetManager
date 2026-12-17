@@ -54,18 +54,6 @@ struct MainWindowView: View {
             .background(StudioTheme.bgCanvas)
             .ignoresSafeArea(.container, edges: .top)
 
-            // Single pixel-locked sidebar toggle button (observation-isolated from MainWindowView.body)
-            MainSidebarToggleButton(library: library)
-                .zIndex(10)
-
-            // Carried tile while dragging to reorder (drawn above every pane, never clipped by the grid)
-            LiftedTileLayer(controller: library.drag)
-                .zIndex(15)
-
-            // Sort and Layout menus + persistent click-outside dismissal layer (observation-isolated)
-            MainToolbarMenusOverlay(library: library, buttonFrames: buttonFrames)
-                .zIndex(17)
-
             // Pre-warmed, observation-isolated GPU backdrop, Lightbox, and flying HeroZoom overlays.
             // Keeping these in dedicated containers prevents MainWindowView.body from re-evaluating on
             // heroZoom transitions and eliminates AppKit NSView allocation/teardown on open & close.
@@ -74,6 +62,19 @@ struct MainWindowView: View {
 
             LightboxOverlayContainer(library: library)
                 .zIndex(20)
+
+            // Single pixel-locked sidebar toggle shared across Grid and PDF Lightbox so entering/leaving
+            // a PDF never flashes or double-blinks the icon (observation-isolated from MainWindowView.body).
+            MainSidebarToggleButton(library: library)
+                .zIndex(21)
+
+            // Carried tile while dragging to reorder (drawn above every pane, never clipped by the grid)
+            LiftedTileLayer(controller: library.drag)
+                .zIndex(22)
+
+            // Sort and Layout menus + persistent click-outside dismissal layer (observation-isolated)
+            MainToolbarMenusOverlay(library: library, buttonFrames: buttonFrames)
+                .zIndex(23)
 
             HeroFlightOverlay(library: library)
                 .zIndex(25)
@@ -355,33 +356,41 @@ private struct MainSidebarToggleButton: View {
     let library: LibraryStore
 
     var body: some View {
-        let isLightboxClosed = library.lightboxAssetID == nil
+        let isInPDF = library.lightboxAssetID != nil && library.lightboxAsset?.isPDF == true
+        let isVisible = library.isSidebarToggleVisible
+        let pdfSidebarOpen = library.isPDFSidebarVisible ?? ((library.lightboxAsset?.pageCount ?? 0) > 1)
+        let activeSidebarOpen = isInPDF ? pdfSidebarOpen : library.isSidebarVisible
+
         StudioToolbarIconButton(
             isActive: false,
             width: 28,
             height: 26,
-            idleColor: library.isSidebarVisible ? StudioTheme.textSecondary : StudioTheme.textPrimary
+            idleColor: activeSidebarOpen ? StudioTheme.textSecondary : StudioTheme.textPrimary
         ) {
-            withAnimation(.easeOut(duration: 0.18)) {
-                library.isSidebarVisible.toggle()
+            if isInPDF {
+                library.activePDFToggleSidebar?()
+            } else {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    library.isSidebarVisible.toggle()
+                }
             }
         } icon: {
             Image(systemName: "sidebar.left")
                 .font(.system(size: 13))
         }
         .studioTooltip(
-            library.isSidebarVisible ? "Hide Sidebar" : "Show Sidebar",
+            activeSidebarOpen ? "Hide Sidebar" : "Show Sidebar",
             shortcut: "⌘\\",
             alignment: .leading
         )
         .padding(.leading, library.sidebarButtonLeading)
         .frame(height: 48)
         .ignoresSafeArea(.container, edges: .top)
-        .opacity(isLightboxClosed ? 1 : 0)
-        .allowsHitTesting(isLightboxClosed)
+        .opacity(isVisible ? 1 : 0)
+        .allowsHitTesting(isVisible)
         .animation(
-            HeroZoom.ChromeTiming.topBarDissolve(showing: isLightboxClosed),
-            value: !isLightboxClosed
+            HeroZoom.ChromeTiming.topBarDissolve(showing: isVisible),
+            value: isVisible
         )
     }
 }

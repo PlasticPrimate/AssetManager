@@ -264,35 +264,6 @@ struct LightboxView: View {
                 .zIndex(5)
             }
         }
-        .overlay(alignment: .topLeading) {
-            // Pinned PDF sidebar toggle in the exact same spot as MainSidebarToggleButton next to the traffic lights.
-            if asset.isPDF && !isChromeless {
-                StudioToolbarIconButton(
-                    isActive: false,
-                    width: 28,
-                    height: 26,
-                    idleColor: pdfController.isSidebarVisible ? StudioTheme.textSecondary : StudioTheme.textPrimary
-                ) {
-                    pdfController.toggleSidebar()
-                } icon: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 13))
-                }
-                .studioTooltip(
-                    pdfController.isSidebarVisible ? "Hide Sidebar" : "Show Sidebar",
-                    shortcut: "⌘\\",
-                    alignment: .leading
-                )
-                .padding(.leading, library.sidebarButtonLeading)
-                .frame(height: 48)
-                .opacity(isClosingViewer ? 0 : (isTopBarContentVisible ? 1 : 0))
-                .animation(
-                    HeroZoom.ChromeTiming.topBarDissolve(showing: !isClosingViewer),
-                    value: isClosingViewer
-                )
-                .zIndex(10)
-            }
-        }
         .ignoresSafeArea(.container, edges: .top)
         .task {
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -333,6 +304,11 @@ struct LightboxView: View {
         }
         .onChange(of: isChromeless, initial: true) { _, value in
             library.lightboxIsChromeless = value
+        }
+        .onChange(of: pdfController.isSidebarVisible, initial: true) { _, visible in
+            if asset.isPDF {
+                library.isPDFSidebarVisible = visible
+            }
         }
         .onChange(of: abs(zoomScale - 1) > 0.01 || isCropping || rotationDegrees.truncatingRemainder(dividingBy: 360) != 0,
                   initial: true) { _, value in

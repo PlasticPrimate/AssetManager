@@ -288,6 +288,12 @@ final class LibraryStore {
                 isSortMenuOpen = false
                 isLayoutMenuOpen = false
             }
+            if oldValue != lightboxAssetID {
+                isPDFSidebarVisible = nil
+                if lightboxAssetID == nil {
+                    lightboxIsChromeless = false
+                }
+            }
             if pendingHeroOpen?.assetID != lightboxAssetID { pendingHeroOpen = nil }
         }
     }
@@ -310,7 +316,17 @@ final class LibraryStore {
     /// The exact image currently displayed in the viewer, keyed by asset ID, so closing always
     /// flies the sharp on-screen texture even if `fullImageCache` evicted it. Not watched by any view.
     @ObservationIgnored var activeLightboxImage: (assetID: String, image: NSImage)?
-    @ObservationIgnored var lightboxIsChromeless = false
+    var lightboxIsChromeless = false
+    /// Synced from `PDFReaderController.isSidebarVisible` so the single persistent top-left sidebar
+    /// button stays rock-steady (zero flash) when entering or leaving a PDF.
+    var isPDFSidebarVisible: Bool? = nil
+    /// Single source of truth for the pinned top-left sidebar toggle: stays continuously visible
+    /// across Grid <-> PDF Lightbox transitions (zero blink/flash) while hiding for photos/videos
+    /// and Total Full Screen chromeless mode.
+    var isSidebarToggleVisible: Bool {
+        guard lightboxAssetID != nil else { return true }
+        return lightboxAsset?.isPDF == true && !lightboxIsChromeless
+    }
     /// Zoomed in, cropping or rotated: the picture isn't at its plain fitted spot, so close fades instead.
     @ObservationIgnored var lightboxBlocksZoomBack = false
     /// True while Lightbox crop overlay is open so Space doesn't accidentally dismiss the viewer.

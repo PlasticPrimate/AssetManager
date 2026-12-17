@@ -1017,6 +1017,144 @@ struct AssetManagerTestMain {
                 "frames=\(sawFrames.count) restored=\(restored)"
             )
         }
+
+        // 7. Single-open in-memory source loading (skipping static PNGs), sequential lookahead & cyclic rolling ring buffer
+        do {
+            let gif8URL = tmp.appendingPathComponent("loop8.gif")
+            if let dest = CGImageDestinationCreateWithURL(gif8URL as CFURL, "com.compuserve.gif" as CFString, 8, nil) {
+                CGImageDestinationSetProperties(dest, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+                let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+                for i in 0..<8 {
+                    let ctx = CGContext(data: nil, width: 48, height: 48, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+                    ctx.setFillColor(CGColor(colorSpace: cs, components: [CGFloat(i) / 7.0, 0.3, 0.7, 1.0])!)
+                    ctx.fill(CGRect(x: 0, y: 0, width: 48, height: 48))
+                    let frameImg = ctx.makeImage()!
+                    let props = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFUnclampedDelayTime: 0.05]] as CFDictionary
+                    CGImageDestinationAddImage(dest, frameImg, props)
+                }
+                CGImageDestinationFinalize(dest)
+            }
+            let openedAnim = AnimatedImage.openSource(url: gif8URL, maxSourceBytes: 1024 * 1024)
+            let openedStatic = AnimatedImage.openSource(url: staticGIFURL, maxSourceBytes: 1024 * 1024)
+            let sourceModeOK = openedAnim?.isInMemory == true && openedAnim?.info.frameCount == 8
+                && openedStatic?.isInMemory == false && openedStatic?.info.isAnimated == false
+
+            // Rolling ring buffer with cap for ~3 frames of 8: lookahead must warm upcoming frames
+            // across loop wraparound (playhead 6 -> caches 7 & 0) while evicting frames behind playhead.
+            let sampleFrame = AnimatedFrameDecoder(url: gif8URL, maxPixelSize: 48, memoryCapBytes: 1024 * 1024).frame(at: 0)!
+            let perFrameBytes = sampleFrame.bytesPerRow * sampleFrame.height
+            let ringCap = perFrameBytes * 3 + 32
+            let ringDecoder = AnimatedFrameDecoder(
+                url: gif8URL, maxPixelSize: 48, memoryCapBytes: ringCap,
+                source: openedAnim?.source, frameCount: 8, isInMemorySource: true
+            )
+            _ = ringDecoder.frame(at: 0)
+            ringDecoder.advancePlayhead(to: 0)
+            let prodTask = Task.detached { await ringDecoder.runSequentialLookahead(lookaheadCount: 6) }
+            try? await Task.sleep(for: .milliseconds(80))
+            // Advance playhead near loop end (6) so rolling ring buffer evicts behind-head frames and wraps to 7 & 0
+            _ = ringDecoder.frame(at: 6)
+            ringDecoder.advancePlayhead(to: 6)
+            for _ in 0..<25 {
+                if ringDecoder.isFrameCached(7) && ringDecoder.isFrameCached(0) { break }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            let ringWrappedOK = ringDecoder.isFrameCached(7) && ringDecoder.isFrameCached(0)
+                && ringDecoder.cachedBytes <= ringCap && ringDecoder.isStreaming
+            ringDecoder.cancel()
+            await prodTask.value
+
+            // Full-fit animation: lookahead caches all 8 frames and exits cleanly with zero streaming evictions
+            let fullDecoder = AnimatedFrameDecoder(
+                url: gif8URL, maxPixelSize: 48, memoryCapBytes: 16 * 1024 * 1024,
+                source: openedAnim?.source, frameCount: 8, isInMemorySource: true
+            )
+            let fullTask = Task.detached { await fullDecoder.runSequentialLookahead(lookaheadCount: 6) }
+            await fullTask.value
+            let fullFitExitsOK = fullDecoder.cachedFrameCount == 8 && !fullDecoder.isStreaming
+
+            TestRunner.check(
+                sourceModeOK && ringWrappedOK && fullFitExitsOK,
+                "Animated decoder loads animated bytes once (skipping static files), pre-decodes sequentially across loop boundaries via rolling ring buffer, and exits cleanly when full animation fits",
+                "src=\(sourceModeOK) ring=\(ringWrappedOK)(bytes=\(ringDecoder.cachedBytes)/\(ringCap) c7=\(ringDecoder.isFrameCached(7)) c0=\(ringDecoder.isFrameCached(0))) full=\(fullFitExitsOK)(cnt=\(fullDecoder.cachedFrameCount))"
+            )
+        }
+
+        // 8. Direction-aware parallel Lightbox neighbor preload plan + self-contained PDF skip
+        do {
+            let localRoot = StorageRoot(storedID: UUID(), name: "Local", path: "/tmp/local", kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)
+            let nasRoot = StorageRoot(storedID: UUID(), name: "NAS", path: "/Volumes/NAS", kind: .smb, deviceID: nil, deviceName: nil, volumeUUID: nil)
+            let roots = [localRoot, nasRoot]
+            func makeItem(_ idx: Int, root: StorageRoot, ext: String = "jpg", w: Int = 2000, h: Int = 1500) -> AssetItem {
+                AssetItem(
+                    url: URL(fileURLWithPath: "\(root.path)/item_\(idx).\(ext)"),
+                    rootID: root.id, filename: "item_\(idx).\(ext)", fileExtension: ext,
+                    mediaType: .image, fileSize: 1000, dateModified: Date(), dateAdded: Date(),
+                    pixelWidth: w, pixelHeight: h, durationSeconds: nil,
+                    pageCount: ext == "pdf" ? 10 : nil, sourceURL: nil, sourceTool: nil
+                )
+            }
+            let localItems = (0..<12).map { makeItem($0, root: localRoot) }
+            let rightLocal = LightboxView.buildNeighborPreloadPlan(
+                activeAsset: localItems[5], items: localItems, activeIndex: 5, direction: 1, roots: roots
+            )
+            let leftLocal = LightboxView.buildNeighborPreloadPlan(
+                activeAsset: localItems[5], items: localItems, activeIndex: 5, direction: -1, roots: roots
+            )
+            let rightOrderOK = rightLocal.fullNeighbors.map(\.filename) == ["item_6.jpg", "item_7.jpg", "item_4.jpg", "item_8.jpg"]
+                && rightLocal.fullConcurrency == 3 && rightLocal.filmstripConcurrency == 4
+                && rightLocal.filmstripNeighbors.prefix(4).map(\.filename) == ["item_6.jpg", "item_4.jpg", "item_7.jpg", "item_3.jpg"]
+            let leftOrderOK = leftLocal.fullNeighbors.map(\.filename) == ["item_4.jpg", "item_3.jpg", "item_6.jpg", "item_2.jpg"]
+                && leftLocal.filmstripNeighbors.prefix(4).map(\.filename) == ["item_4.jpg", "item_6.jpg", "item_3.jpg", "item_7.jpg"]
+
+            // Oversized square 3200x3200 photos (40.96 MiB each): skips 4th neighbor to avoid evicting 180 MiB cache
+            let hugeLocal = (0..<10).map { makeItem($0, root: localRoot, w: 3200, h: 3200) }
+            let hugePlan = LightboxView.buildNeighborPreloadPlan(
+                activeAsset: hugeLocal[4], items: hugeLocal, activeIndex: 4, direction: 1, roots: roots
+            )
+            let budgetCappedOK = hugePlan.fullNeighbors.count == 3
+
+            // NAS photos + adjacent PDFs: concurrency capped at 2 and PDF preload follows travel direction
+            var nasItems = (0..<10).map { makeItem($0, root: nasRoot) }
+            nasItems[3] = makeItem(3, root: nasRoot, ext: "pdf")
+            nasItems[5] = makeItem(5, root: nasRoot, ext: "pdf")
+            let nasFwd = LightboxView.buildNeighborPreloadPlan(
+                activeAsset: nasItems[4], items: nasItems, activeIndex: 4, direction: 1, roots: roots
+            )
+            let nasBack = LightboxView.buildNeighborPreloadPlan(
+                activeAsset: nasItems[4], items: nasItems, activeIndex: 4, direction: -1, roots: roots
+            )
+            let nasPolicyOK = nasFwd.fullConcurrency == 2 && nasFwd.filmstripConcurrency == 2
+                && nasFwd.pdfNeighbors.map(\.filename) == ["item_5.pdf"]
+                && nasBack.pdfNeighbors.map(\.filename) == ["item_3.pdf"]
+
+            // Self-contained PDF skips ALL folder-neighbor, PDF-neighbor, and filmstrip preloading
+            let pdfSelfPlan = LightboxView.buildNeighborPreloadPlan(
+                activeAsset: nasItems[5], items: nasItems, activeIndex: 5, direction: 1, roots: roots
+            )
+            let pdfSkipsAllOK = pdfSelfPlan.fullNeighbors.isEmpty
+                && pdfSelfPlan.pdfNeighbors.isEmpty
+                && pdfSelfPlan.filmstripNeighbors.isEmpty
+
+            // stepLightbox records direction and resets on close
+            let dirCat = CatalogStore(directory: tmp.appendingPathComponent("dir-cat-\(UUID().uuidString)", isDirectory: true))
+            let dirLib = LibraryStore(catalog: dirCat, startMonitoring: false)
+            dirLib.allAssets = localItems
+            dirLib.lightboxAssetID = localItems[5].id
+            dirLib.stepLightbox(by: 1)
+            let steppedFwd = dirLib.lightboxStepDirection == 1
+            dirLib.stepLightbox(by: -1)
+            let steppedBack = dirLib.lightboxStepDirection == -1
+            dirLib.lightboxAssetID = nil
+            let resetOnClose = dirLib.lightboxStepDirection == 0
+            let dirTrackOK = steppedFwd && steppedBack && resetOnClose
+
+            TestRunner.check(
+                rightOrderOK && leftOrderOK && budgetCappedOK && nasPolicyOK && pdfSkipsAllOK && dirTrackOK,
+                "Lightbox neighbor preloading biases parallel decodes by step direction, respects NAS & 180 MiB cache caps, and skips preloading on self-contained PDFs",
+                "right=\(rightOrderOK) left=\(leftOrderOK) cap=\(budgetCappedOK)(cnt=\(hugePlan.fullNeighbors.count)) nas=\(nasPolicyOK) pdfSkip=\(pdfSkipsAllOK) dir=\(dirTrackOK)"
+            )
+        }
     }
 
     // MARK: - Vector SVG Tests (v0.5.310)

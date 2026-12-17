@@ -333,14 +333,144 @@ extension LightboxView {
         ) { item in
             guard !isSavingCrop else { return }
             library.endHeroZoomNow()
+            library.lightboxStepDirection = 0
             library.lightboxAssetID = item.id
             library.selectedAssetID = item.id
         }
         .equatable()
     }
 
+    struct NeighborPreloadPlan: Sendable {
+        let fullNeighbors: [AssetItem]
+        let fullConcurrency: Int
+        let pdfNeighbors: [AssetItem]
+        let filmstripNeighbors: [AssetItem]
+        let filmstripConcurrency: Int
+        let localFilmstripIDs: Set<String>
+    }
+
+    /// Deterministic direction-aware neighbor preload plan shared by `preloadNeighbors()` and tests.
+    /// - Skips completely when viewing a self-contained PDF.
+    /// - Detects storage type per candidate (handles mixed local/NAS virtual collections).
+    /// - Caps local full-res neighbors to fit comfortably within `ThumbnailCache.fullImageCache` (180 MiB)
+    ///   without evicting the active photo, running up to 3 parallel decodes on SSD or 2 on NAS.
+    /// - Orders filmstrip warming center-out within ±12 (4 concurrent on SSD, 2 on NAS).
+    nonisolated static func buildNeighborPreloadPlan(
+        activeAsset: AssetItem,
+        items: [AssetItem],
+        activeIndex idx: Int,
+        direction: Int,
+        roots: [StorageRoot],
+        fullCacheBudgetBytes: Int = 150 * 1024 * 1024
+    ) -> NeighborPreloadPlan {
+        guard !activeAsset.isPDF, items.indices.contains(idx) else {
+            return NeighborPreloadPlan(
+                fullNeighbors: [],
+                fullConcurrency: 0,
+                pdfNeighbors: [],
+                filmstripNeighbors: [],
+                filmstripConcurrency: 0,
+                localFilmstripIDs: []
+            )
+        }
+
+        let localOffsets: [Int] = if direction > 0 {
+            [1, 2, -1, 3]
+        } else if direction < 0 {
+            [-1, -2, 1, -3]
+        } else {
+            [1, -1, 2, -2]
+        }
+        let nasOffsets: [Int] = if direction > 0 {
+            [1, -1, 2]
+        } else if direction < 0 {
+            [-1, 1, -2]
+        } else {
+            [1, -1, 2]
+        }
+
+        func estimatedViewerBytes(for item: AssetItem) -> Int {
+            guard let w = item.pixelWidth, let h = item.pixelHeight, w > 0, h > 0 else {
+                return 28 * 1024 * 1024
+            }
+            let maxSide = max(w, h)
+            let scale = maxSide > 3200 ? (3200.0 / Double(maxSide)) : 1.0
+            let rw = max(1, Int((Double(w) * scale).rounded()))
+            let rh = max(1, Int((Double(h) * scale).rounded()))
+            return rw * rh * 4
+        }
+
+        let activeIsLocal = LibraryStore.isLocalFastPath(item: activeAsset, roots: roots)
+        let candidateOffsets = activeIsLocal ? localOffsets : nasOffsets
+        var fullNeighbors: [AssetItem] = []
+        var anyFullOnNAS = false
+        var estimatedBytes = estimatedViewerBytes(for: activeAsset)
+
+        for offset in candidateOffsets {
+            let target = idx + offset
+            guard items.indices.contains(target) else { continue }
+            let candidate = items[target]
+            guard candidate.mediaType == .image, !candidate.isPDF, !candidate.isSVG else { continue }
+            let isLocal = LibraryStore.isLocalFastPath(item: candidate, roots: roots)
+            // Enforce NAS limit (at most 3 full neighbors) and avoid pushing a 4th huge photo into
+            // the 180 MiB NSCache when estimated decoded bytes would evict earlier neighbors.
+            let cost = estimatedViewerBytes(for: candidate)
+            if fullNeighbors.count >= 3 {
+                guard isLocal && !anyFullOnNAS && (estimatedBytes + cost <= fullCacheBudgetBytes) else { continue }
+            }
+            if !isLocal { anyFullOnNAS = true }
+            estimatedBytes += cost
+            fullNeighbors.append(candidate)
+        }
+
+        // Immediate PDF neighbor(s) when viewing a photo (since arrows can step from a photo into a PDF):
+        // warm both ±1 on local SSD; on NAS only warm the direction of travel (+1 when forward/neutral, -1 when backward).
+        let pdfOffsets = direction < 0 ? [-1, 1] : [1, -1]
+        var pdfNeighbors: [AssetItem] = []
+        for offset in pdfOffsets {
+            let target = idx + offset
+            guard items.indices.contains(target) else { continue }
+            let candidate = items[target]
+            guard candidate.isPDF else { continue }
+            let isLocal = LibraryStore.isLocalFastPath(item: candidate, roots: roots)
+            let isPreferredDir = (direction < 0 && offset == -1) || (direction >= 0 && offset == 1)
+            if !isLocal && !isPreferredDir { continue }
+            pdfNeighbors.append(candidate)
+        }
+
+        // Center-out filmstrip thumbnails within ±12, favoring the direction of travel.
+        var filmstripNeighbors: [AssetItem] = []
+        var localFilmstripIDs = Set<String>()
+        var anyFilmstripOnNAS = false
+        for dist in 1...12 {
+            let pair = direction < 0 ? [-dist, dist] : [dist, -dist]
+            for offset in pair {
+                let target = idx + offset
+                guard items.indices.contains(target) else { continue }
+                let candidate = items[target]
+                let isLocal = LibraryStore.isLocalFastPath(item: candidate, roots: roots)
+                if isLocal {
+                    localFilmstripIDs.insert(candidate.id)
+                } else {
+                    anyFilmstripOnNAS = true
+                }
+                filmstripNeighbors.append(candidate)
+            }
+        }
+
+        return NeighborPreloadPlan(
+            fullNeighbors: fullNeighbors,
+            fullConcurrency: anyFullOnNAS ? 2 : 3,
+            pdfNeighbors: pdfNeighbors,
+            filmstripNeighbors: filmstripNeighbors,
+            filmstripConcurrency: anyFilmstripOnNAS ? 2 : 4,
+            localFilmstripIDs: localFilmstripIDs
+        )
+    }
+
     func preloadNeighbors() {
         preloadTask?.cancel()
+        guard !asset.isPDF else { return }
         let items = library.filteredAssets
         let idx: Int
         if library.drag.cachedLayout?.key.listVersion == library.listVersion,
@@ -353,41 +483,45 @@ extension LightboxView {
             return
         }
 
-        // Priority order for full-res Lightbox preloading: next, prev, next+1, prev-1
-        let neighborOffsets = [1, -1, 2, -2]
-        let fullNeighbors = neighborOffsets.compactMap { offset -> AssetItem? in
-            let target = idx + offset
-            guard items.indices.contains(target) else { return nil }
-            return items[target]
-        }
-
-        // Immediate PDF neighbor(s): always warm +1 (next file in folder), and -1 when on a local drive,
-        // so stepping through a PDF folder with Left/Right opens instantly without over-fetching on NAS.
-        let rootsSnapshot = library.roots
-        let pdfNeighbors: [AssetItem] = [1, -1].compactMap { offset -> AssetItem? in
-            let target = idx + offset
-            guard items.indices.contains(target) else { return nil }
-            let candidate = items[target]
-            guard candidate.isPDF else { return nil }
-            if offset == -1 && !LibraryStore.isLocalFastPath(item: candidate, roots: rootsSnapshot) {
-                return nil
-            }
-            return candidate
-        }
-
-        let thumbStart = max(0, idx - 12)
-        let thumbEnd = min(items.count - 1, idx + 12)
-        let thumbSlice = Array(items[thumbStart...thumbEnd])
+        let plan = Self.buildNeighborPreloadPlan(
+            activeAsset: asset,
+            items: items,
+            activeIndex: idx,
+            direction: library.lightboxStepDirection,
+            roots: library.roots
+        )
         let smallSize = CGFloat(ThumbnailCache.smallTier)
 
-        // Tracked & cancellable off the main actor: warm immediate next/prev full-res photos & next PDF FIRST
-        // so stepping left/right is instant, then fill the surrounding filmstrip thumbs.
+        // Tracked & cancellable off the main actor: warm direction-biased full-res photos in parallel
+        // (3 concurrent on SSD, 2 on NAS, strictly in `.grid` lane so `.viewer` lane stays uncontended),
+        // then any adjacent PDF, then center-out filmstrip thumbs with bounded concurrency.
         preloadTask = Task.detached(priority: .utility) {
-            for item in fullNeighbors where item.mediaType == .image {
-                if Task.isCancelled { return }
-                _ = await ThumbnailCache.shared.fullImage(for: item, lane: .grid)
+            if !plan.fullNeighbors.isEmpty && !Task.isCancelled {
+                let concurrency = max(1, min(plan.fullConcurrency, plan.fullNeighbors.count))
+                await withTaskGroup(of: Void.self) { group in
+                    var nextIndex = 0
+                    for _ in 0..<concurrency {
+                        guard nextIndex < plan.fullNeighbors.count, !Task.isCancelled else { break }
+                        let item = plan.fullNeighbors[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            guard !Task.isCancelled else { return }
+                            _ = await ThumbnailCache.shared.fullImage(for: item, lane: .grid)
+                        }
+                    }
+                    while await group.next() != nil {
+                        guard nextIndex < plan.fullNeighbors.count, !Task.isCancelled else { continue }
+                        let item = plan.fullNeighbors[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            guard !Task.isCancelled else { return }
+                            _ = await ThumbnailCache.shared.fullImage(for: item, lane: .grid)
+                        }
+                    }
+                }
             }
-            for pdfItem in pdfNeighbors {
+
+            for pdfItem in plan.pdfNeighbors {
                 if Task.isCancelled { return }
                 _ = await PDFPreloadCache.shared.preload(
                     url: pdfItem.url,
@@ -397,10 +531,40 @@ extension LightboxView {
                     priority: .utility
                 )
             }
-            for item in thumbSlice {
-                if Task.isCancelled { return }
-                if ThumbnailCache.shared.syncPreviewImage(for: item) == nil {
-                    _ = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: smallSize, lane: .grid)
+
+            if !plan.filmstripNeighbors.isEmpty && !Task.isCancelled {
+                let savedFiles = ThumbnailCache.shared.savedDiskFilenames()
+                let filmstripWork = plan.filmstripNeighbors.filter { item in
+                    if ThumbnailCache.shared.syncPreviewImage(for: item) != nil { return false }
+                    // For speculative NAS filmstrip warming, prefer already-saved local disk copies so
+                    // rapid arrow-keying never floods SMB with distant thumbnail reads.
+                    if !plan.localFilmstripIDs.contains(item.id) {
+                        return ThumbnailCache.shared.hasSavedCopy(for: item, size: ThumbnailCache.smallTier, in: savedFiles)
+                    }
+                    return true
+                }
+                guard !filmstripWork.isEmpty, !Task.isCancelled else { return }
+                let concurrency = max(1, min(plan.filmstripConcurrency, filmstripWork.count))
+                await withTaskGroup(of: Void.self) { group in
+                    var nextIndex = 0
+                    for _ in 0..<concurrency {
+                        guard nextIndex < filmstripWork.count, !Task.isCancelled else { break }
+                        let item = filmstripWork[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            guard !Task.isCancelled else { return }
+                            _ = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: smallSize, lane: .grid)
+                        }
+                    }
+                    while await group.next() != nil {
+                        guard nextIndex < filmstripWork.count, !Task.isCancelled else { continue }
+                        let item = filmstripWork[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            guard !Task.isCancelled else { return }
+                            _ = await ThumbnailCache.shared.thumbnail(for: item, maxPixelSize: smallSize, lane: .grid)
+                        }
+                    }
                 }
             }
         }

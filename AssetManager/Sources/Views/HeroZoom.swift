@@ -350,6 +350,7 @@ extension LibraryStore {
                 self.upgradeHeroZoomImage(for: itemID, image: decoded)
             }
         }
+        lightboxStepDirection = 0
         lightboxAssetID = itemID
     }
 

@@ -292,6 +292,7 @@ final class LibraryStore {
                 isPDFSidebarVisible = nil
                 if lightboxAssetID == nil {
                     lightboxIsChromeless = false
+                    lightboxStepDirection = 0
                 }
             }
             if pendingHeroOpen?.assetID != lightboxAssetID { pendingHeroOpen = nil }
@@ -329,6 +330,9 @@ final class LibraryStore {
     }
     /// Zoomed in, cropping or rotated: the picture isn't at its plain fitted spot, so close fades instead.
     @ObservationIgnored var lightboxBlocksZoomBack = false
+    /// Last Lightbox arrow-step direction (+1 forward, -1 backward, 0 initial open / filmstrip jump)
+    /// used to bias parallel neighbor preloading toward where the user is actually browsing.
+    @ObservationIgnored var lightboxStepDirection: Int = 0
     /// True while Lightbox crop overlay is open so Space doesn't accidentally dismiss the viewer.
     @ObservationIgnored var isLightboxCropping = false
     /// Active PDF reader hooks registered by `LightboxView` while displaying a PDF.

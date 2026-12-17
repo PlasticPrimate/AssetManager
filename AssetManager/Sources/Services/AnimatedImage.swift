@@ -3,9 +3,10 @@ import Foundation
 import ImageIO
 import Observation
 
-/// Animated GIF / WebP / APNG support: frame-count probing, per-frame timing, an off-main frame decoder
-/// with a memory cap, and a looping playback clock. Used by the grid's hover-to-play (one card at a time,
-/// `AnimatedHoverController`) and the Lightbox (`AnimatedLayerPlayer`).
+/// Animated GIF / WebP / APNG support: frame-count probing, per-frame timing, an off-main sequential
+/// lookahead frame decoder with a rolling ring-buffer memory cap, and a looping playback clock.
+/// Used by the grid's hover-to-play (one card at a time, `AnimatedHoverController`) and the Lightbox
+/// (`AnimatedLayerPlayer`).
 enum AnimatedImage {
     /// Extensions whose files may hold more than one frame. Static files of these types behave like any picture.
     static let candidateExtensions: Set<String> = ["gif", "webp", "png", "apng"]
@@ -31,11 +32,37 @@ enum AnimatedImage {
         var isAnimated: Bool { frameCount > 1 }
     }
 
+    struct OpenedSource: @unchecked Sendable {
+        let info: Info
+        let source: CGImageSource
+        let isInMemory: Bool
+    }
+
     /// Frame count, per-frame delays and size. `nil` if the file can't be read. Never decodes pixels.
     nonisolated static func probe(url: URL) -> Info? {
         let opts = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let src = CGImageSourceCreateWithURL(url as CFURL, opts) else { return nil }
         return probe(source: src)
+    }
+
+    /// Probes headers first without reading static PNGs into memory; for confirmed multi-frame
+    /// animations <= `maxSourceBytes`, loads immutable bytes once into RAM so playback and looping
+    /// never stall on repeated NAS/disk reads. Returns the single shared `CGImageSource` for decoding.
+    nonisolated static func openSource(url: URL, maxSourceBytes: Int) -> OpenedSource? {
+        let opts = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let urlSource = CGImageSourceCreateWithURL(url as CFURL, opts),
+              let info = probe(source: urlSource) else { return nil }
+        guard info.isAnimated else {
+            return OpenedSource(info: info, source: urlSource, isInMemory: false)
+        }
+        if maxSourceBytes > 0,
+           let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+           size > 0, size <= maxSourceBytes,
+           let data = try? Data(contentsOf: url),
+           let memSource = CGImageSourceCreateWithData(data as CFData, opts) {
+            return OpenedSource(info: info, source: memSource, isInMemory: true)
+        }
+        return OpenedSource(info: info, source: urlSource, isInMemory: false)
     }
 
     nonisolated static func probe(source src: CGImageSource) -> Info? {
@@ -82,40 +109,210 @@ enum AnimatedImage {
     }
 }
 
-/// Decodes frames off the main thread, downsampled to `maxPixelSize`. Frames are kept in RAM until
-/// `memoryCapBytes` is reached; after that the rest are decoded on demand each loop (streamed), so a
-/// huge or long animation never holds more than the cap.
+/// Decodes animation frames strictly sequentially off the main thread, downsampled to `maxPixelSize`.
+/// - When the full animation fits inside `memoryCapBytes`, every decoded frame is retained in RAM so
+///   loop 2+ requires zero re-decoding.
+/// - When the animation exceeds `memoryCapBytes`, switches seamlessly to a rolling cyclic ring buffer
+///   around `playheadIndex` (evicting frames farthest in the future behind the playhead instead of
+///   freezing a prefix and stalling on the uncached tail across loop boundaries).
 final class AnimatedFrameDecoder: @unchecked Sendable {
+    nonisolated static let defaultLookaheadCount = 6
+
     let url: URL
     let maxPixelSize: Int
     let memoryCapBytes: Int
-    private let lock = NSLock()
+    let isInMemorySource: Bool
+
+    /// Lock ordering invariant: `sourceLock` may acquire `stateLock`, NEVER the reverse.
+    private let sourceLock = NSLock()
+    private let stateLock = NSLock()
     private var source: CGImageSource?
-    private var cache: [Int: CGImage] = [:]
+    private var frameCountValue: Int = 0
+    private var cache: [Int: (image: CGImage, bytes: Int)] = [:]
     private var cachedBytesValue = 0
     private var streamingValue = false
+    private var playheadIndex = 0
+    private var playheadVersion: UInt64 = 0
+    private var cancelled = false
 
-    init(url: URL, maxPixelSize: Int, memoryCapBytes: Int) {
+    private var producerWakeContinuation: CheckedContinuation<Void, Never>?
+
+    init(
+        url: URL,
+        maxPixelSize: Int,
+        memoryCapBytes: Int,
+        source: CGImageSource? = nil,
+        frameCount: Int? = nil,
+        isInMemorySource: Bool = false
+    ) {
         self.url = url
         self.maxPixelSize = max(16, maxPixelSize)
         self.memoryCapBytes = max(0, memoryCapBytes)
+        self.source = source
+        self.frameCountValue = max(0, frameCount ?? (source.map(CGImageSourceGetCount) ?? 0))
+        self.isInMemorySource = isInMemorySource
     }
 
-    var cachedBytes: Int { lock.lock(); defer { lock.unlock() }; return cachedBytesValue }
-    var cachedFrameCount: Int { lock.lock(); defer { lock.unlock() }; return cache.count }
-    /// True once a frame didn't fit under the cap and frames started streaming.
-    var isStreaming: Bool { lock.lock(); defer { lock.unlock() }; return streamingValue }
+    var cachedBytes: Int { stateLock.lock(); defer { stateLock.unlock() }; return cachedBytesValue }
+    var cachedFrameCount: Int { stateLock.lock(); defer { stateLock.unlock() }; return cache.count }
+    /// True once a frame didn't fit under the cap and rolling ring-buffer eviction started.
+    var isStreaming: Bool { stateLock.lock(); defer { stateLock.unlock() }; return streamingValue }
 
-    /// Call from a background thread. Returns the (composited, downsampled) frame.
+    func isFrameCached(_ index: Int) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return cache[index] != nil
+    }
+
+    func advancePlayhead(to index: Int) {
+        let wakeup: CheckedContinuation<Void, Never>?
+        stateLock.lock()
+        playheadIndex = max(0, index)
+        playheadVersion &+= 1
+        wakeup = producerWakeContinuation
+        producerWakeContinuation = nil
+        stateLock.unlock()
+        wakeup?.resume()
+    }
+
+    func cancel() {
+        let wakeup: CheckedContinuation<Void, Never>?
+        stateLock.lock()
+        cancelled = true
+        wakeup = producerWakeContinuation
+        producerWakeContinuation = nil
+        stateLock.unlock()
+        wakeup?.resume()
+    }
+
+    /// Call from a background thread. Returns the (composited, downsampled) frame, hitting RAM in 0ms
+    /// when pre-decoded by the sequential lookahead producer or decoding sequentially on demand.
     func frame(at index: Int) -> CGImage? {
-        lock.lock()
-        if let hit = cache[index] { lock.unlock(); return hit }
+        stateLock.lock()
+        if let hit = cache[index] {
+            stateLock.unlock()
+            return hit.image
+        }
+        stateLock.unlock()
+        return decodeAndStore(at: index, protectPlayhead: true)
+    }
+
+    /// Single sequential lookahead loop that stays up to `lookaheadCount` frames ahead of `playheadIndex`
+    /// while the playback clock sleeps between frames. Exits cleanly once the entire animation fits in RAM
+    /// or when cancelled.
+    func runSequentialLookahead(lookaheadCount: Int = AnimatedFrameDecoder.defaultLookaheadCount) async {
+        while !Task.isCancelled {
+            let nextAction = nextLookaheadIndex(lookaheadCount: lookaheadCount)
+            switch nextAction {
+            case .done:
+                return
+            case .decode(let idx):
+                _ = autoreleasepool {
+                    decodeAndStore(at: idx, protectPlayhead: true)
+                }
+                await Task.yield()
+            case .wait(let observedVersion):
+                await waitForPlayheadAdvance(since: observedVersion)
+            }
+        }
+    }
+
+    private enum LookaheadAction {
+        case decode(Int)
+        case wait(UInt64)
+        case done
+    }
+
+    private func nextLookaheadIndex(lookaheadCount: Int) -> LookaheadAction {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !cancelled, frameCountValue > 1 else { return .done }
+        let count = frameCountValue
+
+        // Entire animation is already cached in RAM -> zero further work on all subsequent loops!
+        if cache.count >= count {
+            return .done
+        }
+
+        // Estimate how many frames can safely coexist in the ring buffer (keeping at least 1 slot for playhead).
+        let avgFrameBytes = cache.isEmpty ? 0 : max(1, cachedBytesValue / cache.count)
+        let wholeAnimationFits = !streamingValue && avgFrameBytes > 0 && (avgFrameBytes * count <= memoryCapBytes)
+        let maxRingSlots: Int = {
+            if memoryCapBytes <= 0 { return 0 }
+            if wholeAnimationFits { return count }
+            if avgFrameBytes <= 0 { return min(lookaheadCount, count - 1) }
+            let capacity = memoryCapBytes / avgFrameBytes
+            if capacity <= 1 { return 0 }
+            return min(lookaheadCount, min(count - 1, capacity - 1))
+        }()
+        guard maxRingSlots >= 1 else { return .wait(playheadVersion) }
+
+        // Keep frames strictly in forward sequential cyclic order ahead of `playheadIndex`
+        // (and when the entire animation fits under `memoryCapBytes`, warm all frames cleanly then exit).
+        if wholeAnimationFits {
+            for step in 0..<count {
+                let idx = (playheadIndex + step) % count
+                if cache[idx] == nil {
+                    return .decode(idx)
+                }
+            }
+            return .done
+        }
+        for step in 1...maxRingSlots {
+            let idx = (playheadIndex + step) % count
+            if cache[idx] == nil {
+                return .decode(idx)
+            }
+        }
+        return .wait(playheadVersion)
+    }
+
+    private func waitForPlayheadAdvance(since observedVersion: UInt64) async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                stateLock.lock()
+                if cancelled || playheadVersion != observedVersion || Task.isCancelled {
+                    stateLock.unlock()
+                    cont.resume()
+                    return
+                }
+                producerWakeContinuation = cont
+                stateLock.unlock()
+            }
+        } onCancel: {
+            self.cancel()
+        }
+    }
+
+    private func decodeAndStore(at index: Int, protectPlayhead: Bool) -> CGImage? {
+        sourceLock.lock()
+        defer { sourceLock.unlock() }
+
+        // Re-check cache after acquiring sourceLock (in case lookahead/consumer raced for the same index).
+        stateLock.lock()
+        if cancelled {
+            stateLock.unlock()
+            return nil
+        }
+        if let hit = cache[index] {
+            stateLock.unlock()
+            return hit.image
+        }
+        stateLock.unlock()
+
         if source == nil {
             source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+            if let src = source {
+                let cnt = CGImageSourceGetCount(src)
+                stateLock.lock()
+                frameCountValue = cnt
+                stateLock.unlock()
+            }
         }
-        let src = source
-        lock.unlock()
-        guard let src, index >= 0, index < CGImageSourceGetCount(src) else { return nil }
+        guard let src = source else { return nil }
+        let count = CGImageSourceGetCount(src)
+        guard index >= 0, index < count else { return nil }
+
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -124,51 +321,129 @@ final class AnimatedFrameDecoder: @unchecked Sendable {
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(src, index, opts as CFDictionary) else { return nil }
         let bytes = image.bytesPerRow * image.height
-        lock.lock()
+
+        stateLock.lock()
+        if frameCountValue == 0 { frameCountValue = count }
         if cache[index] == nil {
             if cachedBytesValue + bytes <= memoryCapBytes {
-                cache[index] = image
+                cache[index] = (image, bytes)
                 cachedBytesValue += bytes
             } else {
                 streamingValue = true
+                // Rolling cyclic ring-buffer eviction: free frames behind the playhead (largest
+                // cyclic forward distance from `playheadIndex`) so upcoming frames stay hot across loops.
+                let head = playheadIndex
+                if bytes <= memoryCapBytes {
+                    while cachedBytesValue + bytes > memoryCapBytes {
+                        guard let victim = farthestCyclicKeyLocked(from: head, count: count, excluding: index, protectPlayhead: protectPlayhead),
+                              let removed = cache.removeValue(forKey: victim) else { break }
+                        cachedBytesValue = max(0, cachedBytesValue - removed.bytes)
+                    }
+                    if cachedBytesValue + bytes <= memoryCapBytes {
+                        cache[index] = (image, bytes)
+                        cachedBytesValue += bytes
+                    }
+                }
             }
         }
-        lock.unlock()
+        stateLock.unlock()
         return image
+    }
+
+    private func farthestCyclicKeyLocked(from head: Int, count: Int, excluding target: Int, protectPlayhead: Bool) -> Int? {
+        guard count > 0 else { return nil }
+        var bestKey: Int?
+        var bestAhead = -1
+        for key in cache.keys {
+            if key == target { continue }
+            if protectPlayhead && key == head { continue }
+            // Frames just displayed behind `head` have ahead distance near `count - 1` (evicted first);
+            // upcoming frames `(head + 1)...(head + 6)` have tiny ahead distances (kept hot!).
+            let ahead = ((key - head) % count + count) % count
+            if ahead > bestAhead {
+                bestAhead = ahead
+                bestKey = key
+            }
+        }
+        return bestKey
     }
 }
 
-/// Loops an animation at its own per-frame timing on a background task and hands each frame to
-/// `onFrame` on the main actor. Cancelling (`stop`) ends it at once.
+/// Loops an animation at its own per-frame timing on a background task paired with a single sequential
+/// lookahead producer, handing each frame to `onFrame` on the main actor with generation gating.
+/// Cancelling (`stop`) ends both producer and consumer immediately.
 @MainActor
 final class AnimatedPlaybackClock {
     private var task: Task<Void, Never>?
+    private var producerTask: Task<Void, Never>?
+    private var activeDecoder: AnimatedFrameDecoder?
+    private var generation: UInt64 = 0
     private(set) var isRunning = false
 
     func start(
         url: URL,
         maxPixelSize: @escaping @Sendable (AnimatedImage.Info) -> Int,
         memoryCapBytes: Int,
+        maxSourceBytes: Int = 0,
         onFrame: @escaping @MainActor @Sendable (CGImage) -> Void,
         onStatic: (@MainActor @Sendable () -> Void)? = nil
     ) {
         stop()
+        generation &+= 1
+        let expectedGen = generation
         isRunning = true
-        task = Task.detached(priority: .userInitiated) {
-            guard let info = AnimatedImage.probe(url: url), info.isAnimated, !Task.isCancelled else {
-                await MainActor.run { onStatic?() }
+        task = Task.detached(priority: .userInitiated) { [weak self] in
+            let weakClock = WeakAnimatedClockBox(value: self)
+            guard let opened = AnimatedImage.openSource(url: url, maxSourceBytes: maxSourceBytes),
+                  opened.info.isAnimated,
+                  !Task.isCancelled else {
+                await MainActor.run {
+                    guard let clock = weakClock.value, clock.generation == expectedGen else { return }
+                    onStatic?()
+                }
                 return
             }
+            let info = opened.info
             let decoder = AnimatedFrameDecoder(
-                url: url, maxPixelSize: maxPixelSize(info), memoryCapBytes: memoryCapBytes
+                url: url,
+                maxPixelSize: maxPixelSize(info),
+                memoryCapBytes: memoryCapBytes,
+                source: opened.source,
+                frameCount: info.frameCount,
+                isInMemorySource: opened.isInMemory
             )
+            let producer = Task.detached(priority: .userInitiated) {
+                await decoder.runSequentialLookahead()
+            }
+            let attached: Bool = await MainActor.run {
+                guard let clock = weakClock.value, clock.generation == expectedGen else { return false }
+                clock.activeDecoder = decoder
+                clock.producerTask = producer
+                return true
+            }
+            guard attached else {
+                decoder.cancel()
+                producer.cancel()
+                return
+            }
+            defer {
+                decoder.cancel()
+                producer.cancel()
+            }
+
             var index = 0
             var deadline = ProcessInfo.processInfo.systemUptime
             while !Task.isCancelled {
                 guard let decoded = decoder.frame(at: index) else { return }
                 if Task.isCancelled { return }
+                decoder.advancePlayhead(to: index)
                 let boxed = SendableCGImage(cgImage: decoded)
-                await MainActor.run { if !Task.isCancelled { onFrame(boxed.cgImage) } }
+                let delivered: Bool = await MainActor.run {
+                    guard let clock = weakClock.value, clock.generation == expectedGen, !Task.isCancelled else { return false }
+                    onFrame(boxed.cgImage)
+                    return true
+                }
+                guard delivered else { return }
                 deadline += info.delays[index]
                 let now = ProcessInfo.processInfo.systemUptime
                 // Fell far behind (slow streaming decode, app nap): resync instead of racing to catch up.
@@ -182,7 +457,16 @@ final class AnimatedPlaybackClock {
         }
     }
 
+    private struct WeakAnimatedClockBox: @unchecked Sendable {
+        weak var value: AnimatedPlaybackClock?
+    }
+
     func stop() {
+        generation &+= 1
+        activeDecoder?.cancel()
+        activeDecoder = nil
+        producerTask?.cancel()
+        producerTask = nil
         task?.cancel()
         task = nil
         isRunning = false
@@ -200,8 +484,10 @@ final class AnimatedHoverController {
 
     /// Hover time before a card starts playing.
     nonisolated static let hoverDelay: Double = 0.2
-    /// RAM for one hovered card's frames; past it frames stream.
+    /// RAM for one hovered card's frames; past it frames roll in a cyclic ring buffer.
     nonisolated static let gridMemoryCapBytes = 48 * 1024 * 1024
+    /// Optional source-bytes RAM cap for grid hover (keeps NAS hover smooth without loading giant files).
+    nonisolated static let gridSourceByteCap = 24 * 1024 * 1024
 
     private(set) var playingID: String?
     private(set) var frame: CGImage?
@@ -259,6 +545,7 @@ final class AnimatedHoverController {
             url: target.url,
             maxPixelSize: { _ in target.pixelSize },
             memoryCapBytes: Self.gridMemoryCapBytes,
+            maxSourceBytes: Self.gridSourceByteCap,
             onFrame: { [weak self] image in
                 guard let self, self.playingID == id else { return }
                 self.frame = image
@@ -300,6 +587,7 @@ final class AnimatedHoverController {
 @MainActor
 final class AnimatedLayerPlayer {
     nonisolated static let memoryCapBytes = 192 * 1024 * 1024
+    nonisolated static let lightboxSourceByteCap = 64 * 1024 * 1024
     nonisolated static let maxPixelSize = 3_200
 
     private let clock = AnimatedPlaybackClock()
@@ -316,6 +604,7 @@ final class AnimatedLayerPlayer {
             url: newURL,
             maxPixelSize: { info in min(Self.maxPixelSize, max(info.pixelWidth, info.pixelHeight)) },
             memoryCapBytes: Self.memoryCapBytes,
+            maxSourceBytes: Self.lightboxSourceByteCap,
             onFrame: { [weak self] image in
                 guard let self, self.url == newURL, let view = self.imageView else { return }
                 view.showAnimationFrame(image)

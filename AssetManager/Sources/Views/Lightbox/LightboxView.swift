@@ -494,6 +494,10 @@ struct LightboxView: View {
             // neighbor preload sleep) so `showDelayedSpinner` never fires mid-glide at +300ms.
             spinnerTask.cancel()
 
+            // Self-contained PDF reader: hides the filmstrip and uses Left/Right for PDF pages, not
+            // adjacent folder files, so skip folder-neighbor and filmstrip preloading completely.
+            if asset.isPDF { return }
+
             // Never compete with the spring open flight on either local or NAS folders:
             // wait until the flight has landed before warming neighbors.
             if library.heroZoom != nil || library.pendingHeroOpen != nil {

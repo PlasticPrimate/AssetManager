@@ -649,13 +649,16 @@ extension LibraryStore {
         if let idx = currentIdx {
             let next = idx + offset
             guard list.indices.contains(next) else { return }
+            lightboxStepDirection = offset > 0 ? 1 : (offset < 0 ? -1 : 0)
             lightboxAssetID = list[next].id
             selectedAssetID = list[next].id
         } else if let fallback = offset >= 0 ? list.first : list.last {
             // Viewed asset was filtered out (e.g., unfavorited inside Favorites): step cleanly to the next available item.
+            lightboxStepDirection = 0
             lightboxAssetID = fallback.id
             selectedAssetID = fallback.id
         } else {
+            lightboxStepDirection = 0
             lightboxAssetID = nil
         }
     }

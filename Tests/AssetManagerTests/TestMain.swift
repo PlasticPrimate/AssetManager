@@ -3,6 +3,8 @@ import CoreText
 import PDFKit
 import SwiftUI
 import Foundation
+import ImageIO
+import SQLite3
 
 // Permanent offline safety-net test suite for AssetManager (synthetic/isolated data only; zero NAS access).
 // Run via: ./scripts/test.sh
@@ -35,6 +37,7 @@ struct AssetManagerTestMain {
         await runViewerAndHeroZoomTests()
         await runFormatAndPDFReaderTests()
         await runVectorSVGTests()
+        await runAnimatedImageTests()
         await runLoaderCacheAndBoardSyncTests()
 
         print("\nSummary: \(TestRunner.passed) passed, \(TestRunner.failed) failed")
@@ -731,6 +734,258 @@ struct AssetManagerTestMain {
             )
         } catch {
             TestRunner.check(false, "HeroZoom upgrade test setup", "\(error)")
+        }
+    }
+
+    // MARK: - Animated GIF / WebP / APNG Tests
+    // No WebP encoder ships with macOS (ImageIO reads WebP but can't write it), so WebP is covered only
+    // through the shared code paths; GIF and APNG files are generated synthetically below.
+
+    /// Writes a synthetic animation (solid color per frame) with the given per-frame delays.
+    private static func writeSyntheticAnimation(to url: URL, type: String, delays: [Double], size: Int = 64) -> Bool {
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, type as CFString, delays.count, nil) else { return false }
+        let isGIF = type == "com.compuserve.gif"
+        let fileProps: [CFString: Any] = isGIF
+            ? [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]]
+            : [kCGImagePropertyPNGDictionary: [kCGImagePropertyAPNGLoopCount: 0]]
+        CGImageDestinationSetProperties(dest, fileProps as CFDictionary)
+        for (i, delay) in delays.enumerated() {
+            guard let ctx = CGContext(
+                data: nil, width: size, height: size * 3 / 4, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            let hue = CGFloat(i) / CGFloat(max(1, delays.count))
+            ctx.setFillColor(NSColor(hue: hue, saturation: 0.8, brightness: 0.9, alpha: 1).cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: size, height: size * 3 / 4))
+            guard let img = ctx.makeImage() else { return false }
+            let frameProps: [CFString: Any] = isGIF
+                ? [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay, kCGImagePropertyGIFUnclampedDelayTime: delay]]
+                : [kCGImagePropertyPNGDictionary: [kCGImagePropertyAPNGDelayTime: delay, kCGImagePropertyAPNGUnclampedDelayTime: delay]]
+            CGImageDestinationAddImage(dest, img, frameProps as CFDictionary)
+        }
+        return CGImageDestinationFinalize(dest)
+    }
+
+    static func runAnimatedImageTests() async {
+        print("\n[Animated GIF / WebP / APNG]")
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("am-test-anim-\(UUID().uuidString)")
+        let rootDir = tmp.appendingPathComponent("Library", isDirectory: true)
+        let catDir = tmp.appendingPathComponent("Catalog", isDirectory: true)
+        try? FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: catDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let gifURL = rootDir.appendingPathComponent("loop.gif")
+        let apngURL = rootDir.appendingPathComponent("loop.png")
+        let staticGIFURL = rootDir.appendingPathComponent("still.gif")
+        let wroteGIF = writeSyntheticAnimation(to: gifURL, type: "com.compuserve.gif", delays: [0.05, 0.0, 0.01, 0.2])
+        let wroteAPNG = writeSyntheticAnimation(to: apngURL, type: "public.png", delays: [0.1, 0.1, 0.3])
+        let wroteStatic = writeSyntheticAnimation(to: staticGIFURL, type: "com.compuserve.gif", delays: [0.1])
+
+        // 1. Frame-delay clamp matches browsers (<20 ms, 0 or missing → 100 ms)
+        do {
+            let ok = AnimatedImage.clampedDelay(nil) == 0.1
+                && AnimatedImage.clampedDelay(0) == 0.1
+                && AnimatedImage.clampedDelay(0.01) == 0.1
+                && AnimatedImage.clampedDelay(.nan) == 0.1
+                && AnimatedImage.clampedDelay(0.02) == 0.02
+                && AnimatedImage.clampedDelay(0.05) == 0.05
+                && AnimatedImage.clampedDelay(1.5) == 1.5
+            TestRunner.check(ok, "Animation frame delays under 20 ms play at 100 ms (browser clamp)")
+        }
+
+        // 2. Detection: animated GIF and APNG report their frames and timing; a static GIF is not animated
+        let gifInfo = AnimatedImage.probe(url: gifURL)
+        let apngInfo = AnimatedImage.probe(url: apngURL)
+        let staticInfo = AnimatedImage.probe(url: staticGIFURL)
+        do {
+            let gifDelaysOK = gifInfo.map { info in
+                info.delays.count == 4
+                    && abs(info.delays[0] - 0.05) < 0.006 && info.delays[1] == 0.1 && info.delays[2] == 0.1
+                    && abs(info.delays[3] - 0.2) < 0.006 && abs(info.totalDuration - 0.45) < 0.02
+            } ?? false
+            let ok = wroteGIF && wroteAPNG && wroteStatic
+                && gifInfo?.frameCount == 4 && gifInfo?.isAnimated == true && gifDelaysOK
+                && apngInfo?.frameCount == 3 && apngInfo?.isAnimated == true
+                && abs((apngInfo?.totalDuration ?? 0) - 0.5) < 0.02
+                && staticInfo?.frameCount == 1 && staticInfo?.isAnimated == false
+            TestRunner.check(
+                ok, "Animated GIF and APNG frame counts/timing are detected; a static GIF is not flagged",
+                "gif=\(String(describing: gifInfo)) apng=\(String(describing: apngInfo)) still=\(String(describing: staticInfo))"
+            )
+        }
+
+        // 3. Scanner stores the flag, catalog persists it, and catalogs from before the column still open
+        do {
+            let root = StorageRoot(storedID: UUID(), name: "AnimRoot", path: rootDir.path, kind: .local, deviceID: nil, deviceName: nil, volumeUUID: nil)
+            let scanned = await LibraryScanner.scanRoots([root], existingAssets: [], existingSubfolders: [:])
+            let byName = Dictionary(uniqueKeysWithValues: scanned.assets.map { ($0.filename, $0) })
+            let gif = byName["loop.gif"], apng = byName["loop.png"], still = byName["still.gif"]
+            let scanOK = gif?.frameCount == 4 && gif?.isAnimated == true
+                && abs((gif?.durationSeconds ?? 0) - 0.45) < 0.02
+                && gif?.badgeText == "GIF \(AssetItem.animatedBadgeMark)"
+                && apng?.frameCount == 3 && apng?.badgeText == "APNG \(AssetItem.animatedBadgeMark)"
+                && still?.frameCount == 1 && still?.isAnimated == false && still?.badgeText == "GIF"
+                && still?.durationSeconds == nil && gif?.pixelWidth == 64 && gif?.pixelHeight == 48
+                && gif?.formattedAnimationDuration == "0.45 s" && still?.formattedAnimationDuration == nil
+
+            let suiteName = "am.test.anim.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suiteName)!
+            defer { defs.removePersistentDomain(forName: suiteName) }
+            let cat = CatalogStore(directory: catDir, userDefaults: defs)
+            cat.saveAssets(scanned.assets, forRootIDs: [root.id], subfolders: scanned.subfolders)
+            cat.flush()
+            let reloaded = CatalogStore(directory: catDir, userDefaults: defs).loadSnapshot().assets
+            let rGIF = reloaded.first { $0.filename == "loop.gif" }
+            let rStill = reloaded.first { $0.filename == "still.gif" }
+            let persistOK = rGIF?.frameCount == 4 && rGIF?.isAnimated == true
+                && abs((rGIF?.durationSeconds ?? 0) - 0.45) < 0.02 && rStill?.frameCount == 1
+
+            // A catalog written before `frame_count` existed opens, gains the column, and its GIF is re-probed once.
+            let oldDir = tmp.appendingPathComponent("OldCatalog", isDirectory: true)
+            try? FileManager.default.createDirectory(at: oldDir, withIntermediateDirectories: true)
+            var db: OpaquePointer?
+            var legacyOK = sqlite3_open(oldDir.appendingPathComponent("catalog.sqlite").path, &db) == SQLITE_OK
+            let gifAttrs = try? FileManager.default.attributesOfItem(atPath: gifURL.path)
+            let gifSize = (gifAttrs?[.size] as? NSNumber)?.int64Value ?? 0
+            let gifMod = (gifAttrs?[.modificationDate] as? Date) ?? Date()
+            let oldSQL = """
+            CREATE TABLE assets (path TEXT PRIMARY KEY, root_id TEXT NOT NULL, filename TEXT NOT NULL,
+              file_ext TEXT NOT NULL, media_type TEXT NOT NULL, file_size INTEGER NOT NULL,
+              date_modified REAL NOT NULL, date_added REAL NOT NULL, pixel_width INTEGER, pixel_height INTEGER,
+              duration REAL, source_url TEXT, source_tool TEXT, metadata_probed INTEGER, page_count INTEGER);
+            INSERT INTO assets VALUES ('\(gifURL.path)', '\(root.id.uuidString)', 'loop.gif', 'gif', 'image',
+              \(gifSize), \(gifMod.timeIntervalSinceReferenceDate), 0, 64, 48, NULL, NULL, NULL, NULL, NULL);
+            """
+            legacyOK = legacyOK && sqlite3_exec(db, oldSQL, nil, nil, nil) == SQLITE_OK
+            sqlite3_close(db)
+            let oldCat = CatalogStore(directory: oldDir, userDefaults: defs)
+            let oldAssets = oldCat.loadSnapshot().assets
+            let oldGIF = oldAssets.first { $0.filename == "loop.gif" }
+            legacyOK = legacyOK && oldAssets.count == 1 && oldGIF?.frameCount == nil && oldGIF?.isAnimated == false
+                && LibraryScanner.needsAnimationProbe(oldGIF!)
+            let rescanned = await LibraryScanner.scanRoots([root], existingAssets: oldAssets, existingSubfolders: [:])
+            let reprobed = rescanned.assets.first { $0.filename == "loop.gif" }
+            let oldPNG = AssetItem(url: apngURL, rootID: root.id, filename: "loop.png", fileExtension: "png", mediaType: .image,
+                                   fileSize: 1, dateModified: Date(), dateAdded: Date(), pixelWidth: 64, pixelHeight: 48,
+                                   durationSeconds: nil, sourceURL: nil, sourceTool: nil)
+            legacyOK = legacyOK && reprobed?.frameCount == 4
+                && !LibraryScanner.needsAnimationProbe(reprobed!) && !LibraryScanner.needsAnimationProbe(oldPNG)
+                && oldPNG.mayBeAnimated && still?.mayBeAnimated == false
+            oldCat.saveAssets(rescanned.assets, forRootIDs: [root.id], subfolders: rescanned.subfolders)
+            oldCat.flush()
+            legacyOK = legacyOK && CatalogStore(directory: oldDir, userDefaults: defs).loadSnapshot().assets
+                .first { $0.filename == "loop.gif" }?.frameCount == 4
+
+            TestRunner.check(
+                scanOK && persistOK && legacyOK,
+                "Scanner flags animated files (badge, length), catalog persists frame_count, and old catalogs open and re-probe GIFs once",
+                "scan=\(scanOK) persist=\(persistOK) legacy=\(legacyOK) gifBadge=\(gif?.badgeText ?? "nil") dur=\(gif?.durationSeconds ?? -1)"
+            )
+        }
+
+        // 4. Frame decoder downsamples to the card size and never caches past its memory cap (then streams)
+        do {
+            let oneFrameBytes = 32 * 24 * 4
+            let capped = AnimatedFrameDecoder(url: gifURL, maxPixelSize: 32, memoryCapBytes: oneFrameBytes * 2 + 16)
+            var sizesOK = true
+            for i in 0..<4 {
+                let f = capped.frame(at: i)
+                sizesOK = sizesOK && f != nil && max(f!.width, f!.height) <= 32
+            }
+            let again = capped.frame(at: 3) // streamed frames still decode on demand
+            let roomy = AnimatedFrameDecoder(url: gifURL, maxPixelSize: 32, memoryCapBytes: 64 * 1024 * 1024)
+            for i in 0..<4 { _ = roomy.frame(at: i) }
+            let ok = sizesOK && again != nil
+                && capped.cachedBytes <= oneFrameBytes * 2 + 16 && capped.isStreaming && capped.cachedFrameCount < 4
+                && roomy.cachedFrameCount == 4 && !roomy.isStreaming
+                && AnimatedFrameDecoder(url: gifURL, maxPixelSize: 32, memoryCapBytes: 0).frame(at: 99) == nil
+                && AnimatedImage.fillPixelSize(card: CGSize(width: 200, height: 100), imagePixels: CGSize(width: 400, height: 400), scale: 2) == 400
+                && AnimatedImage.fillPixelSize(card: CGSize(width: 100, height: 100), imagePixels: CGSize(width: 1000, height: 500), scale: 2) == 400
+                && AnimatedImage.fillPixelSize(card: CGSize(width: 1000, height: 1000), imagePixels: CGSize(width: 100, height: 80), scale: 2) == 100
+            TestRunner.check(
+                ok, "Animation frame decoder downsamples to card pixels and respects its memory cap (streams the rest)",
+                "sizes=\(sizesOK) cappedBytes=\(capped.cachedBytes) cached=\(capped.cachedFrameCount) streaming=\(capped.isStreaming) roomy=\(roomy.cachedFrameCount)"
+            )
+        }
+
+        // 5. Hover-to-play: one card at a time, hover delay, stops on leave/scroll, honors Reduce Motion
+        do {
+            let ctl = AnimatedHoverController()
+            var scrolling = false
+            var reduce = false
+            ctl.isScrolling = { scrolling }
+            ctl.reduceMotion = { reduce }
+            ctl.hoverDelaySeconds = 0.05
+            let a = AnimatedHoverController.Target(id: gifURL.path, url: gifURL, pixelSize: 32)
+            let b = AnimatedHoverController.Target(id: apngURL.path, url: apngURL, pixelSize: 32)
+            func settle(_ ms: Int = 160) async { try? await Task.sleep(for: .milliseconds(ms)) }
+
+            // Sweeping across A then B within the delay never starts A.
+            ctl.hoverChanged(to: a)
+            ctl.hoverChanged(to: b)
+            let noneDuringDelay = ctl.playingID == nil
+            await settle()
+            let bPlays = ctl.playingID == b.id && ctl.frame != nil
+            // Moving to A stops B at once; only A plays after the delay.
+            ctl.hoverChanged(to: a)
+            let bStoppedAtOnce = ctl.playingID == nil && ctl.frame == nil
+            await settle()
+            let aPlays = ctl.playingID == a.id && ctl.frame != nil
+            ctl.hoverChanged(to: a) // same card again: keeps playing
+            let aKeeps = ctl.playingID == a.id
+            ctl.hoverChanged(to: nil)
+            let leaveStops = ctl.playingID == nil && ctl.frame == nil
+            // Scrolling: waits while scrolling, and a scroll stops playback.
+            scrolling = true
+            ctl.hoverChanged(to: b)
+            await settle()
+            let waitsWhileScrolling = ctl.playingID == nil
+            scrolling = false
+            await settle()
+            let startsAfterScroll = ctl.playingID == b.id
+            ctl.noteScroll()
+            let scrollStops = ctl.playingID == nil
+            // Reduce Motion: no hover auto-play.
+            reduce = true
+            ctl.hoverChanged(to: a)
+            await settle()
+            let reduceOK = ctl.playingID == nil
+            // A static file never "plays".
+            reduce = false
+            ctl.play(AnimatedHoverController.Target(id: staticGIFURL.path, url: staticGIFURL, pixelSize: 32))
+            await settle()
+            let staticOK = ctl.playingID == nil
+            ctl.stop()
+
+            TestRunner.check(
+                noneDuringDelay && bPlays && bStoppedAtOnce && aPlays && aKeeps && leaveStops
+                    && waitsWhileScrolling && startsAfterScroll && scrollStops && reduceOK && staticOK,
+                "Hover-to-play runs only one card at a time, after a hover delay, never while scrolling or with Reduce Motion",
+                "delay=\(noneDuringDelay) b=\(bPlays) bStop=\(bStoppedAtOnce) a=\(aPlays) keep=\(aKeeps) leave=\(leaveStops) scrollWait=\(waitsWhileScrolling) afterScroll=\(startsAfterScroll) scrollStop=\(scrollStops) reduce=\(reduceOK) static=\(staticOK)"
+            )
+        }
+
+        // 6. Lightbox: frames replace the viewer layer's still, and stopping restores the still
+        do {
+            let view = ClickableImageView(frame: NSRect(x: 0, y: 0, width: 64, height: 48))
+            let still = NSImage(size: NSSize(width: 64, height: 48))
+            still.lockFocus(); NSColor.black.setFill(); NSRect(x: 0, y: 0, width: 64, height: 48).fill(); still.unlockFocus()
+            view.image = still
+            let stillContents = view.imageLayer.contents as AnyObject?
+            let player = AnimatedLayerPlayer()
+            player.configure(url: gifURL, imageView: view)
+            var sawFrames = Set<ObjectIdentifier>()
+            for _ in 0..<12 {
+                try? await Task.sleep(for: .milliseconds(50))
+                if let c = view.imageLayer.contents as AnyObject?, c !== stillContents { sawFrames.insert(ObjectIdentifier(c)) }
+            }
+            player.configure(url: nil, imageView: view)
+            let restored = (view.imageLayer.contents as AnyObject?) === stillContents
+            TestRunner.check(
+                sawFrames.count >= 2 && restored,
+                "Lightbox plays animation frames on the zoomable layer and restores the still when stopped",
+                "frames=\(sawFrames.count) restored=\(restored)"
+            )
         }
     }
 

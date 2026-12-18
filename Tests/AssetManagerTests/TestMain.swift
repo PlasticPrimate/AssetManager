@@ -6399,5 +6399,74 @@ struct AssetManagerTestMain {
                 "flip=\(flippedOffMain) revVis=\(revVisibleNil) revBel=\(revBelowOK) revAbv=\(revAboveOK) top0=\(topStaysZeroOK) mid=\(midOffsetPreservedOK) bot=\(botClampedOK) mode=\(modeMathOK)"
             )
         }
+
+        // 49. Live NativeGridContainerNSView scroll-and-recycle via NSView.boundsDidChangeNotification (1,000 synthetic assets)
+        do {
+            let tmpScroll = FileManager.default.temporaryDirectory
+                .appendingPathComponent("AssetManagerNativeScrollTest_\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: tmpScroll, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpScroll) }
+            let suite = "com.test.am.nativescroll.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suite)!
+            defer { defs.removePersistentDomain(forName: suite) }
+
+            let lib = LibraryStore(catalog: CatalogStore(directory: tmpScroll, userDefaults: defs), startMonitoring: false)
+            lib.viewMode = .uniform
+            let rootID = UUID()
+            let now = Date()
+            var synthetic: [AssetItem] = []
+            synthetic.reserveCapacity(1000)
+            for i in 0..<1000 {
+                let name = String(format: "img_%04d.jpg", i)
+                synthetic.append(AssetItem(
+                    url: URL(fileURLWithPath: "/tmp/synth_grid/\(name)"),
+                    rootID: rootID,
+                    filename: name,
+                    fileExtension: "jpg",
+                    mediaType: .image,
+                    fileSize: 1024,
+                    dateModified: now,
+                    dateAdded: now,
+                    pixelWidth: 800,
+                    pixelHeight: 800,
+                    durationSeconds: nil,
+                    sourceURL: nil,
+                    sourceTool: nil
+                ))
+            }
+            lib.allAssets = synthetic
+            lib.sortOrder = .nameAsc
+
+            let gridView = NativeGridContainerNSView(frame: NSRect(x: 0, y: 0, width: 1000, height: 700))
+            gridView.syncFromSwiftUI(library: lib, columns: 6)
+            gridView.layoutSubtreeIfNeeded()
+
+            let topCount = gridView.activeTiles.count
+            let firstID = synthetic[0].id
+            let hasTopInitially = gridView.activeTiles[firstID] != nil
+            let topBounded = topCount > 0 && topCount < 160
+
+            // Simulate AppKit wheel/trackpad scroll that updates clipView bounds & posts boundsDidChangeNotification
+            // without calling `setBoundsOrigin(_:)` directly.
+            let jumpY: CGFloat = 3500
+            gridView.clipView.bounds.origin = NSPoint(x: 0, y: jumpY)
+            NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: gridView.clipView)
+            await Task.yield()
+
+            let deepCount = gridView.activeTiles.count
+            let deepBounded = deepCount > 0 && deepCount < 160
+            let recycledTop = gridView.activeTiles[firstID] == nil
+            let scrollSynced = abs(lib.drag.scrollOffsetY - jumpY) < 1.0
+            let hasVisibleDeepCard = gridView.activeTiles.values.contains { tile in
+                tile.frame.maxY >= (jumpY - 20) && tile.frame.minY <= (jumpY - 20 + 700)
+            }
+            gridView.teardown()
+
+            TestRunner.check(
+                hasTopInitially && topBounded && deepBounded && recycledTop && scrollSynced && hasVisibleDeepCard,
+                "NativeGrid recycles tiles across 1,000 items via boundsDidChangeNotification (top=\(topCount), deep=\(deepCount), bounded & zero blank)",
+                "hasTop=\(hasTopInitially) topB=\(topBounded)(\(topCount)) deepB=\(deepBounded)(\(deepCount)) recTop=\(recycledTop) sync=\(scrollSynced) deepCard=\(hasVisibleDeepCard)"
+            )
+        }
     }
 }

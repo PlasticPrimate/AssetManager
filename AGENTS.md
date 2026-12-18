@@ -23,8 +23,8 @@
 - In SwiftUI here, write `@ViewState` (alias for `SwiftUI.State` in `StudioTheme.swift`, needed under Command Line Tools).
 
 ## Fragile areas (read that ARCHITECTURE.md section first)
-- **Grid:** "Smoothness rules" and "Only cards near the screen are built"
-- **Picture loading:** "Picture copies and loading"
+- **Grid:** "Smoothness rules", "Only cards near the screen are built", and `NativeGrid*` GPU/AppKit lessons
+- **Picture loading:** "Picture copies and loading" (`ASTCStripStore`, `MetalASTCDecoder`, `MicroStripStore`)
 - **Persistence & sync:** catalog SQLite, volume remounts, and `.board` sync
 - **PDF reader:** "Preview-style PDF Reader" (isolated background `PDFDocument`, app-owned curtain, cached edge strips)
 - **Traffic lights / Sliders / Viewer zoom:** see their named sections

@@ -398,6 +398,7 @@ final class GridDragController {
     @ObservationIgnored var crossfadeBuiltIndices: [Int] = []
     @ObservationIgnored private var mosaicPrewarmTask: Task<Void, Never>?
     @ObservationIgnored private var mosaicPrewarmTag: (listVersion: Int, mosaicRolesVersion: Int)?
+    @ObservationIgnored let scrollSpeedGate = ScrollSpeedGate()
     @ObservationIgnored var lastScrollYForPreheat: CGFloat = -.infinity
     @ObservationIgnored var lastPreheatTime: TimeInterval = 0
     @ObservationIgnored var preheatTrailingTask: Task<Void, Never>?

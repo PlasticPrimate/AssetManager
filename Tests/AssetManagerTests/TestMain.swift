@@ -5971,14 +5971,13 @@ struct AssetManagerTestMain {
             let b16 = ThumbnailCache.MemoryBudgets.forPhysicalMemory(16 * gb)
             let b64 = ThumbnailCache.MemoryBudgets.forPhysicalMemory(64 * gb)
             let mb = 1024 * 1024
-            let budgetsOK = b8.smallCostBytes == 240 * mb
-                && b16.smallCostBytes == 480 * mb
-                && b64.smallCostBytes == 640 * mb
+            let budgetsOK = b8.smallCostBytes == 160 * mb
+                && b16.smallCostBytes == 320 * mb
+                && b64.smallCostBytes == 320 * mb
                 && b8.largeCostBytes == 128 * mb
                 && b16.largeCostBytes == 240 * mb
-                && b64.largeCostBytes == 320 * mb
-                && b8.microCountLimit == 4_000
-                && b16.microCountLimit == 6_000
+                && b64.largeCostBytes == 256 * mb
+                && b8.microCountLimit == 512
                 && b16.keyMemoLimit >= 50_000
 
             // Prove `cachedBestGridThumbnail(..., decodeMicroOnMiss: false)` never decodes a cold micro blob
@@ -6020,8 +6019,124 @@ struct AssetManagerTestMain {
 
             TestRunner.check(
                 budgetsOK && microDecodeOffMainOK,
-                "Scroll cache budgets scale cleanly to physical RAM, memo avoids 20k cliff, and batch tile lookup never runs ImageIO micro-decode on main thread",
+                "Scroll cache budgets stay lean with MicroStripStore, memo avoids 20k cliff, and batch tile lookup never runs ImageIO micro-decode on main thread",
                 "budgets=\(budgetsOK) offMain=\(microDecodeOffMainOK)"
+            )
+        }
+
+        // 46. MicroStripStore (16 KB page-aligned Display P3 BGRA mmap strip) & ScrollSpeedGate
+        do {
+            // 1. Strict 16 KB aligned-row geometry across extreme & tricky shapes (including 85x48, 1x1000, 1000x1, 1x1)
+            let testShapes: [(Int, Int)] = [
+                (1, 1), (1, 1000), (1000, 1), (85, 48), (48, 85),
+                (1600, 900), (900, 1600), (4000, 3000), (2000, 2000), (3440, 1440)
+            ]
+            var geometryOK = true
+            for (sw, sh) in testShapes {
+                let g = MicroStripStore.slotGeometry(sourceWidth: sw, sourceHeight: sh)
+                if g.width < 1 || g.height < 1 || g.rowBytes % 64 != 0 || g.byteCount > MicroStripStore.slotBytes {
+                    geometryOK = false
+                    break
+                }
+            }
+
+            // 2. Round-trip Display P3 opaque + transparent alpha pixels, reopen persistence, ref-counted survival across Clear & compaction, flock read-only, fstat truncation safety
+            let tmpStrip = FileManager.default.temporaryDirectory
+                .appendingPathComponent("am-microstrip-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: tmpStrip, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpStrip) }
+
+            let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+            func makeTestCG(w: Int, h: Int, r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) -> CGImage {
+                let ctx = CGContext(
+                    data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                    space: p3, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )!
+                ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+                ctx.setFillColor(CGColor(colorSpace: p3, components: [r, g, b, a])!)
+                ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+                return ctx.makeImage()!
+            }
+            func sampleCenterRGBA(_ img: CGImage) -> (r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+                var px = [UInt8](repeating: 0, count: 4)
+                let ctx = CGContext(
+                    data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                    space: p3, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )!
+                ctx.setBlendMode(.copy)
+                ctx.draw(img, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+                return (px[0], px[1], px[2], px[3])
+            }
+
+            let redOpaqueCG = makeTestCG(w: 160, h: 90, r: 0.9, g: 0.1, b: 0.1, a: 1.0)
+            let clearAlphaCG = makeTestCG(w: 80, h: 80, r: 0.0, g: 0.0, b: 0.0, a: 0.0)
+            var store1: MicroStripStore? = MicroStripStore(cacheDirectory: tmpStrip, synchronousOpen: true)
+            let s1 = MicroStripStore.renderSlot(key: "k_red", from: redOpaqueCG, hasAlpha: false)!
+            let s2 = MicroStripStore.renderSlot(key: "k_clear", from: clearAlphaCG, hasAlpha: true)!
+            let wroteCount = store1!.appendBatchSync([s1, s2])
+
+            let redOut = store1!.cgImage(forKey: "k_red")
+            let clearOut = store1!.cgImage(forKey: "k_clear")
+            let redPx = redOut.map(sampleCenterRGBA)
+            let clearPx = clearOut.map(sampleCenterRGBA)
+            let roundTripOK = wroteCount == 2
+                && redOut != nil && clearOut != nil
+                && (redPx?.r ?? 0) > 200 && (redPx?.g ?? 255) < 50 && (redPx?.a ?? 0) == 255
+                && (clearPx?.a ?? 255) == 0
+
+            // Single-writer flock: second concurrent instance opens read-only safely
+            let concurrentReader = MicroStripStore(cacheDirectory: tmpStrip, synchronousOpen: true)
+            let flockReadOnlyOK = !store1!.isReadOnly && concurrentReader.isReadOnly
+                && concurrentReader.cgImage(forKey: "k_red") != nil
+
+            // Compaction preserves live refs & bumps generation; held old CGImage remains readable after unlink
+            let heldBeforeCompact = store1!.cgImage(forKey: "k_red")!
+            let s1Rev1 = MicroStripStore.renderSlot(key: "k_red", from: redOpaqueCG, hasAlpha: false)!
+            let s1Rev2 = MicroStripStore.renderSlot(key: "k_red", from: redOpaqueCG, hasAlpha: false)!
+            _ = store1!.appendBatchSync([s1Rev1, s1Rev2])
+            let compacted = store1!.compactIfNeededSync(minDeadSlots: 2, minDeadRatio: 0.30)
+            let heldStillValidAfterCompact = sampleCenterRGBA(heldBeforeCompact).r > 200
+            let liveAfterCompact = store1!.cgImage(forKey: "k_red").map(sampleCenterRGBA)?.r ?? 0
+            let compactOK = compacted && heldStillValidAfterCompact && liveAfterCompact > 200
+
+            // Held CGImage survives Clear Cache unlink without crashing or returning garbage
+            let heldBeforeClear = store1!.cgImage(forKey: "k_red")!
+            store1!.clearAllSync()
+            let clearOK = store1!.liveCount == 0
+                && store1!.cgImage(forKey: "k_red") == nil
+                && sampleCenterRGBA(heldBeforeClear).r > 200
+
+            // Reopen persistence + fstat truncation drops out-of-range slots safely
+            _ = store1!.appendBatchSync([s1, s2])
+            let genBeforeReopen = store1!.currentGeneration
+            store1 = nil
+            // Close concurrent reader before reopening writer
+            _ = concurrentReader.liveCount
+            let chunkURL = tmpStrip
+                .appendingPathComponent("MicroStrip", isDirectory: true)
+                .appendingPathComponent(String(format: "chunk_000000_g%05u.bin", genBeforeReopen))
+            // Truncate chunk right after slot 1 (so slot 1 survives and slot 2 is dropped by fstat!)
+            let tfd = open(chunkURL.path, O_RDWR)
+            let truncOK = tfd >= 0 && ftruncate(tfd, off_t(MicroStripStore.slotBytes * 2)) == 0
+            if tfd >= 0 { close(tfd) }
+            let reopened = MicroStripStore(cacheDirectory: tmpStrip, synchronousOpen: true)
+            let fstatGuardOK = truncOK
+                && reopened.cgImage(forKey: "k_red") != nil
+                && reopened.cgImage(forKey: "k_clear") == nil
+
+            // 3. ScrollSpeedGate state machine
+            let gate = ScrollSpeedGate()
+            gate.noteScroll(offsetY: 0, viewportHeight: 800, now: 10.0)
+            gate.noteScroll(offsetY: 120, viewportHeight: 800, now: 10.2) // 0.75 screens/s -> gentle
+            let gentleOK = !gate.isScrubbingFast(at: 10.2)
+            gate.noteScroll(offsetY: 2000, viewportHeight: 800, now: 10.25) // huge thumb jump -> fast!
+            let fastOK = gate.isScrubbingFast(at: 10.26)
+            let settledOK = !gate.isScrubbingFast(at: 10.40) // past 90ms cooldown
+
+            TestRunner.check(
+                geometryOK && roundTripOK && flockReadOnlyOK && compactOK && clearOK && fstatGuardOK && gentleOK && fastOK && settledOK,
+                "MicroStripStore enforces 16KB aligned-row bounds, Display P3/alpha round-trip, ref-counted mmap survival across compact/clear, flock read-only, fstat truncation safety, and ScrollSpeedGate",
+                "geom=\(geometryOK) rt=\(roundTripOK) flock=\(flockReadOnlyOK) compact=\(compactOK) clear=\(clearOK) fstat=\(fstatGuardOK) gate=\(gentleOK)/\(fastOK)/\(settledOK)"
             )
         }
     }

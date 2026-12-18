@@ -203,7 +203,7 @@ final class LibraryCore {
     /// Most recently focused window session (updated by `WindowRegistry`), used for background toasts.
     @ObservationIgnored weak var preferredToastSession: LibraryStore?
     /// Per-window visible/ahead thumbnail preheat demand, merged across windows with key window prioritized.
-    @ObservationIgnored private var preheatDemandBySession: [UUID: (visible: [AssetItem], ahead: [AssetItem])] = [:]
+    @ObservationIgnored private var preheatDemandBySession: [UUID: (visible: [AssetItem], ahead: [AssetItem], isScrubbingFast: Bool)] = [:]
     @ObservationIgnored private var isDownloadsHooked = false
 
     /// Shared cross-window / inter-folder drag coordinator.
@@ -327,8 +327,8 @@ final class LibraryCore {
 
     // MARK: - Combined Multi-Window Thumbnail Preheat
 
-    func updateVisiblePreheat(sessionID: UUID, visible: [AssetItem], ahead: [AssetItem]) {
-        preheatDemandBySession[sessionID] = (visible, ahead)
+    func updateVisiblePreheat(sessionID: UUID, visible: [AssetItem], ahead: [AssetItem], isScrubbingFast: Bool = false) {
+        preheatDemandBySession[sessionID] = (visible, ahead, isScrubbingFast)
         pushCombinedPreheatDemand()
     }
 
@@ -361,7 +361,12 @@ final class LibraryCore {
         }
 
         guard !combinedVisible.isEmpty || !combinedAhead.isEmpty else { return }
-        ThumbnailCache.shared.updateRollingSmallPreheat(visible: combinedVisible, ahead: combinedAhead)
+        let keyScrubbingFast = orderedSessions.first.flatMap { preheatDemandBySession[$0.sessionID]?.isScrubbingFast } ?? false
+        ThumbnailCache.shared.updateRollingSmallPreheat(
+            visible: combinedVisible,
+            ahead: combinedAhead,
+            isScrubbingFast: keyScrubbingFast
+        )
     }
 
     // MARK: - Globally Unique List Versions & Scoped Invalidations

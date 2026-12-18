@@ -33,6 +33,9 @@ extension ThumbnailCache {
         let work: [(id: String, key: String)] = items.map { ($0.id, cacheKey(for: $0, size: smallTier)) }
 
         func localCGImage(for key: String) -> CGImage? {
+            if let stripCG = microStrip.cgImage(forKey: key) {
+                return stripCG
+            }
             if let micro = microMemoryCache.object(forKey: key),
                let cg = micro.cgImage(forProposedRect: nil, context: nil, hints: nil) {
                 return cg

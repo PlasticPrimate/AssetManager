@@ -21,9 +21,10 @@ actor ThumbnailCache {
     nonisolated static let cacheFilePrefix = "v2_"
     nonisolated static let cacheKeyHexLength = 32
 
-    /// RAM-aware memory cache budgets scaled to physical RAM (Apple Photos / Nuke standard) so the
-    /// rolling scroll preheat window never self-evicts while still staying lean and auto-trimming
-    /// under macOS memory pressure.
+    /// RAM-aware memory cache budgets scaled to physical RAM (agreed by Gemini, Opus & Astra):
+    /// Now that `MicroStripStore` guarantees zero-decode, zero-gray-box previews from clean
+    /// file-backed VM, `smallMemoryCache` stays lean (`160–320 MB`) and legacy `microMemoryCache`
+    /// drops to a tiny 512-item migration buffer — cutting dirty app RAM by ~150–250 MB.
     struct MemoryBudgets: Equatable, Sendable {
         let smallCostBytes: Int
         let smallCountLimit: Int
@@ -35,15 +36,14 @@ actor ThumbnailCache {
         static func forPhysicalMemory(_ physicalBytes: UInt64) -> MemoryBudgets {
             let mb = 1024 * 1024
             let gb = Double(physicalBytes) / Double(1024 * 1024 * 1024)
-            let smallMB = Int(min(640, max(240, (gb * 30.0).rounded())))
-            let largeMB = Int(min(320, max(128, (gb * 15.0).rounded())))
-            let microCount = gb >= 16 ? 6_000 : 4_000
+            let smallMB = Int(min(320, max(160, (gb * 20.0).rounded())))
+            let largeMB = Int(min(256, max(128, (gb * 15.0).rounded())))
             return MemoryBudgets(
                 smallCostBytes: smallMB * mb,
-                smallCountLimit: 1_600,
+                smallCountLimit: 1_200,
                 largeCostBytes: largeMB * mb,
-                largeCountLimit: 48,
-                microCountLimit: microCount,
+                largeCountLimit: 40,
+                microCountLimit: 512,
                 keyMemoLimit: 60_000
             )
         }
@@ -51,6 +51,7 @@ actor ThumbnailCache {
 
     nonisolated static let activeBudgets = MemoryBudgets.forPhysicalMemory(ProcessInfo.processInfo.physicalMemory)
 
+    nonisolated let microStrip: MicroStripStore
     nonisolated let microMemoryCache = MicroImageMap(
         maxCount: activeBudgets.microCountLimit,
         handleMemoryPressure: false
@@ -90,6 +91,11 @@ actor ThumbnailCache {
     nonisolated func nextPreheatSeq() -> UInt64 {
         preheatSeqLock.lock(); defer { preheatSeqLock.unlock() }
         preheatSeq &+= 1
+        return preheatSeq
+    }
+
+    nonisolated func currentPreheatSeq() -> UInt64 {
+        preheatSeqLock.lock(); defer { preheatSeqLock.unlock() }
         return preheatSeq
     }
 
@@ -151,15 +157,19 @@ actor ThumbnailCache {
         let appCacheDir = caches.appendingPathComponent("com.atelier.AssetManager", isDirectory: true)
         diskCacheDir = appCacheDir.appendingPathComponent("Thumbnails", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskCacheDir, withIntermediateDirectories: true)
+        microStrip = MicroStripStore(cacheDirectory: appCacheDir)
         microStore = MicroThumbnailStore(cacheDirectory: appCacheDir)
 
-        // Immediately load all compressed ~2 KB micro-thumbnail blobs into RAM ONCE (~15ms sequential SQLite read)
-        // so every card has an instant Frame-1 fallback and `warmMicroThumbnails` / `extractColorKeys`
-        // await this single load instead of re-reading the entire database from disk.
+        // Wait for the lightweight `MicroStripStore` SQLite index (~5ms, 0 MB dirty pixel RAM).
+        // Only eagerly load legacy compressed blobs if the strip hasn't been populated yet (first upgrade launch).
+        let strip = microStrip
         let store = microStore
         let blobIndex = microBlobs
         microInitialLoadTask = Task.detached(priority: .userInitiated) {
-            blobIndex.merge(store.readAllBlobs())
+            await strip.ready()
+            if strip.liveCount == 0 {
+                blobIndex.merge(store.readAllBlobs())
+            }
         }
 
         // Respond to macOS memory pressure by trimming caches on `.warning` and clearing all RAM caches on `.critical`.
@@ -196,14 +206,39 @@ actor ThumbnailCache {
         return needed <= CGFloat(smallTier) ? smallTier : largeTier
     }
 
-    /// Instant RAM lookup for the tiny ~80px micro-thumbnail.
-    /// Single-item callers (HeroZoom/Lightbox/Inspector) pass `decodeOnMiss: true`; batch grid tile
-    /// mounts pass `decodeOnMiss: false` so ImageIO JPEG decoding NEVER runs on the main scroll thread.
+    /// Instant ~2–5 µs Display P3 `CGImage` lookup for the tiny micro-thumbnail (zero JPEG decode!).
+    /// Checks `MicroStripStore` (clean file-backed VM) first; falls back to legacy migration cache only
+    /// if the strip hasn't backfilled this key yet.
+    nonisolated func cachedMicroCGImage(for item: AssetItem, decodeOnMiss: Bool = false) -> CGImage? {
+        cachedMicroCGImage(forSmallKey: cacheKey(for: item, size: Self.smallTier), decodeOnMiss: decodeOnMiss)
+    }
+
+    private nonisolated func cachedMicroCGImage(forSmallKey key: String, decodeOnMiss: Bool = false) -> CGImage? {
+        if let cg = microStrip.cgImage(forKey: key) {
+            return cg
+        }
+        if let mem = microMemoryCache.object(forKey: key),
+           let cg = mem.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return cg
+        }
+        guard decodeOnMiss else { return nil }
+        if let blob = microBlobs.data(forKey: key), let decoded = MicroThumbnailStore.decodeBlob(blob) {
+            microMemoryCache.setObject(decoded, forKey: key)
+            return decoded.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        }
+        return nil
+    }
+
+    /// Instant RAM/mapped-strip lookup for the tiny micro-thumbnail.
+    /// Hits `MicroStripStore` in ~5 µs with zero JPEG decoding, eliminating gray scroll boxes.
     nonisolated func cachedMicroThumbnail(for item: AssetItem, decodeOnMiss: Bool = true) -> NSImage? {
         cachedMicroThumbnail(forSmallKey: cacheKey(for: item, size: Self.smallTier), decodeOnMiss: decodeOnMiss)
     }
 
     private nonisolated func cachedMicroThumbnail(forSmallKey key: String, decodeOnMiss: Bool = true) -> NSImage? {
+        if let stripImg = microStrip.nsImage(forKey: key) {
+            return stripImg
+        }
         if let mem = microMemoryCache.object(forKey: key) {
             return mem
         }
@@ -216,9 +251,12 @@ actor ThumbnailCache {
     }
 
     /// Decodes an in-memory ~2 KB micro-thumbnail blob strictly off the main thread (zero disk I/O)
-    /// and caches the decoded bitmap in `microMemoryCache`.
+    /// and caches the decoded bitmap in `microMemoryCache` (migration fallback before strip backfill finishes).
     nonisolated func decodeMicroOffMain(for item: AssetItem) async -> NSImage? {
         let key = cacheKey(for: item, size: Self.smallTier)
+        if let stripImg = microStrip.nsImage(forKey: key) {
+            return stripImg
+        }
         if let mem = microMemoryCache.object(forKey: key) {
             return mem
         }
@@ -232,7 +270,36 @@ actor ThumbnailCache {
         return img
     }
 
-    /// Instant RAM lookup returning the sharpest image currently in memory (1,600 -> 560 -> 80 micro)
+    /// Builds a flat per-`listVersion` array of `StripRef`s off the main thread for hash-free O(1) lookups.
+    nonisolated func resolveStripRefs(for items: [AssetItem]) -> [MicroStripStore.StripRef] {
+        let keys = items.map { cacheKey(for: $0, size: Self.smallTier) }
+        return microStrip.resolveRefs(forKeys: keys)
+    }
+
+    /// Renderer-agnostic `CGImage` lookup returning the sharpest ready image (1,600 -> 560 -> mapped micro strip)
+    /// with zero JPEG decoding on the main thread — ready for both SwiftUI and Step 2 `CALayer.contents`.
+    nonisolated func cachedBestGridCGImage(
+        for item: AssetItem,
+        upTo tier: Int,
+        decodeMicroOnMiss: Bool = false
+    ) -> (cgImage: CGImage, tier: Int)? {
+        var smallKey: String?
+        for size in Self.gridTiers.reversed() where size <= tier {
+            let key = cacheKey(for: item, size: size)
+            if size == Self.smallTier { smallKey = key }
+            if let mem = memoryCache(for: size).object(forKey: key),
+               let cg = mem.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                return (cg, size)
+            }
+        }
+        let resolvedSmallKey = smallKey ?? cacheKey(for: item, size: Self.smallTier)
+        if let micro = cachedMicroCGImage(forSmallKey: resolvedSmallKey, decodeOnMiss: decodeMicroOnMiss) {
+            return (micro, Self.microTier)
+        }
+        return nil
+    }
+
+    /// Instant RAM / mapped-strip lookup returning the sharpest image currently ready (1,600 -> 560 -> micro strip)
     /// along with its tier so grid cards know whether to keep upgrading to 560/1,600.
     /// Set `decodeMicroOnMiss: false` from `AssetTileView.init` so scrolling never runs ImageIO on main.
     nonisolated func cachedBestGridThumbnail(

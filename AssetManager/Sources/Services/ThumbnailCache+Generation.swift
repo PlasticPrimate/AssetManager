@@ -116,11 +116,46 @@ extension ThumbnailCache {
         return result?.nsImage
     }
 
+    /// Decodes a cached local SSD preview directly into native Display P3 32-bit little-endian
+    /// BGRA/BGRX (`bytesPerRow` 64-byte aligned) off the main thread so Core Animation uploads it
+    /// straight to the GPU with zero main-thread format conversion and exact P3 color parity with `MicroStripStore`.
     nonisolated static func decodedImage(at url: URL) -> NSImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cg = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+              let raw = CGImageSourceCreateImageAtIndex(
+                  source, 0, [kCGImageSourceShouldCacheImmediately: false] as CFDictionary
+              )
         else { return nil }
-        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        let width = raw.width
+        let height = raw.height
+        guard width > 0, height > 0 else { return nil }
+
+        let hasAlpha: Bool = {
+            switch raw.alphaInfo {
+            case .none, .noneSkipFirst, .noneSkipLast: return false
+            default: return true
+            }
+        }()
+        let space = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let rowBytes = ((width * 4 + 63) / 64) * 64
+        let alphaInfo: CGImageAlphaInfo = hasAlpha ? .premultipliedFirst : .noneSkipFirst
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | alphaInfo.rawValue
+
+        if let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: rowBytes,
+            space: space,
+            bitmapInfo: bitmapInfo
+        ) {
+            ctx.setBlendMode(.copy)
+            ctx.draw(raw, in: CGRect(x: 0, y: 0, width: width, height: height))
+            if let nativeCG = ctx.makeImage() {
+                return NSImage(cgImage: nativeCG, size: NSSize(width: width, height: height))
+            }
+        }
+        return NSImage(cgImage: raw, size: NSSize(width: width, height: height))
     }
 
     /// Downsamples an already-decoded image in memory without upscaling (preserves Display P3 / alpha).

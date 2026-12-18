@@ -8,16 +8,22 @@ extension GridScroller {
     func scheduleThrottledPreheat(offsetY: CGFloat) {
         guard library.lightboxAssetID == nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        let scrubbingFast = dragController.scrollSpeedGate.isScrubbingFast(at: now)
         dragController.preheatTrailingTask?.cancel()
         if now - dragController.lastPreheatTime >= 0.033 {
             dragController.lastPreheatTime = now
-            updateRollingPreheat(offsetY: offsetY)
+            updateRollingPreheat(offsetY: offsetY, isScrubbingFast: scrubbingFast)
         }
+        let trailingMs = scrubbingFast ? 95 : 30
         dragController.preheatTrailingTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(30))
+            try? await Task.sleep(for: .milliseconds(trailingMs))
             guard !Task.isCancelled, library.lightboxAssetID == nil else { return }
-            dragController.lastPreheatTime = ProcessInfo.processInfo.systemUptime
-            updateRollingPreheat(offsetY: dragController.scrollOffsetY)
+            let settleNow = ProcessInfo.processInfo.systemUptime
+            dragController.lastPreheatTime = settleNow
+            updateRollingPreheat(
+                offsetY: dragController.scrollOffsetY,
+                isScrubbingFast: dragController.scrollSpeedGate.isScrubbingFast(at: settleNow)
+            )
         }
     }
 
@@ -25,7 +31,7 @@ extension GridScroller {
     /// running, promotes visible cards to high priority, warms ~2.5 screens ahead plus ~1.0 screen
     /// behind (sized to fit cleanly inside `smallMemoryCache` with zero self-eviction thrash), all
     /// strictly off the main thread.
-    func updateRollingPreheat(offsetY: CGFloat) {
+    func updateRollingPreheat(offsetY: CGFloat, isScrubbingFast: Bool = false) {
         guard let cached = dragController.cachedLayout else { return }
         let items = library.filteredAssets
         let frames = cached.result.frames
@@ -83,7 +89,7 @@ extension GridScroller {
         }
         if dir < 0 { aheadItems.reverse() } else { behindItems.reverse() }
         aheadItems.append(contentsOf: behindItems)
-        library.updateVisiblePreheat(visible: visibleItems, ahead: aheadItems)
+        library.updateVisiblePreheat(visible: visibleItems, ahead: aheadItems, isScrubbingFast: isScrubbingFast)
     }
 
     /// Window or side panel resize: the cards reflow, and the grid scrolls so the top card (the
@@ -454,7 +460,7 @@ extension GridScroller {
                 hidden.insert(id)
             }
             guard before || after else { continue }
-            let image = ThumbnailCache.shared.cachedBestGridThumbnail(for: items[k], upTo: 4096)?.image
+            let image = ThumbnailCache.shared.cachedBestGridThumbnail(for: items[k], upTo: 4096, decodeMicroOnMiss: false)?.image
             if before { copies.append(GhostCard(id: id + "<", rect: a, image: image, fadesIn: false, selected: selectedIDs.contains(id))) }
             if after { copies.append(GhostCard(id: id + ">", rect: b, image: image, fadesIn: true, selected: selectedIDs.contains(id))) }
             if image == nil, after { missing.append((id + ">", items[k])) }
@@ -649,7 +655,7 @@ extension GridScroller {
             let item = items[idx]
             copies.append(GhostCard(
                 id: item.id, rect: r,
-                image: ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: 4096)?.image,
+                image: ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: 4096, decodeMicroOnMiss: false)?.image,
                 fadesIn: false, selected: selectedIDs.contains(item.id)
             ))
         }

@@ -743,8 +743,8 @@ final class LibraryStore {
         core.rebuildLookupsIfNeeded()
     }
 
-    func updateVisiblePreheat(visible: [AssetItem], ahead: [AssetItem]) {
-        core.updateVisiblePreheat(sessionID: sessionID, visible: visible, ahead: ahead)
+    func updateVisiblePreheat(visible: [AssetItem], ahead: [AssetItem], isScrubbingFast: Bool = false) {
+        core.updateVisiblePreheat(sessionID: sessionID, visible: visible, ahead: ahead, isScrubbingFast: isScrubbingFast)
     }
 
     // MARK: - Per-Window Toast & Size Step

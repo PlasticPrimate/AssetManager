@@ -31,6 +31,12 @@ final class MicroBlobIndex: @unchecked Sendable {
         defer { lock.unlock() }
         return blobs[key]
     }
+
+    func removeAll() {
+        lock.lock()
+        blobs.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
 }
 
 /// Compact local SQLite store of ~80px micro-thumbnails (`~/Library/Caches/com.atelier.AssetManager/micro_thumbs.sqlite`),

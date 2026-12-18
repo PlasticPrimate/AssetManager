@@ -7,25 +7,48 @@ extension ThumbnailCache {
     private nonisolated static let eagerMicroDecodeLimit = 300
 
     /// Updates the rolling SSD-to-RAM prefetch window without cancelling in-flight decodes.
-    /// Visible cards are promoted to high priority; lookahead cards fill the low-priority lane;
-    /// stale queued prefetches behind the scroll position are pruned automatically.
-    /// Also pre-decodes tiny ~80px micro-thumbnails off the main thread from in-memory blobs so
-    /// newly entering cards hit `microMemoryCache` in 0ms without ever running ImageIO on main.
-    nonisolated func updateRollingSmallPreheat(visible: [AssetItem], ahead: [AssetItem]) {
+    /// - Always issues `madvise(MADV_WILLNEED)` off-main for upcoming `MicroStripStore` pages.
+    /// - During rapid scrollbar scrubbing (`isScrubbingFast == true`), flushes stale queued 560px
+    ///   prefetches and skips enqueueing new 560px SSD decodes so CPU stays idle until scrolling slows.
+    /// - Aborts immediately if a newer `seq` supersedes this tick (zero stale background bursts).
+    nonisolated func updateRollingSmallPreheat(
+        visible: [AssetItem],
+        ahead: [AssetItem],
+        isScrubbingFast: Bool = false
+    ) {
         guard !visible.isEmpty || !ahead.isEmpty else { return }
         let tier = Self.smallTier
         let seq = nextPreheatSeq()
         Task.detached(priority: .userInitiated) { [self] in
-            var microMissingKeys: [String] = []
+            guard currentPreheatSeq() == seq else { return }
+
+            // Hint macOS VM to page in upcoming strip slots off the main thread (cheap, zero JPEG decode).
+            var stripRefsToWarm: [MicroStripStore.StripRef] = []
+            stripRefsToWarm.reserveCapacity(visible.count + ahead.count)
+            for item in visible {
+                let r = microStrip.ref(forKey: cacheKey(for: item, size: tier))
+                if r.isValid { stripRefsToWarm.append(r) }
+            }
+            for item in ahead {
+                let r = microStrip.ref(forKey: cacheKey(for: item, size: tier))
+                if r.isValid { stripRefsToWarm.append(r) }
+            }
+            if !stripRefsToWarm.isEmpty {
+                microStrip.adviseWillNeed(refs: stripRefsToWarm)
+            }
+
+            guard currentPreheatSeq() == seq else { return }
+            if isScrubbingFast {
+                await smallDiskQueue.clearPrefetch(seq: seq)
+                return
+            }
+
             func makeEntries(_ list: [AssetItem]) -> [(key: String, work: @Sendable () -> SendableImage?)] {
                 var entries: [(key: String, work: @Sendable () -> SendableImage?)] = []
                 entries.reserveCapacity(list.count)
                 for item in list {
                     let key = cacheKey(for: item, size: tier)
                     if smallMemoryCache.object(forKey: key) != nil { continue }
-                    if microMemoryCache.object(forKey: key) == nil {
-                        microMissingKeys.append(key)
-                    }
                     entries.append((key: key, work: { [self] in
                         if let mem = smallMemoryCache.object(forKey: key) {
                             return SendableImage(nsImage: mem)
@@ -39,23 +62,9 @@ extension ThumbnailCache {
             }
             let highEntries = makeEntries(visible)
             let lowEntries = makeEntries(ahead)
-
-            // Warm 560px SSD queue immediately, then decode any missing ~80px micro-blobs off-thread
-            // (in-memory ~2 KB blobs, zero disk I/O) so Frame-1 card mounts stay 100% RAM-only.
+            guard currentPreheatSeq() == seq else { return }
             if !highEntries.isEmpty || !lowEntries.isEmpty {
                 await smallDiskQueue.updatePrefetch(seq: seq, high: highEntries, low: lowEntries)
-            }
-            if !microMissingKeys.isEmpty {
-                let uniqueKeys = Array(microMissingKeys.prefix(160))
-                for key in uniqueKeys {
-                    if smallMemoryCache.object(forKey: key) != nil || microMemoryCache.object(forKey: key) != nil {
-                        continue
-                    }
-                    if let blob = microBlobs.data(forKey: key),
-                       let decoded = MicroThumbnailStore.decodeBlob(blob) {
-                        microMemoryCache.setObject(decoded, forKey: key)
-                    }
-                }
             }
         }
     }
@@ -105,134 +114,162 @@ extension ThumbnailCache {
         )
     }
 
-    /// Warms ~80px micro-thumbnails into RAM for the entire library in the background (100% local SSD,
-    /// zero NAS reads): loads existing blobs from `micro_thumbs.sqlite` in one sequential pass and quietly
-    /// backfills any missing ones from already-saved local 560px previews.
+    /// Backfills missing items into the Display P3 memory-mapped `MicroStripStore` strictly from
+    /// local caches (100% local SSD, zero NAS reads):
+    /// 1. Converts existing `micro_thumbs.sqlite` blobs in priority order (active folder first).
+    /// 2. Backfills any remaining entries locally from already-saved 560px SSD previews.
+    /// 3. Releases legacy in-RAM compressed blobs once coverage is complete to save ~33+ MB of app RAM.
     nonisolated func warmMicroThumbnails(for items: [AssetItem]) async {
         guard !items.isEmpty else { return }
+        await microStrip.ready()
+        await microInitialLoadTask.value
+        guard !Task.isCancelled else { return }
+
         let smallTier = Self.smallTier
         var seen = Set<String>()
         seen.reserveCapacity(items.count)
-        var targetKeys: [String] = []
-        targetKeys.reserveCapacity(items.count)
+        var missingFromStrip: [String] = []
+        missingFromStrip.reserveCapacity(items.count)
         for item in items {
             let key = cacheKey(for: item, size: smallTier)
-            if microMemoryCache.object(forKey: key) != nil { continue }
+            if microStrip.contains(key: key) { continue }
             if seen.insert(key).inserted {
-                targetKeys.append(key)
+                missingFromStrip.append(key)
             }
         }
-        guard !targetKeys.isEmpty else { return }
+        if missingFromStrip.isEmpty {
+            // Full coverage already mapped in `MicroStripStore`: drop legacy RAM buffers and compact if needed.
+            microBlobs.removeAll()
+            microMemoryCache.removeAll()
+            _ = microStrip.compactIfNeededSync()
+            return
+        }
 
-        // Await the single launch-time SQLite blob read instead of re-reading the full DB on every scan.
-        await microInitialLoadTask.value
-        var toDecode: [(key: String, data: Data)] = []
+        // Phase 1: Convert existing compressed blobs from `micro_thumbs.sqlite` (loaded lazily if needed).
+        var blobsByKey: [String: Data] = [:]
+        var needSQLiteBlobs = false
+        for key in missingFromStrip {
+            if let cached = microBlobs.data(forKey: key) {
+                blobsByKey[key] = cached
+            } else {
+                needSQLiteBlobs = true
+            }
+        }
+        if needSQLiteBlobs {
+            let diskBlobs = microStore.readAllBlobs()
+            for key in missingFromStrip where blobsByKey[key] == nil {
+                if let b = diskBlobs[key] {
+                    blobsByKey[key] = b
+                }
+            }
+        }
+
+        var blobWork: [(key: String, data: Data)] = []
         var missingFromDB: [String] = []
-        toDecode.reserveCapacity(targetKeys.count)
-        for key in targetKeys {
-            if let blob = microBlobs.data(forKey: key) {
-                toDecode.append((key, blob))
+        blobWork.reserveCapacity(missingFromStrip.count)
+        for key in missingFromStrip {
+            if let blob = blobsByKey[key] {
+                blobWork.append((key, blob))
             } else {
                 missingFromDB.append(key)
             }
         }
 
-        // Phase 1: Eagerly decode only the first 300 items (active folder's top items passed first by
-        // LibraryStore) into `microMemoryCache`. Everything else stays compressed in `microBlobs`
-        // (~2 KB each) and decodes synchronously on demand in ~0.15ms when scrolled into view.
-        let eagerCount = min(Self.eagerMicroDecodeLimit, toDecode.count)
-        if eagerCount > 0 {
-            let decodeList = Array(toDecode.prefix(eagerCount))
-            await withTaskGroup(of: Void.self) { group in
+        if !blobWork.isEmpty {
+            let batchInput = blobWork
+            await withTaskGroup(of: MicroStripStore.RenderedSlot?.self) { group in
                 var next = 0
-                let concurrency = min(8, decodeList.count)
+                let concurrency = min(8, batchInput.count)
+                var pending: [MicroStripStore.RenderedSlot] = []
+                pending.reserveCapacity(100)
+
                 for _ in 0..<concurrency {
-                    let entry = decodeList[next]; next += 1
-                    group.addTask { [self] in
-                        if let img = MicroThumbnailStore.decodeBlob(entry.data) {
-                            self.microMemoryCache.setObject(img, forKey: entry.key)
+                    let entry = batchInput[next]; next += 1
+                    group.addTask {
+                        MicroStripStore.renderSlot(key: entry.key, fromCompressedBlob: entry.data)
+                    }
+                }
+                while let rendered = await group.next() {
+                    if let slot = rendered {
+                        pending.append(slot)
+                        if pending.count >= 100 {
+                            microStrip.appendBatchSync(pending)
+                            pending.removeAll(keepingCapacity: true)
+                        }
+                    }
+                    if Task.isCancelled { group.cancelAll(); break }
+                    if next < batchInput.count {
+                        let entry = batchInput[next]; next += 1
+                        group.addTask {
+                            MicroStripStore.renderSlot(key: entry.key, fromCompressedBlob: entry.data)
                         }
                     }
                 }
-                while await group.next() != nil {
-                    if Task.isCancelled { group.cancelAll(); break }
-                    if next < decodeList.count {
-                        let entry = decodeList[next]; next += 1
-                        group.addTask { [self] in
-                            if let img = MicroThumbnailStore.decodeBlob(entry.data) {
-                                self.microMemoryCache.setObject(img, forKey: entry.key)
+                if !pending.isEmpty {
+                    microStrip.appendBatchSync(pending)
+                }
+            }
+        }
+
+        guard !Task.isCancelled else { return }
+
+        // Phase 2: One-time local backfill from already-saved 560px SSD files (zero NAS traffic).
+        if !missingFromDB.isEmpty {
+            let existingFiles = savedDiskFilenames()
+            var localSources: [(key: String, url: URL)] = []
+            localSources.reserveCapacity(missingFromDB.count)
+            for key in missingFromDB {
+                let jpgName = "\(Self.cacheFilePrefix)\(key).jpg"
+                if existingFiles.contains(jpgName) {
+                    localSources.append((key, diskCacheDir.appendingPathComponent(jpgName)))
+                } else {
+                    let pngName = "\(Self.cacheFilePrefix)\(key).png"
+                    if existingFiles.contains(pngName) {
+                        localSources.append((key, diskCacheDir.appendingPathComponent(pngName)))
+                    }
+                }
+            }
+            if !localSources.isEmpty {
+                let sources = localSources
+                await withTaskGroup(of: MicroStripStore.RenderedSlot?.self) { group in
+                    var next = 0
+                    let concurrency = min(6, sources.count)
+                    var pending: [MicroStripStore.RenderedSlot] = []
+                    pending.reserveCapacity(100)
+
+                    for _ in 0..<concurrency {
+                        let src = sources[next]; next += 1
+                        group.addTask {
+                            MicroStripStore.renderSlot(key: src.key, fromLocalPreviewURL: src.url)
+                        }
+                    }
+                    while let rendered = await group.next() {
+                        if let slot = rendered {
+                            pending.append(slot)
+                            if pending.count >= 100 {
+                                microStrip.appendBatchSync(pending)
+                                pending.removeAll(keepingCapacity: true)
+                            }
+                        }
+                        if Task.isCancelled { group.cancelAll(); break }
+                        if next < sources.count {
+                            let src = sources[next]; next += 1
+                            group.addTask {
+                                MicroStripStore.renderSlot(key: src.key, fromLocalPreviewURL: src.url)
                             }
                         }
                     }
+                    if !pending.isEmpty {
+                        microStrip.appendBatchSync(pending)
+                    }
                 }
             }
         }
 
-        guard !Task.isCancelled, !missingFromDB.isEmpty else { return }
-
-        // Phase 2: One-time local backfill from already-saved 560px SSD files (zero NAS traffic).
-        // Save all backfilled blobs into `microBlobs` and SQLite, but only populate `microMemoryCache`
-        // for the first 300 items so backfilling thousands of files never evicts the active folder.
-        let existingFiles = savedDiskFilenames()
-        var localSources: [(key: String, url: URL, cacheInRAM: Bool)] = []
-        localSources.reserveCapacity(missingFromDB.count)
-        for key in missingFromDB {
-            let cacheInRAM = localSources.count < Self.eagerMicroDecodeLimit
-            let jpgName = "\(Self.cacheFilePrefix)\(key).jpg"
-            if existingFiles.contains(jpgName) {
-                localSources.append((key, diskCacheDir.appendingPathComponent(jpgName), cacheInRAM))
-            } else {
-                let pngName = "\(Self.cacheFilePrefix)\(key).png"
-                if existingFiles.contains(pngName) {
-                    localSources.append((key, diskCacheDir.appendingPathComponent(pngName), cacheInRAM))
-                }
-            }
-        }
-        guard !localSources.isEmpty else { return }
-
-        let sources = localSources
-        await withTaskGroup(of: (String, Data)?.self) { group in
-            var next = 0
-            let concurrency = min(6, sources.count)
-            var pendingWrites: [(String, Data)] = []
-            pendingWrites.reserveCapacity(100)
-
-            for _ in 0..<concurrency {
-                let src = sources[next]; next += 1
-                group.addTask { [self] in
-                    guard let made = MicroThumbnailStore.makeMicro(fromLocalPreviewURL: src.url) else { return nil }
-                    self.microBlobs.set(made.data, forKey: src.key)
-                    if src.cacheInRAM {
-                        self.microMemoryCache.setObject(made.image, forKey: src.key)
-                    }
-                    return (src.key, made.data)
-                }
-            }
-
-            while let produced = await group.next() {
-                if let entry = produced {
-                    pendingWrites.append(entry)
-                    if pendingWrites.count >= 100 {
-                        microStore.saveBatch(pendingWrites)
-                        pendingWrites.removeAll(keepingCapacity: true)
-                    }
-                }
-                if Task.isCancelled { group.cancelAll(); break }
-                if next < sources.count {
-                    let src = sources[next]; next += 1
-                    group.addTask { [self] in
-                        guard let made = MicroThumbnailStore.makeMicro(fromLocalPreviewURL: src.url) else { return nil }
-                        self.microBlobs.set(made.data, forKey: src.key)
-                        if src.cacheInRAM {
-                            self.microMemoryCache.setObject(made.image, forKey: src.key)
-                        }
-                        return (src.key, made.data)
-                    }
-                }
-            }
-            if !pendingWrites.isEmpty {
-                microStore.saveBatch(pendingWrites)
-            }
+        if !Task.isCancelled {
+            microBlobs.removeAll()
+            microMemoryCache.removeAll()
+            _ = microStrip.compactIfNeededSync()
         }
     }
 }

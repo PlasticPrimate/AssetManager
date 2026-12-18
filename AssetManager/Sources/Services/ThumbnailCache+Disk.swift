@@ -164,10 +164,13 @@ extension ThumbnailCache {
             CacheRuntimeConfig.shared.noteViewerCacheWrite()
         }
 
-        if saveMicro, let micro = MicroThumbnailStore.encodeMicro(from: cg, preserveAlpha: keepAlpha) {
-            microBlobs.set(micro.data, forKey: key)
-            microMemoryCache.setObject(micro.image, forKey: key)
-            microStore.save(key: key, data: micro.data)
+        if saveMicro {
+            if let slot = MicroStripStore.renderSlot(key: key, from: cg, hasAlpha: keepAlpha) {
+                microStrip.append(slot: slot)
+            }
+            if let micro = MicroThumbnailStore.encodeMicro(from: cg, preserveAlpha: keepAlpha) {
+                microStore.save(key: key, data: micro.data)
+            }
         }
     }
 

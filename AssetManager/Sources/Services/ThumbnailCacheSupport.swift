@@ -147,17 +147,20 @@ final class MicroImageMap: @unchecked Sendable {
     }
 
     func setObject(_ image: NSImage, forKey key: String) {
+        var evicted: [NSImage] = []
         lock.lock()
-        defer { lock.unlock() }
         if let idx = indexByKey[key] {
+            if let old = entries[idx].image { evicted.append(old) }
             entries[idx].image = image
             moveToFrontLocked(idx)
+            lock.unlock()
+            evicted.removeAll()
             return
         }
         if indexByKey.count >= maxCount {
-            // Evict the oldest ~10% (at least 1) from the LRU tail in O(1) per entry.
+            // Evict the oldest ~10% (at least 1) from the LRU tail in O(1), releasing outside lock.
             let dropCount = max(1, maxCount / 10)
-            evictOldestLocked(count: dropCount)
+            evicted = evictOldestLocked(count: dropCount)
         }
         let idx: Int
         if let reused = freeIndices.popLast() {
@@ -174,29 +177,37 @@ final class MicroImageMap: @unchecked Sendable {
         }
         head = idx
         indexByKey[key] = idx
+        lock.unlock()
+        // Release evicted NSImage/CGImage buffers strictly outside `lock`.
+        evicted.removeAll()
     }
 
     /// Drops the oldest entries to retain at most `fraction` (0.0...1.0) of cached images.
     func trim(to fraction: Double) {
+        var evicted: [NSImage] = []
         lock.lock()
-        defer { lock.unlock() }
         let current = indexByKey.count
-        guard current > 0 else { return }
-        let keep = max(0, Int(Double(current) * min(1.0, max(0.0, fraction))))
-        let dropCount = current - keep
-        if dropCount > 0 {
-            evictOldestLocked(count: dropCount)
+        if current > 0 {
+            let keep = max(0, Int(Double(current) * min(1.0, max(0.0, fraction))))
+            let dropCount = current - keep
+            if dropCount > 0 {
+                evicted = evictOldestLocked(count: dropCount)
+            }
         }
+        lock.unlock()
+        evicted.removeAll()
     }
 
     func removeAll() {
+        var evicted: [Entry] = []
         lock.lock()
         indexByKey.removeAll(keepingCapacity: false)
-        entries.removeAll(keepingCapacity: false)
+        swap(&evicted, &entries)
         freeIndices.removeAll(keepingCapacity: false)
         head = -1
         tail = -1
         lock.unlock()
+        evicted.removeAll()
     }
 
     private func moveToFrontLocked(_ idx: Int) {
@@ -221,13 +232,16 @@ final class MicroImageMap: @unchecked Sendable {
         head = idx
     }
 
-    private func evictOldestLocked(count dropCount: Int) {
+    private func evictOldestLocked(count dropCount: Int) -> [NSImage] {
+        var dropped: [NSImage] = []
+        dropped.reserveCapacity(dropCount)
         var remaining = dropCount
         while remaining > 0, tail != -1 {
             let idx = tail
             let prevIdx = entries[idx].prev
             let oldKey = entries[idx].key
             indexByKey.removeValue(forKey: oldKey)
+            if let img = entries[idx].image { dropped.append(img) }
             entries[idx].key = ""
             entries[idx].image = nil
             entries[idx].prev = -1
@@ -242,6 +256,7 @@ final class MicroImageMap: @unchecked Sendable {
             }
             remaining -= 1
         }
+        return dropped
     }
 }
 
@@ -362,6 +377,25 @@ actor DiskDecodeQueue {
         pump()
     }
 
+    /// Drops all queued (non-running, waiterless) prefetch jobs immediately when entering fast scrub mode
+    /// so obsolete screens never compete with the viewport the user lands on.
+    func clearPrefetch(seq: UInt64 = 0) {
+        if seq > 0 {
+            guard seq >= lastPrefetchSeq else { return }
+            lastPrefetchSeq = seq
+        }
+        highQueue.removeAll { key in
+            guard let job = jobs[key], !job.isRunning, job.waiters.isEmpty else { return false }
+            jobs.removeValue(forKey: key)
+            return true
+        }
+        lowQueue.removeAll { key in
+            guard let job = jobs[key], !job.isRunning, job.waiters.isEmpty else { return false }
+            jobs.removeValue(forKey: key)
+            return true
+        }
+    }
+
     func decode(
         key: String,
         priority: Priority,
@@ -464,5 +498,56 @@ actor DiskDecodeQueue {
             }
         }
         pump()
+    }
+}
+
+/// Velocity-gated scroll state machine (Apple Photos standard):
+/// During violent scrollbar scrubbing (>1.5 screens/sec or single jump >= 0.75 screens),
+/// suppresses wasteful 560px SSD decodes for a 90ms cooldown so the grid shows zero-decode
+/// `MicroStripStore` thumbnails + already-cached RAM images with near-zero CPU/battery, then
+/// promotes the exact settled screen immediately once scrolling slows or stops.
+final class ScrollSpeedGate: @unchecked Sendable {
+    static let fastScreensPerSecond: Double = 1.5
+    static let jumpScreensThreshold: CGFloat = 0.75
+    static let cooldownSeconds: TimeInterval = 0.090
+
+    private let lock = NSLock()
+    private var lastOffsetY: CGFloat?
+    private var lastTime: TimeInterval = 0
+    private var fastUntil: TimeInterval = 0
+
+    func noteScroll(offsetY: CGFloat, viewportHeight: CGFloat, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let vh = max(300, viewportHeight)
+        lock.lock()
+        defer { lock.unlock() }
+        if let prevY = lastOffsetY {
+            let dy = abs(offsetY - prevY)
+            let dt = max(0.001, now - lastTime)
+            if dt <= 0.35 {
+                let screensDelta = dy / vh
+                let screensPerSec = Double(screensDelta) / dt
+                if screensDelta >= Self.jumpScreensThreshold || screensPerSec >= Self.fastScreensPerSecond {
+                    fastUntil = max(fastUntil, now + Self.cooldownSeconds)
+                }
+            } else if dy >= vh * Self.jumpScreensThreshold {
+                fastUntil = max(fastUntil, now + Self.cooldownSeconds)
+            }
+        }
+        lastOffsetY = offsetY
+        lastTime = now
+    }
+
+    func isScrubbingFast(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return now < fastUntil
+    }
+
+    func reset() {
+        lock.lock()
+        lastOffsetY = nil
+        lastTime = 0
+        fastUntil = 0
+        lock.unlock()
     }
 }

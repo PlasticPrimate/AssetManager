@@ -218,7 +218,13 @@ struct AssetTileView: View, Equatable {
             }
 
             // Step 1: Load 560px base preview off-main (local SSD only while off-screen; generate on-screen if uncached).
+            // During violent scrollbar scrubbing, defer 560px SSD decodes briefly while the micro strip
+            // already covers the card so transient 30ms screens never waste CPU or jam DiskDecodeQueue.
             if loadedTier < base {
+                while loadedTier >= ThumbnailCache.microTier && library.drag.scrollSpeedGate.isScrubbingFast() {
+                    try? await Task.sleep(for: .milliseconds(45))
+                    guard !Task.isCancelled else { return }
+                }
                 if let img = await ThumbnailCache.shared.thumbnail(
                     for: item, maxPixelSize: CGFloat(base), generate: isInViewport,
                     highPriority: isInViewport || initialZone == .visible

@@ -68,9 +68,12 @@ struct GridScroller: View {
             } action: { _, value in
                 let delta = value.x - dragController.scrollOffsetY
                 if abs(delta) > 1 {
+                    let now = ProcessInfo.processInfo.systemUptime
                     dragController.scrollDirection = delta > 0 ? 1 : -1
                     if Date() >= dragController.glideUntil {
-                        dragController.lastScrollEventTime = ProcessInfo.processInfo.systemUptime
+                        dragController.lastScrollEventTime = now
+                        let vh = max(300, dragController.gridViewport.height > 50 ? dragController.gridViewport.height : 900)
+                        dragController.scrollSpeedGate.noteScroll(offsetY: value.x, viewportHeight: vh, now: now)
                     }
                     // No animation plays while the grid scrolls (no-op when nothing plays).
                     library.hoverController.noteScroll()
@@ -279,6 +282,7 @@ struct GridScroller: View {
                 dragController.resizeAnchor = nil
                 dragController.lastResizeScrollY = nil
                 dragController.lastScrollYForPreheat = -.infinity
+                dragController.scrollSpeedGate.reset()
                 dragController.hoveredID = nil
                 dragController.hoveredStep = nil
                 dragController.displayedImages.removeAll(keepingCapacity: true)

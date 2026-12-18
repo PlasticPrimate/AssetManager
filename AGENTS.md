@@ -17,7 +17,7 @@
 - **No backtracking, no guesses:** prove the exact cause before changing code, add one small permanent regression test in `./scripts/test.sh` when fixing a real bug, and cap retries at 2–3 attempts per hypothesis (no doom loops).
 - **Review cap (2–3 rounds max):** cap code reviews on a feature at 2–3 rounds, ideally using different agents (Claude, Codex, Antigravity). Only block on real data-loss or broken core behavior; if a feature hits round 3 or shifts to rare edge cases, remind the owner to stop and ship.
 - Group related fixes/features into one coherent release (keep unrelated risky changes separate), with a short "what to check" list. "Commit it so I can test" means release it via Sparkle.
-- Ask before changing owner-signed-off areas: sliders, traffic lights, loading screen.
+- Ask before changing owner-signed-off areas: sliders, traffic lights, loading screen, grid scrolling (`NativeGrid*`).
 - When asked to change one visual property (e.g., font size), change only that property.
 - Compare options with Apple Photos, Finder, Eagle, or Lightroom. For motion, recommend the familiar platform pattern first (e.g., iPhone Photos zoom crossfade, v0.5.136), then trust what the owner sees (e.g., layout glide kept over crossfade, v0.5.150).
 - In SwiftUI here, write `@ViewState` (alias for `SwiftUI.State` in `StudioTheme.swift`, needed under Command Line Tools).

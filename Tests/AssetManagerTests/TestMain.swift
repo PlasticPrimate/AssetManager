@@ -6513,6 +6513,29 @@ struct AssetManagerTestMain {
             gridView.syncFromSwiftUI(library: lib, columns: 6)
             let outlinesOK = (gridView.documentView.dragSlotOutlinesLayer.sublayers?.count ?? 0) == 2
 
+            // Continuous 60-frame swipe budget: 0 NSHostingViews anywhere in scrollView, throttled sync passes,
+            // bounded active tiles on every frame, and fast total CPU time (<150ms for 60 frames).
+            let noHostingInScrollViewOK = !hasHostingDescendant(gridView.scrollView)
+            let swipeStartY: CGFloat = 400
+            _ = gridView.scrollImmediately(toY: swipeStartY)
+            let passesBeforeSwipe = gridView.tileSyncPassCount
+            let swipeStartTime = ProcessInfo.processInfo.systemUptime
+            var maxTilesDuringSwipe = gridView.activeTiles.count
+            for frameIdx in 1...60 {
+                let y = swipeStartY + CGFloat(frameIdx * 24)
+                gridView.clipView.bounds.origin = NSPoint(x: 0, y: y)
+                NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: gridView.clipView)
+                if gridView.activeTiles.count > maxTilesDuringSwipe {
+                    maxTilesDuringSwipe = gridView.activeTiles.count
+                }
+            }
+            let swipeElapsedMs = (ProcessInfo.processInfo.systemUptime - swipeStartTime) * 1000.0
+            let swipePasses = gridView.tileSyncPassCount - passesBeforeSwipe
+            let swipeBudgetOK = noHostingInScrollViewOK
+                && swipePasses <= 35
+                && maxTilesDuringSwipe > 0 && maxTilesDuringSwipe < 180
+                && swipeElapsedMs < 150.0
+
             gridView.teardown()
 
             TestRunner.check(
@@ -6521,6 +6544,11 @@ struct AssetManagerTestMain {
                     && scrollClearsHoverOK && preserveHoverOK && outlinesOK,
                 "NativeGrid recycles tiles, keeps AppKit Responsive Scrolling active (0 NSHostingViews in doc), gates micro-scrolls, preserves hysteresis, and syncs native drag outlines",
                 "hasTop=\(hasTopInitially) topB=\(topBounded)(\(topCount)) deepB=\(deepBounded)(\(deepCount)) recTop=\(recycledTop) sync=\(scrollSynced) deepCard=\(hasVisibleDeepCard) resp=\(responsiveOK) noHost=\(noHostingInDocOK) micro=\(microSkipsSyncOK) hyst=\(hysteresisOK)(\(keptCount)/\(mountedBeforeFastFlip.count)) clrHov=\(scrollClearsHoverOK) keepHov=\(preserveHoverOK) out=\(outlinesOK)"
+            )
+            TestRunner.check(
+                swipeBudgetOK,
+                String(format: "NativeGrid 60-frame continuous swipe stays within frame budget (%.1fms, %d/60 sync passes, max %d tiles, 0 hosting views in scrollView)", swipeElapsedMs, swipePasses, maxTilesDuringSwipe),
+                String(format: "noHostSV=%@ passes=%d maxTiles=%d elapsed=%.1fms", "\(noHostingInScrollViewOK)", swipePasses, maxTilesDuringSwipe, swipeElapsedMs)
             )
         }
     }

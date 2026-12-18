@@ -9,17 +9,23 @@ extension ThumbnailCache {
     /// Updates the rolling SSD-to-RAM prefetch window without cancelling in-flight decodes.
     /// Visible cards are promoted to high priority; lookahead cards fill the low-priority lane;
     /// stale queued prefetches behind the scroll position are pruned automatically.
+    /// Also pre-decodes tiny ~80px micro-thumbnails off the main thread from in-memory blobs so
+    /// newly entering cards hit `microMemoryCache` in 0ms without ever running ImageIO on main.
     nonisolated func updateRollingSmallPreheat(visible: [AssetItem], ahead: [AssetItem]) {
         guard !visible.isEmpty || !ahead.isEmpty else { return }
         let tier = Self.smallTier
         let seq = nextPreheatSeq()
         Task.detached(priority: .userInitiated) { [self] in
+            var microMissingKeys: [String] = []
             func makeEntries(_ list: [AssetItem]) -> [(key: String, work: @Sendable () -> SendableImage?)] {
                 var entries: [(key: String, work: @Sendable () -> SendableImage?)] = []
                 entries.reserveCapacity(list.count)
                 for item in list {
                     let key = cacheKey(for: item, size: tier)
                     if smallMemoryCache.object(forKey: key) != nil { continue }
+                    if microMemoryCache.object(forKey: key) == nil {
+                        microMissingKeys.append(key)
+                    }
                     entries.append((key: key, work: { [self] in
                         if let mem = smallMemoryCache.object(forKey: key) {
                             return SendableImage(nsImage: mem)
@@ -33,8 +39,24 @@ extension ThumbnailCache {
             }
             let highEntries = makeEntries(visible)
             let lowEntries = makeEntries(ahead)
-            guard !highEntries.isEmpty || !lowEntries.isEmpty else { return }
-            await smallDiskQueue.updatePrefetch(seq: seq, high: highEntries, low: lowEntries)
+
+            // Warm 560px SSD queue immediately, then decode any missing ~80px micro-blobs off-thread
+            // (in-memory ~2 KB blobs, zero disk I/O) so Frame-1 card mounts stay 100% RAM-only.
+            if !highEntries.isEmpty || !lowEntries.isEmpty {
+                await smallDiskQueue.updatePrefetch(seq: seq, high: highEntries, low: lowEntries)
+            }
+            if !microMissingKeys.isEmpty {
+                let uniqueKeys = Array(microMissingKeys.prefix(160))
+                for key in uniqueKeys {
+                    if smallMemoryCache.object(forKey: key) != nil || microMemoryCache.object(forKey: key) != nil {
+                        continue
+                    }
+                    if let blob = microBlobs.data(forKey: key),
+                       let decoded = MicroThumbnailStore.decodeBlob(blob) {
+                        microMemoryCache.setObject(decoded, forKey: key)
+                    }
+                }
+            }
         }
     }
 

@@ -21,10 +21,49 @@ actor ThumbnailCache {
     nonisolated static let cacheFilePrefix = "v2_"
     nonisolated static let cacheKeyHexLength = 32
 
-    nonisolated let microMemoryCache = MicroImageMap(maxCount: 2_500, handleMemoryPressure: false)
+    /// RAM-aware memory cache budgets scaled to physical RAM (Apple Photos / Nuke standard) so the
+    /// rolling scroll preheat window never self-evicts while still staying lean and auto-trimming
+    /// under macOS memory pressure.
+    struct MemoryBudgets: Equatable, Sendable {
+        let smallCostBytes: Int
+        let smallCountLimit: Int
+        let largeCostBytes: Int
+        let largeCountLimit: Int
+        let microCountLimit: Int
+        let keyMemoLimit: Int
+
+        static func forPhysicalMemory(_ physicalBytes: UInt64) -> MemoryBudgets {
+            let mb = 1024 * 1024
+            let gb = Double(physicalBytes) / Double(1024 * 1024 * 1024)
+            let smallMB = Int(min(640, max(240, (gb * 30.0).rounded())))
+            let largeMB = Int(min(320, max(128, (gb * 15.0).rounded())))
+            let microCount = gb >= 16 ? 6_000 : 4_000
+            return MemoryBudgets(
+                smallCostBytes: smallMB * mb,
+                smallCountLimit: 1_600,
+                largeCostBytes: largeMB * mb,
+                largeCountLimit: 48,
+                microCountLimit: microCount,
+                keyMemoLimit: 60_000
+            )
+        }
+    }
+
+    nonisolated static let activeBudgets = MemoryBudgets.forPhysicalMemory(ProcessInfo.processInfo.physicalMemory)
+
+    nonisolated let microMemoryCache = MicroImageMap(
+        maxCount: activeBudgets.microCountLimit,
+        handleMemoryPressure: false
+    )
     nonisolated let microBlobs = MicroBlobIndex()
-    nonisolated let smallMemoryCache = SendableImageCache(countLimit: 1000, totalCostLimit: 240 * 1024 * 1024)
-    private nonisolated let largeMemoryCache = SendableImageCache(countLimit: 28, totalCostLimit: 96 * 1024 * 1024)
+    nonisolated let smallMemoryCache = SendableImageCache(
+        countLimit: activeBudgets.smallCountLimit,
+        totalCostLimit: activeBudgets.smallCostBytes
+    )
+    private nonisolated let largeMemoryCache = SendableImageCache(
+        countLimit: activeBudgets.largeCountLimit,
+        totalCostLimit: activeBudgets.largeCostBytes
+    )
     private nonisolated let fullImageCache = SendableImageCache(countLimit: 7, totalCostLimit: 180 * 1024 * 1024)
     /// Separate SSD decode lanes so slow 1,600px upgrades never block fast 560px grid cards.
     nonisolated let smallDiskQueue = DiskDecodeQueue(maxConcurrent: 10)
@@ -33,7 +72,7 @@ actor ThumbnailCache {
     nonisolated let microStore: MicroThumbnailStore
     nonisolated let microInitialLoadTask: Task<Void, Never>
     nonisolated let paletteCache = SendablePaletteCache(countLimit: 500)
-    nonisolated let cacheKeyMemo = CacheKeyMemo(maxCount: 20_000)
+    nonisolated let cacheKeyMemo = CacheKeyMemo(maxCount: activeBudgets.keyMemoLimit)
     private nonisolated let memoryPressureSource: DispatchSourceMemoryPressure
     /// Monotonic counter so out-of-order scroll preheat Tasks never let an older tick prune the active screen.
     nonisolated let preheatSeqLock = NSLock()
@@ -157,16 +196,18 @@ actor ThumbnailCache {
         return needed <= CGFloat(smallTier) ? smallTier : largeTier
     }
 
-    /// Instant RAM lookup for the tiny ~80px micro-thumbnail (0ms RAM bitmap hit, or ~0.15ms synchronous
-    /// decode from the in-memory 2 KB compressed blob so fast scrollbar drags never show placeholders).
-    nonisolated func cachedMicroThumbnail(for item: AssetItem) -> NSImage? {
-        cachedMicroThumbnail(forSmallKey: cacheKey(for: item, size: Self.smallTier))
+    /// Instant RAM lookup for the tiny ~80px micro-thumbnail.
+    /// Single-item callers (HeroZoom/Lightbox/Inspector) pass `decodeOnMiss: true`; batch grid tile
+    /// mounts pass `decodeOnMiss: false` so ImageIO JPEG decoding NEVER runs on the main scroll thread.
+    nonisolated func cachedMicroThumbnail(for item: AssetItem, decodeOnMiss: Bool = true) -> NSImage? {
+        cachedMicroThumbnail(forSmallKey: cacheKey(for: item, size: Self.smallTier), decodeOnMiss: decodeOnMiss)
     }
 
-    private nonisolated func cachedMicroThumbnail(forSmallKey key: String) -> NSImage? {
+    private nonisolated func cachedMicroThumbnail(forSmallKey key: String, decodeOnMiss: Bool = true) -> NSImage? {
         if let mem = microMemoryCache.object(forKey: key) {
             return mem
         }
+        guard decodeOnMiss else { return nil }
         if let blob = microBlobs.data(forKey: key), let decoded = MicroThumbnailStore.decodeBlob(blob) {
             microMemoryCache.setObject(decoded, forKey: key)
             return decoded
@@ -174,9 +215,31 @@ actor ThumbnailCache {
         return nil
     }
 
-    /// Instant RAM lookup returning the sharpest image currently in memory (1,600 -> 560 -> 112 micro)
+    /// Decodes an in-memory ~2 KB micro-thumbnail blob strictly off the main thread (zero disk I/O)
+    /// and caches the decoded bitmap in `microMemoryCache`.
+    nonisolated func decodeMicroOffMain(for item: AssetItem) async -> NSImage? {
+        let key = cacheKey(for: item, size: Self.smallTier)
+        if let mem = microMemoryCache.object(forKey: key) {
+            return mem
+        }
+        guard let blob = microBlobs.data(forKey: key) else { return nil }
+        let decoded: SendableImage? = await Task.detached(priority: .userInitiated) {
+            guard let img = MicroThumbnailStore.decodeBlob(blob) else { return nil }
+            return SendableImage(nsImage: img)
+        }.value
+        guard let img = decoded?.nsImage else { return nil }
+        microMemoryCache.setObject(img, forKey: key)
+        return img
+    }
+
+    /// Instant RAM lookup returning the sharpest image currently in memory (1,600 -> 560 -> 80 micro)
     /// along with its tier so grid cards know whether to keep upgrading to 560/1,600.
-    nonisolated func cachedBestGridThumbnail(for item: AssetItem, upTo tier: Int) -> (image: NSImage, tier: Int)? {
+    /// Set `decodeMicroOnMiss: false` from `AssetTileView.init` so scrolling never runs ImageIO on main.
+    nonisolated func cachedBestGridThumbnail(
+        for item: AssetItem,
+        upTo tier: Int,
+        decodeMicroOnMiss: Bool = true
+    ) -> (image: NSImage, tier: Int)? {
         var smallKey: String?
         for size in Self.gridTiers.reversed() where size <= tier {
             let key = cacheKey(for: item, size: size)
@@ -186,7 +249,7 @@ actor ThumbnailCache {
             }
         }
         let resolvedSmallKey = smallKey ?? cacheKey(for: item, size: Self.smallTier)
-        if let micro = cachedMicroThumbnail(forSmallKey: resolvedSmallKey) {
+        if let micro = cachedMicroThumbnail(forSmallKey: resolvedSmallKey, decodeOnMiss: decodeMicroOnMiss) {
             return (micro, Self.microTier)
         }
         return nil

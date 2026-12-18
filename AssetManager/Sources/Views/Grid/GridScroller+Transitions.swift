@@ -22,8 +22,9 @@ extension GridScroller {
     }
 
     /// Rolling SSD-to-RAM prefetch window (like PHCachingImageManager): keeps in-flight decodes
-    /// running, promotes visible cards to high priority, warms ~3.5 screens ahead plus ~1.5 screens
-    /// behind (so reversing scroll direction never hits unheated cards), all strictly off the main thread.
+    /// running, promotes visible cards to high priority, warms ~2.5 screens ahead plus ~1.0 screen
+    /// behind (sized to fit cleanly inside `smallMemoryCache` with zero self-eviction thrash), all
+    /// strictly off the main thread.
     func updateRollingPreheat(offsetY: CGFloat) {
         guard let cached = dragController.cachedLayout else { return }
         let items = library.filteredAssets
@@ -42,14 +43,14 @@ extension GridScroller {
         let behindHigh: CGFloat
         if dir >= 0 {
             aheadLow = visHigh
-            aheadHigh = visHigh + h * 3.5
-            behindLow = max(0, visLow - h * 1.5)
+            aheadHigh = visHigh + h * 2.5
+            behindLow = max(0, visLow - h * 1.0)
             behindHigh = visLow
         } else {
-            aheadLow = max(0, visLow - h * 3.5)
+            aheadLow = max(0, visLow - h * 2.5)
             aheadHigh = visLow
             behindLow = visHigh
-            behindHigh = visHigh + h * 1.5
+            behindHigh = visHigh + h * 1.0
         }
 
         let minBandY = min(visLow, min(aheadLow, behindLow))

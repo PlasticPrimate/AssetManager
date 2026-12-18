@@ -111,6 +111,39 @@ struct GridScroller: View {
                 let liveHeight = max(1, geo.contentSize.height)
                 let settled = dragController.settledContentHeight
                 let viewH = max(300, geo.containerSize.height)
+                let clampedOffsetY = min(max(0, geo.contentOffset.y), max(0, liveHeight - viewH))
+                let isSteadyScroll = !library.isWindowLiveResizing
+                    && dragController.resizeAnchor == nil
+                    && settled > 0
+                    && abs(settled - liveHeight) < 2
+                let curKey = library.currentViewKey
+
+                // O(1) steady-state fast path (~95% of scroll frames): skip resize-plan, cache, and
+                // anchor lookups completely when the window isn't resizing and the built band still fits.
+                if isSteadyScroll {
+                    let visTop = clampedOffsetY
+                    let visBot = clampedOffsetY + viewH
+                    let trigger = min(viewH * 0.15, 160)
+                    if let cur = dragController.builtWindow,
+                       cur.viewKey == curKey,
+                       abs(cur.basis - settled) < 1,
+                       (cur.low <= 0 || visTop >= cur.low + trigger),
+                       (cur.high >= settled || visBot <= cur.high - trigger),
+                       (cur.high - cur.low) <= viewH * 2.8 + 400 {
+                        return cur
+                    }
+                    let padAbove: CGFloat = dragController.scrollDirection < 0 ? min(viewH * 0.85, 900) : min(viewH * 0.45, 500)
+                    let padBelow: CGFloat = dragController.scrollDirection < 0 ? min(viewH * 0.45, 500) : min(viewH * 0.85, 900)
+                    let next = GridWindow(
+                        low: max(0, visTop - padAbove),
+                        high: visBot + padBelow,
+                        basis: settled,
+                        viewKey: curKey
+                    )
+                    dragController.builtWindow = next
+                    return next
+                }
+
                 // Use the width from THIS same ScrollGeometry snapshot (minus 48pt horizontal padding)
                 // so liveWidth can never lag a frame behind geo.contentSize.height during fast resizes.
                 let snapshotWidth = geo.contentSize.width > 148 ? (geo.contentSize.width - 48) : library.gridLayoutWidth
@@ -150,7 +183,6 @@ struct GridScroller: View {
                           idx < cached.result.frames.count else { return (nil, 0) }
                     return (idx, anchor.ratio)
                 }()
-                let clampedOffsetY = min(max(0, geo.contentOffset.y), max(0, liveHeight - viewH))
                 let band = AssetGalleryLayout.resizeSafeSettledBand(
                     liveOffsetY: clampedOffsetY,
                     viewportHeight: viewH,
@@ -173,7 +205,6 @@ struct GridScroller: View {
                 let scale = settled > 0 ? settled / liveHeight : 1
                 let isResizing = library.isWindowLiveResizing || (settled > viewH && abs(scale - 1) >= 0.02)
                 let trigger: CGFloat = isResizing ? 80 : min(visH * 0.15, 160)
-                let curKey = library.currentViewKey
                 if let cur = dragController.builtWindow,
                    cur.viewKey == curKey,
                    settled > 0,

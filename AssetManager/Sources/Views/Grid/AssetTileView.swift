@@ -33,6 +33,8 @@ struct AssetTileView: View, Equatable {
     @ViewState private var thumbnail: NSImage?
     /// Current decoded tier held in `thumbnail` (0 = none, 80 = micro, 560 = small, 1600 = large).
     @ViewState private var loadedTier: Int = 0
+    /// Set only if an off-screen card had no cached 560px SSD file yet, so crossing into the viewport triggers generation.
+    @ViewState private var needsOnScreenGenerate = false
 
     nonisolated static func == (lhs: AssetTileView, rhs: AssetTileView) -> Bool {
         lhs.item == rhs.item
@@ -58,16 +60,28 @@ struct AssetTileView: View, Equatable {
         self.isHidden = isHidden
         self.isInViewport = isInViewport
         self.initialZone = initialZone
-        // Pure 0ms RAM lookup on frame 1 (1,600 -> 560 -> 80 micro) for newly mounted tiles;
-        // already-mounted tiles preserve their existing @State so skip redundant cache hashing.
+        // Pure 0ms RAM-only lookup on frame 1 (1,600 -> 560 -> already-decoded 80px micro) for newly
+        // mounted tiles: NEVER runs ImageIO JPEG decoding on the main scroll thread.
         if !library.drag.mountedTileIDs.contains(item.id),
-           let best = ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: previewTier) {
+           let best = ThumbnailCache.shared.cachedBestGridThumbnail(
+               for: item, upTo: previewTier, decodeMicroOnMiss: false
+           ) {
             _thumbnail = SwiftUI.State(initialValue: best.image)
             _loadedTier = SwiftUI.State(initialValue: best.tier)
         } else {
             _thumbnail = SwiftUI.State(initialValue: nil)
             _loadedTier = SwiftUI.State(initialValue: 0)
         }
+    }
+
+    /// Value-type task key (zero String allocations per scroll pass). At 4–8 columns (`previewTier == 560`)
+    /// `requestedTier` stays constant across viewport entry/exit so scrolling never cancels an in-flight load.
+    private struct TileLoadKey: Equatable {
+        let id: String
+        let fileSize: Int64
+        let mtimeSec: Int
+        let requestedTier: Int
+        let generateOnScreen: Bool
     }
 
     private var showsSizeButtons: Bool {
@@ -161,68 +175,75 @@ struct AssetTileView: View, Equatable {
             library.drag.mountedTileIDs.remove(item.id)
             library.drag.clearDisplayedImage(for: item.id)
         }
-        // Stable base-preview load (upgrades micro/empty -> 560px): keyed by file identity + mod stamp so
-        // crossing onto screen never cancels it, while in-place file edits still reload fresh pixels.
-        .task(id: "\(item.id)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSinceReferenceDate))") {
+        // Single consolidated preview loader (zero String-key allocations, zero main-thread ImageIO):
+        // handles off-thread micro blur-up -> 560px base -> 1,600px sharpness upgrade & offscreen downgrade.
+        .task(id: TileLoadKey(
+            id: item.id,
+            fileSize: item.fileSize,
+            mtimeSec: Int(item.dateModified.timeIntervalSinceReferenceDate),
+            requestedTier: isInViewport ? previewTier : ThumbnailCache.smallTier,
+            generateOnScreen: isInViewport && needsOnScreenGenerate
+        )) {
             let base = ThumbnailCache.smallTier
-            if loadedTier >= base { return }
-            if let best = ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: previewTier),
-               best.tier > loadedTier {
-                thumbnail = best.image
-                loadedTier = best.tier
-                library.drag.noteDisplayedImage(best.image, for: item.id)
-                if loadedTier >= base { return }
-            }
-            if let img = await ThumbnailCache.shared.thumbnail(
-                for: item, maxPixelSize: CGFloat(base), generate: false,
-                highPriority: isInViewport || initialZone == .visible
-            )?.nsImage, !Task.isCancelled, loadedTier < base {
-                thumbnail = img
+            let requestedTier = isInViewport ? previewTier : base
+
+            // Downgrade zoomed-in 1,600px tiles back to 560px once scrolled off-screen to keep RAM lean.
+            if !isInViewport,
+               loadedTier > base,
+               library.drag.draggingID != item.id && !library.drag.hiddenIDs.contains(item.id),
+               let quick = ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: base),
+               quick !== thumbnail {
+                thumbnail = quick
                 loadedTier = base
-                library.drag.noteDisplayedImage(img, for: item.id)
-            }
-        }
-        .task(id: "\(item.id)|\(item.fileSize)|\(Int(item.dateModified.timeIntervalSinceReferenceDate))|\(isInViewport ? previewTier : 0)") {
-            let base = ThumbnailCache.smallTier
-            guard isInViewport else {
-                if library.drag.draggingID != item.id && !library.drag.hiddenIDs.contains(item.id),
-                   loadedTier > base,
-                   let quick = ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: base),
-                   quick !== thumbnail {
-                    thumbnail = quick
-                    loadedTier = base
-                    library.drag.noteDisplayedImage(quick, for: item.id)
-                }
+                library.drag.noteDisplayedImage(quick, for: item.id)
                 return
             }
-            let tier = previewTier
-            if let best = ThumbnailCache.shared.cachedBestGridThumbnail(for: item, upTo: tier),
+
+            // Step 0: Instant RAM check, or ~0.15ms off-main micro-blob decode for rapid scrollbar jumps.
+            if loadedTier < requestedTier,
+               let best = ThumbnailCache.shared.cachedBestGridThumbnail(
+                   for: item, upTo: requestedTier, decodeMicroOnMiss: false
+               ),
                best.tier > loadedTier {
                 thumbnail = best.image
                 loadedTier = best.tier
                 library.drag.noteDisplayedImage(best.image, for: item.id)
             }
-            if loadedTier < base,
-               let img = await ThumbnailCache.shared.thumbnail(
-                   for: item, maxPixelSize: CGFloat(base), highPriority: true
-               )?.nsImage,
-               !Task.isCancelled, loadedTier < base {
-                thumbnail = img
-                loadedTier = base
-                library.drag.noteDisplayedImage(img, for: item.id)
+            if loadedTier == 0,
+               let micro = await ThumbnailCache.shared.decodeMicroOffMain(for: item),
+               !Task.isCancelled, loadedTier == 0 {
+                thumbnail = micro
+                loadedTier = ThumbnailCache.microTier
+                library.drag.noteDisplayedImage(micro, for: item.id)
             }
-            guard !Task.isCancelled, tier > base, loadedTier < tier else { return }
-            // Step 1: decode already-cached local SSD 1,600px copy with 0ms delay (zero NAS I/O).
+
+            // Step 1: Load 560px base preview off-main (local SSD only while off-screen; generate on-screen if uncached).
+            if loadedTier < base {
+                if let img = await ThumbnailCache.shared.thumbnail(
+                    for: item, maxPixelSize: CGFloat(base), generate: isInViewport,
+                    highPriority: isInViewport || initialZone == .visible
+                )?.nsImage,
+                   !Task.isCancelled, loadedTier < base {
+                    thumbnail = img
+                    loadedTier = base
+                    library.drag.noteDisplayedImage(img, for: item.id)
+                } else if !isInViewport, !Task.isCancelled, loadedTier < base {
+                    needsOnScreenGenerate = true
+                }
+            }
+
+            // Step 2: Upgrade on-screen large cards (2–3 cols) to 1,600px: 0ms local SSD hit first,
+            // debouncing only uncached NAS/original generation while actively scrolling fast.
+            guard !Task.isCancelled, isInViewport, requestedTier > base, loadedTier < requestedTier else { return }
             if let ssdImg = await ThumbnailCache.shared.thumbnail(
-                for: item, maxPixelSize: CGFloat(tier), generate: false, highPriority: true
-            )?.nsImage, !Task.isCancelled {
+                for: item, maxPixelSize: CGFloat(requestedTier), generate: false, highPriority: true
+            )?.nsImage, !Task.isCancelled, loadedTier < requestedTier {
                 thumbnail = ssdImg
-                loadedTier = tier
+                loadedTier = requestedTier
                 library.drag.noteDisplayedImage(ssdImg, for: item.id)
                 return
             }
-            guard !Task.isCancelled, loadedTier < tier else { return }
-            // Step 2: only debounce uncached generation while actively scrolling fast (0ms right after size/layout change).
+            guard !Task.isCancelled, loadedTier < requestedTier else { return }
             let delayMs = ThumbnailCache.largeUpgradeDelayMs(
                 isScrollingActively: library.drag.isScrollingActively,
                 isRecentSizeChange: library.drag.isRecentSizeChange
@@ -232,10 +253,10 @@ struct AssetTileView: View, Equatable {
                 guard !Task.isCancelled else { return }
             }
             if let img = await ThumbnailCache.shared.thumbnail(
-                for: item, maxPixelSize: CGFloat(tier), highPriority: true
-            )?.nsImage, !Task.isCancelled {
+                for: item, maxPixelSize: CGFloat(requestedTier), highPriority: true
+            )?.nsImage, !Task.isCancelled, loadedTier < requestedTier {
                 thumbnail = img
-                loadedTier = tier
+                loadedTier = requestedTier
                 library.drag.noteDisplayedImage(img, for: item.id)
             }
         }

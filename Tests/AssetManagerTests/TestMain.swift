@@ -5963,5 +5963,66 @@ struct AssetManagerTestMain {
                 "boundary=\(boundaryOK) outer=\(outerOK) inner=\(innerOK) mono=\(monotonic) exit=\(exitMatchOK) gridExit=\(gridExitOK) receipt=\(receiptOK) settle=\(settleWindowOK) interp=\(settleInterpOK)"
             )
         }
+
+        // 45. RAM-aware scroll cache budgets and zero main-thread ImageIO micro-decode on batch tile mount
+        do {
+            let gb: UInt64 = 1024 * 1024 * 1024
+            let b8 = ThumbnailCache.MemoryBudgets.forPhysicalMemory(8 * gb)
+            let b16 = ThumbnailCache.MemoryBudgets.forPhysicalMemory(16 * gb)
+            let b64 = ThumbnailCache.MemoryBudgets.forPhysicalMemory(64 * gb)
+            let mb = 1024 * 1024
+            let budgetsOK = b8.smallCostBytes == 240 * mb
+                && b16.smallCostBytes == 480 * mb
+                && b64.smallCostBytes == 640 * mb
+                && b8.largeCostBytes == 128 * mb
+                && b16.largeCostBytes == 240 * mb
+                && b64.largeCostBytes == 320 * mb
+                && b8.microCountLimit == 4_000
+                && b16.microCountLimit == 6_000
+                && b16.keyMemoLimit >= 50_000
+
+            // Prove `cachedBestGridThumbnail(..., decodeMicroOnMiss: false)` never decodes a cold micro blob
+            // synchronously on the scroll thread, while `decodeMicroOffMain` decodes and populates RAM.
+            let cache = ThumbnailCache.shared
+            let testItem = AssetItem(
+                url: URL(fileURLWithPath: "/tmp/am-offmain-micro-\(UUID().uuidString).jpg"),
+                rootID: UUID(),
+                filename: "am-offmain-micro.jpg",
+                fileExtension: "jpg",
+                mediaType: .image,
+                fileSize: 4096,
+                dateModified: Date(timeIntervalSince1970: 1_700_000_000),
+                dateAdded: Date(),
+                pixelWidth: 800,
+                pixelHeight: 600,
+                durationSeconds: nil,
+                sourceURL: nil,
+                sourceTool: nil
+            )
+            let smallKey = cache.cacheKey(for: testItem, size: ThumbnailCache.smallTier)
+            var microDecodeOffMainOK = false
+            if let ctx = CGContext(
+                data: nil, width: 80, height: 60, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ), let cg = ctx.makeImage(),
+               let encoded = MicroThumbnailStore.encodeMicro(from: cg, preserveAlpha: false) {
+                cache.microBlobs.set(encoded.data, forKey: smallKey)
+                let skippedOnMain = cache.cachedBestGridThumbnail(
+                    for: testItem, upTo: ThumbnailCache.smallTier, decodeMicroOnMiss: false
+                ) == nil
+                let offMainDecoded = await cache.decodeMicroOffMain(for: testItem) != nil
+                let nowHitsRAM = cache.cachedBestGridThumbnail(
+                    for: testItem, upTo: ThumbnailCache.smallTier, decodeMicroOnMiss: false
+                )?.tier == ThumbnailCache.microTier
+                microDecodeOffMainOK = skippedOnMain && offMainDecoded && nowHitsRAM
+            }
+
+            TestRunner.check(
+                budgetsOK && microDecodeOffMainOK,
+                "Scroll cache budgets scale cleanly to physical RAM, memo avoids 20k cliff, and batch tile lookup never runs ImageIO micro-decode on main thread",
+                "budgets=\(budgetsOK) offMain=\(microDecodeOffMainOK)"
+            )
+        }
     }
 }

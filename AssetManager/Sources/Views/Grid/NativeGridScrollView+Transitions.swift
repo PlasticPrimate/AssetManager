@@ -192,8 +192,10 @@ extension NativeGridContainerNSView {
            let afterFrame = currentCachedLayout?.indexByID[id].flatMap({ $0 < currentFrames.count ? currentFrames[$0] : nil }) {
             let deltaY = afterFrame.minY - beforeFrame.minY
             if abs(deltaY) > 0.5 {
-                let landed = scrollImmediately(toY: oldScroll + deltaY, clearResizeAnchor: true)
+                let landed = scrollImmediately(toY: oldScroll + deltaY, clearResizeAnchor: true, preserveHover: true)
                 actualScrollDelta = landed - oldScroll
+            } else if library.drag.hoveredID != nil {
+                library.drag.hoverViewportVersion &+= 1
             }
         }
 

@@ -4,11 +4,14 @@ import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// `NSScrollView` subclass opting out of AppKit's responsive scrolling overdraw so we control exact
-/// tile recycling and never allocate giant offscreen backing stores on 16k+ asset libraries.
+/// `NSScrollView` subclass keeping macOS Responsive Scrolling enabled (`true`, the AppKit default).
+/// Opting out (`false`) or placing any `NSHostingView` inside `documentView` disables AppKit's
+/// vsync-synchronized trackpad gesture pipeline and causes active finger-swipe frame drops while
+/// momentum coasting stays smooth. Pure `wantsLayer = true` `CALayer` document views allocate zero
+/// offscreen backing stores under responsive scrolling.
 @MainActor
 final class NativeGridNSScrollView: NSScrollView {
-    override class var isCompatibleWithResponsiveScrolling: Bool { false }
+    override class var isCompatibleWithResponsiveScrolling: Bool { true }
 }
 
 /// `NSClipView` subclass whose `setBoundsOrigin(_:)` fires synchronously on every scroll wheel tick
@@ -42,8 +45,9 @@ private struct NativeTopLeadingHost<Content: View>: View {
     }
 }
 
-/// Flipped document `NSView` owning the recycled GPU `NativeGridTileLayer` pool, `GridInteractionNSView`,
-/// isolated `GridHoverOverlay` / `GridDragOverlay`, and unified same-window + cross-window `NSDraggingDestination`.
+/// Flipped document `NSView` owning the recycled GPU `NativeGridTileLayer` pool, native CALayer drag-slot
+/// outlines, `GridInteractionNSView`, and unified same-window + cross-window `NSDraggingDestination`.
+/// Intentionally hosts ZERO `NSHostingView` subviews so AppKit keeps Responsive Scrolling active.
 @MainActor
 final class NativeGridDocumentView: NSView {
     static let padX: CGFloat = 24
@@ -55,9 +59,9 @@ final class NativeGridDocumentView: NSView {
 
     weak var controller: NativeGridContainerNSView?
     let tilesContainerLayer = CALayer()
+    let dragSlotOutlinesLayer = CALayer()
     let interactionView = GridInteractionOverlay.GridInteractionNSView()
-    private var hoverHost: NativeGridPassthroughHost<NativeTopLeadingHost<GridHoverOverlay>>?
-    private var dragHost: NativeGridPassthroughHost<NativeTopLeadingHost<GridDragOverlay>>?
+    private var lastSlotOutlineFrames: [CGRect] = []
 
     private static let dragPasteboardType = NSPasteboard.PasteboardType(UTType.assetManagerID.identifier)
 
@@ -73,6 +77,11 @@ final class NativeGridDocumentView: NSView {
         tilesContainerLayer.masksToBounds = false
         layer?.addSublayer(tilesContainerLayer)
 
+        dragSlotOutlinesLayer.actions = NativeGridTileLayer.noActions
+        dragSlotOutlinesLayer.masksToBounds = false
+        dragSlotOutlinesLayer.zPosition = -1
+        tilesContainerLayer.addSublayer(dragSlotOutlinesLayer)
+
         interactionView.contentInset = CGSize(width: Self.padX, height: Self.padY)
         addSubview(interactionView)
 
@@ -85,26 +94,28 @@ final class NativeGridDocumentView: NSView {
     func configure(library: LibraryStore) {
         interactionView.library = library
         library.registerGridFrameProvider(interactionView)
+    }
 
-        if hoverHost == nil {
-            let h = NativeGridPassthroughHost(rootView: NativeTopLeadingHost(content: GridHoverOverlay(library: library)))
-            h.wantsLayer = true
-            h.layer?.backgroundColor = NSColor.clear.cgColor
-            addSubview(h, positioned: .below, relativeTo: interactionView)
-            hoverHost = h
-        } else {
-            hoverHost?.rootView = NativeTopLeadingHost(content: GridHoverOverlay(library: library))
-        }
+    func updateDragSlotOutlines(sourceFrame: CGRect?, companions: [CGRect]) {
+        var frames: [CGRect] = []
+        if let sourceFrame { frames.append(sourceFrame) }
+        if !companions.isEmpty { frames.append(contentsOf: companions) }
+        if frames == lastSlotOutlineFrames { return }
+        lastSlotOutlineFrames = frames
 
-        if dragHost == nil {
-            let d = NativeGridPassthroughHost(rootView: NativeTopLeadingHost(content: GridDragOverlay(controller: library.drag)))
-            d.wantsLayer = true
-            d.layer?.backgroundColor = NSColor.clear.cgColor
-            addSubview(d, positioned: .below, relativeTo: interactionView)
-            dragHost = d
-        } else {
-            dragHost?.rootView = NativeTopLeadingHost(content: GridDragOverlay(controller: library.drag))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dragSlotOutlinesLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        for rect in frames {
+            let outline = CALayer()
+            outline.actions = NativeGridTileLayer.noActions
+            outline.frame = rect
+            outline.cornerRadius = StudioTheme.radiusCard
+            outline.borderColor = NativeGridTileLayer.borderStrongCG
+            outline.borderWidth = 1.0
+            dragSlotOutlinesLayer.addSublayer(outline)
         }
+        CATransaction.commit()
     }
 
     func updateContentSize(width: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) {
@@ -116,14 +127,15 @@ final class NativeGridDocumentView: NSView {
             frame = NSRect(x: 0, y: 0, width: width, height: totalH)
         }
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        tilesContainerLayer.frame = CGRect(x: Self.padX, y: Self.padY, width: innerW, height: innerH)
-        CATransaction.commit()
+        let targetTilesFrame = CGRect(x: Self.padX, y: Self.padY, width: innerW, height: innerH)
+        if tilesContainerLayer.frame != targetTilesFrame {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            tilesContainerLayer.frame = targetTilesFrame
+            dragSlotOutlinesLayer.frame = CGRect(origin: .zero, size: targetTilesFrame.size)
+            CATransaction.commit()
+        }
 
-        let overlayFrame = NSRect(x: Self.padX, y: Self.padY, width: innerW, height: max(innerH, totalH - Self.padY * 2))
-        if hoverHost?.frame != overlayFrame { hoverHost?.frame = overlayFrame }
-        if dragHost?.frame != overlayFrame { dragHost?.frame = overlayFrame }
         let fullBounds = NSRect(x: 0, y: 0, width: width, height: totalH)
         if interactionView.frame != fullBounds { interactionView.frame = fullBounds }
     }
@@ -232,6 +244,9 @@ final class NativeGridContainerNSView: NSView {
     let clipView = NativeGridClipView()
     let documentView = NativeGridDocumentView()
     let transitions = NativeGridTransitionController()
+    /// Viewport-sized sibling overlay hosting `GridHoverOverlay` OUTSIDE `scrollView` so AppKit keeps
+    /// Responsive Scrolling enabled and never allocates a document-height SwiftUI view tree.
+    private var hoverHost: NativeGridPassthroughHost<NativeTopLeadingHost<GridHoverOverlay>>?
 
     weak var library: LibraryStore?
     var onCrossWindowDropAction: ((ResolvedDropAction?) -> Void)?
@@ -250,6 +265,12 @@ final class NativeGridContainerNSView: NSView {
     var currentSettledWidth: CGFloat = 0
     private var isLiveScrollUpdating = false
     private var lastHandledScrollOriginY: CGFloat = -.infinity
+    private var cachedViewportRectInWindow: CGRect = .zero
+    private var lastSyncedScrollY: CGFloat = -.infinity
+    private var lastSyncedMountLow: CGFloat = 0
+    private var lastSyncedMountHigh: CGFloat = 0
+    private var lastSyncedViewH: CGFloat = 0
+    private(set) var tileSyncPassCount: Int = 0
     private nonisolated(unsafe) var poolTrimWorkItem: DispatchWorkItem?
     nonisolated(unsafe) var resizeAnchorClearWorkItem: DispatchWorkItem?
     private nonisolated(unsafe) var scrollObservers: [NSObjectProtocol] = []
@@ -261,6 +282,7 @@ final class NativeGridContainerNSView: NSView {
         let bg = NSColor(srgbRed: 0x0E / 255.0, green: 0x0E / 255.0, blue: 0x10 / 255.0, alpha: 1.0)
         layer?.backgroundColor = bg.cgColor
 
+        clipView.wantsLayer = true
         clipView.drawsBackground = true
         clipView.backgroundColor = bg
         clipView.postsBoundsChangedNotifications = true
@@ -268,6 +290,7 @@ final class NativeGridContainerNSView: NSView {
             self?.handleScrollOriginChanged(origin)
         }
 
+        scrollView.wantsLayer = true
         scrollView.contentView = clipView
         scrollView.documentView = documentView
         scrollView.drawsBackground = true
@@ -333,8 +356,9 @@ final class NativeGridContainerNSView: NSView {
     override func layout() {
         super.layout()
         scrollView.frame = bounds
+        if hoverHost?.frame != bounds { hoverHost?.frame = bounds }
         transitions.updateOverlayBounds(bounds)
-        syncWindowGeometryToDragController()
+        syncWindowGeometryToDragController(recomputeViewport: true)
 
         let innerW = max(100, bounds.width - NativeGridDocumentView.padX * 2)
         if let library, abs(innerW - lastLayoutWidth) > 0.25 {
@@ -361,6 +385,8 @@ final class NativeGridContainerNSView: NSView {
         resizeAnchorClearWorkItem = nil
         transitions.cancelAll()
         documentView.interactionView.teardown()
+        documentView.updateDragSlotOutlines(sourceFrame: nil, companions: [])
+        lastSyncedScrollY = -.infinity
         for (_, tile) in activeTiles {
             tile.prepareForReuse()
             tile.removeFromSuperlayer()
@@ -385,6 +411,25 @@ final class NativeGridContainerNSView: NSView {
         let firstBind = (self.library !== library)
         self.library = library
         documentView.configure(library: library)
+        documentView.updateDragSlotOutlines(
+            sourceFrame: library.drag.sourceFrame,
+            companions: library.drag.companionSourceFrames
+        )
+        if hoverHost == nil {
+            let h = NativeGridPassthroughHost(
+                rootView: NativeTopLeadingHost(content: GridHoverOverlay(library: library, viewportRelative: true))
+            )
+            h.wantsLayer = true
+            h.layer?.masksToBounds = true
+            h.layer?.backgroundColor = NSColor.clear.cgColor
+            h.frame = bounds
+            addSubview(h, positioned: .above, relativeTo: scrollView)
+            hoverHost = h
+        } else if firstBind {
+            hoverHost?.rootView = NativeTopLeadingHost(
+                content: GridHoverOverlay(library: library, viewportRelative: true)
+            )
+        }
         if firstBind || library.drag.scrollToY == nil {
             installDragControllerHooks(for: library)
         }
@@ -468,12 +513,16 @@ final class NativeGridContainerNSView: NSView {
 
     // MARK: - Window-Space Coordinate Sync
 
-    private func syncWindowGeometryToDragController() {
+    private func syncWindowGeometryToDragController(recomputeViewport: Bool = true) {
         guard let library else { return }
-        let vpRect = rectInWindowTopLeft(bounds, of: self)
-        if vpRect.width > 50, vpRect.height > 50 {
-            library.drag.gridViewport = vpRect
+        if recomputeViewport || cachedViewportRectInWindow.width <= 50 {
+            let vpRect = rectInWindowTopLeft(bounds, of: self)
+            if vpRect.width > 50, vpRect.height > 50 {
+                cachedViewportRectInWindow = vpRect
+                library.drag.gridViewport = vpRect
+            }
         }
+        let vpRect = cachedViewportRectInWindow
         let scrollY = clipView.bounds.origin.y
         let origin = CGPoint(
             x: vpRect.minX + NativeGridDocumentView.padX,
@@ -511,12 +560,14 @@ final class NativeGridContainerNSView: NSView {
                 let vh = max(300, clipView.bounds.height)
                 drag.scrollSpeedGate.noteScroll(offsetY: scrollY, viewportHeight: vh, now: now)
             }
+            if drag.hoveredID != nil { drag.hoveredID = nil }
+            if drag.hoveredStep != nil { drag.hoveredStep = nil }
             library.hoverController.noteScroll()
         }
 
         drag.scrollOffsetY = scrollY
         drag.maxScrollOffsetY = maxY
-        syncWindowGeometryToDragController()
+        syncWindowGeometryToDragController(recomputeViewport: false)
 
         if !library.isWindowLiveResizing,
            Date() >= drag.glideUntil,
@@ -544,7 +595,11 @@ final class NativeGridContainerNSView: NSView {
     }
 
     @discardableResult
-    func scrollImmediately(toY targetY: CGFloat, clearResizeAnchor: Bool = false) -> CGFloat {
+    func scrollImmediately(
+        toY targetY: CGFloat,
+        clearResizeAnchor: Bool = false,
+        preserveHover: Bool = false
+    ) -> CGFloat {
         let maxY = max(0, documentView.frame.height - clipView.bounds.height)
         let clamped = min(maxY, max(0, targetY))
         isLiveScrollUpdating = true
@@ -556,6 +611,14 @@ final class NativeGridContainerNSView: NSView {
         if let drag = library?.drag {
             drag.scrollOffsetY = actual
             drag.maxScrollOffsetY = maxY
+            if drag.hoveredID != nil {
+                if preserveHover {
+                    drag.hoverViewportVersion &+= 1
+                } else {
+                    drag.hoveredID = nil
+                    drag.hoveredStep = nil
+                }
+            }
             if clearResizeAnchor {
                 resizeAnchorClearWorkItem?.cancel()
                 resizeAnchorClearWorkItem = nil
@@ -563,7 +626,7 @@ final class NativeGridContainerNSView: NSView {
                 drag.lastResizeScrollY = nil
             }
         }
-        syncWindowGeometryToDragController()
+        syncWindowGeometryToDragController(recomputeViewport: false)
         syncVisibleTiles(isScrollEvent: false)
         return actual
     }
@@ -625,7 +688,7 @@ final class NativeGridContainerNSView: NSView {
         if clipView.bounds.origin.y > drag.maxScrollOffsetY + 1 {
             scrollImmediately(toY: drag.maxScrollOffsetY)
         } else {
-            syncWindowGeometryToDragController()
+            syncWindowGeometryToDragController(recomputeViewport: true)
             syncVisibleTiles(isScrollEvent: false)
         }
 
@@ -656,19 +719,43 @@ final class NativeGridContainerNSView: NSView {
         let viewH = max(300, clipView.bounds.height > 50 ? clipView.bounds.height : bounds.height)
         let visTop = max(0, scrollY - NativeGridDocumentView.padY)
         let visBot = visTop + viewH
+        let totalH = cached.result.totalHeight
+
+        // Steady-scroll micro-step gate: while the mounted band still comfortably covers the viewport
+        // with ≥140pt headroom on both sides, skip redundant per-pixel tile loops & CATransactions.
+        if isScrollEvent,
+           abs(scrollY - lastSyncedScrollY) < 48,
+           abs(viewH - lastSyncedViewH) < 1,
+           (lastSyncedMountLow <= 0.5 || visTop >= lastSyncedMountLow + 140),
+           (lastSyncedMountHigh >= totalH - 1 || visBot <= lastSyncedMountHigh - 140) {
+            return
+        }
+        tileSyncPassCount &+= 1
+
         let scrubbingFast = drag.scrollSpeedGate.isScrubbingFast()
 
-        // Tighter recycle margin during violent scrollbar drags keeps active work to the visible screen;
-        // directional margin during steady scrolling keeps upcoming cards hot before entering viewport.
+        // Directional mount band keeps upcoming rows hot before entering viewport; fast-scrub tightens
+        // mount-ahead without ever shrinking the symmetric keep band below, eliminating mid-swipe thrash.
         let padAbove: CGFloat = scrubbingFast
-            ? min(viewH * 0.25, 280)
+            ? min(viewH * 0.35, 360)
             : (drag.scrollDirection < 0 ? min(viewH * 0.65, 720) : min(viewH * 0.35, 400))
         let padBelow: CGFloat = scrubbingFast
-            ? min(viewH * 0.25, 280)
+            ? min(viewH * 0.45, 480)
             : (drag.scrollDirection < 0 ? min(viewH * 0.35, 400) : min(viewH * 0.65, 720))
 
         let buildLow = max(0, visTop - padAbove)
         let buildHigh = visBot + padBelow
+
+        // Hysteresis keep band (used during scroll events): never shrinks when `scrubbingFast` toggles
+        // or scroll direction reverses, preventing 8–12 tile teardown/remount churn mid-swipe.
+        let keepPad = max(max(padAbove, padBelow) + 240, min(viewH * 0.95, 960))
+        let keepLow = max(0, visTop - keepPad)
+        let keepHigh = visBot + keepPad
+
+        lastSyncedScrollY = scrollY
+        lastSyncedMountLow = buildLow
+        lastSyncedMountHigh = buildHigh
+        lastSyncedViewH = viewH
 
         var indices = AssetGalleryLayout.indicesInBand(
             frames: frames,
@@ -681,9 +768,11 @@ final class NativeGridContainerNSView: NSView {
         )
 
         // Pin currently dragged or companion cards so drag-out never unmounts its home tile.
+        var pinnedIDs = Set<String>()
         if drag.draggingID != nil || drag.hiddenID != nil {
             var seen = Set(indices)
             for id in ([drag.draggingID, drag.hiddenID].compactMap { $0 } + drag.liftedCompanions.map(\.id)) {
+                pinnedIDs.insert(id)
                 if let idx = cached.indexByID[id], idx < count, seen.insert(idx).inserted {
                     indices.append(idx)
                 }
@@ -705,21 +794,36 @@ final class NativeGridContainerNSView: NSView {
         var astcBatch: [MetalASTCDecoder.DecodeRequest] = []
         astcBatch.reserveCapacity(min(indices.count, 64))
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-
-        // 1. Recycle tiles no longer in the active band.
-        var toRemove: [String] = []
-        for (id, _) in activeTiles where !wantedIDs.contains(id) {
-            toRemove.append(id)
+        var didBeginTransaction = false
+        func beginTransactionIfNeeded() {
+            if !didBeginTransaction {
+                didBeginTransaction = true
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+            }
         }
-        for id in toRemove {
-            if let tile = activeTiles.removeValue(forKey: id) {
-                tile.prepareForReuse()
-                tile.removeFromSuperlayer()
-                sparePool.append(tile)
-                drag.mountedTileIDs.remove(id)
-                drag.clearDisplayedImage(for: id)
+
+        // 1. Recycle tiles no longer in the active (or scroll-hysteresis keep) band.
+        var toRemove: [String] = []
+        for (id, tile) in activeTiles where !wantedIDs.contains(id) {
+            if isScrollEvent {
+                if !pinnedIDs.contains(id) && (tile.frame.maxY < keepLow || tile.frame.minY > keepHigh) {
+                    toRemove.append(id)
+                }
+            } else {
+                toRemove.append(id)
+            }
+        }
+        if !toRemove.isEmpty {
+            beginTransactionIfNeeded()
+            for id in toRemove {
+                if let tile = activeTiles.removeValue(forKey: id) {
+                    tile.prepareForReuse()
+                    tile.removeFromSuperlayer()
+                    sparePool.append(tile)
+                    drag.mountedTileIDs.remove(id)
+                    drag.clearDisplayedImage(for: id)
+                }
             }
         }
 
@@ -728,8 +832,6 @@ final class NativeGridContainerNSView: NSView {
             let item = items[idx]
             let frame = frames[idx]
             let isInVP = (frame.maxY >= visTop - 160 && frame.minY <= visBot + 160)
-            let isSelected = selectedIDs.contains(item.id)
-            let isHidden = hiddenIDs.contains(item.id) || (!glideHidden.isEmpty && glideHidden.contains(item.id))
             let previewTier = ThumbnailCache.gridTier(
                 forCard: mode.wholePictures
                     ? frame.size
@@ -738,8 +840,36 @@ final class NativeGridContainerNSView: NSView {
                 scale: scale
             )
             let desiredTier = isInVP ? previewTier : ThumbnailCache.smallTier
+
+            // Fast path for already-mounted tiles during scrolling: frame, selection, badge, and revision
+            // cannot change mid-scroll, so avoid `cacheKey`, `displayName`, and redundant CALayer writes.
+            if isScrollEvent, let existing = activeTiles[item.id] {
+                let farOffVP = (frame.maxY < visTop - viewH || frame.minY > visBot + viewH)
+                if farOffVP,
+                   existing.loadedTier > ThumbnailCache.smallTier,
+                   drag.draggingID != item.id && !hiddenIDs.contains(item.id),
+                   let quick = ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: ThumbnailCache.smallTier),
+                   let cg = quick.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    beginTransactionIfNeeded()
+                    existing.setCGImage(cg, tier: ThumbnailCache.smallTier)
+                    drag.noteDisplayedImage(quick, for: item.id)
+                }
+
+                let tierIncreased = desiredTier > existing.requestedTier
+                let enteredVP = isInVP && !existing.isInViewport
+                existing.isInViewport = isInVP
+                existing.requestedTier = desiredTier
+                if (tierIncreased || enteredVP) && existing.loadedTier < desiredTier {
+                    startTileUpgradeTask(tile: existing, item: item, desiredTier: desiredTier, isInViewport: isInVP)
+                }
+                continue
+            }
+
+            let isSelected = selectedIDs.contains(item.id)
+            let isHidden = hiddenIDs.contains(item.id) || (!glideHidden.isEmpty && glideHidden.contains(item.id))
             let revKey = ThumbnailCache.shared.cacheKey(for: item, size: ThumbnailCache.smallTier)
 
+            beginTransactionIfNeeded()
             let tile: NativeGridTileLayer
             let isFreshMount: Bool
             if let existing = activeTiles[item.id] {
@@ -764,8 +894,9 @@ final class NativeGridContainerNSView: NSView {
                 scale: scale
             )
 
-            // Downgrade zoomed-in 1,600px off-viewport cards back to 560px if already in RAM.
-            if !isInVP,
+            // Downgrade zoomed-in 1,600px cards far outside the viewport back to 560px if already in RAM.
+            let farOffVP = (frame.maxY < visTop - viewH || frame.minY > visBot + viewH)
+            if farOffVP,
                tile.loadedTier > ThumbnailCache.smallTier,
                drag.draggingID != item.id && !hiddenIDs.contains(item.id),
                let quick = ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: ThumbnailCache.smallTier),
@@ -823,7 +954,9 @@ final class NativeGridContainerNSView: NSView {
             }
         }
 
-        CATransaction.commit()
+        if didBeginTransaction {
+            CATransaction.commit()
+        }
 
         // Submit ONE Metal command buffer for all newly visible ASTC tiles in this scroll frame.
         if !astcBatch.isEmpty {
@@ -834,7 +967,7 @@ final class NativeGridContainerNSView: NSView {
             }
         }
 
-        if isScrollEvent {
+        if isScrollEvent && !toRemove.isEmpty {
             schedulePoolTrim()
         }
     }
@@ -905,7 +1038,7 @@ final class NativeGridContainerNSView: NSView {
                 }
             }
 
-            // Optional 1,600px sharpness upgrade for large 2–3 column cards when visible.
+            // Optional 1,600px sharpness upgrade for large 2–4 column cards when visible.
             guard !Task.isCancelled,
                   isInViewport,
                   desiredTier > base,
@@ -913,12 +1046,40 @@ final class NativeGridContainerNSView: NSView {
                   tile.itemID == itemID,
                   tile.loadedTier < desiredTier else { return }
 
+            // 1) Instant RAM hit (0ms, no SSD decode or mid-swipe stall).
+            if let ramImg = ThumbnailCache.shared.cachedExactGridThumbnail(for: item, tier: desiredTier),
+               let cg = ramImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                tile.setCGImage(cg, tier: desiredTier)
+                CATransaction.commit()
+                library.drag.noteDisplayedImage(ramImg, for: itemID)
+                return
+            }
+
+            // 2) Defer 1,600px SSD decode & 10 MB GPU texture upload while actively scrolling so finger
+            // swipes stay 100% stutter-free on 560px/ASTC; sharpen cleanly once scroll settles (~140ms).
+            while !Task.isCancelled {
+                let now = ProcessInfo.processInfo.systemUptime
+                let scrolling = (now - library.drag.lastScrollEventTime) < 0.14
+                    || library.drag.scrollSpeedGate.isScrubbingFast(at: now)
+                if !scrolling { break }
+                try? await Task.sleep(for: .milliseconds(80))
+                guard !Task.isCancelled, tile.tileGeneration == gen, tile.itemID == itemID, tile.isInViewport else {
+                    return
+                }
+            }
+            guard !Task.isCancelled, tile.tileGeneration == gen, tile.itemID == itemID, tile.isInViewport else {
+                return
+            }
+
             if let ssdImg = await ThumbnailCache.shared.thumbnail(
                 for: item, maxPixelSize: CGFloat(desiredTier), generate: false, highPriority: true
             )?.nsImage,
                !Task.isCancelled,
                tile.tileGeneration == gen,
                tile.itemID == itemID,
+               tile.isInViewport,
                let cg = ssdImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
@@ -935,7 +1096,9 @@ final class NativeGridContainerNSView: NSView {
             )
             if delayMs > 0 {
                 try? await Task.sleep(for: .milliseconds(delayMs))
-                guard !Task.isCancelled, tile.tileGeneration == gen, tile.itemID == itemID else { return }
+                guard !Task.isCancelled, tile.tileGeneration == gen, tile.itemID == itemID, tile.isInViewport else {
+                    return
+                }
             }
             if let genImg = await ThumbnailCache.shared.thumbnail(
                 for: item, maxPixelSize: CGFloat(desiredTier), generate: true, highPriority: true
@@ -943,6 +1106,7 @@ final class NativeGridContainerNSView: NSView {
                !Task.isCancelled,
                tile.tileGeneration == gen,
                tile.itemID == itemID,
+               tile.isInViewport,
                let cg = genImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
@@ -954,6 +1118,7 @@ final class NativeGridContainerNSView: NSView {
     }
 
     private func recycleAllTiles() {
+        lastSyncedScrollY = -.infinity
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (id, tile) in activeTiles {

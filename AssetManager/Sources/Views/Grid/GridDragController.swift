@@ -152,6 +152,9 @@ final class GridDragController {
     /// (zero per-card `.onHover` / `.onContinuousHover` tracking areas).
     var hoveredID: String? = nil
     var hoveredStep: Int? = nil
+    /// Bumped only when a programmatic scroll (e.g. Mosaic −/+ `followPicture`) moves the viewport
+    /// while a card remains hovered, so viewport-hosted `GridHoverOverlay` stays aligned.
+    var hoverViewportVersion: Int = 0
 
     /// Weak-lifecycle registry of the exact `NSImage` currently displayed by each mounted `AssetTileView`,
     /// so dragging or zooming a card always carries its sharpest on-screen pixels even if `ThumbnailCache`'s

@@ -188,6 +188,9 @@ final class NativeGridTileLayer: CALayer {
     static let focusRingCG: CGColor = NSColor(
         srgbRed: 0xE8 / 255.0, green: 0xE8 / 255.0, blue: 0xEE / 255.0, alpha: 1.0
     ).cgColor
+    static let borderStrongCG: CGColor = NSColor(
+        srgbRed: 0x38 / 255.0, green: 0x38 / 255.0, blue: 0x42 / 255.0, alpha: 1.0
+    ).cgColor
     static let hairlineCG: CGColor = NSColor.white.withAlphaComponent(0.06).cgColor
 
     private static let photoIconCG: CGImage? = renderSymbol("photo")
@@ -325,7 +328,9 @@ final class NativeGridTileLayer: CALayer {
     func applyLayout(frame cardFrame: CGRect, scale: CGFloat) {
         let sizeChanged = abs(cardFrame.width - lastLaidOutSize.width) > 0.25
             || abs(cardFrame.height - lastLaidOutSize.height) > 0.25
-        frame = cardFrame
+        if frame != cardFrame {
+            frame = cardFrame
+        }
         guard sizeChanged else { return }
         lastLaidOutSize = cardFrame.size
 
@@ -364,8 +369,10 @@ final class NativeGridTileLayer: CALayer {
         currentDisplayName = displayName
         isVideoItem = isVideo
 
-        opacity = isHiddenCard ? 0 : 1
-        zPosition = isSelected ? 2 : 0
+        let targetOpacity: Float = isHiddenCard ? 0 : 1
+        if opacity != targetOpacity { opacity = targetOpacity }
+        let targetZ: CGFloat = isSelected ? 2 : 0
+        if zPosition != targetZ { zPosition = targetZ }
 
         if selChanged {
             borderLayer.borderColor = isSelected ? Self.focusRingCG : Self.hairlineCG

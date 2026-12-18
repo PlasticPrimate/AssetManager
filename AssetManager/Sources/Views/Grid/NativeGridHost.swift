@@ -51,6 +51,8 @@ struct NativeGridScroller: NSViewRepresentable {
         let _ = library.drag.hiddenIDs
         let _ = library.drag.glideHidden
         let _ = library.drag.draggingID
+        let _ = library.drag.sourceFrame
+        let _ = library.drag.companionSourceFrames.count
         let _ = library.drag.liftedCompanions.count
 
         nsView.onCrossWindowDropAction = { action in

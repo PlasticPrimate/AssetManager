@@ -274,6 +274,9 @@ struct AssetTileView: View, Equatable {
 /// `GridContent.body` and re-allocating 80–200 `BuiltTile`s on every card crossing.
 struct GridHoverOverlay: View {
     let library: LibraryStore
+    /// When hosted in a viewport-sized sibling view above `NativeGridNSScrollView` (so zero `NSHostingView`
+    /// lives inside the scroll view's document hierarchy), card frames are translated by `pad - scrollOffsetY`.
+    var viewportRelative: Bool = false
     private var dragController: GridDragController { library.drag }
     @Environment(\.displayScale) private var displayScale
 
@@ -292,6 +295,7 @@ struct GridHoverOverlay: View {
         let hoveredID = dragController.hoveredID
         let hoveredStep = dragController.hoveredStep
         let draggingID = dragController.draggingID
+        let _ = viewportRelative ? dragController.hoverViewportVersion : 0
         let selectedIDs = library.selectedAssetIDs
         let mode = library.viewMode
         let renderedColumns = library.renderedGridColumns
@@ -322,7 +326,13 @@ struct GridHoverOverlay: View {
                idx < cached.result.frames.count {
                 let items = library.filteredAssets
                 if idx < items.count {
-                    let frame = cached.result.frames[idx]
+                    let rawFrame = cached.result.frames[idx]
+                    let frame = viewportRelative
+                        ? rawFrame.offsetBy(
+                            dx: NativeGridDocumentView.padX,
+                            dy: NativeGridDocumentView.padY - dragController.scrollOffsetY
+                        )
+                        : rawFrame
                     let item = items[idx]
                     let isSelected = selectedIDs.contains(hoveredID)
                     let mosaicRole: Int? = (mode == .mosaic && idx < cached.tileRoles.count)

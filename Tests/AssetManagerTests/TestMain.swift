@@ -6460,12 +6460,67 @@ struct AssetManagerTestMain {
             let hasVisibleDeepCard = gridView.activeTiles.values.contains { tile in
                 tile.frame.maxY >= (jumpY - 20) && tile.frame.minY <= (jumpY - 20 + 700)
             }
+
+            // Responsive scrolling & zero NSHostingView inside scroll documentView (prevents trackpad swipe drops)
+            let responsiveOK = NativeGridNSScrollView.isCompatibleWithResponsiveScrolling
+                && NativeGridClipView.isCompatibleWithResponsiveScrolling
+                && NativeGridDocumentView.isCompatibleWithResponsiveScrolling
+                && GridInteractionOverlay.GridInteractionNSView.isCompatibleWithResponsiveScrolling
+            func hasHostingDescendant(_ view: NSView) -> Bool {
+                if NSStringFromClass(type(of: view)).contains("HostingView") { return true }
+                return view.subviews.contains(where: hasHostingDescendant)
+            }
+            let noHostingInDocOK = !hasHostingDescendant(gridView.documentView)
+
+            // Micro-scroll step gate: small +4pt ticks within band headroom skip redundant tile sync passes
+            let passesBeforeMicro = gridView.tileSyncPassCount
+            for step in 1...5 {
+                let y = jumpY + CGFloat(step * 4)
+                gridView.clipView.bounds.origin = NSPoint(x: 0, y: y)
+                NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: gridView.clipView)
+            }
+            await Task.yield()
+            let microSkipsSyncOK = gridView.tileSyncPassCount == passesBeforeMicro
+
+            // Hysteresis: fast-scrub toggle & direction reversal do not tear down already-mounted visible/nearby tiles
+            let mountedBeforeFastFlip = Set(gridView.activeTiles.keys)
+            let t0 = ProcessInfo.processInfo.systemUptime
+            lib.drag.scrollSpeedGate.noteScroll(offsetY: jumpY, viewportHeight: 700, now: t0)
+            lib.drag.scrollSpeedGate.noteScroll(offsetY: jumpY + 1200, viewportHeight: 700, now: t0 + 0.05)
+            lib.drag.scrollDirection = -1
+            let flipY = jumpY + 60
+            gridView.clipView.bounds.origin = NSPoint(x: 0, y: flipY)
+            NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: gridView.clipView)
+            await Task.yield()
+            let keptCount = mountedBeforeFastFlip.intersection(gridView.activeTiles.keys).count
+            let hysteresisOK = keptCount >= (mountedBeforeFastFlip.count * 4 / 5)
+
+            // Hover clears on user scroll, preserves & bumps version on Mosaic followPicture (`preserveHover: true`)
+            lib.drag.hoveredID = synthetic[10].id
+            gridView.clipView.bounds.origin = NSPoint(x: 0, y: flipY + 10)
+            NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: gridView.clipView)
+            await Task.yield()
+            let scrollClearsHoverOK = lib.drag.hoveredID == nil
+
+            lib.drag.hoveredID = synthetic[10].id
+            let verBefore = lib.drag.hoverViewportVersion
+            _ = gridView.scrollImmediately(toY: flipY + 30, preserveHover: true)
+            let preserveHoverOK = lib.drag.hoveredID == synthetic[10].id && lib.drag.hoverViewportVersion == verBefore + 1
+
+            // Native CALayer drag-slot outlines update cleanly without any NSHostingView
+            lib.drag.sourceFrame = CGRect(x: 10, y: 10, width: 100, height: 100)
+            lib.drag.companionSourceFrames = [CGRect(x: 120, y: 10, width: 100, height: 100)]
+            gridView.syncFromSwiftUI(library: lib, columns: 6)
+            let outlinesOK = (gridView.documentView.dragSlotOutlinesLayer.sublayers?.count ?? 0) == 2
+
             gridView.teardown()
 
             TestRunner.check(
-                hasTopInitially && topBounded && deepBounded && recycledTop && scrollSynced && hasVisibleDeepCard,
-                "NativeGrid recycles tiles across 1,000 items via boundsDidChangeNotification (top=\(topCount), deep=\(deepCount), bounded & zero blank)",
-                "hasTop=\(hasTopInitially) topB=\(topBounded)(\(topCount)) deepB=\(deepBounded)(\(deepCount)) recTop=\(recycledTop) sync=\(scrollSynced) deepCard=\(hasVisibleDeepCard)"
+                hasTopInitially && topBounded && deepBounded && recycledTop && scrollSynced && hasVisibleDeepCard
+                    && responsiveOK && noHostingInDocOK && microSkipsSyncOK && hysteresisOK
+                    && scrollClearsHoverOK && preserveHoverOK && outlinesOK,
+                "NativeGrid recycles tiles, keeps AppKit Responsive Scrolling active (0 NSHostingViews in doc), gates micro-scrolls, preserves hysteresis, and syncs native drag outlines",
+                "hasTop=\(hasTopInitially) topB=\(topBounded)(\(topCount)) deepB=\(deepBounded)(\(deepCount)) recTop=\(recycledTop) sync=\(scrollSynced) deepCard=\(hasVisibleDeepCard) resp=\(responsiveOK) noHost=\(noHostingInDocOK) micro=\(microSkipsSyncOK) hyst=\(hysteresisOK)(\(keptCount)/\(mountedBeforeFastFlip.count)) clrHov=\(scrollClearsHoverOK) keepHov=\(preserveHoverOK) out=\(outlinesOK)"
             )
         }
     }

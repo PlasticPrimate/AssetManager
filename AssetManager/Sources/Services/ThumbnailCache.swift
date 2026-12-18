@@ -276,38 +276,9 @@ actor ThumbnailCache {
         return img
     }
 
-    /// Builds a flat per-`listVersion` array of `StripRef`s off the main thread for hash-free O(1) lookups.
-    nonisolated func resolveStripRefs(for items: [AssetItem]) -> [MicroStripStore.StripRef] {
-        let keys = items.map { cacheKey(for: $0, size: Self.smallTier) }
-        return microStrip.resolveRefs(forKeys: keys)
-    }
-
     /// Returns the retained mapped ASTC v2 slot for `item` (360² opaque / 180² alpha), or `nil` if uncached.
     nonisolated func mappedASTCSlot(for item: AssetItem) -> ASTCStripStore.MappedSlot? {
         astcStrip.mappedSlot(forKey: cacheKey(for: item, size: Self.smallTier))
-    }
-
-    /// Renderer-agnostic `CGImage` lookup returning the sharpest ready image (1,600 -> 560 -> mapped micro strip)
-    /// with zero JPEG decoding on the main thread — ready for both SwiftUI and Step 2 `CALayer.contents`.
-    nonisolated func cachedBestGridCGImage(
-        for item: AssetItem,
-        upTo tier: Int,
-        decodeMicroOnMiss: Bool = false
-    ) -> (cgImage: CGImage, tier: Int)? {
-        var smallKey: String?
-        for size in Self.gridTiers.reversed() where size <= tier {
-            let key = cacheKey(for: item, size: size)
-            if size == Self.smallTier { smallKey = key }
-            if let mem = memoryCache(for: size).object(forKey: key),
-               let cg = mem.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                return (cg, size)
-            }
-        }
-        let resolvedSmallKey = smallKey ?? cacheKey(for: item, size: Self.smallTier)
-        if let micro = cachedMicroCGImage(forSmallKey: resolvedSmallKey, decodeOnMiss: decodeMicroOnMiss) {
-            return (micro, Self.microTier)
-        }
-        return nil
     }
 
     /// Instant RAM / mapped-strip lookup returning the sharpest image currently ready (1,600 -> 560 -> micro strip)

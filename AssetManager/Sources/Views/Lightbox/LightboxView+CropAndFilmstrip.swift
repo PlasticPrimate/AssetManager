@@ -1,5 +1,4 @@
 import AppKit
-import AVKit
 import CoreImage
 import ImageIO
 import SwiftUI

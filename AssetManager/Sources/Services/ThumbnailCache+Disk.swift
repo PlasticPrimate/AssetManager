@@ -171,9 +171,6 @@ extension ThumbnailCache {
             if let slot = MicroStripStore.renderSlot(key: key, from: cg, hasAlpha: keepAlpha) {
                 microStrip.append(slot: slot)
             }
-            if let micro = MicroThumbnailStore.encodeMicro(from: cg, preserveAlpha: keepAlpha) {
-                microStore.save(key: key, data: micro.data)
-            }
         }
     }
 

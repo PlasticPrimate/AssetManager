@@ -25,13 +25,6 @@ final class WindowRegistry {
         }
     }
 
-    var allSessions: [LibraryStore] {
-        _ = registryVersion
-        return entriesByID.values.compactMap { entry in
-            entry.window != nil ? entry.session : nil
-        }
-    }
-
     /// Resolves which window session should receive a menu command.
     /// Returns `nil` whenever a non-library window (panel, sheet, alert, updater) is key.
     var activeSession: LibraryStore? {

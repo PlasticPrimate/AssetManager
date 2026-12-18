@@ -208,7 +208,6 @@ final class LibraryCore {
 
     /// Shared cross-window / inter-folder drag coordinator.
     @ObservationIgnored let dragCoordinator = ActiveDragCoordinator()
-    @ObservationIgnored var onLocalFolderChanges: ((Set<UUID>, [UUID: Set<String>], Bool) -> Void)?
 
     init(catalog: CatalogStore = CatalogStore(), startMonitoring: Bool = true) {
         self.catalog = catalog

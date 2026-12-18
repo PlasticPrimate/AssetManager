@@ -342,17 +342,6 @@ final class PDFPreloadCache {
         lruOrder.removeAll { $0 == assetID }
     }
 
-    func clearAll() {
-        for task in thumbWarmTasks.values { task.cancel() }
-        thumbWarmTasks.removeAll()
-        inFlightLoads.removeAll()
-        entries.removeAll()
-        lruOrder.removeAll()
-        activeReadersByAssetID.removeAll()
-        warmDocumentOwnerByAssetID.removeAll()
-        activeSourceDataByAssetID.removeAll()
-    }
-
     private func store(_ entry: PDFPreloadedEntry) {
         entries[entry.assetID] = entry
         touchLRU(entry.assetID)

@@ -2,10 +2,6 @@ import AppKit
 import Foundation
 
 extension ThumbnailCache {
-    /// Cap for eager background micro-thumbnail bitmap decoding so launching a 50k library never
-    /// saturates CPU cores or evicts the active folder; everything else decodes on demand in ~0.15ms.
-    private nonisolated static let eagerMicroDecodeLimit = 300
-
     /// Updates the rolling SSD-to-RAM prefetch window without cancelling in-flight decodes.
     /// - Always issues `madvise(MADV_WILLNEED)` off-main for upcoming `MicroStripStore` pages.
     /// - During rapid scrollbar scrubbing (`isScrubbingFast == true`), flushes stale queued 560px

@@ -5,7 +5,6 @@ import Observation
 @Observable
 final class DownloadManager {
     var jobs: [DownloadJob] = []
-    var focusURLInputTrigger: Int = 0
 
     // Standalone tool management (zero Homebrew required on MacBook Air)
     var isInstallingTools: Bool = false

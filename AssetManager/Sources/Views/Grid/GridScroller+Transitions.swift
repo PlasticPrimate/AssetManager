@@ -125,7 +125,6 @@ extension GridScroller {
             )
             guard let i = band.first(where: { old[$0].maxY > top }) ?? old.firstIndex(where: { $0.maxY > top }) else { return }
             dragController.resizeAnchor = (items[i].id, (top - old[i].minY) / max(old[i].height, 1))
-            dragController.resizeKeepWidth = 0
         }
         dragController.resizeAnchorClear?.cancel()
         dragController.resizeAnchorClear = Task { @MainActor [dragController] in
@@ -134,7 +133,6 @@ extension GridScroller {
             dragController.resizeAnchor = nil
             dragController.resizeKeepIndices = []
             dragController.resizeKeepUntil = .distantPast
-            dragController.resizeKeepWidth = 0
         }
         guard let anchor = dragController.resizeAnchor,
               let idx = inputs.indexByID[anchor.id] else { return }
@@ -277,7 +275,6 @@ extension GridScroller {
                 }
             }
             dragController.resizeKeepIndices = keepIndices
-            dragController.resizeKeepWidth = toWidth
             dragController.resizeKeepUntil = Date().addingTimeInterval(0.6)
         }
 

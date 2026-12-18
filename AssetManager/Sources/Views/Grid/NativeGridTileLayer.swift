@@ -153,11 +153,6 @@ final class NativeGridNameBarCache {
         }
         return cg
     }
-
-    func removeAll() {
-        cache.removeAll()
-        order.removeAll()
-    }
 }
 
 /// Recycled GPU `CALayer` representing one asset card inside `NativeGridDocumentView`.
@@ -256,7 +251,6 @@ final class NativeGridTileLayer: CALayer {
     var isVideoItem: Bool = false
     var lastLaidOutSize: CGSize = .zero
     var activeSurfaceLease: MetalASTCDecoder.SurfaceLease?
-    var activeCGImage: CGImage?
     var loadTask: Task<Void, Never>?
 
     override init() {
@@ -394,7 +388,6 @@ final class NativeGridTileLayer: CALayer {
     func setDecodedSurface(_ lease: MetalASTCDecoder.SurfaceLease, tier: Int) {
         let previous = activeSurfaceLease
         activeSurfaceLease = lease
-        activeCGImage = nil
         loadedTier = tier
         imageLayer.contents = lease.surface
         imageLayer.contentsRect = Self.aspectFillContentsRect(itemAspect: itemAspectRatio, cardSize: bounds.size)
@@ -406,7 +399,6 @@ final class NativeGridTileLayer: CALayer {
     func setCGImage(_ cg: CGImage, tier: Int) {
         let previous = activeSurfaceLease
         activeSurfaceLease = nil
-        activeCGImage = cg
         loadedTier = tier
         imageLayer.contents = cg
         imageLayer.contentsRect = Self.aspectFillContentsRect(itemAspect: itemAspectRatio, cardSize: bounds.size)
@@ -432,7 +424,6 @@ final class NativeGridTileLayer: CALayer {
 
         let previous = activeSurfaceLease
         activeSurfaceLease = nil
-        activeCGImage = nil
         imageLayer.contents = nil
         placeholderLayer.isHidden = false
         selectedBarLayer.isHidden = true
@@ -452,7 +443,6 @@ final class NativeGridTileLayer: CALayer {
     func showPlaceholder(isVideo: Bool) {
         let previous = activeSurfaceLease
         activeSurfaceLease = nil
-        activeCGImage = nil
         loadedTier = 0
         imageLayer.contents = nil
         placeholderLayer.contents = isVideo ? Self.filmIconCG : Self.photoIconCG

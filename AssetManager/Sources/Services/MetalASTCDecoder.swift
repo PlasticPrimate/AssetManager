@@ -3,7 +3,6 @@ import CoreVideo
 import Foundation
 import IOSurface
 @preconcurrency import Metal
-import QuartzCore
 
 /// Off-main Apple Silicon Metal ASTC-to-`IOSurface` GPU decoder with an immutable per-tile surface pool.
 ///
@@ -92,19 +91,6 @@ final class MetalASTCDecoder: @unchecked Sendable {
         case surface(SurfaceLease)
         case cgImage(CGImage)
 
-        var layerContents: Any {
-            switch self {
-            case .surface(let lease): return lease.surface
-            case .cgImage(let cg): return cg
-            }
-        }
-
-        func releaseAfterTransaction() {
-            if case .surface(let lease) = self {
-                lease.releaseAfterTransaction()
-            }
-        }
-
         func releaseUnattached() {
             if case .surface(let lease) = self {
                 lease.releaseUnattached()
@@ -178,12 +164,6 @@ final class MetalASTCDecoder: @unchecked Sendable {
 
     var isMetalAvailable: Bool {
         device != nil && commandQueue != nil && pipelineState != nil
-    }
-
-    /// Diagnostic counter for offline tests verifying pool reuse & non-overlap.
-    var pooledSurfaceCount: Int {
-        poolLock.lock(); defer { poolLock.unlock() }
-        return freeSurfaces.values.reduce(0) { $0 + $1.count }
     }
 
     init() {

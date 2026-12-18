@@ -119,10 +119,6 @@ extension LibraryStore {
         trashedPaths.contains(item.id)
     }
 
-    func persistTrashedPaths() {
-        catalog.saveTrashedPaths(trashedPaths, snapshots: trashedSnapshotsByPath)
-    }
-
     /// Hide immediately, then stream the full files off the main thread. A pending entry
     /// cannot authorize removal, including after a quit, restore, or second trip to Trash.
     /// When `nasReadOnly` is enabled, network files skip full-file hashing (avoiding multi-GB

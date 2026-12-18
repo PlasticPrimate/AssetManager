@@ -45,10 +45,6 @@ struct PDFOutlineItem: Identifiable {
     let destination: PDFDestination?
 }
 
-private struct UncheckedSendableBox<Value>: @unchecked Sendable {
-    let value: Value
-}
-
 /// Per-page observation-isolated thumbnail slot so background preloading updates ONLY the single
 /// sidebar row whose page just finished rendering (eliminating global `thumbnailRevision` storms).
 @MainActor
@@ -1329,41 +1325,6 @@ final class PDFReaderController {
         let size = Self.rotatedPageSize(for: document?.page(at: pageIndex))
         guard size.width > 1, size.height > 1 else { return 0.77 }
         return max(0.35, min(2.4, size.width / size.height))
-    }
-
-    fileprivate func renderAndCacheThumbnailAsync(for pageIndex: Int, pixelWidth: CGFloat = 300) async -> NSImage? {
-        let key = thumbnailCacheKey(for: pageIndex)
-        if let cached = thumbnailCache.object(forKey: key) { return cached }
-        guard let page = document?.page(at: pageIndex) else { return nil }
-        let rot = ((page.rotation % 360) + 360) % 360
-
-        // Fast 0ms path: reuse image already rendered by the isolated background page cache.
-        if let ready = pageCache?.sidebarImage(pageIndex: pageIndex, rotation: rot) {
-            thumbnailCache.setObject(ready, forKey: key)
-            if !hasRotatedPage, let assetID {
-                (activePreloadCache ?? PDFPreloadCache.shared).storeThumbnail(ready, for: assetID, pageIndex: pageIndex)
-            }
-            return ready
-        }
-
-        // Isolated fallback: never pass a PDFPage from PDFView's live document across threads.
-        let url = documentURL
-        let data = pageCache?.sourceData
-        let expectedID = assetID
-        let rendered = await Task.detached(priority: .utility) { () -> SendableImage? in
-            let workerDoc: PDFDocument? = data.flatMap({ PDFDocument(data: $0) }) ?? url.flatMap({ PDFDocument(url: $0) })
-            guard let workerPage = workerDoc?.page(at: pageIndex) else { return nil }
-            if ((workerPage.rotation % 360) + 360) % 360 != rot {
-                workerPage.rotation = rot
-            }
-            return PDFReaderController.renderPageToWhitePaper(workerPage, maxPixelSize: pixelWidth).map(SendableImage.init)
-        }.value?.nsImage
-        guard let rendered, assetID == expectedID else { return nil }
-        thumbnailCache.setObject(rendered, forKey: key)
-        if !hasRotatedPage, let assetID {
-            (activePreloadCache ?? PDFPreloadCache.shared).storeThumbnail(rendered, for: assetID, pageIndex: pageIndex)
-        }
-        return rendered
     }
 
     /// Computes whole-page fit scale (like Apple Preview) with balanced darkroom breathing room

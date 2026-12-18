@@ -151,24 +151,6 @@ final class MicroThumbnailStore: @unchecked Sendable {
         return (nsImage, encoded)
     }
 
-    /// Fast local-SSD downsample of an existing 560px JPEG/PNG file to 80px using ImageIO DCT scaling (~0.4ms).
-    static func makeMicro(fromLocalPreviewURL url: URL) -> (image: NSImage, data: Data)? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            return nil
-        }
-        let preserveAlpha = url.pathExtension.lowercased() == "png"
-        guard let encoded = encodeCGImage(cg, preserveAlpha: preserveAlpha) else { return nil }
-        let nsImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-        return (nsImage, encoded)
-    }
-
     /// Decodes a stored micro-thumbnail JPEG/PNG blob into a ready-to-draw `NSImage`.
     static func decodeBlob(_ data: Data) -> NSImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),

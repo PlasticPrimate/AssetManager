@@ -136,33 +136,6 @@ final class CatalogStore: @unchecked Sendable {
         queue.sync {}
     }
 
-    /// Runs a full SQLite B-tree `PRAGMA quick_check(1)` off the launch hot path.
-    /// Returns `true` when SQLite reports `"ok"`, or `false` (and reports via `onWriteError`) otherwise.
-    func runIntegrityCheck() -> Bool {
-        queue.sync {
-            guard let db else {
-                reportError("Local catalog database is unavailable")
-                return false
-            }
-            var checkStmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, "PRAGMA quick_check(1);", -1, &checkStmt, nil) == SQLITE_OK else {
-                reportError("Local catalog integrity check failed: \(lastErrorMessage())")
-                return false
-            }
-            defer { sqlite3_finalize(checkStmt) }
-            if sqlite3_step(checkStmt) == SQLITE_ROW,
-               let status = columnString(checkStmt, 0) {
-                if status.lowercased() == "ok" {
-                    return true
-                }
-                reportError("Local catalog database appears corrupted: \(status)")
-                return false
-            }
-            reportError("Local catalog integrity check failed: \(lastErrorMessage())")
-            return false
-        }
-    }
-
     // MARK: - Serialized Asynchronous Writes
 
     func saveRoots(_ roots: [StorageRoot]) {
@@ -266,17 +239,6 @@ final class CatalogStore: @unchecked Sendable {
         }
     }
 
-    func saveFavorites(_ favorites: Set<String>) {
-        let list = Array(favorites)
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.inTransactionLocked {
-                try self.execute("DELETE FROM favorites;")
-                try self.insertFavoritesBatchLocked(list)
-            }
-        }
-    }
-
     func addFavorites(_ paths: [String]) {
         guard !paths.isEmpty else { return }
         queue.async { [weak self] in
@@ -295,21 +257,6 @@ final class CatalogStore: @unchecked Sendable {
                 try self.deletePathsBatchLocked(table: .favorites, paths: paths)
             }
         }
-    }
-
-    func saveTrashedPaths(_ trashedPaths: Set<String>, snapshots: [String: TrashFileSnapshot] = [:]) {
-        let entries: [(String, TrashFileSnapshot?)] = trashedPaths.map { ($0, snapshots[$0]) }
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.inTransactionLocked {
-                try self.execute("DELETE FROM trashed_paths;")
-                try self.insertTrashedPathsBatchLocked(entries)
-            }
-        }
-    }
-
-    func upsertTrashedRecord(_ record: TrashedAssetRecord) {
-        upsertTrashedRecords([record])
     }
 
     func upsertTrashedPath(_ path: String, snapshot: TrashFileSnapshot?) {
@@ -370,16 +317,6 @@ final class CatalogStore: @unchecked Sendable {
             guard let self else { return }
             self.inTransactionLocked {
                 try self.deletePathsBatchLocked(table: .assetColors, paths: paths)
-            }
-        }
-    }
-
-    func replaceAssetColors(_ colors: [String: UInt32]) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.inTransactionLocked {
-                try self.execute("DELETE FROM asset_colors;")
-                try self.upsertAssetColorsBatchLocked(colors)
             }
         }
     }

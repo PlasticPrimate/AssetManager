@@ -291,11 +291,6 @@ final class MicroStripStore: @unchecked Sendable {
         }
     }
 
-    /// Blocks until startup open/index load completes (used by launch migration & tests).
-    func waitUntilReady() {
-        writerQueue.sync { _ = isOpen }
-    }
-
     /// Async-friendly wait for startup index load.
     func ready() async {
         await withCheckedContinuation { cont in
@@ -314,17 +309,6 @@ final class MicroStripStore: @unchecked Sendable {
 
     func contains(key: String) -> Bool {
         ref(forKey: key).isValid
-    }
-
-    /// Builds a flat `[StripRef]` array aligned to `keys` off the main thread for hash-free O(1) lookups.
-    func resolveRefs(forKeys keys: [String]) -> [StripRef] {
-        readLock.lock(); defer { readLock.unlock() }
-        var out: [StripRef] = []
-        out.reserveCapacity(keys.count)
-        for key in keys {
-            out.append(refsByKey[key] ?? .empty)
-        }
-        return out
     }
 
     /// Wraps the mapped 16 KB slot in a zero-copy `CGImage` (~2–5 µs) retaining its `MappedChunk`.
@@ -416,13 +400,6 @@ final class MicroStripStore: @unchecked Sendable {
         guard !slots.isEmpty else { return 0 }
         return writerQueue.sync { [self] in
             appendBatchLocked(slots)
-        }
-    }
-
-    func appendBatch(_ slots: [RenderedSlot]) {
-        guard !slots.isEmpty else { return }
-        writerQueue.async { [self] in
-            _ = appendBatchLocked(slots)
         }
     }
 

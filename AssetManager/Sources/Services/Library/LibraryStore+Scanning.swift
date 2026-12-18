@@ -573,22 +573,6 @@ extension LibraryStore {
         )
     }
 
-    func computeFreshMerge(
-        scannedAssets: [AssetItem],
-        expectedGenerations: [UUID: Int]
-    ) -> (acceptedRootIDs: Set<UUID>, freshAssets: [AssetItem], merged: [AssetItem]) {
-        let liveRootIDs = Set(roots.map(\.id))
-        let accepted = acceptedRootIDs(for: expectedGenerations, liveRootIDs: liveRootIDs)
-        let res = Self.computeFreshMergeAndDelta(
-            scannedAssets: scannedAssets,
-            previousAssets: allAssets,
-            liveRootIDs: liveRootIDs,
-            acceptedRootIDs: accepted,
-            includeDelta: false
-        )
-        return (res.acceptedRootIDs, res.freshAssets, res.merged)
-    }
-
     /// Makes the small copy of every picture that doesn't have one saved yet, in the background, so
     /// browsing is instant afterwards (what Photos and Lightroom do on import). Runs again after each scan;
     /// pictures that already have a copy are skipped, so each copy is only ever made once.

@@ -418,10 +418,6 @@ final class ASTCStripStore: @unchecked Sendable {
         }
     }
 
-    func waitUntilReady() {
-        writerQueue.sync { _ = isOpen }
-    }
-
     func ready() async {
         await withCheckedContinuation { cont in
             writerQueue.async { cont.resume() }
@@ -437,14 +433,6 @@ final class ASTCStripStore: @unchecked Sendable {
 
     func contains(key: String) -> Bool {
         ref(forKey: key).isValid
-    }
-
-    func resolveRefs(forKeys keys: [String]) -> [StripRef] {
-        readLock.lock(); defer { readLock.unlock() }
-        var out: [StripRef] = []
-        out.reserveCapacity(keys.count)
-        for key in keys { out.append(refsByKey[key] ?? .empty) }
-        return out
     }
 
     /// Returns a retained `MappedSlot` for off-main Metal upload (zero copies, safe lifetime).

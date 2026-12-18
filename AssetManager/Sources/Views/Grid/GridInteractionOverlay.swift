@@ -1,6 +1,5 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// Single AppKit interaction view covering the whole grid (replaces 150–250 per-card NSViews,
 /// tracking areas, and context menus with ONE NSView hit-testing against the cached layout frames).

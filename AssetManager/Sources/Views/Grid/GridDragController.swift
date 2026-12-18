@@ -99,7 +99,6 @@ final class GridDragController {
     /// uses `GridMotion.dragSettle` (400ms CSS ease, zero overshoot) so the diagonal lift tilt straightens
     /// seamlessly all the way into touchdown instead of snapping straight mid-air.
     static let reorderMotion = Animation.spring(response: 0.34, dampingFraction: 0.88)
-    static var settleAnimation: Animation { GridMotion.dragSettle }
     /// When the real tile reappears under the carried copy if animation completion hasn't already fired.
     static let settleDuration: Double = 0.52
 
@@ -248,7 +247,6 @@ final class GridDragController {
     /// contentSize / contentOffset passes during maximize or full screen can never black out the grid.
     @ObservationIgnored var resizeKeepIndices: Set<Int> = []
     @ObservationIgnored var resizeKeepUntil: Date = .distantPast
-    @ObservationIgnored var resizeKeepWidth: CGFloat = 0
 
     /// Shared 1-slot live-width layout cache between `keepTopCard` and `AssetGalleryLayout` so
     /// Mosaic/Justified never compute all N frames twice on the same window-resize frame.

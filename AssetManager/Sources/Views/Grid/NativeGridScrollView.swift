@@ -254,10 +254,6 @@ final class NativeGridContainerNSView: NSView {
     nonisolated(unsafe) var resizeAnchorClearWorkItem: DispatchWorkItem?
     private nonisolated(unsafe) var scrollObservers: [NSObjectProtocol] = []
 
-    /// Diagnostic readouts for offline tests.
-    var activeTileCount: Int { activeTiles.count }
-    var spareTileCount: Int { sparePool.count }
-
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true

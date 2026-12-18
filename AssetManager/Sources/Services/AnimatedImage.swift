@@ -572,8 +572,6 @@ final class AnimatedHoverController {
         if frame != nil { frame = nil }
     }
 
-    var isPlaying: Bool { playingID != nil && clock.isRunning }
-
     private func cancelPending() {
         pendingTask?.cancel()
         pendingTask = nil

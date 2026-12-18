@@ -7,6 +7,7 @@ The Figma source is at https://www.figma.com/design/ma6nSyZ6tA7BBXMHOi1scX. It d
 - **Hairlines, not shadows.** Structure comes from 1px borders, never from heavy shadows or cards nested in cards.
 - **One of everything.** There's one full-page Download Center instead of stacked popovers, one icon to switch layouts and one size slider.
 - **The window is one surface.** The title bar is hidden, and a 48pt top bar holds the traffic lights.
+- **One shell for every file type.** New formats (PDFs, vectors, video, audio, fonts, etc.) adapt the existing 48pt top bar, sidebar, and Studio Dark chrome instead of spawning separate viewer windows, floating toolbars, or mismatched sub-apps.
 
 ## Colors (`StudioTheme.swift`)
 

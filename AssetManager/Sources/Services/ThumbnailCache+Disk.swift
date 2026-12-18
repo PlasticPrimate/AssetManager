@@ -165,6 +165,9 @@ extension ThumbnailCache {
         }
 
         if saveMicro {
+            if let astcSlot = ASTCStripStore.encodeSlot(key: key, from: cg, hasAlpha: keepAlpha) {
+                astcStrip.append(slot: astcSlot)
+            }
             if let slot = MicroStripStore.renderSlot(key: key, from: cg, hasAlpha: keepAlpha) {
                 microStrip.append(slot: slot)
             }

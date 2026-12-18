@@ -82,6 +82,35 @@ struct AssetGalleryLayout: Layout {
             let y = cw * s.invSumAbove + spacing * CGFloat(s.countAbove)
             return CGRect(x: x, y: y, width: cw, height: cw * s.invRatio)
         }
+
+        /// Queries each Masonry column independently via binary search so uneven remembered columns
+        /// (not globally Y-sorted by index) always return the exact overlapping indices at `containerWidth`.
+        func indicesInBand(low: CGFloat, high: CGFloat, containerWidth: CGFloat) -> [Int] {
+            guard !slots.isEmpty, high >= low, containerWidth.isFinite, containerWidth > 0 else { return [] }
+            let cw = colWidth(for: containerWidth)
+            var out: [Int] = []
+            out.reserveCapacity(128)
+            for colList in columnIndices where !colList.isEmpty {
+                var lo = 0, hi = colList.count
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    let s = slots[colList[mid]]
+                    let maxY = cw * (s.invSumAbove + s.invRatio) + spacing * CGFloat(s.countAbove)
+                    if maxY < low { lo = mid + 1 } else { hi = mid }
+                }
+                var pos = lo
+                while pos < colList.count {
+                    let idx = colList[pos]
+                    let s = slots[idx]
+                    let minY = cw * s.invSumAbove + spacing * CGFloat(s.countAbove)
+                    if minY > high { break }
+                    out.append(idx)
+                    pos += 1
+                }
+            }
+            out.sort()
+            return out
+        }
     }
 
     /// Returns all item indices whose frame overlaps `[low, high]` (sorted ascending) in O(1)/O(log N)
@@ -296,43 +325,22 @@ struct AssetGalleryLayout: Layout {
             return (settledFrames[i0].minY, settledFrames[i1].maxY)
         }
         if mode == .masonry, let plan = masonryPlan, plan.slots.count == count, liveWidth.isFinite, liveWidth > 40 {
-            var lo = 0, hi = count - 1
-            while lo < hi {
-                let mid = (lo + hi) / 2
-                if plan.frame(at: mid, containerWidth: liveWidth).maxY < liveTop {
-                    lo = mid + 1
-                } else {
-                    hi = mid
-                }
-            }
-            let topIdx = lo
-            lo = topIdx; hi = count - 1
-            while lo < hi {
-                let mid = (lo + hi + 1) / 2
-                if plan.frame(at: mid, containerWidth: liveWidth).minY > liveBot {
-                    hi = mid - 1
-                } else {
-                    lo = mid
-                }
-            }
-            let botIdx = lo
-            let slack = colCount * 2
-            let scanStart = max(0, topIdx - slack)
-            let scanEnd = min(count - 1, botIdx + slack)
-            var minSettled = CGFloat.infinity
-            var maxSettled: CGFloat = 0
-            for k in scanStart...scanEnd {
-                let lf = plan.frame(at: k, containerWidth: liveWidth)
-                if lf.maxY >= liveTop && lf.minY <= liveBot {
+            let indices = plan.indicesInBand(low: liveTop, high: liveBot, containerWidth: liveWidth)
+            if !indices.isEmpty {
+                var minSettled = CGFloat.infinity
+                var maxSettled: CGFloat = 0
+                for k in indices where k >= 0 && k < count {
                     let sf = settledFrames[k]
                     if sf.minY < minSettled { minSettled = sf.minY }
                     if sf.maxY > maxSettled { maxSettled = sf.maxY }
                 }
+                if minSettled.isFinite && maxSettled >= minSettled {
+                    return (minSettled, maxSettled)
+                }
             }
-            if minSettled.isFinite && maxSettled >= minSettled {
-                return (minSettled, maxSettled)
-            }
-            return (settledFrames[topIdx].minY, settledFrames[botIdx].maxY)
+            // If viewport is past the bottom of all columns, clamp to the bottom-most settled range.
+            let last = settledFrames[count - 1]
+            return (last.minY, last.maxY)
         }
         if mode == .mosaic, let plan = mosaicPlan, plan.itemCount == count, liveWidth.isFinite, liveWidth > 40 {
             let indices = plan.indicesInBand(low: liveTop, high: liveBot, containerWidth: liveWidth)

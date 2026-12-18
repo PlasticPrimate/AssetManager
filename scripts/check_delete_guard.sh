@@ -6,7 +6,7 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
-ALLOWLIST='^(AssetManager/Sources/Services/CacheSettings\.swift|AssetManager/Sources/Services/ThumbnailCache\+Disk\.swift|AssetManager/Sources/Services/MicroThumbnailStore\.swift|AssetManager/Sources/Services/MicroStripStore\+Storage\.swift|AssetManager/Sources/Services/DownloadManager\.swift|AssetManager/Sources/Services/Library/LibraryStore\+Trash\.swift)$'
+ALLOWLIST='^(AssetManager/Sources/Services/CacheSettings\.swift|AssetManager/Sources/Services/ThumbnailCache\+Disk\.swift|AssetManager/Sources/Services/MicroThumbnailStore\.swift|AssetManager/Sources/Services/MicroStripStore\+Storage\.swift|AssetManager/Sources/Services/ASTCStripStore\+Storage\.swift|AssetManager/Sources/Services/DownloadManager\.swift|AssetManager/Sources/Services/Library/LibraryStore\+Trash\.swift)$'
 
 bad=0
 while IFS= read -r file; do

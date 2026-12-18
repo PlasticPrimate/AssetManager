@@ -79,10 +79,13 @@ extension GridDragController {
         let next = min(maxScrollOffsetY, max(0, scrollOffsetY + edgeVelocity * dt))
         guard abs(next - scrollOffsetY) > 0.01 else { return }
         let moved = next - scrollOffsetY
+        let oldOriginY = layoutOrigin.y
         scrollOffsetY = next
         scrollToY?(next)
-        // The grid moved under a still pointer: keep the drop target current.
-        updateDrop(at: CGPoint(x: p.x - layoutOrigin.x, y: p.y - layoutOrigin.y + moved))
+        // Native NSScrollView updates `layoutOrigin` synchronously inside `scrollToY`; SwiftUI updates
+        // it a frame later, so only compensate with `+ moved` when `layoutOrigin` hasn't moved yet.
+        let pendingDelta = abs(layoutOrigin.y - oldOriginY) > 0.01 ? 0 : moved
+        updateDrop(at: CGPoint(x: p.x - layoutOrigin.x, y: p.y - layoutOrigin.y + pendingDelta))
     }
 
     func beginDrag(

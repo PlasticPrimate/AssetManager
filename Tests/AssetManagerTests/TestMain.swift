@@ -1,6 +1,7 @@
 import AppKit
 import CoreText
 import IOSurface
+import Metal
 import PDFKit
 import SwiftUI
 import Foundation
@@ -6137,6 +6138,265 @@ struct AssetManagerTestMain {
                 geometryOK && roundTripOK && flockReadOnlyOK && compactOK && clearOK && fstatGuardOK && gentleOK && fastOK && settledOK,
                 "MicroStripStore enforces 16KB aligned-row bounds, Display P3/alpha round-trip, ref-counted mmap survival across compact/clear, flock read-only, fstat truncation safety, and ScrollSpeedGate",
                 "geom=\(geometryOK) rt=\(roundTripOK) flock=\(flockReadOnlyOK) compact=\(compactOK) clear=\(clearOK) fstat=\(fstatGuardOK) gate=\(gentleOK)/\(fastOK)/\(settledOK)"
+            )
+        }
+
+        // 47. ASTCStripStore v2 (32KB ASTC 8x8 opaque / 4x4 alpha), MetalASTCDecoder orientation/P3/alpha/pool safety,
+        //     and Step 2 NativeGrid + Masonry uneven-column live-resize regression
+        do {
+            // 1. ASTC slot geometry across extreme shapes (never overflows 32 KB, never upscales past source)
+            let astcShapes: [(Int, Int)] = [
+                (560, 560), (560, 420), (560, 373), (560, 315), (315, 560),
+                (1000, 1), (1, 1000), (85, 48), (48, 85), (1, 1), (120, 90)
+            ]
+            var astcGeomOK = true
+            for (sw, sh) in astcShapes {
+                for alpha in [false, true] {
+                    let g = ASTCStripStore.slotGeometry(sourceWidth: sw, sourceHeight: sh, hasAlpha: alpha)
+                    let maxEdge = alpha ? ASTCStripStore.maxEdgeAlpha : ASTCStripStore.maxEdgeOpaque
+                    if g.width < 1 || g.height < 1 || g.width > min(sw, maxEdge) || g.height > min(sh, maxEdge)
+                        || g.byteCount <= 0 || g.byteCount > ASTCStripStore.slotBytes
+                        || g.is4x4 != alpha {
+                        astcGeomOK = false
+                    }
+                }
+            }
+            // Verify opaque 560x560 reaches ~360x360 and alpha 560x560 reaches ~180x180 (4x4).
+            let gSqOpaque = ASTCStripStore.slotGeometry(sourceWidth: 560, sourceHeight: 560, hasAlpha: false)
+            let gSqAlpha = ASTCStripStore.slotGeometry(sourceWidth: 560, sourceHeight: 560, hasAlpha: true)
+            astcGeomOK = astcGeomOK && gSqOpaque.width >= 352 && !gSqOpaque.is4x4 && gSqAlpha.width >= 176 && gSqAlpha.is4x4
+
+            // 2. Two-color orientation (RED TOP, GREEN BOTTOM) + P3 + 50% alpha through BOTH Metal & CPU
+            let tmpASTC = FileManager.default.temporaryDirectory
+                .appendingPathComponent("AssetManagerASTCTest_\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: tmpASTC, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpASTC) }
+
+            let p3 = CGColorSpace(name: CGColorSpace.displayP3)!
+            // Create a 240x240 opaque image: TOP half vivid Display P3 RED, BOTTOM half vivid Display P3 GREEN.
+            // (In CGContext bottom-left coordinates: y in [120..240] is TOP, y in [0..120] is BOTTOM.)
+            let orientCtx = CGContext(
+                data: nil, width: 240, height: 240, bitsPerComponent: 8, bytesPerRow: 240 * 4,
+                space: p3, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            )!
+            orientCtx.setFillColor(CGColor(colorSpace: p3, components: [0.0, 0.95, 0.0, 1.0])!)
+            orientCtx.fill(CGRect(x: 0, y: 0, width: 240, height: 120)) // bottom = green
+            orientCtx.setFillColor(CGColor(colorSpace: p3, components: [1.0, 0.0, 0.0, 1.0])!)
+            orientCtx.fill(CGRect(x: 0, y: 120, width: 240, height: 120)) // top = red
+            let orientCG = orientCtx.makeImage()!
+
+            // Transparent sticker test: LEFT half clear (alpha=0), RIGHT half 50% P3 green.
+            let alphaCtx = CGContext(
+                data: nil, width: 160, height: 160, bitsPerComponent: 8, bytesPerRow: 160 * 4,
+                space: p3, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            )!
+            alphaCtx.clear(CGRect(x: 0, y: 0, width: 160, height: 160))
+            alphaCtx.setFillColor(CGColor(colorSpace: p3, components: [0.0, 0.9, 0.0, 0.5])!)
+            alphaCtx.fill(CGRect(x: 80, y: 0, width: 80, height: 160))
+            let alphaCG = alphaCtx.makeImage()!
+
+            // Ensure v1 MicroStrip/ folder is completely untouched by v2 ASTCStripStore (`MicroStrip2/`).
+            let v1Store = MicroStripStore(cacheDirectory: tmpASTC, synchronousOpen: true)
+            let v1Slot = MicroStripStore.renderSlot(key: "v1_only", from: orientCG, hasAlpha: false)!
+            _ = v1Store.appendBatchSync([v1Slot])
+
+            let astcStore = ASTCStripStore(cacheDirectory: tmpASTC, synchronousOpen: true)
+            let encOrient = ASTCStripStore.encodeSlot(key: "k_orient", from: orientCG, hasAlpha: false)
+            let encAlpha = ASTCStripStore.encodeSlot(key: "k_alpha", from: alphaCG, hasAlpha: true)
+            let encOK = (encOrient != nil && encAlpha != nil && !encOrient!.geometry.is4x4 && encAlpha!.geometry.is4x4)
+            let appended = astcStore.appendBatchSync([encOrient, encAlpha].compactMap { $0 })
+            let isolationOK = appended == 2 && v1Store.contains(key: "v1_only") && !astcStore.contains(key: "v1_only")
+
+            // Verify Metal GPU decode (top-left origin: y=30 is TOP=RED, y=210 is BOTTOM=GREEN) + pool non-reuse!
+            var metalOrientOK = true
+            var metalAlphaOK = true
+            var poolNonReuseOK = true
+            if MetalASTCDecoder.shared.isMetalAvailable,
+               let slotOrient = astcStore.mappedSlot(forKey: "k_orient"),
+               let slotAlpha = astcStore.mappedSlot(forKey: "k_alpha") {
+                if let lease1 = MetalASTCDecoder.shared.decodeSingleSyncForTest(slot: slotOrient) {
+                    var topPx = [UInt8](repeating: 0, count: 4)
+                    var botPx = [UInt8](repeating: 0, count: 4)
+                    lease1.texture.getBytes(&topPx, bytesPerRow: lease1.width * 4, from: MTLRegionMake2D(lease1.width / 2, lease1.height / 4, 1, 1), mipmapLevel: 0)
+                    lease1.texture.getBytes(&botPx, bytesPerRow: lease1.width * 4, from: MTLRegionMake2D(lease1.width / 2, (lease1.height * 3) / 4, 1, 1), mipmapLevel: 0)
+                    // BGRA layout: top must be RED (R=topPx[2] > 230, G=topPx[1] < 20), bottom must be GREEN (G=botPx[1] > 210, R=botPx[2] < 20)
+                    metalOrientOK = topPx[2] > 230 && topPx[1] < 25 && botPx[1] > 210 && botPx[2] < 25
+
+                    // Hold lease1 attached (plus ghost retain) and decode again — MUST return a distinct IOSurface!
+                    lease1.retainAttachment()
+                    if let lease2 = MetalASTCDecoder.shared.decodeSingleSyncForTest(slot: slotOrient) {
+                        poolNonReuseOK = (lease1.surface !== lease2.surface)
+                        lease2.releaseUnattached()
+                    } else {
+                        poolNonReuseOK = false
+                    }
+                    lease1.releaseAfterTransaction()
+                    lease1.releaseAfterTransaction()
+                } else {
+                    metalOrientOK = false
+                }
+
+                if let alphaLease = MetalASTCDecoder.shared.decodeSingleSyncForTest(slot: slotAlpha) {
+                    var clearPx = [UInt8](repeating: 255, count: 4)
+                    var halfPx = [UInt8](repeating: 0, count: 4)
+                    alphaLease.texture.getBytes(&clearPx, bytesPerRow: alphaLease.width * 4, from: MTLRegionMake2D(alphaLease.width / 4, alphaLease.height / 2, 1, 1), mipmapLevel: 0)
+                    alphaLease.texture.getBytes(&halfPx, bytesPerRow: alphaLease.width * 4, from: MTLRegionMake2D((alphaLease.width * 3) / 4, alphaLease.height / 2, 1, 1), mipmapLevel: 0)
+                    // Clear half must have alpha == 0 (zero 4x4 bleed); right half must have ~50% premultiplied green (G~115, A~128)
+                    metalAlphaOK = clearPx[3] == 0 && halfPx[3] >= 118 && halfPx[3] <= 138 && halfPx[1] >= 100 && halfPx[1] <= 130
+                    alphaLease.releaseUnattached()
+                } else {
+                    metalAlphaOK = false
+                }
+            }
+
+            // Verify corrected CPU fallback readback matches orientation, P3 red, and 50% alpha!
+            var cpuReadbackOK = false
+            if let slotOrient = astcStore.mappedSlot(forKey: "k_orient"),
+               let slotAlpha = astcStore.mappedSlot(forKey: "k_alpha"),
+               let cpuOrient = ASTCStripStore.decodeCGImageCPU(from: slotOrient),
+               let cpuAlpha = ASTCStripStore.decodeCGImageCPU(from: slotAlpha) {
+                func samplePixel(_ img: CGImage, fx: CGFloat, fyFromTop: CGFloat) -> [UInt8] {
+                    let w = img.width, h = img.height
+                    var buf = [UInt8](repeating: 0, count: w * h * 4)
+                    let c = CGContext(
+                        data: &buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                        space: p3, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+                    )!
+                    c.setBlendMode(.copy)
+                    c.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+                    // In a bottom-left CGContext buffer, row 0 in memory is the TOP of the image.
+                    let x = max(0, min(w - 1, Int(CGFloat(w) * fx)))
+                    let y = max(0, min(h - 1, Int(CGFloat(h) * fyFromTop)))
+                    let off = (y * w + x) * 4
+                    return Array(buf[off ..< off + 4])
+                }
+                let cpuTop = samplePixel(cpuOrient, fx: 0.5, fyFromTop: 0.25)
+                let cpuBot = samplePixel(cpuOrient, fx: 0.5, fyFromTop: 0.75)
+                let cpuClear = samplePixel(cpuAlpha, fx: 0.25, fyFromTop: 0.5)
+                let cpuHalf = samplePixel(cpuAlpha, fx: 0.75, fyFromTop: 0.5)
+                cpuReadbackOK = cpuTop[2] > 230 && cpuTop[1] < 25
+                    && cpuBot[1] > 210 && cpuBot[2] < 25
+                    && cpuClear[3] == 0
+                    && cpuHalf[3] >= 115 && cpuHalf[3] <= 140 && cpuHalf[1] >= 100 && cpuHalf[1] <= 135
+            }
+
+            // 3. Masonry uneven-column live-resize per-column binary search regression
+            let unevenCount = 120
+            var unevenRatios: [CGFloat] = []
+            var unevenHints: [Int] = []
+            for i in 0..<unevenCount {
+                // Force column 0 to hold super tall items and column 1 to hold tiny wide items -> globally unsorted Y!
+                if i % 2 == 0 {
+                    unevenRatios.append(0.4)
+                    unevenHints.append(0)
+                } else {
+                    unevenRatios.append(2.5)
+                    unevenHints.append(1)
+                }
+            }
+            let settledMasonry = AssetGalleryLayout.computeMasonryWithPlan(
+                containerWidth: 900, columns: 2, spacing: 14,
+                aspectRatios: unevenRatios, columnHints: unevenHints, count: unevenCount
+            )
+            let liveW: CGFloat = 1350
+            let liveBand = settledMasonry.plan.indicesInBand(low: 4000, high: 5200, containerWidth: liveW)
+            var bruteBand: [Int] = []
+            for i in 0..<unevenCount {
+                let f = settledMasonry.plan.frame(at: i, containerWidth: liveW)
+                if f.maxY >= 4000 && f.minY <= 5200 { bruteBand.append(i) }
+            }
+            let settledBand = AssetGalleryLayout.settledVisibleBand(
+                liveOffsetY: 4020, viewportHeight: 1200, liveWidth: liveW,
+                liveHeight: settledMasonry.plan.totalHeight(for: liveW),
+                settledFrames: settledMasonry.result.frames,
+                settledHeight: settledMasonry.result.totalHeight,
+                mode: .masonry, columns: 2, spacing: 14,
+                masonryPlan: settledMasonry.plan, liveFrames: nil
+            )
+            let masonryResizeOK = liveBand == bruteBand && !liveBand.isEmpty && settledBand.visTop <= settledBand.visBot
+
+            // 4. NativeGrid aspectFillContentsRect + spring curve math parity
+            let wideInSq = NativeGridTileLayer.aspectFillContentsRect(itemAspect: 2.0, cardSize: CGSize(width: 100, height: 100))
+            let tallInSq = NativeGridTileLayer.aspectFillContentsRect(itemAspect: 0.5, cardSize: CGSize(width: 100, height: 100))
+            let cropOK = abs(wideInSq.minX - 0.25) < 0.001 && abs(wideInSq.width - 0.5) < 0.001
+                && abs(tallInSq.minY - 0.25) < 0.001 && abs(tallInSq.height - 0.5) < 0.001
+            let crit = NativeGridMotionCurves.springConstants(response: 0.34, dampingFraction: 1.0)
+            let springParityOK = abs(crit.damping * crit.damping - 4.0 * crit.stiffness) < 0.05
+
+            TestRunner.check(
+                astcGeomOK && encOK && isolationOK && metalOrientOK && metalAlphaOK && poolNonReuseOK && cpuReadbackOK && masonryResizeOK && cropOK && springParityOK,
+                "ASTCStripStore v2 (360² 8x8 / 180² 4x4), Metal GPU orientation/P3/alpha/pool safety, CPU readback, Masonry uneven-column resize, and NativeGrid crop/spring math all pass",
+                "geom=\(astcGeomOK) enc=\(encOK) iso=\(isolationOK) mOrient=\(metalOrientOK) mAlpha=\(metalAlphaOK) pool=\(poolNonReuseOK) cpu=\(cpuReadbackOK) masonry=\(masonryResizeOK) crop=\(cropOK) spring=\(springParityOK)"
+            )
+        }
+
+        // 48. NativeGrid scroll math, reveal already-visible, bottom clamping, top-0 stability, and off-main isFlipped
+        do {
+            // 1. Off-main isFlipped (multi-item drag crash regression)
+            let docView = NativeGridDocumentView(frame: NSRect(x: 0, y: 0, width: 600, height: 2000))
+            let flippedOffMain: Bool = await Task.detached {
+                docView.isFlipped
+            }.value
+
+            // 2. revealTarget: already-visible returns nil; below/above scroll minimally
+            let visibleCard = CGRect(x: 0, y: 200, width: 150, height: 150) // with padY=20 -> 220..370 inside 0..800
+            let revVisibleNil = NativeGridScrollMath.revealTarget(
+                cardFrame: visibleCard, padY: 20, currentScrollY: 0, viewportHeight: 800, maxScrollY: 5000
+            ) == nil
+            let belowCard = CGRect(x: 0, y: 900, width: 150, height: 150) // 920..1070 -> target = 1070+14-800 = 284
+            let revBelow = NativeGridScrollMath.revealTarget(
+                cardFrame: belowCard, padY: 20, currentScrollY: 0, viewportHeight: 800, maxScrollY: 5000
+            )
+            let revBelowOK = abs((revBelow ?? -1) - 284) < 0.5
+            let aboveCard = CGRect(x: 0, y: 100, width: 150, height: 150) // 120..270 -> target = 120-14 = 106
+            let revAbove = NativeGridScrollMath.revealTarget(
+                cardFrame: aboveCard, padY: 20, currentScrollY: 600, viewportHeight: 800, maxScrollY: 5000
+            )
+            let revAboveOK = abs((revAbove ?? -1) - 106) < 0.5
+
+            // 3. crossfadeAnchorAndScroll: top stays 0, mid-screen preserves screen offset, bottom clamps cleanly
+            let ratios = [CGFloat](repeating: 1.0, count: 80)
+            let old4 = AssetGalleryLayout.computeFrames(containerWidth: 900, columns: 4, spacing: 14, mode: .uniform, aspectRatios: ratios, count: 80)
+            let new6 = AssetGalleryLayout.computeFrames(containerWidth: 900, columns: 6, spacing: 14, mode: .uniform, aspectRatios: ratios, count: 80)
+            let atTop = NativeGridScrollMath.crossfadeAnchorAndScroll(
+                oldFrames: old4.frames, newFrames: new6.frames, oldScrollY: 0,
+                oldTotalHeight: old4.totalHeight, newTotalHeight: new6.totalHeight,
+                padY: 20, viewportHeight: 700, mode: .uniform, oldColumns: 4, oldMasonryPlan: nil
+            )
+            let topStaysZeroOK = atTop.newScroll == 0
+
+            let atMid = NativeGridScrollMath.crossfadeAnchorAndScroll(
+                oldFrames: old4.frames, newFrames: new6.frames, oldScrollY: 600,
+                oldTotalHeight: old4.totalHeight, newTotalHeight: new6.totalHeight,
+                padY: 20, viewportHeight: 700, mode: .uniform, oldColumns: 4, oldMasonryPlan: nil
+            )
+            let oldAnchorScreenY = old4.frames[atMid.anchorIndex].minY - atMid.oldScroll
+            let newAnchorScreenY = new6.frames[atMid.anchorIndex].minY - atMid.newScroll
+            let midOffsetPreservedOK = abs(oldAnchorScreenY - newAnchorScreenY) < 0.5
+
+            let new6Max = max(0, new6.totalHeight + 40 - 700)
+            let atBot = NativeGridScrollMath.crossfadeAnchorAndScroll(
+                oldFrames: old4.frames, newFrames: new6.frames, oldScrollY: old4.totalHeight,
+                oldTotalHeight: old4.totalHeight, newTotalHeight: new6.totalHeight,
+                padY: 20, viewportHeight: 700, mode: .uniform, oldColumns: 4, oldMasonryPlan: nil
+            )
+            let botClampedOK = atBot.newScroll >= 0 && atBot.newScroll <= new6Max + 0.01
+
+            // 4. modeSwitchScroll: top stays 0 (no 20pt jump), bottom clamps cleanly
+            let modeTop = NativeGridScrollMath.modeSwitchScroll(
+                oldAnchorFrame: old4.frames[0], newAnchorFrame: new6.frames[0],
+                oldScrollY: 0, newTotalHeight: new6.totalHeight, padY: 20, viewportHeight: 700
+            )
+            let modeBot = NativeGridScrollMath.modeSwitchScroll(
+                oldAnchorFrame: old4.frames[79], newAnchorFrame: new6.frames[79],
+                oldScrollY: old4.totalHeight, newTotalHeight: new6.totalHeight, padY: 20, viewportHeight: 700
+            )
+            let modeMathOK = modeTop == 0 && modeBot <= new6Max + 0.01
+
+            TestRunner.check(
+                flippedOffMain && revVisibleNil && revBelowOK && revAboveOK && topStaysZeroOK && midOffsetPreservedOK && botClampedOK && modeMathOK,
+                "NativeGrid off-main isFlipped, minimal reveal (nil when visible), top-0/mid-offset/bottom-clamped crossfade & mode-switch math all pass",
+                "flip=\(flippedOffMain) revVis=\(revVisibleNil) revBel=\(revBelowOK) revAbv=\(revAboveOK) top0=\(topStaysZeroOK) mid=\(midOffsetPreservedOK) bot=\(botClampedOK) mode=\(modeMathOK)"
             )
         }
     }

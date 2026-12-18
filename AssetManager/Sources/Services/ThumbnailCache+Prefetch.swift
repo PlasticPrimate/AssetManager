@@ -24,14 +24,25 @@ extension ThumbnailCache {
 
             // Hint macOS VM to page in upcoming strip slots off the main thread (cheap, zero JPEG decode).
             var stripRefsToWarm: [MicroStripStore.StripRef] = []
+            var astcRefsToWarm: [ASTCStripStore.StripRef] = []
             stripRefsToWarm.reserveCapacity(visible.count + ahead.count)
+            astcRefsToWarm.reserveCapacity(visible.count + ahead.count)
             for item in visible {
-                let r = microStrip.ref(forKey: cacheKey(for: item, size: tier))
+                let k = cacheKey(for: item, size: tier)
+                let r = microStrip.ref(forKey: k)
                 if r.isValid { stripRefsToWarm.append(r) }
+                let ar = astcStrip.ref(forKey: k)
+                if ar.isValid { astcRefsToWarm.append(ar) }
             }
             for item in ahead {
-                let r = microStrip.ref(forKey: cacheKey(for: item, size: tier))
+                let k = cacheKey(for: item, size: tier)
+                let r = microStrip.ref(forKey: k)
                 if r.isValid { stripRefsToWarm.append(r) }
+                let ar = astcStrip.ref(forKey: k)
+                if ar.isValid { astcRefsToWarm.append(ar) }
+            }
+            if !astcRefsToWarm.isEmpty {
+                astcStrip.adviseWillNeed(refs: astcRefsToWarm)
             }
             if !stripRefsToWarm.isEmpty {
                 microStrip.adviseWillNeed(refs: stripRefsToWarm)
@@ -122,7 +133,13 @@ extension ThumbnailCache {
     nonisolated func warmMicroThumbnails(for items: [AssetItem]) async {
         guard !items.isEmpty else { return }
         await microStrip.ready()
+        await astcStrip.ready()
         await microInitialLoadTask.value
+        guard !Task.isCancelled else { return }
+
+        // Prioritize populating the v2 ASTC GPU strip strictly from local 560px SSD files first
+        // (never 80px legacy blobs, zero NAS traffic) so the native GPU grid is crisp immediately.
+        await warmASTCStrip(for: items)
         guard !Task.isCancelled else { return }
 
         let smallTier = Self.smallTier
@@ -270,6 +287,86 @@ extension ThumbnailCache {
             microBlobs.removeAll()
             microMemoryCache.removeAll()
             _ = microStrip.compactIfNeededSync()
+        }
+    }
+
+    /// Backfills missing items into the v2 `ASTCStripStore` (`MicroStrip2/`) strictly from local
+    /// 560px SSD files (ZERO NAS reads, NEVER downscales/upscales legacy 80px blobs).
+    /// Items without a local 560px file stay unpopulated until their 560px preview is generated.
+    nonisolated func warmASTCStrip(for items: [AssetItem]) async {
+        guard ASTCStripStore.isASTCEncoderAvailable, !items.isEmpty else { return }
+        await astcStrip.ready()
+        guard !Task.isCancelled else { return }
+
+        let smallTier = Self.smallTier
+        var seen = Set<String>()
+        seen.reserveCapacity(items.count)
+        var missingKeys: [String] = []
+        missingKeys.reserveCapacity(items.count)
+        for item in items {
+            let key = cacheKey(for: item, size: smallTier)
+            if astcStrip.contains(key: key) { continue }
+            if seen.insert(key).inserted {
+                missingKeys.append(key)
+            }
+        }
+        guard !missingKeys.isEmpty else {
+            _ = astcStrip.compactIfNeededSync()
+            return
+        }
+
+        let existingFiles = savedDiskFilenames()
+        var localSources: [(key: String, url: URL)] = []
+        localSources.reserveCapacity(missingKeys.count)
+        for key in missingKeys {
+            let jpgName = "\(Self.cacheFilePrefix)\(key).jpg"
+            if existingFiles.contains(jpgName) {
+                localSources.append((key, diskCacheDir.appendingPathComponent(jpgName)))
+            } else {
+                let pngName = "\(Self.cacheFilePrefix)\(key).png"
+                if existingFiles.contains(pngName) {
+                    localSources.append((key, diskCacheDir.appendingPathComponent(pngName)))
+                }
+            }
+        }
+        guard !localSources.isEmpty else { return }
+
+        let sources = localSources
+        await withTaskGroup(of: ASTCStripStore.EncodedSlot?.self) { group in
+            var next = 0
+            let concurrency = min(6, sources.count)
+            var pending: [ASTCStripStore.EncodedSlot] = []
+            pending.reserveCapacity(80)
+
+            for _ in 0..<concurrency {
+                let src = sources[next]; next += 1
+                group.addTask {
+                    ASTCStripStore.encodeSlot(key: src.key, fromLocal560URL: src.url)
+                }
+            }
+            while let encoded = await group.next() {
+                if let slot = encoded {
+                    pending.append(slot)
+                    if pending.count >= 80 {
+                        astcStrip.appendBatchSync(pending)
+                        pending.removeAll(keepingCapacity: true)
+                    }
+                }
+                if Task.isCancelled { group.cancelAll(); break }
+                if next < sources.count {
+                    let src = sources[next]; next += 1
+                    group.addTask {
+                        ASTCStripStore.encodeSlot(key: src.key, fromLocal560URL: src.url)
+                    }
+                }
+            }
+            if !pending.isEmpty {
+                astcStrip.appendBatchSync(pending)
+            }
+        }
+
+        if !Task.isCancelled {
+            _ = astcStrip.compactIfNeededSync()
         }
     }
 }

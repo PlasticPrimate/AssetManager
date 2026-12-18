@@ -70,6 +70,7 @@ actor ThumbnailCache {
     nonisolated let smallDiskQueue = DiskDecodeQueue(maxConcurrent: 10)
     private nonisolated let largeDiskQueue = DiskDecodeQueue(maxConcurrent: 4)
     nonisolated let diskCacheDir: URL
+    nonisolated let astcStrip: ASTCStripStore
     nonisolated let microStore: MicroThumbnailStore
     nonisolated let microInitialLoadTask: Task<Void, Never>
     nonisolated let paletteCache = SendablePaletteCache(countLimit: 500)
@@ -137,10 +138,12 @@ actor ThumbnailCache {
             paletteCache.removeAll()
             cacheKeyMemo.removeAll()
             clearTouchedViewerKeys()
+            MetalASTCDecoder.shared.trimPool(aggressive: true)
         } else if event.contains(.warning) {
             largeMemoryCache.removeAll()
             smallMemoryCache.removeAll()
             microMemoryCache.trim(to: 0.5)
+            MetalASTCDecoder.shared.trimPool(aggressive: false)
         }
     }
 
@@ -158,15 +161,18 @@ actor ThumbnailCache {
         diskCacheDir = appCacheDir.appendingPathComponent("Thumbnails", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskCacheDir, withIntermediateDirectories: true)
         microStrip = MicroStripStore(cacheDirectory: appCacheDir)
+        astcStrip = ASTCStripStore(cacheDirectory: appCacheDir)
         microStore = MicroThumbnailStore(cacheDirectory: appCacheDir)
 
-        // Wait for the lightweight `MicroStripStore` SQLite index (~5ms, 0 MB dirty pixel RAM).
-        // Only eagerly load legacy compressed blobs if the strip hasn't been populated yet (first upgrade launch).
+        // Wait for both lightweight strip SQLite indices (~5ms, 0 MB dirty pixel RAM).
+        // Only eagerly load legacy compressed blobs if v1 strip hasn't been populated yet.
         let strip = microStrip
+        let astc = astcStrip
         let store = microStore
         let blobIndex = microBlobs
         microInitialLoadTask = Task.detached(priority: .userInitiated) {
             await strip.ready()
+            await astc.ready()
             if strip.liveCount == 0 {
                 blobIndex.merge(store.readAllBlobs())
             }
@@ -274,6 +280,11 @@ actor ThumbnailCache {
     nonisolated func resolveStripRefs(for items: [AssetItem]) -> [MicroStripStore.StripRef] {
         let keys = items.map { cacheKey(for: $0, size: Self.smallTier) }
         return microStrip.resolveRefs(forKeys: keys)
+    }
+
+    /// Returns the retained mapped ASTC v2 slot for `item` (360² opaque / 180² alpha), or `nil` if uncached.
+    nonisolated func mappedASTCSlot(for item: AssetItem) -> ASTCStripStore.MappedSlot? {
+        astcStrip.mappedSlot(forKey: cacheKey(for: item, size: Self.smallTier))
     }
 
     /// Renderer-agnostic `CGImage` lookup returning the sharpest ready image (1,600 -> 560 -> mapped micro strip)

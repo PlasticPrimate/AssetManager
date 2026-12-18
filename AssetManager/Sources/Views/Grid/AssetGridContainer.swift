@@ -23,7 +23,17 @@ struct AssetGridContainer: View {
             } else {
                 let liftingOut = library.selection == .trash && library.isRestoringAllTrash
                 let lift = Self.trashLift(liftingOut: liftingOut, reduceMotion: reduceMotion)
-                GridScroller(library: library, columns: renderedColumns)
+                Group {
+                    if NativeGridFeature.isEnabled {
+                        NativeGridScroller(
+                            library: library,
+                            columns: renderedColumns,
+                            crossWindowDropAction: $crossWindowDropAction
+                        )
+                    } else {
+                        GridScroller(library: library, columns: renderedColumns)
+                    }
+                }
                 .background(StudioTheme.bgCanvas)
                 .overlay(alignment: .top) {
                     PreviewPrepBar(library: library)

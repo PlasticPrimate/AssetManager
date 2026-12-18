@@ -1107,12 +1107,13 @@ private struct LiftedTile: View {
     let layerOrigin: CGPoint
     let layerSize: CGSize
     let isSidebarVisible: Bool
-    @ViewState private var raised = false
+    @ViewState private var pickupProgress: CGFloat = 0
     @ViewState private var gatherProgress: CGFloat = 0
     @ViewState private var gatherSettled = false
     @ViewState private var gatherSettleTask: Task<Void, Never>?
     @ViewState private var sidebarEngaged = false
     @ViewState private var sidebarProgress: CGFloat = 0
+    @ViewState private var settleProgress: CGFloat = 0
 
     var body: some View {
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -1143,19 +1144,24 @@ private struct LiftedTile: View {
             pointer: pointer,
             start: start,
             settling: settling,
-            raised: raised,
             gatherProgress: gatherProgress,
             gatherSettled: gatherSettled,
             reduceMotion: reduceMotion,
-            sidebarProgress: sidebarProgress
+            pickupProgress: pickupProgress,
+            sidebarProgress: sidebarProgress,
+            settleProgress: settleProgress
         )
         .onAppear {
             if reduceMotion {
-                raised = true
+                pickupProgress = 1
                 gatherProgress = 1
                 gatherSettled = true
             } else {
-                withAnimation(GridMotion.dragPickup) { raised = true }
+                if let anim = GridMotion.dragPickup {
+                    withAnimation(anim) { pickupProgress = 1 }
+                } else {
+                    pickupProgress = 1
+                }
                 withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) { gatherProgress = 1 }
                 gatherSettleTask?.cancel()
                 gatherSettleTask = Task { @MainActor in
@@ -1170,8 +1176,9 @@ private struct LiftedTile: View {
             gatherSettleTask = nil
         }
         .onChange(of: targetSidebarEngaged) { _, engaged in
+            guard !settling else { return }
             sidebarEngaged = engaged
-            if settling || reduceMotion {
+            if reduceMotion {
                 sidebarProgress = engaged ? 1 : 0
             } else if let anim = GridMotion.sidebarShrink {
                 withAnimation(anim) {
@@ -1182,24 +1189,32 @@ private struct LiftedTile: View {
             }
         }
         .onChange(of: settling) { _, isSettling in
-            if isSettling {
-                gatherSettleTask?.cancel()
-                gatherSettleTask = nil
-                gatherSettled = false
-                sidebarEngaged = false
-                sidebarProgress = 0
-                if reduceMotion {
+            guard isSettling else { return }
+            gatherSettleTask?.cancel()
+            gatherSettleTask = nil
+            gatherSettled = false
+            sidebarEngaged = false
+            let token = controller.settleToken
+            if reduceMotion {
+                settleProgress = 1
+                gatherProgress = 0
+                controller.finishSettleIfCurrent(token: token)
+            } else {
+                withAnimation(GridMotion.dragSettle, completionCriteria: .removed) {
+                    settleProgress = 1
                     gatherProgress = 0
-                } else {
-                    withAnimation(GridDragController.settleAnimation) { gatherProgress = 0 }
+                } completion: {
+                    controller.finishSettleIfCurrent(token: token)
                 }
             }
         }
     }
 }
 
-/// Inner animatable body that interpolates ONLY `sidebarProgress` (0...1) with a calm critically
-/// damped spring while keeping `pointer` un-animated for zero-lag 1:1 mouse tracking.
+/// Inner animatable body that explicitly interpolates all three card-level animations
+/// (`pickupProgress`, `sidebarProgress`, `settleProgress`) while keeping `pointer` un-animated
+/// for zero-lag 1:1 mouse tracking and guaranteeing position, size, tilt, scale, shadow, and
+/// selection ring always converge on the exact same landing frame.
 private struct LiftedTileBody: View, Animatable {
     let controller: GridDragController
     let layerOrigin: CGPoint
@@ -1207,57 +1222,87 @@ private struct LiftedTileBody: View, Animatable {
     let pointer: CGPoint
     let start: CGPoint
     let settling: Bool
-    let raised: Bool
     let gatherProgress: CGFloat
     let gatherSettled: Bool
     let reduceMotion: Bool
+    var pickupProgress: CGFloat
     var sidebarProgress: CGFloat
+    var settleProgress: CGFloat
 
-    nonisolated var animatableData: CGFloat {
-        get { sidebarProgress }
-        set { sidebarProgress = newValue }
+    nonisolated var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
+        get { AnimatablePair(pickupProgress, AnimatablePair(sidebarProgress, settleProgress)) }
+        set {
+            pickupProgress = newValue.first
+            sidebarProgress = newValue.second.first
+            settleProgress = newValue.second.second
+        }
     }
 
     var body: some View {
-        let clampedSidebar: CGFloat = settling ? 0 : min(1, max(0, sidebarProgress))
-        let _ = (controller.liveSidebarProgress = clampedSidebar)
-        let layout = SidebarDragGeometry.resolve(
-            pointer: pointer,
-            start: start,
-            layerSize: layerSize,
-            liftSize: controller.liftSize,
-            compactSize: controller.compactSize,
-            grabAnchor: controller.liftGrabAnchor,
-            sidebarProgress: clampedSidebar
-        )
-        let s: CGFloat = settling ? 0 : layout.sidebarProgress
-        let p: CGFloat = settling ? 0 : layout.fileProgress
-        let effectStrength: CGFloat = settling ? 0 : layout.effectStrength
-        let size = controller.settleTarget?.size ?? layout.rect.size
-        let anchor = settling ? controller.liftGrabAnchor : layout.anchor
-        let localLeadOrigin = controller.settleTarget.map {
-            CGPoint(x: $0.minX - layerOrigin.x, y: $0.minY - layerOrigin.y)
-        } ?? layout.rect.origin
-        let lifted = raised && !settling
+        let clampedSettle: CGFloat = min(1, max(0, settleProgress))
+        let state: DragVisualState = {
+            if settling, let target = controller.settleTarget {
+                let startState = controller.settleStartState ?? {
+                    let layout = SidebarDragGeometry.resolve(
+                        pointer: pointer,
+                        start: start,
+                        layerSize: layerSize,
+                        liftSize: controller.liftSize,
+                        compactSize: controller.compactSize,
+                        grabAnchor: controller.liftGrabAnchor,
+                        sidebarProgress: min(1, max(0, sidebarProgress))
+                    )
+                    return SidebarDragGeometry.visualState(
+                        layout: layout,
+                        layerOrigin: layerOrigin,
+                        pickupProgress: pickupProgress,
+                        reduceMotion: reduceMotion
+                    )
+                }()
+                return DragSettleGeometry.interpolate(from: startState, to: target, progress: clampedSettle)
+            } else {
+                let layout = SidebarDragGeometry.resolve(
+                    pointer: pointer,
+                    start: start,
+                    layerSize: layerSize,
+                    liftSize: controller.liftSize,
+                    compactSize: controller.compactSize,
+                    grabAnchor: controller.liftGrabAnchor,
+                    sidebarProgress: min(1, max(0, sidebarProgress))
+                )
+                let live = SidebarDragGeometry.visualState(
+                    layout: layout,
+                    layerOrigin: layerOrigin,
+                    pickupProgress: pickupProgress,
+                    reduceMotion: reduceMotion
+                )
+                controller.liveSidebarProgress = live.sidebarProgress
+                controller.liveVisualState = live
+                return live
+            }
+        }()
+
+        let s = state.sidebarProgress
+        let p = state.fileProgress
+        let effectStrength = state.effectStrength
+        let size = state.rect.size
+        let localLeadOrigin = CGPoint(x: state.rect.minX - layerOrigin.x, y: state.rect.minY - layerOrigin.y)
         let companions = controller.liftedCompanions
         let leadStackOrigin = settling
             ? CGPoint(
-                x: (controller.settleStartOrigin?.x ?? (localLeadOrigin.x + layerOrigin.x)) - layerOrigin.x,
-                y: (controller.settleStartOrigin?.y ?? (localLeadOrigin.y + layerOrigin.y)) - layerOrigin.y
+                x: (controller.settleStartOrigin?.x ?? state.rect.minX) - layerOrigin.x,
+                y: (controller.settleStartOrigin?.y ?? state.rect.minY) - layerOrigin.y
             )
             : localLeadOrigin
         let badgeT = min(1, max(0, gatherProgress))
-        let cornerRadius = settling ? StudioTheme.radiusCard : layout.cornerRadius
+        let cornerRadius = state.cornerRadius
+        let selectionRingOpacity: Double = (settling && controller.leadWasSelected)
+            ? Double(min(1, max(0, (clampedSettle - 0.35) / 0.65)))
+            : 0
 
         let skipTucked = gatherSettled && gatherProgress >= 0.999 && !settling
         let renderedCompanions = companions.enumerated().reversed().filter { !(skipTucked && $0.element.tucksUnderDeck) }
         let fanSpecs = DragStackFanSpec.cards
-
-        let borderAlpha = 0.10 + 0.25 * Double(max(p, s))
-        let borderWidth: CGFloat = 1.0 + 0.5 * s + 1.0 * p
-        let shadowAlpha = lifted ? (0.45 * (1 - p) * (1 - s) + 0.30 * s) : 0.0
-        let shadowRadius: CGFloat = lifted ? (22 * (1 - s) + 6 * s) : 4
-        let shadowY: CGFloat = lifted ? (14 * (1 - s) + 3 * s) : 2
 
         ZStack(alignment: .topLeading) {
             ForEach(renderedCompanions, id: \.element.id) { idx, comp in
@@ -1270,8 +1315,8 @@ private struct LiftedTileBody: View, Animatable {
                 let baseOffsetX = comp.stackOffset.width * (1 - p)
                 let baseOffsetY = comp.stackOffset.height * (1 - p)
                 let fanSpec: DragStackFanSpec? = idx < fanSpecs.count ? fanSpecs[idx] : nil
-                let tokenOffsetX = (fanSpec?.dx ?? 0) * layout.tokenScale
-                let tokenOffsetY = -(fanSpec?.dyAppKit ?? 0) * layout.tokenScale
+                let tokenOffsetX = (fanSpec?.dx ?? 0) * state.tokenScale
+                let tokenOffsetY = -(fanSpec?.dyAppKit ?? 0) * state.tokenScale
                 let offsetX = baseOffsetX + (tokenOffsetX - baseOffsetX) * s
                 let offsetY = baseOffsetY + (tokenOffsetY - baseOffsetY) * s
                 let targetRect = CGRect(
@@ -1316,7 +1361,11 @@ private struct LiftedTileBody: View, Animatable {
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius)
-                    .stroke(Color.white.opacity(borderAlpha), lineWidth: borderWidth)
+                    .stroke(Color.white.opacity(state.borderAlpha), lineWidth: state.borderWidth)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .stroke(StudioTheme.accentFocus.opacity(selectionRingOpacity), lineWidth: 2)
             )
             .overlay(alignment: .topTrailing) {
                 if controller.draggedAssetIDs.count > 1 {
@@ -1335,10 +1384,11 @@ private struct LiftedTileBody: View, Animatable {
                         .opacity(badgeOpacity)
                 }
             }
-            .shadow(color: .black.opacity(shadowAlpha), radius: shadowRadius, y: shadowY)
-            .rotationEffect(.degrees(lifted && !reduceMotion ? 1.5 * Double(effectStrength) : 0))
-            .scaleEffect(lifted && !reduceMotion ? 1 + 0.04 * effectStrength : 1, anchor: anchor)
+            .shadow(color: .black.opacity(state.shadowAlpha), radius: state.shadowRadius, y: state.shadowY)
+            .rotationEffect(.degrees(state.rotationDegrees))
+            .scaleEffect(state.liftScale, anchor: state.liftAnchor)
             .offset(x: localLeadOrigin.x, y: localLeadOrigin.y)
+            .transaction { $0.animation = nil }
         }
         // Outside the window macOS shows the file preview; by then this copy is the same size and spot.
         .opacity(controller.isOutsideWindow ? 0 : 1)

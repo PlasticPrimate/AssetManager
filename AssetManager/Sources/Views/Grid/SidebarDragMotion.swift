@@ -185,6 +185,94 @@ enum SidebarDragGeometry {
             height: compactCanvasSize.height
         )
     }
+
+    /// Evaluates the full lifted lead-card visual state in global coordinates for a live drag frame.
+    static func visualState(
+        layout: Layout,
+        layerOrigin: CGPoint,
+        pickupProgress: CGFloat,
+        reduceMotion: Bool
+    ) -> DragVisualState {
+        let lift = min(1, max(0, pickupProgress))
+        let s = layout.sidebarProgress
+        let p = layout.fileProgress
+        let eff = layout.effectStrength
+        return DragVisualState(
+            rect: layout.rect.offsetBy(dx: layerOrigin.x, dy: layerOrigin.y),
+            cornerRadius: layout.cornerRadius,
+            rotationDegrees: reduceMotion ? 0 : 1.5 * Double(eff * lift),
+            liftScale: reduceMotion ? 1.0 : 1.0 + 0.04 * eff * lift,
+            liftAnchor: layout.anchor,
+            shadowAlpha: (0.45 * Double(1 - p) * Double(1 - s) + 0.30 * Double(s)) * Double(lift),
+            shadowRadius: 4 + ((22 * (1 - s) + 6 * s) - 4) * lift,
+            shadowY: 2 + ((14 * (1 - s) + 3 * s) - 2) * lift,
+            borderAlpha: 0.10 + 0.25 * Double(max(p, s)),
+            borderWidth: 1.0 + 0.5 * s + 1.0 * p,
+            sidebarProgress: s,
+            fileProgress: p,
+            effectStrength: eff,
+            tokenScale: layout.tokenScale
+        )
+    }
+}
+
+/// Complete visual state of the lifted lead card in global coordinates.
+/// Captured on every drag frame so releasing into a board settle starts pixel-for-pixel from
+/// the live on-screen transform (even mid-sidebar-bloom or mid-pickup) and interpolates every
+/// property from one unified `settleProgress` (`0...1`).
+struct DragVisualState: Equatable, Sendable {
+    var rect: CGRect
+    var cornerRadius: CGFloat
+    var rotationDegrees: Double
+    var liftScale: CGFloat
+    var liftAnchor: UnitPoint
+    var shadowAlpha: Double
+    var shadowRadius: CGFloat
+    var shadowY: CGFloat
+    var borderAlpha: Double
+    var borderWidth: CGFloat
+    var sidebarProgress: CGFloat
+    var fileProgress: CGFloat
+    var effectStrength: CGFloat
+    var tokenScale: CGFloat
+}
+
+enum DragSettleGeometry {
+    /// Pure interpolation of every lead-card visual property across `progress` (`0...1`) so
+    /// position, size, tilt, lift scale, shadow, corner radius, and border all reach the exact
+    /// resting grid tile state on the same frame with zero mid-air snap or handoff pop.
+    static func interpolate(
+        from start: DragVisualState,
+        to targetRect: CGRect,
+        progress rawProgress: CGFloat
+    ) -> DragVisualState {
+        let t = min(1, max(0, rawProgress))
+        let td = Double(t)
+        func lerp(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * t }
+        func lerpd(_ a: Double, _ b: Double) -> Double { a + (b - a) * td }
+
+        return DragVisualState(
+            rect: CGRect(
+                x: lerp(start.rect.minX, targetRect.minX),
+                y: lerp(start.rect.minY, targetRect.minY),
+                width: max(1, lerp(start.rect.width, targetRect.width)),
+                height: max(1, lerp(start.rect.height, targetRect.height))
+            ),
+            cornerRadius: lerp(start.cornerRadius, StudioTheme.radiusCard),
+            rotationDegrees: lerpd(start.rotationDegrees, 0),
+            liftScale: lerp(start.liftScale, 1.0),
+            liftAnchor: start.liftAnchor,
+            shadowAlpha: lerpd(start.shadowAlpha, 0.0),
+            shadowRadius: lerp(start.shadowRadius, 0.0),
+            shadowY: lerp(start.shadowY, 0.0),
+            borderAlpha: lerpd(start.borderAlpha, 0.06),
+            borderWidth: lerp(start.borderWidth, 1.0),
+            sidebarProgress: lerp(start.sidebarProgress, 0.0),
+            fileProgress: lerp(start.fileProgress, 0.0),
+            effectStrength: lerp(start.effectStrength, 0.0),
+            tokenScale: start.tokenScale
+        )
+    }
 }
 
 /// Distinguishes a drop that actually added/moved items from an accepted no-op drop (`newCount == 0`).

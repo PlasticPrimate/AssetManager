@@ -73,6 +73,12 @@ final class GridDragController {
     /// Live interpolated sidebar-shrink progress (`0...1`) written per frame by `LiftedTileBody`
     /// so mid-shrink sidebar drops and window exits match the exact on-screen card size.
     @ObservationIgnored var liveSidebarProgress: CGFloat = 0
+    /// Live lifted lead-card visual state in global coordinates, updated per frame during drag.
+    @ObservationIgnored var liveVisualState: DragVisualState?
+    /// Snapshot locked at release so `LiftedTileBody` interpolates every settle property cleanly.
+    @ObservationIgnored var settleStartState: DragVisualState?
+    /// Whether the dragged lead card is selected so its resting focus ring can fade in on touchdown.
+    @ObservationIgnored var leadWasSelected: Bool = false
 
     /// The small "file" preview used outside the window. Shared by the system drag image and the lifted
     /// tile, so the tile can shrink to exactly this before handing over.
@@ -94,8 +100,8 @@ final class GridDragController {
     /// seamlessly all the way into touchdown instead of snapping straight mid-air.
     static let reorderMotion = Animation.spring(response: 0.34, dampingFraction: 0.88)
     static var settleAnimation: Animation { GridMotion.dragSettle }
-    /// When the real tile reappears under the carried copy (after `GridMotion.dragSettleDuration` finishes).
-    static let settleDuration: Double = 0.46
+    /// When the real tile reappears under the carried copy if animation completion hasn't already fired.
+    static let settleDuration: Double = 0.52
 
     var snapshotIDs: [String] = []
     var snapshotRatios: [CGFloat] = []

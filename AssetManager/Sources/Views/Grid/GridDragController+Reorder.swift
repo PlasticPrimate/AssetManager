@@ -170,6 +170,7 @@ extension GridDragController {
         }
         liftedCompanions = companions
         companionSourceFrames = companions.map(\.homeLayoutFrame)
+        leadWasSelected = library.selectedAssetIDs.contains(itemID)
 
         beginDragResolved(
             itemID: itemID,
@@ -312,6 +313,8 @@ extension GridDragController {
         settleClip = nil
         isOutsideWindow = false
         liveSidebarProgress = 0
+        liveVisualState = nil
+        settleStartState = nil
         dragDelta = .zero
         liftSize = frames[idx].size
         liftImage = image
@@ -432,12 +435,37 @@ extension GridDragController {
 
     enum SettleClip { case none, grid, gridTopAndBottom }
 
+    func finishSettleIfCurrent(token: UUID) {
+        guard settleToken == token, draggingID != nil else { return }
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) { endDrag() }
+    }
+
     private func settle(into layoutFrame: CGRect, clip: SettleClip) {
         stopEdgeScrolling()
-        settleStartOrigin = CGPoint(
+        let fallbackOrigin = CGPoint(
             x: liftStartOrigin.x + dragDelta.width,
             y: liftStartOrigin.y + dragDelta.height
         )
+        let capturedStart = liveVisualState ?? DragVisualState(
+            rect: CGRect(origin: fallbackOrigin, size: liftSize == .zero ? layoutFrame.size : liftSize),
+            cornerRadius: StudioTheme.radiusCard,
+            rotationDegrees: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 1.5,
+            liftScale: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1.0 : 1.04,
+            liftAnchor: liftGrabAnchor,
+            shadowAlpha: 0.45,
+            shadowRadius: 22,
+            shadowY: 14,
+            borderAlpha: 0.10,
+            borderWidth: 1.0,
+            sidebarProgress: liveSidebarProgress,
+            fileProgress: 0,
+            effectStrength: 1.0,
+            tokenScale: SidebarDragGeometry.tokenMetrics(for: compactSize).scale
+        )
+        settleStartState = capturedStart
+        settleStartOrigin = capturedStart.rect.origin
         sourceFrame = nil
         companionSourceFrames = []
         landingFrame = nil
@@ -458,15 +486,13 @@ extension GridDragController {
             settleClip = CGRect(x: gridViewport.minX - 10_000, y: gridViewport.minY,
                                 width: gridViewport.width + 20_000, height: gridViewport.height)
         }
-        withAnimation(Self.settleAnimation) {
-            settleTarget = target
-        }
+        // `LiftedTile` observes `settleTarget != nil` and drives a single explicit `settleProgress`
+        // (0 -> 1) inside `LiftedTileBody: Animatable` so position, size, tilt, scale, shadow, and
+        // selection ring all converge onto the resting tile on the exact same frame.
+        settleTarget = target
         let token = settleToken
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleDuration) { [weak self] in
-            guard let self, self.settleToken == token else { return }
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) { self.endDrag() }
+            self?.finishSettleIfCurrent(token: token)
         }
     }
 
@@ -699,6 +725,9 @@ extension GridDragController {
         settleClip = nil
         isOutsideWindow = false
         liveSidebarProgress = 0
+        liveVisualState = nil
+        settleStartState = nil
+        leadWasSelected = false
         dragDelta = .zero
         draggingID = nil
         draggedAssetIDs = []

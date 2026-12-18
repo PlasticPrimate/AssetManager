@@ -5927,14 +5927,40 @@ struct AssetManagerTestMain {
             let forbiddenReceipt = DropReceiptKind.classify(.forbidden())
             let receiptOK = (addedReceipt == .added) && (alreadyReceipt == .alreadyPresent) && (forbiddenReceipt == nil)
 
-            // 6. Settle handoff duration always exceeds the board-return ease curve so touchdown never clips mid-straighten
+            // 6. Settle handoff duration always exceeds the board-return ease curve and DragSettleGeometry
+            // interpolates every property (position, size, tilt, scale, shadow, corner radius) smoothly from
+            // the live mid-bloom or full-lift snapshot all the way down to the exact resting tile at t == 1.
             let settleWindowOK = GridDragController.settleDuration > GridMotion.dragSettleDuration
                 && GridMotion.dragSettleDuration >= 0.38
+            let midBloomLayout = SidebarDragGeometry.resolve(
+                pointer: CGPoint(x: edge + 40, y: 360),
+                start: start, layerSize: layerSize, liftSize: liftSize, compactSize: compactSize,
+                grabAnchor: grab, sidebarProgress: 0.4
+            )
+            let startVisual = SidebarDragGeometry.visualState(
+                layout: midBloomLayout,
+                layerOrigin: CGPoint(x: 10, y: 20),
+                pickupProgress: 1.0,
+                reduceMotion: false
+            )
+            let targetSlot = CGRect(x: 280, y: 120, width: liftSize.width, height: liftSize.height)
+            let at0 = DragSettleGeometry.interpolate(from: startVisual, to: targetSlot, progress: 0.0)
+            let atMid = DragSettleGeometry.interpolate(from: startVisual, to: targetSlot, progress: 0.5)
+            let atEnd = DragSettleGeometry.interpolate(from: startVisual, to: targetSlot, progress: 1.0)
+            let settleInterpOK = at0 == startVisual
+                && abs(atMid.rotationDegrees - startVisual.rotationDegrees * 0.5) < 0.0001
+                && abs(atMid.liftScale - (1.0 + (startVisual.liftScale - 1.0) * 0.5)) < 0.0001
+                && atMid.shadowAlpha > 0 && atMid.shadowAlpha < startVisual.shadowAlpha
+                && atEnd.rect == targetSlot
+                && abs(atEnd.rotationDegrees) < 0.0001
+                && abs(atEnd.liftScale - 1.0) < 0.0001
+                && abs(atEnd.shadowAlpha) < 0.0001
+                && abs(atEnd.cornerRadius - StudioTheme.radiusCard) < 0.0001
 
             TestRunner.check(
-                boundaryOK && outerOK && innerOK && monotonic && exitMatchOK && gridExitOK && receiptOK && settleWindowOK,
-                "Sidebar drag boundary trigger (8pt hysteresis), spring progress, left-edge handoff, drop receipts, and board-settle timing hold",
-                "boundary=\(boundaryOK) outer=\(outerOK) inner=\(innerOK) mono=\(monotonic) exit=\(exitMatchOK) gridExit=\(gridExitOK) receipt=\(receiptOK) settle=\(settleWindowOK)"
+                boundaryOK && outerOK && innerOK && monotonic && exitMatchOK && gridExitOK && receiptOK && settleWindowOK && settleInterpOK,
+                "Sidebar drag boundary trigger (8pt hysteresis), spring progress, left-edge handoff, drop receipts, and unified Animatable settle interpolation hold",
+                "boundary=\(boundaryOK) outer=\(outerOK) inner=\(innerOK) mono=\(monotonic) exit=\(exitMatchOK) gridExit=\(gridExitOK) receipt=\(receiptOK) settle=\(settleWindowOK) interp=\(settleInterpOK)"
             )
         }
     }

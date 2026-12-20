@@ -6550,6 +6550,38 @@ struct AssetManagerTestMain {
                 String(format: "NativeGrid 60-frame continuous swipe stays within frame budget (%.1fms, %d/60 sync passes, max %d tiles, 0 hosting views in scrollView)", swipeElapsedMs, swipePasses, maxTilesDuringSwipe),
                 String(format: "noHostSV=%@ passes=%d maxTiles=%d elapsed=%.1fms", "\(noHostingInScrollViewOK)", swipePasses, maxTilesDuringSwipe, swipeElapsedMs)
             )
+
+            // 50. Folder switch applies saved column count synchronously on Frame 1 (no stale-column crossfade)
+            var crossfadeTriggered = false
+            lib.drag.crossfadeColumns = { _, _, change in
+                crossfadeTriggered = true
+                change()
+            }
+            let folderA = URL(fileURLWithPath: "/tmp/synth_grid/PDF")
+            let folderB = URL(fileURLWithPath: "/tmp/synth_grid/LaurenBacall")
+            lib.selection = .folder(folderA, rootID: rootID)
+            lib.gridSizeStep = 6 // 9 - 6 = 3 columns (distinct from default 5 so it persists)
+            lib.renderedGridColumns = lib.gridColumnCount
+            lib.selection = .folder(folderB, rootID: rootID)
+            lib.gridSizeStep = 4 // 9 - 4 = 5 columns
+            lib.renderedGridColumns = lib.gridColumnCount
+
+            // Now switch PDF (3 cols) -> Lauren Bacall (5 cols)
+            crossfadeTriggered = false
+            lib.selection = .folder(folderA, rootID: rootID)
+            let onFolderAOK = lib.gridColumnCount == 3 && lib.renderedGridColumns == 3 && !crossfadeTriggered
+            lib.selection = .folder(folderB, rootID: rootID)
+            let onFolderBOK = lib.gridColumnCount == 5 && lib.renderedGridColumns == 5 && !crossfadeTriggered
+
+            // Same-folder slider change still defers renderedGridColumns until ColumnCommitObserver commits
+            lib.gridSizeStep = 6 // 9 - 6 = 3 columns
+            let sameFolderDefersOK = lib.gridColumnCount == 3 && lib.renderedGridColumns == 5
+
+            TestRunner.check(
+                onFolderAOK && onFolderBOK && sameFolderDefersOK,
+                "Folder switch updates renderedGridColumns synchronously on Frame 1 (no stale-column crossfade) while same-folder slider drags stay isolated",
+                "folderA=\(onFolderAOK) folderB=\(onFolderBOK) sliderDefers=\(sameFolderDefersOK) crossfade=\(crossfadeTriggered)"
+            )
         }
     }
 }

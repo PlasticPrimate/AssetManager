@@ -439,6 +439,7 @@ final class LibraryStore {
             if let targetMode { viewMode = targetMode }
             sortOrder = targetSort
             if let targetStep { gridSizeStep = targetStep }
+            renderedGridColumns = gridColumnCount
         }
         isApplyingViewSettings = false
         if sortOrder != previousSort {

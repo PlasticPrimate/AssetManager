@@ -2,7 +2,6 @@ import SwiftUI
 
 struct AssetGridContainer: View {
     @Bindable var library: LibraryStore
-    @ViewState private var renderedColumns: Int = 4
     /// The view shown before this update; it still holds the old value while a folder switch is drawn.
     @ViewState private var shownSelection: SidebarSelection?
     @ViewState private var crossWindowDropAction: ResolvedDropAction? = nil
@@ -27,11 +26,11 @@ struct AssetGridContainer: View {
                     if NativeGridFeature.isEnabled {
                         NativeGridScroller(
                             library: library,
-                            columns: renderedColumns,
+                            columns: library.renderedGridColumns,
                             crossWindowDropAction: $crossWindowDropAction
                         )
                     } else {
-                        GridScroller(library: library, columns: renderedColumns)
+                        GridScroller(library: library, columns: library.renderedGridColumns)
                     }
                 }
                 .background(StudioTheme.bgCanvas)
@@ -44,7 +43,7 @@ struct AssetGridContainer: View {
                 .allowsHitTesting(!liftingOut)
                 .animation(.easeOut(duration: 0.22), value: liftingOut)
                 .background {
-                    ColumnCommitObserver(library: library, renderedColumns: $renderedColumns)
+                    ColumnCommitObserver(library: library)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
                     if library.core.dragCoordinator.activeDrag?.sourceSessionID == library.sessionID {
@@ -281,9 +280,10 @@ struct AssetGridContainer: View {
 
 /// Observation-isolated size-slider listener so dragging the column slider never rebuilds
 /// `AssetGridContainer.body` or `GridScroller.body` until a column step actually commits.
+/// Folder switches update `library.renderedGridColumns` synchronously in `applyViewSettings()`,
+/// so the new folder opens in its saved column count on Frame 1 without a stale-column crossfade.
 private struct ColumnCommitObserver: View {
     let library: LibraryStore
-    @Binding var renderedColumns: Int
     @ViewState private var columnCommitTask: Task<Void, Never>?
     private var dragController: GridDragController { library.drag }
 
@@ -292,18 +292,33 @@ private struct ColumnCommitObserver: View {
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
             .onAppear {
-                renderedColumns = library.gridColumnCount
-                library.renderedGridColumns = library.gridColumnCount
+                if library.renderedGridColumns != library.gridColumnCount {
+                    library.renderedGridColumns = library.gridColumnCount
+                }
             }
             .onDisappear {
                 columnCommitTask?.cancel()
                 columnCommitTask = nil
+            }
+            .onChange(of: library.currentViewKey) { _, _ in
+                columnCommitTask?.cancel()
+                columnCommitTask = nil
+                if library.renderedGridColumns != library.gridColumnCount {
+                    library.renderedGridColumns = library.gridColumnCount
+                }
             }
             .onChange(of: library.isSizeSliderDragging) { _, dragging in
                 // Letting go of the size slider rearranges at once if it hadn't yet.
                 if !dragging { commitColumns(library.gridColumnCount) }
             }
             .onChange(of: library.gridColumnCount) { _, targetCols in
+                // Folder switches & `.board` restores already set `renderedGridColumns` synchronously
+                // inside `applyViewSettings()` — skip the timer and never crossfade across folders.
+                if targetCols == library.renderedGridColumns {
+                    columnCommitTask?.cancel()
+                    columnCommitTask = nil
+                    return
+                }
                 // While the slider is dragged, wait for a pause (~0.2s): one drag across several marks
                 // used to rearrange the whole grid at nearly every mark. Clicks and ⌘− / ⌘= stay quick.
                 let wait = library.isSizeSliderDragging ? 200 : 55
@@ -320,10 +335,10 @@ private struct ColumnCommitObserver: View {
     /// still while the rest glide (see keepTopCard).
     private func commitColumns(_ targetCols: Int) {
         columnCommitTask?.cancel()
-        guard targetCols != renderedColumns else { return }
-        let from = renderedColumns
+        columnCommitTask = nil
+        guard targetCols != library.renderedGridColumns else { return }
+        let from = library.renderedGridColumns
         let change = {
-            renderedColumns = targetCols
             library.renderedGridColumns = targetCols
         }
         if let crossfade = dragController.crossfadeColumns {

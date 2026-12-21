@@ -1774,7 +1774,15 @@ struct AssetManagerTestMain {
                 closeCtrl.zoomToFitPage()
                 closeView.layoutSubtreeIfNeeded()
 
-                let snapP1 = closeCtrl.heroCloseSnapshot(fallbackCover: coverImg, stageFrame: stage, pageSizeFallback: CGSize(width: 612, height: 792))
+                let tinyCover = NSImage(size: NSSize(width: 80, height: 104), flipped: false) { r in
+                    NSColor.red.setFill(); r.fill(); return true
+                }
+                let snapP1 = closeCtrl.heroCloseSnapshot(fallbackCover: tinyCover, stageFrame: stage, pageSizeFallback: CGSize(width: 612, height: 792))
+                let snapP1Px: Int = {
+                    guard let cg = snapP1?.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return 0 }
+                    return max(cg.width, cg.height)
+                }()
+                let snapP1SharpOK = snapP1Px >= 1000
                 closeCtrl.goToPage(1)
                 closeView.layoutSubtreeIfNeeded()
                 let snapP2 = closeCtrl.heroCloseSnapshot(fallbackCover: coverImg, stageFrame: stage, pageSizeFallback: CGSize(width: 612, height: 792))
@@ -1801,7 +1809,7 @@ struct AssetManagerTestMain {
                 lib.closeLightbox()
                 let closeFallbackOK = lib.lightboxAssetID == nil && lib.heroZoom == nil
 
-                let snapshotsOK = snapP1 != nil && snapP2 != nil && snapZoomed == nil && snapTwoUp == nil && snapRotated == nil
+                let snapshotsOK = snapP1 != nil && snapP1SharpOK && snapP2 != nil && snapZoomed == nil && snapTwoUp == nil && snapRotated == nil
                 TestRunner.check(
                     portraitMatch.ok && landscapeMatch.ok && openMounted && openLaunched && snapshotsOK && closeLaunched && closeFallbackOK,
                     "PDF HeroZoom matches live Page-1 geometry (portrait + landscape), opens/closes smoothly, and falls back to fade when zoomed, Two Pages, or rotated",

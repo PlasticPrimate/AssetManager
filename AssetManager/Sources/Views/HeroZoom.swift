@@ -479,6 +479,7 @@ extension LibraryStore {
         }
         return ThumbnailCache.shared.syncFullImage(for: asset)
             ?? ThumbnailCache.shared.syncPreviewImage(for: asset)
+            ?? drag.displayedImages[asset.id]
             ?? ThumbnailCache.shared.cachedMicroThumbnail(for: asset)
     }
 

@@ -659,6 +659,7 @@ struct LightboxView: View {
         library.activePDFCloseSnapshot = {
             let cover = (lib.activeLightboxImage?.assetID == currentAsset.id ? lib.activeLightboxImage?.image : nil)
                 ?? ThumbnailCache.shared.syncPreviewImage(for: currentAsset)
+                ?? lib.drag.displayedImages[currentAsset.id]
                 ?? ThumbnailCache.shared.cachedMicroThumbnail(for: currentAsset)
             let pageSize: CGSize? = {
                 if let w = currentAsset.pixelWidth, let h = currentAsset.pixelHeight, w > 0, h > 0 {

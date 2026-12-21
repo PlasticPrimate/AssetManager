@@ -952,8 +952,29 @@ final class PDFReaderController {
             }
             let pageIdx = document.index(for: page)
             let backing = pdfView.window?.backingScaleFactor ?? 2.0
-            let maxPx = min(1400, max(560, max(globalRect.width, globalRect.height) * backing))
-            let image: NSImage? = (pageIdx == 0 ? fallbackCover : nil)
+            let maxPx = min(2200, max(1200, max(globalRect.width, globalRect.height) * backing))
+
+            // Prefer the full-Retina page already rendered in PDFPageCache (0ms RAM hit), then a truly
+            // crisp cover (never an 80px micro-thumbnail), then a direct Retina white-paper render.
+            let cachedFull: NSImage? = {
+                guard let hit = pageCache?.bestPreviewImage(pageIndex: pageIdx, rotation: page.rotation),
+                      hit.isFull || CGFloat(max(hit.image.width, hit.image.height)) >= maxPx * 0.85 else {
+                    return nil
+                }
+                return NSImage(cgImage: hit.image, size: NSSize(width: hit.image.width, height: hit.image.height))
+            }()
+            let crispCover: NSImage? = {
+                guard pageIdx == 0, let cover = fallbackCover else { return nil }
+                let px: CGFloat
+                if let cg = cover.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    px = CGFloat(max(cg.width, cg.height))
+                } else {
+                    px = max(cover.size.width, cover.size.height)
+                }
+                return px >= max(1000, maxPx * 0.75) ? cover : nil
+            }()
+            let image: NSImage? = cachedFull
+                ?? crispCover
                 ?? Self.renderPageToWhitePaper(page, maxPixelSize: maxPx)
                 ?? fallbackCover
             guard let image else { return nil }

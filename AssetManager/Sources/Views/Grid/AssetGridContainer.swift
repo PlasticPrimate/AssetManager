@@ -199,7 +199,7 @@ struct AssetGridContainer: View {
             iconName = "trash"
             iconColor = StudioTheme.textMuted
             title = "Trash is empty"
-            subtitle = "Items moved to Trash stay here until you restore them or empty Trash"
+            subtitle = "Items moved to Trash stay here until you restore them or empty Trash."
         case .emptyLibraryFolder:
             iconName = "folder"
             iconColor = StudioTheme.textMuted
@@ -236,38 +236,12 @@ struct AssetGridContainer: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 360)
 
-            HStack(spacing: 12) {
-                switch kind {
-                case .offlineRoot(let root):
-                    EmptyStatePrimaryButton(title: "Refresh") {
-                        Task {
-                            await library.remapRemountedVolumesAsync()
-                            if let updated = library.roots.first(where: { $0.id == root.id }) {
-                                await library.refresh(roots: [updated])
-                            }
-                        }
-                    }
-                    EmptyStateSecondaryButton(title: "Relocate Folder…") {
-                        library.relocateStorageRootViaPanel(root)
-                    }
-                case .offlineDevice(_, let roots):
-                    if !roots.isEmpty {
-                        EmptyStatePrimaryButton(title: "Refresh") {
-                            Task { await library.refresh(roots: roots) }
-                        }
-                    }
-                case .emptySourceFolder(_, let roots):
-                    if !roots.isEmpty {
-                        EmptyStateSecondaryButton(title: "Refresh") {
-                            Task { await library.refresh(roots: roots) }
-                        }
-                    }
-                case .emptyLibrary:
-                    EmptyStatePrimaryButton(title: "Add Storage Folder") {
-                        library.addStorageRootViaPanel()
-                    }
-                case .searchNoMatches, .emptyFavorites, .emptyRecent, .emptyTrash, .emptyLibraryFolder:
-                    EmptyView()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    emptyStateActions(for: kind)
+                }
+                VStack(spacing: 8) {
+                    emptyStateActions(for: kind)
                 }
             }
             .padding(.top, 8)
@@ -275,6 +249,42 @@ struct AssetGridContainer: View {
         .padding(.horizontal, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(StudioTheme.bgCanvas)
+    }
+
+    @ViewBuilder
+    private func emptyStateActions(for kind: EmptyStateKind) -> some View {
+        switch kind {
+        case .offlineRoot(let root):
+            EmptyStatePrimaryButton(title: "Refresh") {
+                Task {
+                    await library.remapRemountedVolumesAsync()
+                    if let updated = library.roots.first(where: { $0.id == root.id }) {
+                        await library.refresh(roots: [updated])
+                    }
+                }
+            }
+            EmptyStateSecondaryButton(title: "Relocate Folder…") {
+                library.relocateStorageRootViaPanel(root)
+            }
+        case .offlineDevice(_, let roots):
+            if !roots.isEmpty {
+                EmptyStatePrimaryButton(title: "Refresh") {
+                    Task { await library.refresh(roots: roots) }
+                }
+            }
+        case .emptySourceFolder(_, let roots):
+            if !roots.isEmpty {
+                EmptyStateSecondaryButton(title: "Refresh") {
+                    Task { await library.refresh(roots: roots) }
+                }
+            }
+        case .emptyLibrary:
+            EmptyStatePrimaryButton(title: "Add Storage Folder") {
+                library.addStorageRootViaPanel()
+            }
+        case .searchNoMatches, .emptyFavorites, .emptyRecent, .emptyTrash, .emptyLibraryFolder:
+            EmptyView()
+        }
     }
 }
 
@@ -359,6 +369,8 @@ private struct EmptyStatePrimaryButton: View {
             Text(title)
                 .font(StudioTheme.ui(12.5, weight: .medium))
                 .foregroundStyle(StudioTheme.bgCanvas)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 12)
                 .frame(height: StudioTheme.controlHeight)
                 .background(
@@ -367,7 +379,7 @@ private struct EmptyStatePrimaryButton: View {
                 )
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .onHover { isHovered = $0 }
     }
 }
@@ -382,6 +394,8 @@ private struct EmptyStateSecondaryButton: View {
             Text(title)
                 .font(StudioTheme.ui(12.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 12)
                 .frame(height: StudioTheme.controlHeight)
                 .background(
@@ -394,7 +408,7 @@ private struct EmptyStateSecondaryButton: View {
                 )
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .onHover { isHovered = $0 }
     }
 }
@@ -756,6 +770,7 @@ private struct CrossWindowDropOverlay: View {
                         .font(StudioTheme.ui(12.5, weight: .medium))
                         .foregroundStyle(StudioTheme.textPrimary)
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
@@ -768,6 +783,7 @@ private struct CrossWindowDropOverlay: View {
                         )
                         .shadow(color: Color.black.opacity(0.45), radius: 14, y: 6)
                 )
+                .padding(.horizontal, 20)
                 .padding(.bottom, 22)
                 .transition(
                     reduceMotion

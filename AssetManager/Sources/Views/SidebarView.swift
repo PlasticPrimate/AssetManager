@@ -47,19 +47,11 @@ struct SidebarView: View {
                                 isExpanded: libraryExpandedBinding
                             )
                             Spacer(minLength: 4)
-                            Button {
+                            SidebarHeaderAddButton(help: "New Library Folder (⌘⇧N)") {
                                 library.libraryFolderEditor = LibraryFolderEditorRequest(
                                     mode: .create(parentID: nil, initialAssetPath: nil)
                                 )
-                            } label: {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(StudioTheme.textSecondary)
-                                    .frame(width: 22, height: 22)
-                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
-                            .help("New Library Folder (⌘⇧N)")
                         }
                         .padding(.trailing, 4)
                         .contextMenu {
@@ -109,35 +101,17 @@ struct SidebarView: View {
                                 isExpanded: sourcesExpandedBinding
                             )
                             Spacer(minLength: 4)
-                            Button {
+                            SidebarHeaderAddButton(help: "Add Local Folder or ZimaOS SMB Share") {
                                 library.addStorageRootViaPanel()
-                            } label: {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(StudioTheme.textSecondary)
-                                    .frame(width: 22, height: 22)
-                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
-                            .help("Add Local Folder or ZimaOS SMB Share")
                         }
                         .padding(.trailing, 4)
 
                         if library.isSidebarSourcesExpanded {
                             if library.devices.isEmpty {
-                                Button {
+                                SidebarAddFolderButton {
                                     library.addStorageRootViaPanel()
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "folder.badge.plus")
-                                        Text("Add Local or SMB Folder")
-                                    }
-                                    .font(StudioTheme.ui(12))
-                                    .foregroundStyle(StudioTheme.textSecondary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 6)
                                 }
-                                .buttonStyle(.plain)
                             } else {
                                 VStack(alignment: .leading, spacing: 4) {
                                     ForEach(library.devices) { device in
@@ -208,32 +182,7 @@ struct SidebarView: View {
     // MARK: - Collapsible Section Header
 
     private func collapsibleSectionHeader(title: String, icon: String, isExpanded: Binding<Bool>) -> some View {
-        Button {
-            withAnimation(.easeOut(duration: 0.16)) {
-                isExpanded.wrappedValue.toggle()
-            }
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(StudioTheme.textMuted)
-                    .frame(width: 16, alignment: .center)
-
-                Text(title)
-                    .font(StudioTheme.eyebrow(12.5))
-                    .tracking(0.9)
-                    .foregroundStyle(StudioTheme.textMuted)
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(StudioTheme.textMuted.opacity(0.75))
-                    .rotationEffect(.degrees(isExpanded.wrappedValue ? 90 : 0))
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        SidebarSectionHeaderButton(title: title, icon: icon, isExpanded: isExpanded)
     }
 
     // MARK: - Library Virtual Folders & Built-in Items
@@ -325,7 +274,7 @@ struct SidebarView: View {
                 isExpanded: isExpanded,
                 statusColor: statusColor,
                 onToggleExpand: {
-                    withAnimation(.easeOut(duration: 0.15)) {
+                    withAnimation(StudioMotion.easeOut(duration: 0.15)) {
                         library.toggleDeviceExpanded(device.id)
                     }
                 }
@@ -366,7 +315,7 @@ struct SidebarView: View {
                         isExpanded: rootExpanded,
                         statusColor: !library.isRootAccessible(root) ? StudioTheme.accentOffline : nil,
                         onToggleExpand: {
-                            withAnimation(.easeOut(duration: 0.15)) {
+                            withAnimation(StudioMotion.easeOut(duration: 0.15)) {
                                 library.toggleFolderExpanded(root.path)
                             }
                         }
@@ -412,7 +361,7 @@ struct SidebarView: View {
                                     isExpanded: folderExpanded,
                                     statusColor: nil,
                                     onToggleExpand: {
-                                        withAnimation(.easeOut(duration: 0.15)) {
+                                        withAnimation(StudioMotion.easeOut(duration: 0.15)) {
                                             library.toggleFolderExpanded(folder.url.path)
                                         }
                                     }
@@ -472,6 +421,7 @@ private struct SidebarTreeRow: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? "Collapse" : "Expand")
             } else {
                 Color.clear
                     .frame(width: 16, height: 26)
@@ -500,14 +450,18 @@ private struct SidebarTreeRow: View {
                         Circle()
                             .fill(statusColor)
                             .frame(width: 6, height: 6)
+                            .fixedSize()
                     }
 
                     Spacer(minLength: 4)
 
                     if count > 0 {
-                        Text("\(count)")
+                        Text(count.formatted())
                             .font(StudioTheme.mono(10.5))
                             .foregroundStyle(StudioTheme.textMuted)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
                     }
                 }
                 .padding(.vertical, 5)
@@ -516,6 +470,7 @@ private struct SidebarTreeRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .help(title)
         }
         .padding(.leading, 4)
         .background(
@@ -610,7 +565,7 @@ private struct LibrarySidebarRowView: View {
             if showChevronSlot {
                 if row.hasChildren, case .folder(let folder) = row.kind {
                     Button {
-                        withAnimation(.easeOut(duration: 0.15)) {
+                        withAnimation(StudioMotion.easeOut(duration: 0.15)) {
                             library.toggleLibraryFolderExpanded(folder.id)
                         }
                     } label: {
@@ -622,6 +577,7 @@ private struct LibrarySidebarRowView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(isExpanded ? "Collapse" : "Expand")
                 } else {
                     Color.clear
                         .frame(width: 16, height: 26)
@@ -657,9 +613,12 @@ private struct LibrarySidebarRowView: View {
 
                     Group {
                         if let count, count > 0 {
-                            Text("\(count)")
+                            Text(count.formatted())
                                 .font(StudioTheme.mono(10.5))
                                 .foregroundStyle(receiptCountFlashed ? StudioTheme.textPrimary : StudioTheme.textMuted)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(1)
                                 .contentTransition(reduceMotion ? .opacity : .numericText(value: Double(count)))
                                 .transition(.opacity)
                         }
@@ -672,6 +631,7 @@ private struct LibrarySidebarRowView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .help(title)
         }
         .padding(.leading, showChevronSlot ? 4 : 0)
         .background(
@@ -838,14 +798,14 @@ private struct LibrarySidebarRowView: View {
             let itemID = LibrarySidebarItemID.builtIn(kind)
             if library.canNudgeLibraryItem(itemID, direction: -1) {
                 Button("Move Up") {
-                    withAnimation(.easeOut(duration: 0.15)) {
+                    withAnimation(StudioMotion.easeOut(duration: 0.15)) {
                         library.nudgeLibraryItem(itemID, direction: -1)
                     }
                 }
             }
             if library.canNudgeLibraryItem(itemID, direction: 1) {
                 Button("Move Down") {
-                    withAnimation(.easeOut(duration: 0.15)) {
+                    withAnimation(StudioMotion.easeOut(duration: 0.15)) {
                         library.nudgeLibraryItem(itemID, direction: 1)
                     }
                 }
@@ -893,21 +853,21 @@ private struct LibrarySidebarRowView: View {
             let itemID = LibrarySidebarItemID.folder(folder.id)
             if library.canNudgeLibraryItem(itemID, direction: -1) {
                 Button("Move Up") {
-                    withAnimation(.easeOut(duration: 0.15)) {
+                    withAnimation(StudioMotion.easeOut(duration: 0.15)) {
                         library.nudgeLibraryItem(itemID, direction: -1)
                     }
                 }
             }
             if library.canNudgeLibraryItem(itemID, direction: 1) {
                 Button("Move Down") {
-                    withAnimation(.easeOut(duration: 0.15)) {
+                    withAnimation(StudioMotion.easeOut(duration: 0.15)) {
                         library.nudgeLibraryItem(itemID, direction: 1)
                     }
                 }
             }
             if folder.parentID != nil {
                 Button("Move to Top Level") {
-                    withAnimation(.easeOut(duration: 0.15)) {
+                    withAnimation(StudioMotion.easeOut(duration: 0.15)) {
                         library.moveLibraryFolderToTopLevel(folder.id)
                     }
                 }
@@ -1063,7 +1023,7 @@ private struct LibraryRowDropDelegate: DropDelegate {
                   library.canMoveLibrarySidebarItem(key: draggedKey, targetKey: targetKey, placement: resolved) else {
                 return false
             }
-            withAnimation(.easeOut(duration: 0.15)) {
+            withAnimation(StudioMotion.easeOut(duration: 0.15)) {
                 library.moveLibrarySidebarItem(key: draggedKey, targetKey: targetKey, placement: resolved)
             }
             return true
@@ -1208,18 +1168,13 @@ private struct SidebarSearchBar: View {
             }
 
             if !draftQuery.isEmpty {
-                Button {
+                SidebarSearchClearButton {
                     debounceTask?.cancel()
                     debounceTask = nil
                     draftQuery = ""
                     library.searchQuery = ""
                     deactivateSearch()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(StudioTheme.textMuted)
                 }
-                .buttonStyle(.plain)
             } else if !isSearchActive {
                 Text("⌘F")
                     .font(StudioTheme.mono(10, weight: .medium))
@@ -1346,6 +1301,7 @@ private struct SidebarDownloadsButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+        .accessibilityLabel("Downloads")
         .help(activeCount > 0 ? "Downloads (\(activeCount) active) · ⌘D" : "Downloads (⌘D)")
     }
 }
@@ -1407,6 +1363,7 @@ private struct SidebarTrashButton: View {
             receiptTask?.cancel()
             receiptTask = nil
         }
+        .accessibilityLabel("Trash")
         .help(count > 0 ? "Trash (\(count) \(count == 1 ? "item" : "items"))" : "Trash")
         .onDrop(
             of: [.assetManagerID],
@@ -1542,7 +1499,114 @@ private struct SidebarSettingsButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+        .accessibilityLabel("Settings")
         .help("Settings (⌘,)")
+    }
+}
+
+private struct SidebarSectionHeaderButton: View {
+    let title: String
+    let icon: String
+    @Binding var isExpanded: Bool
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button {
+            withAnimation(StudioMotion.easeOut(duration: 0.16)) {
+                isExpanded.toggle()
+            }
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textMuted)
+                    .frame(width: 16, alignment: .center)
+
+                Text(title)
+                    .font(StudioTheme.eyebrow(12.5))
+                    .tracking(0.9)
+                    .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textMuted)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textMuted.opacity(0.75))
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct SidebarHeaderAddButton: View {
+    let help: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "plus")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .frame(width: 22, height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(isHovered ? StudioTheme.bgSurfaceHover : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .onHover { isHovered = $0 }
+        .help(help)
+    }
+}
+
+private struct SidebarAddFolderButton: View {
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: "folder.badge.plus")
+                Text("Add Local or SMB Folder")
+            }
+            .font(StudioTheme.ui(12))
+            .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                    .fill(isHovered ? StudioTheme.bgSurfaceHover : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct SidebarSearchClearButton: View {
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textMuted)
+                .frame(width: 20, height: 20)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .padding(.vertical, -2)
+        .padding(.horizontal, -3)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel("Clear Search")
     }
 }
 

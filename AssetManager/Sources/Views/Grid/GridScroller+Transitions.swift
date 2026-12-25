@@ -629,8 +629,9 @@ extension GridScroller {
                 scrollPosition.scrollTo(y: landed)
             }
         }
-        let k = plan.scale
-        let pivot = plan.pivot
+        let reduceMotion = StudioMotion.shouldReduceMotion
+        let k: CGFloat = reduceMotion ? 1 : plan.scale
+        let pivot: CGPoint = reduceMotion ? .zero : plan.pivot
         // The copies: every card showing now plus offscreen reach when shrinking so no edge pulls into view.
         let ghostReach = CrossfadePlan.ghostReach(scale: k, viewportHeight: view.height)
         let oldCopyIndices: [Int]
@@ -710,8 +711,9 @@ extension GridScroller {
         }
         // Counts up, so it's always a real change (see glideScroll).
         withAnimation(GridMotion.crossfade) { fadePhase = next }
+        let cleanupMs = reduceMotion ? 180 : 500
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(500))
+            try? await Task.sleep(for: .milliseconds(cleanupMs))
             guard fadeTarget == next else { return }
             var t = Transaction()
             t.disablesAnimations = true
@@ -725,7 +727,7 @@ extension GridScroller {
     /// one motion, one curve. Animating the scroll view instead ran its own motion beside the cards'
     /// spring (SwiftUI applies a scroll and a content change in separate passes), and the grid wobbled.
     /// The usual "FLIP" technique: jump to the end, invert with a shift, play the shift back.
-    func glideScroll(to target: CGFloat, contentHeight: CGFloat, animation: Animation) {
+    func glideScroll(to target: CGFloat, contentHeight: CGFloat, animation: Animation?) {
         let maxOffset = max(0, contentHeight - dragController.gridViewport.height)
         let to = min(max(0, target), maxOffset)
         let delta = to - dragController.scrollOffsetY
@@ -840,8 +842,8 @@ extension GridScroller {
         }
         target = min(max(0, target), dragController.maxScrollOffsetY)
         guard abs(target - top) > 0.5 else { return nil }
-        if animated {
-            withAnimation(.easeOut(duration: 0.14)) { scrollPosition.scrollTo(y: target) }
+        if animated && !StudioMotion.shouldReduceMotion {
+            withAnimation(StudioMotion.easeOut(duration: 0.14)) { scrollPosition.scrollTo(y: target) }
         } else {
             var t = Transaction()
             t.disablesAnimations = true

@@ -71,7 +71,17 @@ struct KeyboardNavigationMonitor: NSViewRepresentable {
                             let bounds = contentView.bounds
                             let pt = event.locationInWindow
                             let inUpperRightControls = pt.y >= bounds.height - 56 && pt.x >= bounds.width - 310
-                            let inInspectorPanel = self.library.isInspectorVisible && pt.x >= bounds.width - self.library.inspectorWidth
+                            let inspectorShown = self.library.isInspectorVisible
+                                && self.library.selection != .settings
+                                && self.library.selection != .downloads
+                            let displayedInspectorWidth = MainWindowView.clampedPaneWidths(
+                                sidebar: self.library.sidebarWidth,
+                                inspector: self.library.inspectorWidth,
+                                sidebarVisible: self.library.isSidebarVisible,
+                                inspectorVisible: inspectorShown,
+                                windowWidth: bounds.width
+                            ).inspector
+                            let inInspectorPanel = inspectorShown && pt.x >= bounds.width - displayedInspectorWidth
                             if inUpperRightControls || inInspectorPanel {
                                 return
                             }

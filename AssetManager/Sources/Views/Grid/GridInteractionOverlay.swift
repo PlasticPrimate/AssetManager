@@ -1373,6 +1373,7 @@ private struct LiftedTileBody: View, Animatable {
                     let badgeOpacity = Double(badgeT) * Double(1 - p * 0.5 * (1 - s))
                     Text("\(controller.draggedAssetIDs.count)")
                         .font(StudioTheme.ui(11, weight: .semibold))
+                        .monospacedDigit()
                         .foregroundStyle(Color.black)
                         .padding(StudioTheme.pillSmall)
                         .background(StudioTheme.accentFocus, in: Capsule())

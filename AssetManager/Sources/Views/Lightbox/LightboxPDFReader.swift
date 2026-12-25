@@ -426,6 +426,7 @@ final class PDFReaderController {
     }
 
     func toggleSidebar() {
+        isViewModeMenuOpen = false
         hasUserToggledSidebar = true
         setSidebarVisible(!isSidebarVisible, animated: true)
     }
@@ -896,9 +897,7 @@ final class PDFReaderController {
     }
 
     static var pageJumpAnimation: Animation? {
-        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            ? nil
-            : .easeInOut(duration: 0.20)
+        StudioMotion.easeOut(duration: 0.18)
     }
 
     func setPageJumpEditing(_ editing: Bool) {
@@ -3065,26 +3064,60 @@ struct LightboxPDFStageView: View {
                     Text(controller.isLockedDocument ? "This PDF is password-protected" : "Unable to open this PDF")
                         .font(StudioTheme.ui(13, weight: .medium))
                         .foregroundStyle(StudioTheme.textSecondary)
-                    Button("Open in Preview") { controller.openInPreview() }
-                        .buttonStyle(.plain)
-                        .font(StudioTheme.ui(12, weight: .medium))
-                        .foregroundStyle(StudioTheme.bgCanvas)
-                        .padding(.horizontal, 12)
-                        .frame(height: StudioTheme.controlHeight)
-                        .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
+                    PDFPrimaryActionButton(title: "Open in Preview") {
+                        controller.openInPreview()
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-
-            if !isChromeless && controller.isSearchVisible {
-                LightboxPDFSearchBar(controller: controller)
-                    .padding(.top, 12)
-                    .transition(.opacity.combined(with: .offset(y: -6)))
-                    .zIndex(4)
-            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(.easeOut(duration: 0.14), value: controller.isSearchVisible)
+        .overlay(alignment: .top) {
+            ZStack(alignment: .top) {
+                if !isChromeless && controller.isSearchVisible {
+                    LightboxPDFSearchBar(controller: controller)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 12)
+                        .transition(
+                            StudioMotion.shouldReduceMotion
+                                ? .opacity
+                                : .opacity
+                                    .combined(with: .offset(y: -4))
+                                    .combined(with: .scale(scale: 0.97, anchor: .top))
+                        )
+                }
+            }
+            .animation(
+                StudioMotion.opacityOrEaseOut(duration: 0.15),
+                value: !isChromeless && controller.isSearchVisible
+            )
+            .zIndex(4)
+        }
+    }
+}
+
+private struct PDFPrimaryActionButton: View {
+    let title: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(StudioTheme.ui(12, weight: .medium))
+                .lineLimit(1)
+                .fixedSize()
+                .foregroundStyle(StudioTheme.bgCanvas)
+                .padding(.horizontal, 12)
+                .frame(height: StudioTheme.controlHeight)
+                .background(
+                    StudioTheme.textPrimary.opacity(isHovered ? 0.88 : 1.0),
+                    in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .onHover { isHovered = $0 }
     }
 }
 
@@ -3094,40 +3127,27 @@ struct PDFSidebarView: View {
     var deferThumbRender: Bool = false
     @ViewState private var sidebarScrollTask: Task<Void, Never>?
 
-    @ViewBuilder
-    private func sidebarTabButton(_ tab: PDFSidebarTab) -> some View {
-        let isSelected = controller.sidebarTab == tab
-        Button {
-            controller.sidebarTab = tab
-        } label: {
-            Text(tab.label)
-                .font(StudioTheme.ui(11, weight: isSelected ? .medium : .regular))
-                .lineLimit(1)
-                .minimumScaleFactor(0.9)
-                .foregroundStyle(isSelected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                .frame(maxWidth: .infinity)
-                .frame(height: 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(isSelected ? StudioTheme.bgChip : Color.clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
     var body: some View {
         let sidebarWidth = min(280, max(210, library.sidebarWidth))
         return VStack(spacing: 0) {
-            // Clear the 48pt top chrome (traffic lights + pinned sidebar toggle), matching SidebarView.
-            Spacer().frame(height: 48)
-            Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
+            // Clear the 48pt top chrome (traffic lights + pinned sidebar toggle), matching SidebarView
+            // and aligning the 1px hairline pixel-for-pixel with `LightboxView.topBar` at y = 47...48.
+            Color.clear
+                .frame(height: 48)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(StudioTheme.borderHairline).frame(height: 1)
+                }
 
             // Match Apple Preview: only show the Pages / Contents switcher when the PDF has bookmarks.
             if controller.hasOutline {
                 HStack(spacing: 2) {
                     ForEach(PDFSidebarTab.allCases) { tab in
-                        sidebarTabButton(tab)
+                        PDFSidebarTabButton(
+                            title: tab.label,
+                            isSelected: controller.sidebarTab == tab
+                        ) {
+                            controller.sidebarTab = tab
+                        }
                     }
                 }
                 .padding(2)
@@ -3167,7 +3187,13 @@ struct PDFSidebarView: View {
                         sidebarScrollTask = Task { @MainActor in
                             try? await Task.sleep(for: .milliseconds(70))
                             guard !Task.isCancelled else { return }
-                            withAnimation(.easeOut(duration: 0.14)) { proxy.scrollTo(newIndex, anchor: .center) }
+                            if StudioMotion.shouldReduceMotion {
+                                proxy.scrollTo(newIndex, anchor: .center)
+                            } else {
+                                withAnimation(StudioMotion.easeOut(duration: 0.14)) {
+                                    proxy.scrollTo(newIndex, anchor: .center)
+                                }
+                            }
                         }
                     }
                     .onDisappear {
@@ -3192,6 +3218,32 @@ struct PDFSidebarView: View {
         .frame(maxHeight: .infinity)
         .background(StudioTheme.bgSidebar)
         .overlay(alignment: .trailing) { Rectangle().fill(StudioTheme.borderHairline).frame(width: 1) }
+    }
+}
+
+private struct PDFSidebarTabButton: View {
+    let title: String
+    let isSelected: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(StudioTheme.ui(11, weight: isSelected ? .medium : .regular))
+                .lineLimit(1)
+                .minimumScaleFactor(0.9)
+                .foregroundStyle(isSelected || isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .frame(maxWidth: .infinity)
+                .frame(height: StudioTheme.controlHeight - 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(isSelected ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .onHover { isHovered = $0 }
     }
 }
 
@@ -3268,9 +3320,12 @@ private struct PDFOutlineRow: View {
                         .font(StudioTheme.mono(10.5))
                         .monospacedDigit()
                         .foregroundStyle(StudioTheme.textMuted)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .layoutPriority(1)
                 }
             }
-            .padding(.leading, 8 + CGFloat(item.depth) * 12)
+            .padding(.leading, 8 + CGFloat(min(item.depth, 6)) * 12)
             .padding(.trailing, 8)
             .padding(.vertical, 4)
             .background(
@@ -3280,6 +3335,7 @@ private struct PDFOutlineRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(item.label)
         .onHover { isHovered = $0 }
     }
 }
@@ -3307,7 +3363,7 @@ struct LightboxPDFSearchBar: View {
                 .textFieldStyle(.plain)
                 .font(StudioTheme.ui(12.5))
                 .foregroundStyle(StudioTheme.textPrimary)
-                .frame(width: 196)
+                .frame(minWidth: 88, idealWidth: 196, maxWidth: 196)
                 .focused($isSearchFocused)
                 .onSubmit { controller.stepSearchMatch(by: 1) }
                 .onKeyPress(.escape) {
@@ -3349,15 +3405,35 @@ struct LightboxPDFSearchBar: View {
     }
 
     private func searchIconButton(_ systemName: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+        PDFSearchIconButton(systemName: systemName, disabled: disabled, action: action)
+    }
+}
+
+private struct PDFSearchIconButton: View {
+    let systemName: String
+    let disabled: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(disabled ? StudioTheme.textMuted.opacity(0.5) : StudioTheme.textSecondary)
+                .foregroundStyle(
+                    disabled
+                        ? StudioTheme.textMuted.opacity(0.6)
+                        : (isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                )
                 .frame(width: 24, height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(!disabled && isHovered ? StudioTheme.bgSurfaceHover : Color.clear)
+                )
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .disabled(disabled)
+        .onHover { isHovered = $0 }
     }
 }
 
@@ -3394,7 +3470,7 @@ struct LightboxPDFTopControls: View {
                 Image(systemName: controller.pageLayout.iconName).font(.system(size: 12.5, weight: .regular))
             }
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { controller.viewModeFrameBox.frame = $0 }
-            .studioTooltip("PDF View Options", alignment: .trailing)
+            .studioTooltip("PDF View Options", alignment: .trailing, isSuppressed: controller.isViewModeMenuOpen)
         }
     }
 }
@@ -3455,6 +3531,13 @@ private struct PDFPageJumpPill: View {
                             inputText = "\(controller.currentPageIndex + 1)"
                             DispatchQueue.main.async { isFieldFocused = true }
                         }
+                        .onChange(of: inputText) { _, newValue in
+                            let maxLen = max(5, String(controller.pageCount).count)
+                            let filtered = String(newValue.filter { $0.isASCII && $0.isNumber }.prefix(maxLen))
+                            if filtered != newValue {
+                                inputText = filtered
+                            }
+                        }
                         .onChange(of: isFieldFocused) { _, focused in
                             if focused { hasReceivedFocus = true } else if hasReceivedFocus { cancelPageJump() }
                         }
@@ -3482,7 +3565,7 @@ private struct PDFPageJumpPill: View {
             controller.setPageJumpEditing(true)
         }
         .onHover { isHovered = $0 }
-        .studioTooltip("Jump to Page", alignment: .trailing)
+        .studioTooltip("Jump to Page", alignment: .trailing, isSuppressed: controller.isPageJumpEditing)
         .animation(PDFReaderController.pageJumpAnimation, value: isEditing)
     }
 

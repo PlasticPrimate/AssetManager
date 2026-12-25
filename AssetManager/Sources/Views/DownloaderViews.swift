@@ -103,6 +103,12 @@ struct DownloadCenterView: View {
                     .frame(maxWidth: StudioTheme.pageMaxWidth, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
+                .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { oldY, newY in
+                    if abs(newY - oldY) > 1 && (isFormatMenuOpen || isQualityMenuOpen) {
+                        isFormatMenuOpen = false
+                        isQualityMenuOpen = false
+                    }
+                }
                 .background {
                     Color.clear
                         .contentShape(Rectangle())
@@ -202,7 +208,7 @@ struct DownloadCenterView: View {
 
             Spacer()
 
-            StudioToolbarIconButton(isActive: false, width: 28, height: 26) {
+            StudioToolbarIconButton(isActive: false) {
                 library.returnFromUtilityView()
             } icon: {
                 Image(systemName: "xmark")
@@ -237,26 +243,9 @@ struct DownloadCenterView: View {
                         .onSubmit { submitDownload() }
 
                     // Condensed Download button
-                    Button {
+                    DownloadPrimaryActionButton(canSubmit: canSubmit) {
                         submitDownload()
-                    } label: {
-                        Image(systemName: "arrow.down")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(canSubmit ? StudioTheme.bgDarkroom : StudioTheme.textMuted)
-                            .frame(width: StudioTheme.controlHeight, height: StudioTheme.controlHeight)
-                            .background(
-                                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                                    .fill(canSubmit ? StudioTheme.textPrimary : Self.controlFill)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                                            .stroke(canSubmit ? Color.clear : Self.controlBorder, lineWidth: 1)
-                                    )
-                            )
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!canSubmit)
-                    .help("Download (↵)")
                 }
                 .padding(.leading, StudioTheme.cardRowInset)
                 .padding(.trailing, 8)
@@ -268,26 +257,12 @@ struct DownloadCenterView: View {
 
                 // Quiet Options disclosure footer (technical controls stay hidden until clicked)
                 VStack(alignment: .leading, spacing: 0) {
-                    Button {
+                    OptionsDisclosureRow(isExpanded: showOptions) {
                         unfocusInputs()
-                        withAnimation(.easeOut(duration: 0.16)) {
+                        withAnimation(StudioMotion.easeOut(duration: 0.16)) {
                             showOptions.toggle()
                         }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9, weight: .semibold))
-                                .rotationEffect(.degrees(showOptions ? 90 : 0))
-                            Text("Options")
-                                .font(StudioTheme.ui(12))
-                            Spacer()
-                        }
-                        .foregroundStyle(showOptions ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                        .padding(.horizontal, StudioTheme.cardRowInset)
-                        .padding(.vertical, 8)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
 
                     if showOptions {
                         optionsBody
@@ -296,6 +271,7 @@ struct DownloadCenterView: View {
                 }
             }
             .background(Self.cardFill, in: RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
+            .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
             .overlay(
                 RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
                     .stroke(focusedField == .url ? StudioTheme.borderStrong : Self.cardBorder, lineWidth: 1)
@@ -309,121 +285,52 @@ struct DownloadCenterView: View {
                 .fill(Self.rowBorder)
                 .frame(height: 1)
 
-            HStack(spacing: 8) {
-                // Optional manual engine override (neither selected = automatic detection)
-                HStack(spacing: 2) {
-                    ForEach([DownloadEngine.ytDlp, DownloadEngine.galleryDl]) { eng in
-                        let active = selectedEngine == eng
-                        Button {
-                            unfocusInputs()
-                            selectedEngine = active ? .auto : eng
-                            if selectedEngine == .galleryDl && (isFormatMenuOpen || isQualityMenuOpen) {
-                                withAnimation(StudioDropdownMotion.animation) {
-                                    isFormatMenuOpen = false
-                                    isQualityMenuOpen = false
-                                }
-                            }
-                        } label: {
-                            Text(eng.label)
-                                .font(StudioTheme.mono(10.5, weight: .medium))
-                                .foregroundStyle(active ? StudioTheme.textPrimary : StudioTheme.textMuted)
-                                .padding(.horizontal, 8)
-                                .frame(height: StudioTheme.controlHeight - 4) // sits inside 2pt padding → 30pt total
-                                .background(
-                                    RoundedRectangle(cornerRadius: 4)
-                                        .fill(active ? StudioTheme.bgChip : Color.clear)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 4)
-                                                .stroke(active ? StudioTheme.borderStrong : Color.clear, lineWidth: 1)
-                                        )
-                                )
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(active ? "Click again to return to automatic engine selection" : "Force \(eng.label) for this download")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    engineSegmentedControl
+                    formatDropdownTrigger
+                    qualityDropdownTrigger
+
+                    Rectangle()
+                        .fill(Self.cardBorder)
+                        .frame(width: 1, height: 14)
+                        .padding(.horizontal, 2)
+
+                    limitFieldControl
+
+                    Spacer(minLength: 8)
+
+                    avoidSiteBlocksToggle
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        engineSegmentedControl
+                        formatDropdownTrigger
+                        qualityDropdownTrigger
+                        Spacer(minLength: 0)
+                    }
+
+                    HStack(spacing: 8) {
+                        limitFieldControl
+                        Spacer(minLength: 8)
+                        avoidSiteBlocksToggle
                     }
                 }
-                .padding(2)
-                .background(
-                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                        .fill(StudioTheme.bgDarkroom)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                                .stroke(Self.controlBorder, lineWidth: 1)
-                        )
-                )
 
-                StudioDropdownTrigger(
-                    label: videoFormat.shortLabel,
-                    isOpen: isFormatMenuOpen,
-                    width: 76,
-                    height: StudioTheme.controlHeight,
-                    useMono: true,
-                    isDisabled: selectedEngine == .galleryDl,
-                    frameBox: formatMenuFrame
-                ) {
-                    unfocusInputs()
-                    isQualityMenuOpen = false
-                    isFormatMenuOpen.toggle()
+                VStack(alignment: .leading, spacing: 10) {
+                    engineSegmentedControl
+                    HStack(spacing: 8) {
+                        formatDropdownTrigger
+                        qualityDropdownTrigger
+                        Spacer(minLength: 0)
+                    }
+                    HStack(spacing: 8) {
+                        limitFieldControl
+                        Spacer(minLength: 8)
+                        avoidSiteBlocksToggle
+                    }
                 }
-                .help(selectedEngine == .galleryDl ? "Format applies to yt-dlp video/audio downloads only" : "Output format for yt-dlp downloads")
-
-                StudioDropdownTrigger(
-                    label: videoQuality.shortLabel,
-                    isOpen: isQualityMenuOpen,
-                    width: 82,
-                    height: StudioTheme.controlHeight,
-                    useMono: true,
-                    isDisabled: isQualityDisabled,
-                    frameBox: qualityMenuFrame
-                ) {
-                    unfocusInputs()
-                    isFormatMenuOpen = false
-                    isQualityMenuOpen.toggle()
-                }
-                .help(isQualityDisabled ? "Quality cap applies to yt-dlp video downloads only" : "Maximum video resolution for yt-dlp downloads")
-
-                Rectangle()
-                    .fill(Self.cardBorder)
-                    .frame(width: 1, height: 14)
-                    .padding(.horizontal, 2)
-
-                HStack(spacing: 8) {
-                    Text("Limit")
-                        .font(StudioTheme.ui(11.5))
-                        .foregroundStyle(StudioTheme.textSecondary)
-                    TextField("All", text: $itemLimitText)
-                        .textFieldStyle(.plain)
-                        .font(StudioTheme.mono(11))
-                        .foregroundStyle(StudioTheme.textPrimary)
-                        .multilineTextAlignment(.center)
-                        .focused($focusedField, equals: .limit)
-                        .onSubmit { unfocusInputs() }
-                        .frame(width: 50, height: StudioTheme.controlHeight)
-                        .background(
-                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                                .fill(Color(hex: 0x141418))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                                        .stroke(focusedField == .limit ? StudioTheme.borderStrong : Self.controlBorder, lineWidth: 1)
-                                )
-                        )
-                        .onChange(of: itemLimitText) { _, newValue in
-                            let filtered = newValue.filter(\.isNumber)
-                            if filtered != newValue {
-                                itemLimitText = filtered
-                            }
-                        }
-                }
-                .help("Optional max number of items to grab from a gallery or playlist (leave blank for all)")
-
-                Spacer(minLength: 8)
-
-                optionToggle(
-                    "Avoid site blocks",
-                    help: "Paces requests and automatically backs off on rate limits (recommended for Flickr, Instagram & large albums).",
-                    isOn: $politeRateLimit
-                )
             }
             .padding(.horizontal, StudioTheme.cardRowInset)
             .padding(.vertical, 12)
@@ -435,40 +342,149 @@ struct DownloadCenterView: View {
         }
     }
 
+    private var engineSegmentedControl: some View {
+        // Optional manual engine override (neither selected = automatic detection)
+        HStack(spacing: 2) {
+            ForEach([DownloadEngine.ytDlp, DownloadEngine.galleryDl]) { eng in
+                let active = selectedEngine == eng
+                EngineSegmentButton(
+                    label: eng.label,
+                    isActive: active,
+                    helpText: active ? "Click again to return to automatic engine selection" : "Force \(eng.label) for this download"
+                ) {
+                    unfocusInputs()
+                    selectedEngine = active ? .auto : eng
+                    if selectedEngine == .galleryDl && (isFormatMenuOpen || isQualityMenuOpen) {
+                        withAnimation(StudioDropdownMotion.animation) {
+                            isFormatMenuOpen = false
+                            isQualityMenuOpen = false
+                        }
+                    }
+                }
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                .fill(StudioTheme.bgDarkroom)
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .stroke(Self.controlBorder, lineWidth: 1)
+                )
+        )
+    }
+
+    private var formatDropdownTrigger: some View {
+        StudioDropdownTrigger(
+            label: videoFormat.shortLabel,
+            isOpen: isFormatMenuOpen,
+            width: 76,
+            height: StudioTheme.controlHeight,
+            useMono: true,
+            isDisabled: selectedEngine == .galleryDl,
+            frameBox: formatMenuFrame
+        ) {
+            unfocusInputs()
+            isQualityMenuOpen = false
+            isFormatMenuOpen.toggle()
+        }
+        .help(selectedEngine == .galleryDl ? "Format applies to yt-dlp video/audio downloads only" : "Output format for yt-dlp downloads")
+    }
+
+    private var qualityDropdownTrigger: some View {
+        StudioDropdownTrigger(
+            label: videoQuality.shortLabel,
+            isOpen: isQualityMenuOpen,
+            width: 82,
+            height: StudioTheme.controlHeight,
+            useMono: true,
+            isDisabled: isQualityDisabled,
+            frameBox: qualityMenuFrame
+        ) {
+            unfocusInputs()
+            isFormatMenuOpen = false
+            isQualityMenuOpen.toggle()
+        }
+        .help(isQualityDisabled ? "Quality cap applies to yt-dlp video downloads only" : "Maximum video resolution for yt-dlp downloads")
+    }
+
+    private var limitFieldControl: some View {
+        HStack(spacing: 8) {
+            Text("Limit")
+                .font(StudioTheme.ui(11.5))
+                .foregroundStyle(StudioTheme.textSecondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            TextField("All", text: $itemLimitText)
+                .textFieldStyle(.plain)
+                .font(StudioTheme.mono(11))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .multilineTextAlignment(.center)
+                .focused($focusedField, equals: .limit)
+                .onSubmit { unfocusInputs() }
+                .frame(width: 50, height: StudioTheme.controlHeight)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(Color(hex: 0x141418))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                .stroke(focusedField == .limit ? StudioTheme.borderStrong : Self.controlBorder, lineWidth: 1)
+                        )
+                )
+                .onChange(of: itemLimitText) { _, newValue in
+                    let filtered = String(newValue.filter(\.isNumber).prefix(6))
+                    if filtered != newValue {
+                        itemLimitText = filtered
+                    }
+                }
+        }
+        .help("Optional max number of items to grab from a gallery or playlist (leave blank for all)")
+    }
+
+    private var avoidSiteBlocksToggle: some View {
+        optionToggle(
+            "Avoid site blocks",
+            help: "Paces requests and automatically backs off on rate limits (recommended for Flickr, Instagram & large albums).",
+            isOn: $politeRateLimit
+        )
+    }
+
     // MARK: - Tool Installer Banner (Shown Only When Missing Tools)
 
     private var toolInstallerBanner: some View {
-        HStack(spacing: 8) {
-            toolStatusPill("yt-dlp", installed: downloads.ytDlpPath != nil)
-            toolStatusPill("gallery-dl", installed: downloads.galleryDlPath != nil)
-            toolStatusPill("ffmpeg", installed: downloads.ffmpegPath != nil)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                toolStatusPills
 
-            if let err = downloads.toolInstallError {
-                Text(err)
-                    .font(StudioTheme.mono(10.5))
-                    .foregroundStyle(StudioTheme.accentError)
-                    .lineLimit(1)
+                if let err = downloads.toolInstallError {
+                    Text(err)
+                        .font(StudioTheme.mono(10.5))
+                        .foregroundStyle(StudioTheme.accentError)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                toolInstallerAction
             }
 
-            Spacer()
-
-            if downloads.isInstallingTools {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(downloads.toolInstallStatus ?? "Installing…")
-                        .font(StudioTheme.mono(11))
-                        .foregroundStyle(StudioTheme.textSecondary)
+                    toolStatusPills
+                    Spacer(minLength: 0)
                 }
-            } else {
-                Button("Install Standalone Tools") {
-                    Task { await downloads.installStandaloneTools() }
+
+                if let err = downloads.toolInstallError {
+                    Text(err)
+                        .font(StudioTheme.mono(10.5))
+                        .foregroundStyle(StudioTheme.accentError)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(.plain)
-                .font(StudioTheme.ui(12, weight: .medium))
-                .foregroundStyle(StudioTheme.bgDarkroom)
-                .padding(.horizontal, 12)
-                .frame(height: StudioTheme.controlHeight)
-                .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
+
+                HStack(spacing: 8) {
+                    toolInstallerAction
+                    Spacer(minLength: 0)
+                }
             }
         }
         .padding(.horizontal, StudioTheme.cardRowInset)
@@ -478,6 +494,31 @@ struct DownloadCenterView: View {
             RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
                 .stroke(Self.cardBorder, lineWidth: 1)
         )
+    }
+
+    private var toolStatusPills: some View {
+        HStack(spacing: 8) {
+            toolStatusPill("yt-dlp", installed: downloads.ytDlpPath != nil)
+            toolStatusPill("gallery-dl", installed: downloads.galleryDlPath != nil)
+            toolStatusPill("ffmpeg", installed: downloads.ffmpegPath != nil)
+        }
+    }
+
+    @ViewBuilder
+    private var toolInstallerAction: some View {
+        if downloads.isInstallingTools {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(downloads.toolInstallStatus ?? "Installing…")
+                    .font(StudioTheme.mono(11))
+                    .foregroundStyle(StudioTheme.textSecondary)
+                    .lineLimit(1)
+            }
+        } else {
+            InstallToolsButton {
+                Task { await downloads.installStandaloneTools() }
+            }
+        }
     }
 
     // MARK: - Queue Section (Active / Done + Clear Finished inside Queue)
@@ -495,31 +536,15 @@ struct DownloadCenterView: View {
                     HStack(spacing: 8) {
                         HStack(spacing: 4) {
                             ForEach(DownloadFilter.allCases) { tab in
-                                let isSelected = filter == tab
-                                let c = count(for: tab)
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.14)) {
+                                QueueFilterTabButton(
+                                    title: tab.rawValue,
+                                    count: count(for: tab),
+                                    isSelected: filter == tab
+                                ) {
+                                    withAnimation(StudioMotion.easeOut(duration: 0.14)) {
                                         filter = tab
                                     }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text(tab.rawValue)
-                                            .font(StudioTheme.ui(12, weight: isSelected ? .medium : .regular))
-                                            .foregroundStyle(isSelected ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                                        if c > 0 {
-                                            Text("\(c)")
-                                                .font(StudioTheme.mono(10.5))
-                                                .foregroundStyle(isSelected ? StudioTheme.textSecondary : StudioTheme.textMuted)
-                                        }
-                                    }
-                                    .padding(StudioTheme.pillRegular)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .fill(isSelected ? Color(hex: 0x1B1B22) : Color.clear)
-                                    )
-                                    .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
 
@@ -528,15 +553,11 @@ struct DownloadCenterView: View {
                                 .fill(Self.controlBorder)
                                 .frame(width: 1, height: 12)
 
-                            Button("Clear finished") {
-                                withAnimation(.easeOut(duration: 0.16)) {
+                            ClearFinishedButton {
+                                withAnimation(StudioMotion.easeOut(duration: 0.16)) {
                                     downloads.clearCompleted()
                                 }
                             }
-                            .buttonStyle(.plain)
-                            .font(StudioTheme.ui(12))
-                            .foregroundStyle(StudioTheme.textSecondary)
-                            .contentShape(Rectangle())
                         }
                     }
                 }
@@ -551,6 +572,7 @@ struct DownloadCenterView: View {
                     }
                 }
                 .background(Self.cardFill, in: RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
+                .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
                 .overlay(
                     RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
                         .stroke(Self.cardBorder, lineWidth: 1)
@@ -561,6 +583,7 @@ struct DownloadCenterView: View {
 
     private func transferRow(_ job: DownloadJob, isLast: Bool) -> some View {
         let isActive = job.status == .downloading || job.status == .movingToDestination || job.status == .queued
+        let clampedProgress = min(1.0, max(0.0, job.progress.isFinite ? job.progress : 0))
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 14) {
@@ -576,12 +599,15 @@ struct DownloadCenterView: View {
                         .foregroundStyle(StudioTheme.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .help(job.title)
 
                     HStack(spacing: 4) {
                         Text("→ \(job.destinationFolder.lastPathComponent)")
                             .font(StudioTheme.mono(11))
                             .foregroundStyle(StudioTheme.textMuted)
                             .lineLimit(1)
+                            .truncationMode(.middle)
+                            .layoutPriority(-1)
 
                         if !job.detailText.isEmpty {
                             Text("·")
@@ -592,6 +618,7 @@ struct DownloadCenterView: View {
                                 .foregroundStyle(job.status == .failed ? StudioTheme.accentError : StudioTheme.textMuted)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                                .help(job.detailText)
                         }
                     }
                 }
@@ -600,13 +627,19 @@ struct DownloadCenterView: View {
 
                 // Tabular progress percentage when active
                 if let total = job.totalFiles, total > 0, job.status == .downloading {
-                    Text("\(job.filesDownloaded)/\(total) · \(Int(job.progress * 100))%")
+                    Text("\(job.filesDownloaded)/\(total) · \(Int(clampedProgress * 100))%")
                         .font(StudioTheme.mono(11, weight: .medium))
+                        .monospacedDigit()
                         .foregroundStyle(StudioTheme.textPrimary)
-                } else if job.status == .downloading && job.progress > 0 {
-                    Text("\(Int(job.progress * 100))%")
+                        .lineLimit(1)
+                        .fixedSize()
+                } else if job.status == .downloading && clampedProgress > 0 {
+                    Text("\(Int(clampedProgress * 100))%")
                         .font(StudioTheme.mono(11, weight: .medium))
+                        .monospacedDigit()
                         .foregroundStyle(StudioTheme.textPrimary)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
 
                 // Contextual actions
@@ -624,48 +657,28 @@ struct DownloadCenterView: View {
                         }
                     }
 
-                    Button {
-                        withAnimation(.easeOut(duration: 0.14)) {
+                    RowIconButton(
+                        systemName: "terminal",
+                        iconSize: 11,
+                        iconWeight: .regular,
+                        isActive: expandedLogJobID == job.id,
+                        helpText: "Toggle live logs"
+                    ) {
+                        withAnimation(StudioMotion.easeOut(duration: 0.14)) {
                             expandedLogJobID = (expandedLogJobID == job.id) ? nil : job.id
                         }
-                    } label: {
-                        Image(systemName: "terminal")
-                            .font(.system(size: 11))
-                            .foregroundStyle(expandedLogJobID == job.id ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-                            .frame(width: StudioTheme.controlHeight, height: StudioTheme.controlHeight)
-                            .background(
-                                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                                    .fill(expandedLogJobID == job.id ? StudioTheme.bgChip : Self.controlFill)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                                            .stroke(Self.controlBorder, lineWidth: 1)
-                                    )
-                            )
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .help("Toggle live logs")
 
                     if job.status == .downloading || job.status == .queued {
-                        Button {
+                        RowIconButton(
+                            systemName: "xmark",
+                            iconSize: 10.5,
+                            iconWeight: .semibold,
+                            isActive: false,
+                            helpText: "Cancel download"
+                        ) {
                             downloads.cancelJob(job.id)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(StudioTheme.textSecondary)
-                                .frame(width: StudioTheme.controlHeight, height: StudioTheme.controlHeight)
-                                .background(
-                                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                                        .fill(Self.controlFill)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                                                .stroke(Self.controlBorder, lineWidth: 1)
-                                        )
-                                )
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .help("Cancel download")
                     }
                 }
             }
@@ -711,14 +724,12 @@ struct DownloadCenterView: View {
                 }
 
                 if isActive {
-                    if job.progress > 0 {
-                        GeometryReader { geo in
-                            Rectangle()
-                                .fill(StudioTheme.accentDownload)
-                                .frame(width: max(8, geo.size.width * job.progress), height: 2)
-                                .animation(.easeOut(duration: 0.2), value: job.progress)
-                        }
-                        .frame(height: 2)
+                    if clampedProgress > 0 {
+                        Rectangle()
+                            .fill(StudioTheme.accentDownload)
+                            .frame(height: 2)
+                            .scaleEffect(x: max(0.015, clampedProgress), y: 1, anchor: .leading)
+                            .animation(StudioMotion.shouldReduceMotion ? nil : .linear(duration: 0.18), value: clampedProgress)
                     } else {
                         ProgressView()
                             .progressViewStyle(.linear)
@@ -764,53 +775,13 @@ struct DownloadCenterView: View {
     // MARK: - Helpers
 
     private func rowActionButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(StudioTheme.ui(12, weight: .medium))
-                .foregroundStyle(StudioTheme.textPrimary)
-                .padding(.horizontal, 12)
-                .frame(height: StudioTheme.controlHeight)
-                .background(
-                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                        .fill(Self.controlFill)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                                .stroke(Self.controlBorder, lineWidth: 1)
-                        )
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        RowActionButton(title: title, action: action)
     }
 
     private func optionToggle(_ label: String, help: String, isOn: Binding<Bool>) -> some View {
-        Button {
+        OptionToggleButton(label: label, helpText: help, isOn: isOn) {
             unfocusInputs()
-            isOn.wrappedValue.toggle()
-        } label: {
-            HStack(spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(isOn.wrappedValue ? StudioTheme.textPrimary : StudioTheme.bgDarkroom)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4)
-                                .stroke(isOn.wrappedValue ? StudioTheme.textPrimary : Self.controlBorder, lineWidth: 1)
-                        )
-                        .frame(width: 14, height: 14)
-                    if isOn.wrappedValue {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(StudioTheme.bgDarkroom)
-                    }
-                }
-                Text(label)
-                    .font(StudioTheme.ui(12))
-                    .foregroundStyle(isOn.wrappedValue ? StudioTheme.textPrimary : StudioTheme.textSecondary)
-            }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .help(help)
     }
 
     private func toolStatusPill(_ name: String, installed: Bool) -> some View {
@@ -821,6 +792,8 @@ struct DownloadCenterView: View {
             Text(name)
                 .font(StudioTheme.mono(10.5, weight: .medium))
                 .foregroundStyle(installed ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
         .padding(StudioTheme.pillRegular)
         .background(StudioTheme.bgDarkroom, in: RoundedRectangle(cornerRadius: 6))
@@ -899,5 +872,287 @@ struct DownloadCenterView: View {
                 panel.begin(completionHandler: completion)
             }
         }
+    }
+}
+
+// MARK: - Interactive Controls (Hover + Press Feedback)
+
+private struct DownloadPrimaryActionButton: View {
+    let canSubmit: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    private static let controlFill = Color(hex: 0x16161B)
+    private static let controlBorder = Color(hex: 0x282832)
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "arrow.down")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(canSubmit ? StudioTheme.bgDarkroom : StudioTheme.textMuted)
+                .frame(width: StudioTheme.controlHeight, height: StudioTheme.controlHeight)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(canSubmit ? StudioTheme.textPrimary : Self.controlFill)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                .stroke(canSubmit ? Color.clear : Self.controlBorder, lineWidth: 1)
+                        )
+                )
+                .opacity(canSubmit && isHovered ? 0.88 : 1)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .disabled(!canSubmit)
+        .onHover { isHovered = $0 }
+        .help("Download (↵)")
+    }
+}
+
+private struct OptionsDisclosureRow: View {
+    let isExpanded: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                Text("Options")
+                    .font(StudioTheme.ui(12))
+                Spacer()
+            }
+            .foregroundStyle((isExpanded || isHovered) ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+            .padding(.horizontal, StudioTheme.cardRowInset)
+            .padding(.vertical, 8)
+            .background(isHovered ? Color(hex: 0x16161B) : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle(pressedScale: 0.99))
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct EngineSegmentButton: View {
+    let label: String
+    let isActive: Bool
+    let helpText: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(label)
+                .font(StudioTheme.mono(10.5, weight: .medium))
+                .foregroundStyle(isActive ? StudioTheme.textPrimary : (isHovered ? StudioTheme.textSecondary : StudioTheme.textMuted))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 8)
+                .frame(height: StudioTheme.controlHeight - 4) // sits inside 2pt padding → 30pt total
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(isActive ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(isActive ? StudioTheme.borderStrong : Color.clear, lineWidth: 1)
+                        )
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .onHover { isHovered = $0 }
+        .help(helpText)
+    }
+}
+
+private struct OptionToggleButton: View {
+    let label: String
+    let helpText: String
+    @Binding var isOn: Bool
+    let onBeforeToggle: () -> Void
+    @ViewState private var isHovered = false
+
+    private static let controlBorder = Color(hex: 0x282832)
+
+    var body: some View {
+        Button {
+            onBeforeToggle()
+            isOn.toggle()
+        } label: {
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(isOn ? StudioTheme.textPrimary : StudioTheme.bgDarkroom)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(isOn ? StudioTheme.textPrimary : (isHovered ? StudioTheme.borderStrong : Self.controlBorder), lineWidth: 1)
+                        )
+                        .frame(width: 14, height: 14)
+                    if isOn {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(StudioTheme.bgDarkroom)
+                    }
+                }
+                Text(label)
+                    .font(StudioTheme.ui(12))
+                    .foregroundStyle((isOn || isHovered) ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .onHover { isHovered = $0 }
+        .help(helpText)
+    }
+}
+
+private struct InstallToolsButton: View {
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text("Install Standalone Tools")
+                .font(StudioTheme.ui(12, weight: .medium))
+                .foregroundStyle(StudioTheme.bgDarkroom)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 12)
+                .frame(height: StudioTheme.controlHeight)
+                .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl))
+                .opacity(isHovered ? 0.88 : 1)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct QueueFilterTabButton: View {
+    let title: String
+    let count: Int
+    let isSelected: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(StudioTheme.ui(12, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle((isSelected || isHovered) ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                if count > 0 {
+                    Text("\(count)")
+                        .font(StudioTheme.mono(10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(isSelected ? StudioTheme.textSecondary : StudioTheme.textMuted)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+            .padding(StudioTheme.pillRegular)
+            .background(
+                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                    .fill(isSelected ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct ClearFinishedButton: View {
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text("Clear finished")
+                .font(StudioTheme.ui(12))
+                .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(StudioTheme.pillRegular)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(isHovered ? StudioTheme.bgSurfaceHover : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct RowActionButton: View {
+    let title: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    private static let controlFill = Color(hex: 0x16161B)
+    private static let controlBorder = Color(hex: 0x282832)
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(StudioTheme.ui(12, weight: .medium))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 12)
+                .frame(height: StudioTheme.controlHeight)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(isHovered ? Color(hex: 0x1D1D24) : Self.controlFill)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                .stroke(isHovered ? StudioTheme.borderStrong : Self.controlBorder, lineWidth: 1)
+                        )
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct RowIconButton: View {
+    let systemName: String
+    let iconSize: CGFloat
+    let iconWeight: Font.Weight
+    let isActive: Bool
+    let helpText: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    private static let controlFill = Color(hex: 0x16161B)
+    private static let controlBorder = Color(hex: 0x282832)
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: iconSize, weight: iconWeight))
+                .foregroundStyle((isActive || isHovered) ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .frame(width: StudioTheme.controlHeight, height: StudioTheme.controlHeight)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(isActive ? StudioTheme.bgChip : (isHovered ? Color(hex: 0x1D1D24) : Self.controlFill))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                .stroke((isActive || isHovered) ? StudioTheme.borderStrong : Self.controlBorder, lineWidth: 1)
+                        )
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .onHover { isHovered = $0 }
+        .help(helpText)
     }
 }

@@ -250,11 +250,13 @@ struct GridScroller: View {
                 dragController.followPicture = { id, change in
                     dragController.recentSizeChangeUntil = ProcessInfo.processInfo.systemUptime + 1.0
                     let before = layoutFrame(of: id)
-                    let spring = Animation.spring(response: 0.4, dampingFraction: 0.9)
-                    withAnimation(spring) { change() }
+                    let motion: Animation? = StudioMotion.shouldReduceMotion
+                        ? nil
+                        : .spring(response: 0.4, dampingFraction: 0.9)
+                    withAnimation(motion) { change() }
                     guard let before, let after = layoutFrame(of: id) else { return }
                     glideScroll(to: dragController.scrollOffsetY + after.minY - before.minY,
-                                contentHeight: currentContentHeight(), animation: spring)
+                                contentHeight: currentContentHeight(), animation: motion)
                 }
             }
             .onDisappear {

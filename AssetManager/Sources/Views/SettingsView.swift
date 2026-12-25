@@ -51,6 +51,12 @@ struct SettingsView: View {
                     .frame(maxWidth: StudioTheme.pageMaxWidth, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
+                .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { oldY, newY in
+                    if abs(newY - oldY) > 1 && (isCacheMenuOpen || isCookieMenuOpen) {
+                        isCacheMenuOpen = false
+                        isCookieMenuOpen = false
+                    }
+                }
             }
             .background(StudioTheme.bgDarkroom)
 
@@ -133,24 +139,14 @@ struct SettingsView: View {
             Spacer()
 
             if hasNonDefaultSettings {
-                Button {
-                    restoreDefaults()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 11, weight: .medium))
-                        Text(isRestoring ? "Restoring…" : "Restore defaults")
-                            .font(StudioTheme.ui(12))
-                    }
-                    .foregroundStyle(StudioTheme.textSecondary)
-                    .padding(StudioTheme.pillRegular)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isRestoring || isMovingFolder)
+                RestoreDefaultsButton(
+                    isRestoring: isRestoring,
+                    isDisabled: isRestoring || isMovingFolder,
+                    action: restoreDefaults
+                )
             }
 
-            StudioToolbarIconButton(isActive: false, width: 28, height: 26) {
+            StudioToolbarIconButton(isActive: false) {
                 library.returnFromUtilityView()
             } icon: {
                 Image(systemName: "xmark")
@@ -197,7 +193,7 @@ struct SettingsView: View {
                                 label: cacheSettings.limit.label,
                                 isOpen: isCacheMenuOpen,
                                 width: 108,
-                                height: 30,
+                                height: StudioTheme.controlHeight,
                                 frameBox: cacheMenuFrame
                             ) {
                                 isCookieMenuOpen = false
@@ -225,12 +221,16 @@ struct SettingsView: View {
                             Text(formatBytes(cacheSettings.stats.viewerBytes))
                                 .font(StudioTheme.mono(11, weight: .medium))
                                 .foregroundStyle(StudioTheme.textPrimary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             if cacheSettings.limit.byteLimit > 0 {
                                 Text("/ \(cacheSettings.limit.label)")
                                     .font(StudioTheme.mono(11))
                                     .foregroundStyle(StudioTheme.textMuted)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
-                            Text("· \(cacheSettings.stats.viewerCount) \(cacheSettings.stats.viewerCount == 1 ? "photo" : "photos")")
+                            Text("· \(cacheSettings.stats.viewerCount.formatted()) \(cacheSettings.stats.viewerCount == 1 ? "photo" : "photos")")
                                 .font(StudioTheme.mono(11))
                                 .foregroundStyle(StudioTheme.textMuted)
                                 .lineLimit(1)
@@ -243,6 +243,8 @@ struct SettingsView: View {
                             Text(pct)
                                 .font(StudioTheme.mono(11))
                                 .foregroundStyle(StudioTheme.textMuted)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                 }
@@ -262,6 +264,7 @@ struct SettingsView: View {
                             .foregroundStyle(StudioTheme.textSecondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                            .help(cacheSettings.viewerCacheDirectory.path)
                     }
 
                     Spacer(minLength: 16)
@@ -305,18 +308,20 @@ struct SettingsView: View {
 
     private var usageMeterBar: some View {
         GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let visibleFraction = min(1, max(4 / w, usageRatio))
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color(hex: 0x1D1D24))
-                    .frame(height: 4)
 
                 if cacheSettings.stats.viewerBytes > 0 {
                     Capsule()
                         .fill(usageRatio > 0.9 ? StudioTheme.accentOffline : StudioTheme.accentFocus)
-                        .frame(width: max(4, geo.size.width * usageRatio), height: 4)
-                        .animation(.easeOut(duration: 0.2), value: usageRatio)
+                        .offset(x: -w * (1 - visibleFraction))
+                        .animation(StudioMotion.easeOut(duration: 0.18), value: usageRatio)
                 }
             }
+            .clipShape(Capsule())
         }
         .frame(height: 4)
     }
@@ -348,7 +353,7 @@ struct SettingsView: View {
                         label: downloads.cookieBrowser.label,
                         isOpen: isCookieMenuOpen,
                         width: 132,
-                        height: 32,
+                        height: StudioTheme.controlHeight,
                         frameBox: cookieMenuFrame
                     ) {
                         isCacheMenuOpen = false
@@ -506,24 +511,83 @@ struct SettingsView: View {
     }
 }
 
-private struct T3SettingsButtonStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
+private struct RestoreDefaultsButton: View {
+    let isRestoring: Bool
+    let isDisabled: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
 
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(StudioTheme.ui(12, weight: .medium))
-            .foregroundStyle(isEnabled ? StudioTheme.textPrimary : StudioTheme.textMuted)
-            .padding(.horizontal, 12)
-            .frame(height: StudioTheme.controlHeight)
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.counterclockwise")
+                    .font(.system(size: 11, weight: .medium))
+                Text(isRestoring ? "Restoring…" : "Restore defaults")
+                    .font(StudioTheme.ui(12))
+            }
+            .lineLimit(1)
+            .fixedSize()
+            .foregroundStyle(isHovered && !isDisabled ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+            .padding(StudioTheme.pillRegular)
             .background(
                 RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                    .fill(configuration.isPressed ? Color(hex: 0x202028) : Color(hex: 0x16161B))
+                    .fill(isHovered && !isDisabled ? StudioTheme.bgSurfaceHover : Color.clear)
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                    .stroke(Color(hex: 0x282832), lineWidth: 1)
-            )
-            .opacity(isEnabled ? 1 : 0.55)
+            .opacity(isDisabled ? 0.45 : 1)
             .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .disabled(isDisabled)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct T3SettingsButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        BodyView(configuration: configuration)
+    }
+
+    private struct BodyView: View {
+        let configuration: Configuration
+        @Environment(\.isEnabled) private var isEnabled
+        @ViewState private var isHovered = false
+
+        private var fillColor: Color {
+            if configuration.isPressed && isEnabled {
+                return Color(hex: 0x202028)
+            }
+            if isHovered && isEnabled {
+                return Color(hex: 0x1D1D24)
+            }
+            return Color(hex: 0x16161B)
+        }
+
+        private var borderColor: Color {
+            (isHovered && isEnabled) ? StudioTheme.borderStrong : Color(hex: 0x282832)
+        }
+
+        var body: some View {
+            let pressed = configuration.isPressed && !StudioMotion.shouldReduceMotion
+            configuration.label
+                .font(StudioTheme.ui(12, weight: .medium))
+                .foregroundStyle(isEnabled ? StudioTheme.textPrimary : StudioTheme.textMuted)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 12)
+                .frame(height: StudioTheme.controlHeight)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .fill(fillColor)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                        .stroke(borderColor, lineWidth: 1)
+                )
+                .opacity(isEnabled ? 1 : 0.55)
+                .scaleEffect(pressed ? 0.97 : 1.0)
+                .animation(StudioMotion.easeOut(duration: 0.14), value: configuration.isPressed)
+                .contentShape(Rectangle())
+                .onHover { isHovered = $0 }
+        }
     }
 }

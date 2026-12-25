@@ -32,6 +32,9 @@ struct LightboxView: View {
     @ViewState var pdfController = PDFReaderController()
     @ViewState var lastReportedPDFZoom: Double?
     @ViewState var svgBackground: SVGViewerBackground = .stored
+    @ViewState var narrowLightboxWidth: CGFloat? = nil
+
+    private nonisolated static let paneClampThreshold: CGFloat = 1060
 
     init(asset: AssetItem, library: LibraryStore) {
         self.asset = asset
@@ -113,7 +116,7 @@ struct LightboxView: View {
                         value: isClosingViewer
                     )
                     .zIndex(6)
-                    .transition(.move(edge: .leading))
+                    .transition(StudioMotion.shouldReduceMotion ? .opacity : .move(edge: .leading))
                 }
 
                 VStack(spacing: 0) {
@@ -186,11 +189,19 @@ struct LightboxView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                         if !isChromeless && library.isInspectorVisible {
-                            InspectorPaneHost(library: library)
-                                .zIndex(2)
-                                .transition(.move(edge: .trailing).combined(with: .opacity))
+                            let pdfSidebarWidth: CGFloat = (asset.isPDF && pdfController.isSidebarVisible)
+                                ? min(280, max(210, library.sidebarWidth))
+                                : 0
+                            InspectorPaneHost(
+                                library: library,
+                                narrowWindowWidth: narrowLightboxWidth,
+                                leadingSidebarWidth: pdfSidebarWidth
+                            )
+                            .zIndex(2)
+                            .transition(StudioMotion.shouldReduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
                         }
                     }
+                    .animation(StudioMotion.easeOut(duration: 0.16), value: library.isInspectorVisible)
 
                     // Centered, Preloaded Bottom Filmstrip (hidden on PDFs so the reader gets full vertical height;
                     // PDFs use the left Pages / Contents / Files sidebar instead).
@@ -205,22 +216,26 @@ struct LightboxView: View {
                                 ? HeroZoom.ChromeTiming.filmstripCloseOffset
                                 : (deferHeavyOpenChrome ? HeroZoom.ChromeTiming.filmstripOpenOffset : 0))
                         let showsBottomToolBar = (isCropping || isEditBarVisible) && asset.mediaType == .image
-                        let compositeFilmstrip = hideFilmstrip || showsBottomToolBar || isHeroOpening || isClosingViewer
                         ZStack {
                             Color.clear
                             filmstripView
-                                // Composite the whole filmstrip strip as one GPU layer only while sliding/fading
-                                // so idle viewing doesn't keep an offscreen compositing buffer allocated.
-                                .modifier(ConditionalCompositingGroup(active: compositeFilmstrip))
+                                // Stable view identity: always composite the 68pt strip directly so HeroZoom
+                                // landing and Crop/Edit toggles never tear down and recreate the ScrollView.
+                                .compositingGroup()
+                                .opacity(showsBottomToolBar ? 0 : 1)
+                                .animation(
+                                    StudioMotion.opacityOrEaseOut(duration: 0.16, reducedDuration: 0.10),
+                                    value: showsBottomToolBar
+                                )
                                 .offset(y: filmstripOffsetY)
-                                .opacity(hideFilmstrip || showsBottomToolBar ? 0 : 1)
-                                .allowsHitTesting(!showsBottomToolBar)
+                                .opacity(hideFilmstrip ? 0 : 1)
                                 .animation(
                                     isClosingViewer
                                         ? HeroZoom.ChromeTiming.filmstripCloseAnimation
-                                        : (showsBottomToolBar ? .easeOut(duration: 0.14) : HeroZoom.ChromeTiming.openFlightAnimation),
-                                    value: hideFilmstrip || showsBottomToolBar
+                                        : HeroZoom.ChromeTiming.openFlightAnimation,
+                                    value: hideFilmstrip
                                 )
+                                .allowsHitTesting(!showsBottomToolBar && !hideFilmstrip)
 
                             if isCropping && asset.mediaType == .image {
                                 cropBar
@@ -262,6 +277,12 @@ struct LightboxView: View {
             }
         }
         .ignoresSafeArea(.container, edges: .top)
+        .onGeometryChange(for: CGFloat?.self) { geo in
+            let w = geo.size.width
+            return w < Self.paneClampThreshold ? w : nil
+        } action: { newWidth in
+            narrowLightboxWidth = newWidth
+        }
         .task {
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 isTopBarContentVisible = true
@@ -549,12 +570,14 @@ struct LightboxView: View {
                         pdfController.isViewModeMenuOpen = false
                     } else if isCropping {
                         guard !isSavingCrop else { return }
-                        isCropping = false
+                        withAnimation(StudioMotion.opacityOrEaseOut(duration: 0.16, reducedDuration: 0.10)) {
+                            isCropping = false
+                        }
                         cropRect = CropGeometry.full
                         cropAspectPreset = .free
                         cropAspectPortrait = false
                     } else if isEditBarVisible {
-                        withAnimation(.easeOut(duration: 0.14)) {
+                        withAnimation(StudioMotion.opacityOrEaseOut(duration: 0.16, reducedDuration: 0.10)) {
                             isEditBarVisible = false
                         }
                     } else if isChromeless {
@@ -758,6 +781,7 @@ struct LightboxView: View {
                     .foregroundStyle(StudioTheme.textMuted)
                     .lineLimit(1)
                     .truncationMode(.head)
+                    .layoutPriority(-1)
                 Text("/")
                     .font(StudioTheme.mono(11.5))
                     .foregroundStyle(StudioTheme.textMuted)
@@ -766,7 +790,9 @@ struct LightboxView: View {
                     .foregroundStyle(StudioTheme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .layoutPriority(1)
             }
+            .layoutPriority(-1)
 
             Spacer(minLength: 16)
 
@@ -775,18 +801,11 @@ struct LightboxView: View {
                 if asset.mediaType == .image || asset.isPDF {
                     HStack(spacing: 7) {
                         if isSlidingZoom || abs(zoomScale - 1.0) > 0.015 {
-                            Button {
+                            LightboxZoomResetButton(zoomScale: zoomScale) {
                                 withAnimation(.easeOut(duration: 0.16)) {
                                     zoomScale = 1.0
                                 }
-                            } label: {
-                                Text("\(Int((zoomScale * 100).rounded()))%")
-                                    .font(StudioTheme.mono(10.5))
-                                    .monospacedDigit()
-                                    .foregroundStyle(StudioTheme.textMuted)
                             }
-                            .buttonStyle(.plain)
-                            .help("Reset to 100% (⌃0)")
                             .transition(.opacity)
                         }
 
@@ -841,7 +860,7 @@ struct LightboxView: View {
                         isActive: isEditBarVisible,
                         tooltip: "Quick Edit & Adjustments"
                     ) {
-                        withAnimation(.easeOut(duration: 0.14)) {
+                        withAnimation(StudioMotion.opacityOrEaseOut(duration: 0.16, reducedDuration: 0.10)) {
                             if isCropping {
                                 isCropping = false
                                 cropRect = CropGeometry.full
@@ -857,7 +876,7 @@ struct LightboxView: View {
                         isActive: isCropping,
                         tooltip: "Crop Image"
                     ) {
-                        withAnimation(.easeOut(duration: 0.14)) {
+                        withAnimation(StudioMotion.opacityOrEaseOut(duration: 0.16, reducedDuration: 0.10)) {
                             if isEditBarVisible {
                                 isEditBarVisible = false
                             }
@@ -878,11 +897,12 @@ struct LightboxView: View {
                     tooltip: library.isInspectorVisible ? "Hide Inspector" : "Show Inspector",
                     shortcut: "I"
                 ) {
-                    withAnimation(.easeOut(duration: 0.15)) {
+                    withAnimation(StudioMotion.easeOut(duration: 0.16)) {
                         library.isInspectorVisible.toggle()
                     }
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
         // Staggered dissolve: clears out fast on close (0.07s) and fades in after library bar clears (0.06s delay).
         .opacity(isClosingViewer ? 0 : (isTopBarContentVisible ? 1 : 0))
@@ -906,11 +926,40 @@ struct LightboxView: View {
             || abs(saturation - 1.0) > 0.001
             || Int(rotationDegrees.rounded()) % 360 != 0
 
-        return HStack(spacing: 8) {
-            HStack(spacing: 12) {
-                adjustSlider("Brightness", value: $brightness, defaultValue: 0.0, range: -0.4...0.4)
-                adjustSlider("Contrast", value: $contrast, defaultValue: 1.0, range: 0.5...1.6)
-                adjustSlider("Saturation", value: $saturation, defaultValue: 1.0, range: 0.0...2.0)
+        return ViewThatFits(in: .horizontal) {
+            quickEditBarContent(
+                isModified: isModified,
+                sliderGroupSpacing: 12,
+                sliderLabelSpacing: 8,
+                outerSpacing: 8,
+                actionSpacing: 8,
+                openEditorTitle: "Open in Editor"
+            )
+            quickEditBarContent(
+                isModified: isModified,
+                sliderGroupSpacing: 8,
+                sliderLabelSpacing: 4,
+                outerSpacing: 6,
+                actionSpacing: 6,
+                openEditorTitle: "Editor"
+            )
+        }
+        .padding(.horizontal, 12)
+    }
+
+    private func quickEditBarContent(
+        isModified: Bool,
+        sliderGroupSpacing: CGFloat,
+        sliderLabelSpacing: CGFloat,
+        outerSpacing: CGFloat,
+        actionSpacing: CGFloat,
+        openEditorTitle: String
+    ) -> some View {
+        HStack(spacing: outerSpacing) {
+            HStack(spacing: sliderGroupSpacing) {
+                adjustSlider("Brightness", value: $brightness, defaultValue: 0.0, range: -0.4...0.4, sliderWidth: 72, labelSpacing: sliderLabelSpacing)
+                adjustSlider("Contrast", value: $contrast, defaultValue: 1.0, range: 0.5...1.6, sliderWidth: 72, labelSpacing: sliderLabelSpacing)
+                adjustSlider("Saturation", value: $saturation, defaultValue: 1.0, range: 0.0...2.0, sliderWidth: 72, labelSpacing: sliderLabelSpacing)
 
                 CropBarIconButton(
                     systemName: "rotate.right",
@@ -929,7 +978,7 @@ struct LightboxView: View {
                 .fill(StudioTheme.borderHairline)
                 .frame(width: 1, height: 14)
 
-            HStack(spacing: 8) {
+            HStack(spacing: actionSpacing) {
                 CropBarTextButton(title: "Reset", isDisabled: !isModified) {
                     withAnimation(.easeOut(duration: 0.14)) {
                         brightness = 0.0
@@ -940,12 +989,12 @@ struct LightboxView: View {
                 }
 
                 CropBarTextButton(title: "Done", isDisabled: false) {
-                    withAnimation(.easeOut(duration: 0.14)) {
+                    withAnimation(StudioMotion.opacityOrEaseOut(duration: 0.16, reducedDuration: 0.10)) {
                         isEditBarVisible = false
                     }
                 }
 
-                CropBarPrimaryButton(title: "Open in Editor", isDisabled: false) {
+                CropBarPrimaryButton(title: openEditorTitle, isDisabled: false) {
                     NSWorkspace.shared.open(asset.url)
                 }
             }
@@ -953,12 +1002,21 @@ struct LightboxView: View {
         .modifier(LightboxToolBarContainerModifier())
     }
 
-    func adjustSlider(_ label: String, value: Binding<Double>, defaultValue: Double, range: ClosedRange<Double>) -> some View {
+    func adjustSlider(
+        _ label: String,
+        value: Binding<Double>,
+        defaultValue: Double,
+        range: ClosedRange<Double>,
+        sliderWidth: CGFloat = 72,
+        labelSpacing: CGFloat = 8
+    ) -> some View {
         let isChanged = abs(value.wrappedValue - defaultValue) > 0.001
-        return HStack(spacing: 8) {
+        return HStack(spacing: labelSpacing) {
             Text(label)
                 .font(StudioTheme.ui(11.5, weight: isChanged ? .medium : .regular))
                 .foregroundStyle(isChanged ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .onTapGesture(count: 2) {
                     withAnimation(.easeOut(duration: 0.14)) {
                         value.wrappedValue = defaultValue
@@ -967,7 +1025,7 @@ struct LightboxView: View {
             Slider(value: value, in: range)
                 .controlSize(.mini)
                 .tint(StudioTheme.textSecondary)
-                .frame(width: 72)
+                .frame(width: sliderWidth)
         }
     }
 
@@ -1039,15 +1097,11 @@ struct LightboxView: View {
                     Text("This \(asset.fileExtension.uppercased()) codec isn't natively playable in QuickTime.")
                         .font(StudioTheme.ui(13))
                         .foregroundStyle(StudioTheme.textSecondary)
-                    Button("Open in Default Player") {
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                    LightboxPrimaryActionButton(title: "Open in Default Player") {
                         NSWorkspace.shared.open(asset.url)
                     }
-                    .buttonStyle(.plain)
-                    .font(StudioTheme.ui(12, weight: .medium))
-                    .foregroundStyle(StudioTheme.bgCanvas)
-                    .padding(.horizontal, 12)
-                    .frame(height: StudioTheme.controlHeight)
-                    .background(StudioTheme.textPrimary, in: RoundedRectangle(cornerRadius: 6))
                 }
             } else if showDelayedSpinner {
                 ProgressView()
@@ -1140,15 +1194,54 @@ struct LightboxView: View {
     }
 }
 
-private struct ConditionalCompositingGroup: ViewModifier {
-    let active: Bool
+private struct LightboxZoomResetButton: View {
+    let zoomScale: Double
+    let action: () -> Void
+    @ViewState private var isHovered = false
 
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if active {
-            content.compositingGroup()
-        } else {
-            content
+    var body: some View {
+        Button(action: action) {
+            Text("\(Int((zoomScale * 100).rounded()))%")
+                .font(StudioTheme.mono(10.5))
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize()
+                .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textMuted)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(isHovered ? StudioTheme.bgSurfaceHover : Color.clear)
+                )
+                .contentShape(Rectangle())
         }
+        .buttonStyle(StudioPressButtonStyle())
+        .help("Reset to 100% (⌃0)")
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct LightboxPrimaryActionButton: View {
+    let title: String
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(StudioTheme.ui(12, weight: .medium))
+                .lineLimit(1)
+                .fixedSize()
+                .foregroundStyle(StudioTheme.bgCanvas)
+                .padding(.horizontal, 12)
+                .frame(height: StudioTheme.controlHeight)
+                .background(
+                    StudioTheme.textPrimary.opacity(isHovered ? 0.88 : 1.0),
+                    in: RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(StudioPressButtonStyle())
+        .onHover { isHovered = $0 }
     }
 }

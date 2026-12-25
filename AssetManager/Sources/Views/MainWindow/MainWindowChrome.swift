@@ -7,6 +7,8 @@ struct NativePaneDivider: NSViewRepresentable {
     let minWidth: CGFloat
     let maxWidth: CGFloat
     let defaultWidth: CGFloat
+    var maxWidthForWindow: ((CGFloat) -> CGFloat)? = nil
+    var onDragStart: (() -> Void)? = nil
     let onResize: (CGFloat) -> Void
     let onEnd: () -> Void
 
@@ -26,6 +28,8 @@ struct NativePaneDivider: NSViewRepresentable {
         view.minWidth = minWidth
         view.maxWidth = maxWidth
         view.defaultWidth = defaultWidth
+        view.maxWidthForWindow = maxWidthForWindow
+        view.onDragStart = onDragStart
         view.onResize = onResize
         view.onEnd = onEnd
     }
@@ -36,6 +40,8 @@ struct NativePaneDivider: NSViewRepresentable {
         var minWidth: CGFloat = 190
         var maxWidth: CGFloat = 380
         var defaultWidth: CGFloat = 240
+        var maxWidthForWindow: ((CGFloat) -> CGFloat)?
+        var onDragStart: (() -> Void)?
         var onResize: (CGFloat) -> Void = { _ in }
         var onEnd: () -> Void = {}
 
@@ -83,9 +89,17 @@ struct NativePaneDivider: NSViewRepresentable {
             }
         }
 
+        private func effectiveMaxWidth() -> CGFloat {
+            let windowWidth = window?.contentView?.bounds.width ?? 1440
+            let dynamicMax = maxWidthForWindow?(windowWidth) ?? maxWidth
+            return max(minWidth, min(maxWidth, dynamicMax))
+        }
+
         override func mouseDown(with event: NSEvent) {
             if event.clickCount == 2 {
-                onResize(defaultWidth)
+                onDragStart?()
+                let capped = min(max(defaultWidth, minWidth), effectiveMaxWidth())
+                onResize(capped)
                 onEnd()
                 return
             }
@@ -94,6 +108,8 @@ struct NativePaneDivider: NSViewRepresentable {
             isDragging = true
             let startScreenX = NSEvent.mouseLocation.x
             let startWidth = currentWidth()
+            var didStartDrag = false
+            var dragMaxWidth = effectiveMaxWidth()
             NSCursor.resizeLeftRight.set()
 
             window.trackEvents(
@@ -107,11 +123,19 @@ struct NativePaneDivider: NSViewRepresentable {
                     let delta = self.isLeadingPane
                         ? (currentScreenX - startScreenX)
                         : (startScreenX - currentScreenX)
-                    let clamped = min(max(startWidth + delta, self.minWidth), self.maxWidth)
+                    if !didStartDrag {
+                        guard abs(delta) >= 0.5 else { return }
+                        didStartDrag = true
+                        self.onDragStart?()
+                        dragMaxWidth = self.effectiveMaxWidth()
+                    }
+                    let clamped = min(max(startWidth + delta, self.minWidth), dragMaxWidth)
                     self.onResize(clamped)
                 } else if dragEvent.type == .leftMouseUp {
                     self.isDragging = false
-                    self.onEnd()
+                    if didStartDrag {
+                        self.onEnd()
+                    }
                     stop.pointee = true
                 }
             }
@@ -120,35 +144,84 @@ struct NativePaneDivider: NSViewRepresentable {
 }
 
 
+@MainActor
+private enum StudioTooltipGroup {
+    static var activeTooltipID: UUID?
+    static var lastClosedAt: TimeInterval = 0
+    static let warmWindow: TimeInterval = 0.35
+
+    static func isWarm(for id: UUID) -> Bool {
+        if let active = activeTooltipID, active != id { return true }
+        return lastClosedAt > 0 && (ProcessInfo.processInfo.systemUptime - lastClosedAt) <= warmWindow
+    }
+}
+
 struct StudioTooltipModifier: ViewModifier {
     let title: String
     let shortcut: String?
     let alignment: HorizontalAlignment
+    var isSuppressed: Bool = false
 
+    @ViewState private var tooltipID = UUID()
     @ViewState private var isVisible: Bool = false
     @ViewState private var hoverTask: Task<Void, Never>?
+
+    private func markHidden() {
+        if StudioTooltipGroup.activeTooltipID == tooltipID {
+            StudioTooltipGroup.activeTooltipID = nil
+        }
+        StudioTooltipGroup.lastClosedAt = ProcessInfo.processInfo.systemUptime
+    }
 
     func body(content: Content) -> some View {
         content
             .simultaneousGesture(TapGesture().onEnded {
                 hoverTask?.cancel()
                 hoverTask = nil
+                if isVisible { markHidden() }
                 var t = Transaction()
                 t.disablesAnimations = true
                 withTransaction(t) { isVisible = false }
             })
+            .onChange(of: isSuppressed) { _, suppressed in
+                if suppressed {
+                    hoverTask?.cancel()
+                    hoverTask = nil
+                    if isVisible { markHidden() }
+                    var t = Transaction()
+                    t.disablesAnimations = true
+                    withTransaction(t) { isVisible = false }
+                }
+            }
+            .onDisappear {
+                hoverTask?.cancel()
+                hoverTask = nil
+                if isVisible { markHidden() }
+                isVisible = false
+            }
             .onHover { hovering in
                 hoverTask?.cancel()
+                hoverTask = nil
                 if hovering {
-                    hoverTask = Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(220))
-                        guard !Task.isCancelled else { return }
-                        withAnimation(.easeOut(duration: 0.12)) {
-                            isVisible = true
+                    guard !isSuppressed else { return }
+                    if StudioTooltipGroup.isWarm(for: tooltipID) {
+                        StudioTooltipGroup.activeTooltipID = tooltipID
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) { isVisible = true }
+                    } else {
+                        hoverTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(220))
+                            guard !Task.isCancelled, !isSuppressed else { return }
+                            StudioTooltipGroup.activeTooltipID = tooltipID
+                            withAnimation(StudioMotion.opacityOrEaseOut(duration: 0.125, reducedDuration: 0.08)) {
+                                isVisible = true
+                            }
                         }
                     }
                 } else {
-                    withAnimation(.easeOut(duration: 0.08)) {
+                    if isVisible { markHidden() }
+                    withAnimation(StudioMotion.opacityOrEaseOut(duration: 0.08, reducedDuration: 0.06)) {
                         isVisible = false
                     }
                 }
@@ -181,15 +254,26 @@ struct StudioTooltipModifier: ViewModifier {
                     )
                     .offset(y: 34)
                     .allowsHitTesting(false)
-                    .transition(.opacity.combined(with: .offset(y: -3)))
+                    .transition(
+                        StudioMotion.shouldReduceMotion
+                            ? .opacity
+                            : .opacity.combined(
+                                with: .scale(scale: 0.97, anchor: alignment == .leading ? .topLeading : .topTrailing)
+                            )
+                    )
                 }
             }
     }
 }
 
 extension View {
-    func studioTooltip(_ title: String, shortcut: String? = nil, alignment: HorizontalAlignment = .trailing) -> some View {
-        modifier(StudioTooltipModifier(title: title, shortcut: shortcut, alignment: alignment))
+    func studioTooltip(
+        _ title: String,
+        shortcut: String? = nil,
+        alignment: HorizontalAlignment = .trailing,
+        isSuppressed: Bool = false
+    ) -> some View {
+        modifier(StudioTooltipModifier(title: title, shortcut: shortcut, alignment: alignment, isSuppressed: isSuppressed))
     }
 }
 
@@ -204,27 +288,34 @@ struct StudioToastPill: View {
             if let icon = toast.icon {
                 Image(systemName: icon)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(toast.isError ? StudioTheme.accentOffline : StudioTheme.textSecondary)
+                    .foregroundStyle(toast.isError ? StudioTheme.accentError : StudioTheme.textSecondary)
             }
 
             Text(toast.message)
                 .font(StudioTheme.ui(12.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
                 .lineLimit(1)
+                .truncationMode(.middle)
 
             if let undoLabel = toast.undoLabel {
                 Rectangle()
                     .fill(StudioTheme.borderStrong)
                     .frame(width: 1, height: 12)
 
-                Button(undoLabel) {
+                Button {
                     onUndo()
+                } label: {
+                    Text(undoLabel)
+                        .font(StudioTheme.ui(12.5, weight: .semibold))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .font(StudioTheme.ui(12.5, weight: .semibold))
-                .foregroundStyle(StudioTheme.textPrimary)
-                .padding(.horizontal, 4)
-                .contentShape(Rectangle())
+                .buttonStyle(StudioPressButtonStyle())
+                .layoutPriority(1)
             }
         }
         .padding(.horizontal, 16)
@@ -271,16 +362,22 @@ struct StudioToolbarIconButton<Icon: View>: View {
     let action: () -> Void
     @ViewBuilder let icon: () -> Icon
     @ViewState private var isHovered = false
+    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
+        let effectiveHovered = isEnabled && isHovered
+        let foreground = !isEnabled
+            ? StudioTheme.textMuted.opacity(0.65)
+            : ((isActive || effectiveHovered) ? StudioTheme.textPrimary : idleColor)
+
         Button(action: action) {
             icon()
-                .foregroundStyle((isActive || isHovered) ? StudioTheme.textPrimary : idleColor)
+                .foregroundStyle(foreground)
                 .frame(width: width, height: height)
-                .background(ToolbarActiveBox(isActive: isActive, isHovered: isHovered))
+                .background(ToolbarActiveBox(isActive: isActive, isHovered: effectiveHovered))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .onHover { isHovered = $0 }
     }
 }
@@ -303,7 +400,7 @@ struct BreadcrumbCrumb: View {
     var body: some View {
         if let action {
             Button(action: action) { label }
-                .buttonStyle(.plain)
+                .buttonStyle(StudioPressButtonStyle())
                 .onHover { isHovered = $0 }
         } else {
             label
@@ -314,6 +411,8 @@ struct BreadcrumbCrumb: View {
         Text(title)
             .font(isCurrent ? StudioTheme.ui(13.5, weight: .medium) : StudioTheme.ui(13))
             .foregroundStyle(isCurrent || isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
             .padding(.horizontal, Self.hoverInset)
             .padding(.vertical, 3)
             .background(
@@ -485,6 +584,9 @@ struct LayoutGlyph: View {
             }
         }
         .frame(width: 16, height: 14, alignment: .topLeading)
-        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: mode)
+        .animation(
+            StudioMotion.shouldReduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.82),
+            value: mode
+        )
     }
 }

@@ -80,7 +80,9 @@ extension LightboxView {
                 }
 
                 CropBarTextButton(title: "Cancel", isDisabled: isSavingCrop) {
-                    isCropping = false
+                    withAnimation(StudioMotion.opacityOrEaseOut(duration: 0.16, reducedDuration: 0.10)) {
+                        isCropping = false
+                    }
                     cropRect = CropGeometry.full
                     cropAspectPreset = .free
                     cropAspectPortrait = false
@@ -162,7 +164,9 @@ extension LightboxView {
             switch outcome {
             case .success(let outURL):
                 if asset.id == savedAssetID {
-                    isCropping = false
+                    withAnimation(StudioMotion.opacityOrEaseOut(duration: 0.16, reducedDuration: 0.10)) {
+                        isCropping = false
+                    }
                     cropRect = CropGeometry.full
                     cropAspectPreset = .free
                     cropAspectPortrait = false
@@ -610,7 +614,7 @@ private struct LightboxNavButton: View {
                 )
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .onHover { isHovered = $0 }
     }
 }
@@ -660,7 +664,7 @@ struct LightboxFilmstripBar: View, Equatable {
                     proxy.scrollTo(activeID, anchor: .center)
                 }
                 .onChange(of: activeID) { _, newID in
-                    withAnimation(.easeOut(duration: 0.18)) {
+                    withAnimation(StudioMotion.easeOut(duration: 0.18)) {
                         proxy.scrollTo(newID, anchor: .center)
                     }
                 }

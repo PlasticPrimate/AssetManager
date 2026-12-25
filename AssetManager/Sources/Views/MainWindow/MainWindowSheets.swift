@@ -5,13 +5,42 @@ struct RenameAssetSheet: View {
     @Bindable var library: LibraryStore
     @Environment(\.dismiss) private var dismiss
     @ViewState private var draftName: String = ""
+    @ViewState private var existingFileError: String? = nil
     @FocusState private var isFocused: Bool
 
     private var isVirtualRename: Bool {
         library.usesVirtualRename(for: asset)
     }
 
+    private var trimmedName: String {
+        draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    nonisolated static func validateFileName(_ rawInput: String) -> String? {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix(".") || trimmed == "." || trimmed == ".." {
+            return "Name can't start with a period."
+        }
+        if trimmed.contains("/") || trimmed.contains(":") {
+            return "Name can't contain / or :."
+        }
+        return nil
+    }
+
+    private var validationError: String? {
+        if let charError = Self.validateFileName(draftName) {
+            return charError
+        }
+        return existingFileError
+    }
+
+    private var canSave: Bool {
+        !trimmedName.isEmpty && validationError == nil
+    }
+
     var body: some View {
+        let errorText = validationError
         VStack(alignment: .leading, spacing: 16) {
             Text("Rename Asset")
                 .font(StudioTheme.ui(13.5, weight: .medium))
@@ -23,36 +52,66 @@ struct RenameAssetSheet: View {
                 .font(StudioTheme.ui(11.5))
                 .foregroundStyle(StudioTheme.textSecondary)
 
-            TextField("Name", text: $draftName)
-                .textFieldStyle(.plain)
-                .font(StudioTheme.ui(12.5))
-                .foregroundStyle(StudioTheme.textPrimary)
-                .focused($isFocused)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(
-                    RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                        .fill(StudioTheme.bgSurface)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                                .stroke(StudioTheme.borderStrong, lineWidth: 1)
-                        )
-                )
-                .onSubmit {
-                    if !draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        commitRename()
+            VStack(alignment: .leading, spacing: 6) {
+                TextField("Name", text: $draftName)
+                    .textFieldStyle(.plain)
+                    .font(StudioTheme.ui(12.5))
+                    .foregroundStyle(StudioTheme.textPrimary)
+                    .focused($isFocused)
+                    .padding(.horizontal, 12)
+                    .frame(height: StudioTheme.controlHeight)
+                    .background(
+                        RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                            .fill(StudioTheme.bgSurface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
+                                    .stroke(errorText != nil ? StudioTheme.accentError : StudioTheme.borderStrong, lineWidth: 1)
+                            )
+                    )
+                    .onSubmit {
+                        if canSave {
+                            commitRename()
+                        }
                     }
-                }
 
-            let isEmpty = draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if let errorText {
+                    Text(errorText)
+                        .font(StudioTheme.ui(11))
+                        .foregroundStyle(StudioTheme.accentError)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .task(id: draftName) {
+                existingFileError = nil
+                guard !isVirtualRename else { return }
+                let trimmed = trimmedName
+                guard !trimmed.isEmpty, Self.validateFileName(trimmed) == nil else { return }
+                let ext = asset.url.pathExtension
+                let finalName: String = (!ext.isEmpty && !trimmed.lowercased().hasSuffix(".\(ext.lowercased())"))
+                    ? "\(trimmed).\(ext)"
+                    : trimmed
+                let oldURL = asset.url
+                let newURL = oldURL.deletingLastPathComponent().appendingPathComponent(finalName)
+                guard oldURL != newURL, oldURL.path.lowercased() != newURL.path.lowercased() else { return }
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                let exists = await Task.detached(priority: .utility) {
+                    FileManager.default.fileExists(atPath: newURL.path)
+                }.value
+                guard !Task.isCancelled else { return }
+                existingFileError = exists ? "A file named \"\(finalName)\" already exists." : nil
+            }
+
             HStack(spacing: 8) {
                 Spacer()
                 StudioSheetSecondaryButton(title: "Cancel") {
                     dismiss()
                 }
-                StudioSheetPrimaryButton(title: "Save", isDisabled: isEmpty) {
+                .keyboardShortcut(.cancelAction)
+                StudioSheetPrimaryButton(title: "Save", isDisabled: !canSave) {
                     commitRename()
                 }
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
@@ -74,6 +133,7 @@ struct RenameAssetSheet: View {
     }
 
     private func commitRename() {
+        guard canSave else { return }
         library.renameAsset(asset, to: draftName)
         dismiss()
     }
@@ -102,7 +162,7 @@ struct RenameDeviceSheet: View {
                 .foregroundStyle(StudioTheme.textPrimary)
                 .focused($isFocused)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .frame(height: StudioTheme.controlHeight)
                 .background(
                     RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .fill(StudioTheme.bgSurface)
@@ -131,9 +191,11 @@ struct RenameDeviceSheet: View {
                 StudioSheetSecondaryButton(title: "Cancel") {
                     dismiss()
                 }
+                .keyboardShortcut(.cancelAction)
                 StudioSheetPrimaryButton(title: "Save", isDisabled: isEmpty) {
                     commitRename()
                 }
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
@@ -217,7 +279,7 @@ struct LibraryFolderEditorSheet: View {
                 .foregroundStyle(StudioTheme.textPrimary)
                 .focused($isFocused)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .frame(height: StudioTheme.controlHeight)
                 .background(
                     RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .fill(StudioTheme.bgSurface)
@@ -244,9 +306,11 @@ struct LibraryFolderEditorSheet: View {
                 StudioSheetSecondaryButton(title: "Cancel") {
                     dismiss()
                 }
+                .keyboardShortcut(.cancelAction)
                 StudioSheetPrimaryButton(title: primaryButtonTitle, isDisabled: isEmpty) {
                     commit()
                 }
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
@@ -304,7 +368,7 @@ private struct StudioSheetPrimaryButton: View {
                 )
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .disabled(isDisabled)
         .onHover { isHovered = $0 }
     }
@@ -328,7 +392,7 @@ private struct StudioSheetSecondaryButton: View {
                 )
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .onHover { isHovered = $0 }
     }
 }

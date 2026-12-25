@@ -285,9 +285,12 @@ enum GridMotion {
     static var layoutFade: Animation {
         reduceMotion ? .linear(duration: 0) : .timingCurve(0.23, 1, 0.32, 1, duration: 0.55)
     }
-    private static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    private static var reduceMotion: Bool { StudioMotion.shouldReduceMotion }
     /// A column change's scale and crossfade: quick and calm, no overshoot (iPhone Photos' is about 0.3s).
-    static let crossfade = Animation.spring(response: 0.34, dampingFraction: 1)
+    /// Under Reduce Motion, dissolves opacity calmly over 0.16s with zero scale (matching `NativeGridTransitions.swift`).
+    static var crossfade: Animation {
+        reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.34, dampingFraction: 1)
+    }
 
     /// Emil Kowalski strong ease-out (140ms) for sidebar target highlights, destination outlines,
     /// and bottom-center drop action pills. Instantaneous / fade-only under Reduce Motion.

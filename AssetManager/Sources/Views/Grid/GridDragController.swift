@@ -98,7 +98,9 @@ final class GridDragController {
     /// Neighbours sliding aside during reorder stay brisk; the released card settling back onto the board
     /// uses `GridMotion.dragSettle` (400ms CSS ease, zero overshoot) so the diagonal lift tilt straightens
     /// seamlessly all the way into touchdown instead of snapping straight mid-air.
-    static let reorderMotion = Animation.spring(response: 0.34, dampingFraction: 0.88)
+    static var reorderMotion: Animation? {
+        StudioMotion.shouldReduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.88)
+    }
     /// When the real tile reappears under the carried copy if animation completion hasn't already fired.
     static let settleDuration: Double = 0.52
 

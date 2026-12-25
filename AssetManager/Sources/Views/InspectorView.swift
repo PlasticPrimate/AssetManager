@@ -26,8 +26,9 @@ struct InspectorView: View {
             .padding(.top, 16)
             .padding(.bottom, 16)
 
-            if library.lightboxAsset == nil && library.selectedAssetIDs.count > 1 {
-                let items = library.selectedAssets
+            let visibleSelected = library.selectedAssets
+            if library.lightboxAsset == nil && visibleSelected.count > 1 {
+                let items = visibleSelected
                 let totalBytes = items.reduce(Int64(0)) { $0 + $1.fileSize }
                 let allFav = !items.isEmpty && items.allSatisfy { library.isFavorite($0) }
                 ScrollView(.vertical, showsIndicators: false) {
@@ -36,8 +37,9 @@ struct InspectorView: View {
                             Image(systemName: "square.stack.3d.up")
                                 .font(.system(size: 26, weight: .light))
                                 .foregroundStyle(StudioTheme.textSecondary)
-                            Text("\(items.count) items selected")
+                            Text("\(items.count.formatted()) items selected")
                                 .font(StudioTheme.ui(14, weight: .medium))
+                                .monospacedDigit()
                                 .foregroundStyle(StudioTheme.textPrimary)
                             Text(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))
                                 .font(StudioTheme.mono(11))
@@ -45,10 +47,10 @@ struct InspectorView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 24)
-                        .background(StudioTheme.bgDarkroom, in: RoundedRectangle(cornerRadius: 6))
+                        .background(StudioTheme.bgDarkroom, in: RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
                         )
 
                         VStack(spacing: 8) {
@@ -77,7 +79,7 @@ struct InspectorView: View {
                     .padding(.horizontal, StudioTheme.panelInset)
                     .padding(.bottom, 24)
                 }
-            } else if let asset = library.lightboxAsset ?? library.selectedAsset {
+            } else if let asset = library.lightboxAsset ?? visibleSelected.first ?? library.selectedAsset {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 16) {
                         // Preview Thumbnail
@@ -94,10 +96,10 @@ struct InspectorView: View {
                         .frame(maxWidth: .infinity)
                         .frame(height: 174)
                         .background(StudioTheme.bgDarkroom)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusCard))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusCard)
+                                .stroke(StudioTheme.borderHairline, lineWidth: 1)
                         )
                         .onTapGesture {
                             library.lightboxAssetID = asset.id
@@ -105,12 +107,13 @@ struct InspectorView: View {
 
                         // Filename & Storage Path
                         VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
+                            HStack(alignment: .top, spacing: 8) {
                                 Text(library.displayName(for: asset))
                                     .font(StudioTheme.ui(13.5, weight: .medium))
                                     .foregroundStyle(StudioTheme.textPrimary)
                                     .textSelection(.enabled)
                                     .lineLimit(2)
+                                    .truncationMode(.middle)
 
                                 Spacer(minLength: 4)
 
@@ -132,7 +135,8 @@ struct InspectorView: View {
                                     .truncationMode(.middle)
                             }
 
-                            HStack(spacing: 8) {
+                            let folderPath = asset.url.deletingLastPathComponent().path
+                            HStack(alignment: .top, spacing: 8) {
                                 let root = library.roots.first(where: { $0.id == asset.rootID })
                                 let dotColor: Color = {
                                     guard let root else { return StudioTheme.textSecondary }
@@ -142,12 +146,14 @@ struct InspectorView: View {
                                 Circle()
                                     .fill(dotColor)
                                     .frame(width: 6, height: 6)
-                                Text(asset.url.deletingLastPathComponent().path)
+                                    .padding(.top, 4)
+                                Text(folderPath)
                                     .font(StudioTheme.mono(10))
                                     .foregroundStyle(StudioTheme.textSecondary)
                                     .lineLimit(2)
                                     .truncationMode(.middle)
                             }
+                            .help(folderPath)
                         }
 
                         // Quick Actions
@@ -169,7 +175,7 @@ struct InspectorView: View {
 
                             if asset.isPDF {
                                 if let pages = pdfMeta?.pageCount ?? asset.pageCount, pages > 0 {
-                                    metaRow("Pages", "\(pages)")
+                                    metaRow("Pages", pages.formatted())
                                 }
                                 if let meta = pdfMeta, meta.widthPt > 0, meta.heightPt > 0 {
                                     metaRow("Page Size", Self.formattedPDFPageSize(widthPt: meta.widthPt, heightPt: meta.heightPt))
@@ -183,7 +189,7 @@ struct InspectorView: View {
                             } else {
                                 metaRow("Dimensions", asset.dimensionsText)
                                 if asset.isAnimated, let frames = asset.frameCount {
-                                    metaRow("Frames", "\(frames)")
+                                    metaRow("Frames", frames.formatted())
                                     if let length = asset.formattedAnimationDuration {
                                         metaRow("Duration", length)
                                     }
@@ -372,12 +378,15 @@ struct InspectorView: View {
             Text(key)
                 .font(StudioTheme.ui(11.5))
                 .foregroundStyle(StudioTheme.textMuted)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: 8)
             Text(value)
                 .font(StudioTheme.mono(11))
                 .foregroundStyle(StudioTheme.textPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .help(value)
         }
     }
 }
@@ -395,12 +404,13 @@ private struct InspectorListActionButton: View {
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                 Text(title)
-                    .font(StudioTheme.ui(12, weight: .medium))
+                    .font(StudioTheme.ui(12.5, weight: .medium))
+                    .lineLimit(1)
                 Spacer()
             }
             .foregroundStyle(StudioTheme.textPrimary)
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .frame(height: StudioTheme.controlHeight)
             .background(
                 RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                     .fill(isHovered ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
@@ -411,7 +421,7 @@ private struct InspectorListActionButton: View {
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .onHover { isHovered = $0 }
     }
 }
@@ -426,6 +436,9 @@ private struct InspectorCompactActionButton: View {
             Text(title)
                 .font(StudioTheme.ui(11.5, weight: .medium))
                 .foregroundStyle(StudioTheme.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.88)
+                .padding(.horizontal, 8)
                 .frame(maxWidth: .infinity)
                 .frame(height: StudioTheme.controlHeight)
                 .background(
@@ -438,7 +451,7 @@ private struct InspectorCompactActionButton: View {
                 )
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .onHover { isHovered = $0 }
     }
 }
@@ -465,7 +478,7 @@ private struct InspectorIconButton: View {
                 )
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .onHover { isHovered = $0 }
         .help(help)
     }
@@ -486,11 +499,11 @@ private struct PaletteSwatchButton: View {
                     RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .stroke(Color.white.opacity(isHovered ? 0.38 : 0.12), lineWidth: 1)
                 )
-                .scaleEffect(isHovered ? 1.04 : 1.0)
-                .animation(.easeOut(duration: 0.12), value: isHovered)
+                .scaleEffect(isHovered && !StudioMotion.shouldReduceMotion ? 1.04 : 1.0)
+                .animation(StudioMotion.easeOut(duration: 0.12), value: isHovered)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .onHover { isHovered = $0 }
         .help("Copy \(hex)")
     }

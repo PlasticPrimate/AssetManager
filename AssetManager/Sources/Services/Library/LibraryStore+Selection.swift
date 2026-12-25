@@ -184,12 +184,14 @@ extension LibraryStore {
             for p in removed { favoritePaths.remove(p) }
             catalog.removeFavorites(removed)
             markBoardFavoritesChanged(forPaths: removed)
-            showToast("Removed \(removed.count) items from \(favTitle)", icon: "star", undoLabel: "Undo") { [weak self] in
+            let removeMsg = removed.count == 1 ? "Removed from \(favTitle)" : "Removed \(removed.count) items from \(favTitle)"
+            let restoreMsg = removed.count == 1 ? "Restored to \(favTitle)" : "Restored \(removed.count) items to \(favTitle)"
+            showToast(removeMsg, icon: "star", undoLabel: "Undo") { [weak self] in
                 guard let self else { return }
                 for p in removed { self.favoritePaths.insert(p) }
                 self.catalog.addFavorites(removed)
                 self.markBoardFavoritesChanged(forPaths: removed)
-                self.showToast("Restored \(removed.count) items to \(favTitle)", icon: "star.fill")
+                self.showToast(restoreMsg, icon: "star.fill")
             }
         } else {
             let added = items.map(\.id).filter { !favoritePaths.contains($0) }
@@ -197,12 +199,14 @@ extension LibraryStore {
             for p in added { favoritePaths.insert(p) }
             catalog.addFavorites(added)
             markBoardFavoritesChanged(forPaths: added)
-            showToast("Added \(added.count) items to \(favTitle)", icon: "star.fill", undoLabel: "Undo") { [weak self] in
+            let addMsg = added.count == 1 ? "Added to \(favTitle)" : "Added \(added.count) items to \(favTitle)"
+            let undoMsg = added.count == 1 ? "Removed from \(favTitle)" : "Removed \(added.count) items from \(favTitle)"
+            showToast(addMsg, icon: "star.fill", undoLabel: "Undo") { [weak self] in
                 guard let self else { return }
                 for p in added { self.favoritePaths.remove(p) }
                 self.catalog.removeFavorites(added)
                 self.markBoardFavoritesChanged(forPaths: added)
-                self.showToast("Removed \(added.count) items from \(favTitle)", icon: "star")
+                self.showToast(undoMsg, icon: "star")
             }
         }
     }

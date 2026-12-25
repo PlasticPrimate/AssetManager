@@ -8,11 +8,44 @@ final class StudioDropdownFrameBox {
 
 /// Shared motion and styling for all app-styled dropdowns (matches Layout & Sort menus exactly).
 enum StudioDropdownMotion {
-    static let animation = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.2)
+    static var animation: Animation {
+        StudioMotion.opacityOrEaseOut(duration: 0.2, reducedDuration: 0.12)
+    }
 
     static func transition(anchor: UnitPoint) -> AnyTransition {
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return .opacity }
+        if StudioMotion.shouldReduceMotion { return .opacity }
         return .opacity.combined(with: .scale(scale: 0.95, anchor: anchor))
+    }
+}
+
+/// Pure vertical placement helper for floating dropdown menus (flip above trigger when space below is tight,
+/// or clamp within container bounds). Non-generic so unit tests can call it directly.
+enum StudioDropdownPlacement {
+    static func resolveVerticalPlacement(
+        triggerMinY: CGFloat,
+        triggerMaxY: CGFloat,
+        containerHeight: CGFloat,
+        menuHeight: CGFloat,
+        gap: CGFloat = StudioTheme.menuGap,
+        edgePadding: CGFloat = 8
+    ) -> (top: CGFloat, opensUpward: Bool) {
+        let resolvedHeight = max(menuHeight, 44)
+        let belowTop = triggerMaxY + gap
+        if belowTop + resolvedHeight <= containerHeight - edgePadding {
+            return (max(edgePadding, belowTop), false)
+        }
+
+        let spaceBelow = max(0, containerHeight - edgePadding - belowTop)
+        let aboveBottom = triggerMinY - gap
+        let spaceAbove = max(0, aboveBottom - edgePadding)
+        let fitsAbove = aboveBottom - resolvedHeight >= edgePadding
+
+        if fitsAbove || spaceAbove > spaceBelow {
+            return (max(edgePadding, aboveBottom - resolvedHeight), true)
+        } else {
+            let maxTop = max(edgePadding, containerHeight - resolvedHeight - edgePadding)
+            return (max(edgePadding, min(belowTop, maxTop)), false)
+        }
     }
 }
 
@@ -37,11 +70,19 @@ struct StudioDropdownTrigger: View {
             }
         } label: {
             HStack(spacing: width != nil ? 0 : 8) {
-                Text(label)
-                    .font(useMono ? StudioTheme.mono(11, weight: .medium) : StudioTheme.ui(12.5))
-                    .foregroundStyle(isDisabled ? StudioTheme.textMuted : StudioTheme.textPrimary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                Group {
+                    if width != nil {
+                        Text(label)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        Text(label)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .font(useMono ? StudioTheme.mono(11, weight: .medium) : StudioTheme.ui(12.5))
+                .foregroundStyle(isDisabled ? StudioTheme.textMuted : StudioTheme.textPrimary)
 
                 if width != nil {
                     Spacer(minLength: 8)
@@ -65,7 +106,7 @@ struct StudioDropdownTrigger: View {
             .opacity(isDisabled ? 0.45 : 1)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .disabled(isDisabled)
         .onHover { isHovered = $0 }
         .onGeometryChange(for: CGRect.self) { geo in
@@ -125,6 +166,38 @@ struct StudioDropdownRow: View {
     }
 }
 
+/// Custom single-pass layout that positions a floating dropdown menu directly from its true
+/// measured height on Frame 0 (zero 1-frame initial-estimate jump when flipping upward).
+private struct StudioDropdownPositionLayout: Layout {
+    let triggerInOverlay: CGRect
+    let alignment: HorizontalAlignment
+    let menuWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let menu = subviews.first else { return }
+        let measured = menu.sizeThatFits(ProposedViewSize(width: menuWidth, height: nil))
+        let placement = StudioDropdownPlacement.resolveVerticalPlacement(
+            triggerMinY: triggerInOverlay.minY,
+            triggerMaxY: triggerInOverlay.maxY,
+            containerHeight: bounds.height,
+            menuHeight: measured.height
+        )
+        let idealLeft = alignment == .trailing
+            ? (triggerInOverlay.maxX - menuWidth)
+            : triggerInOverlay.minX
+        let left = max(8, min(idealLeft, bounds.width - menuWidth - 8))
+        menu.place(
+            at: CGPoint(x: bounds.minX + left, y: bounds.minY + placement.top),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: menuWidth, height: measured.height)
+        )
+    }
+}
+
 /// Floating Studio Dark dropdown overlay anchored directly under its trigger button (matches Layout & Sort
 /// menus: `bgSurface` fill, `borderStrong` border, `10pt` radius, permanent click-outside dismiss layer).
 struct StudioDropdownOverlay<MenuContent: View>: View {
@@ -155,33 +228,35 @@ struct StudioDropdownOverlay<MenuContent: View>: View {
                 GeometryReader { geo in
                     let origin = geo.frame(in: .global).origin
                     let trigger = frameBox.frame
-                    let top = max(8, trigger.maxY - origin.y + StudioTheme.menuGap)
-                    let left: CGFloat = {
-                        if alignment == .trailing {
-                            let ideal = (trigger.maxX - origin.x) - menuWidth
-                            return max(8, min(ideal, geo.size.width - menuWidth - 8))
-                        } else {
-                            let ideal = trigger.minX - origin.x
-                            return max(8, min(ideal, geo.size.width - menuWidth - 8))
-                        }
-                    }()
-
-                    VStack(spacing: 2) {
-                        content()
-                    }
-                    .padding(StudioTheme.menuInset)
-                    .frame(width: menuWidth)
-                    .background(
-                        RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
-                            .fill(StudioTheme.bgSurface)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
-                                    .stroke(StudioTheme.borderStrong, lineWidth: 1)
-                            )
-                            .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
+                    let localTrigger = CGRect(
+                        x: trigger.minX - origin.x,
+                        y: trigger.minY - origin.y,
+                        width: trigger.width,
+                        height: trigger.height
                     )
-                    .transition(StudioDropdownMotion.transition(anchor: anchor))
-                    .offset(x: left, y: top)
+
+                    StudioDropdownPositionLayout(
+                        triggerInOverlay: localTrigger,
+                        alignment: alignment,
+                        menuWidth: menuWidth
+                    ) {
+                        VStack(spacing: 2) {
+                            content()
+                        }
+                        .padding(StudioTheme.menuInset)
+                        .frame(width: menuWidth)
+                        .background(
+                            RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
+                                .fill(StudioTheme.bgSurface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
+                                        .stroke(StudioTheme.borderStrong, lineWidth: 1)
+                                )
+                                .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
+                        )
+                        .transition(StudioDropdownMotion.transition(anchor: anchor))
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
                 }
                 .transition(.identity)
             }

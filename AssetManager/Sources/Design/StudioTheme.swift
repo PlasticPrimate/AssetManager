@@ -1,9 +1,46 @@
+import AppKit
 import SwiftUI
 
 /// Command Line Tools omit SwiftUI's macro plugin (`SwiftUIMacros`), and macOS 27's SDK declares
 /// `@State` as a macro. Aliasing the underlying property-wrapper type sidesteps the macro so
 /// AssetManager compiles locally with `swift build` in ~5s (and still compiles in Xcode).
 typealias ViewState = SwiftUI.State
+
+/// Shared motion curves and Reduce Motion helpers (Emil Kowalski / Apple craft standards).
+enum StudioMotion {
+    /// Strong ease-out curve `(0.23, 1, 0.32, 1)` for responsive UI entrances, exits, and state changes.
+    static func easeOut(duration: Double = 0.16) -> Animation? {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            ? nil
+            : .timingCurve(0.23, 1, 0.32, 1, duration: duration)
+    }
+
+    /// Always returns an animation (fading opacity cleanly under Reduce Motion while keeping curve strong otherwise).
+    static func opacityOrEaseOut(duration: Double = 0.18, reducedDuration: Double = 0.12) -> Animation {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            ? .easeOut(duration: reducedDuration)
+            : .timingCurve(0.23, 1, 0.32, 1, duration: duration)
+    }
+
+    static var shouldReduceMotion: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+}
+
+/// Subtle pointer-down tactile feedback (`scale(0.97)` on `:active`, 140ms strong ease-out;
+/// subtle opacity dim under Reduce Motion so pointer-down still responds without movement).
+struct StudioPressButtonStyle: ButtonStyle {
+    var pressedScale: CGFloat = 0.97
+
+    func makeBody(configuration: Configuration) -> some View {
+        let reduce = StudioMotion.shouldReduceMotion
+        let activeScale = configuration.isPressed && !reduce
+        configuration.label
+            .scaleEffect(activeScale ? pressedScale : 1.0)
+            .opacity(configuration.isPressed && reduce ? 0.8 : 1.0)
+            .animation(StudioMotion.easeOut(duration: 0.14), value: configuration.isPressed)
+    }
+}
 
 /// Studio Dark design tokens matching the Figma "AssetManager — Studio Dark" specification.
 /// True-neutral charcoal surfaces prevent any color cast on photography and design assets.

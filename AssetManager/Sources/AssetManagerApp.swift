@@ -53,6 +53,12 @@ private struct AssetManagerCommands: Commands {
         windowRegistry.activeSession
     }
 
+    private func dismissTransientMenus(in library: LibraryStore) {
+        library.isSortMenuOpen = false
+        library.isLayoutMenuOpen = false
+        _ = library.dismissActiveDropdown?()
+    }
+
     var body: some Commands {
         CommandGroup(after: .appInfo) {
             CheckForUpdatesMenuItem(updater: updater)
@@ -61,6 +67,7 @@ private struct AssetManagerCommands: Commands {
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") {
                 guard let library = activeLibrary else { return }
+                dismissTransientMenus(in: library)
                 library.endHeroZoomNow()
                 library.lightboxAssetID = nil
                 library.selection = .settings
@@ -79,6 +86,7 @@ private struct AssetManagerCommands: Commands {
 
             Button("Download from URL...") {
                 guard let library = activeLibrary else { return }
+                dismissTransientMenus(in: library)
                 library.endHeroZoomNow()
                 library.lightboxAssetID = nil
                 library.selection = .downloads
@@ -120,6 +128,7 @@ private struct AssetManagerCommands: Commands {
 
             Button("Toggle Sidebar") {
                 guard let library = activeLibrary else { return }
+                dismissTransientMenus(in: library)
                 if library.lightboxAsset?.isPDF == true, let togglePDFSidebar = library.activePDFToggleSidebar {
                     togglePDFSidebar()
                 } else {
@@ -130,7 +139,9 @@ private struct AssetManagerCommands: Commands {
             .disabled(activeLibrary == nil)
 
             Button("Toggle Inspector") {
-                activeLibrary?.isInspectorVisible.toggle()
+                guard let library = activeLibrary else { return }
+                dismissTransientMenus(in: library)
+                library.isInspectorVisible.toggle()
             }
             .keyboardShortcut("i", modifiers: .command)
             .disabled(activeLibrary == nil)
@@ -144,7 +155,11 @@ private struct AssetManagerCommands: Commands {
 
             Button("Tidy Columns") {
                 guard let library = activeLibrary else { return }
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.94)) { library.tidyColumns() }
+                if StudioMotion.shouldReduceMotion {
+                    library.tidyColumns()
+                } else {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.94)) { library.tidyColumns() }
+                }
             }
             .disabled(activeLibrary == nil || activeLibrary?.viewMode != .masonry || activeLibrary?.sortOrder != .custom)
 

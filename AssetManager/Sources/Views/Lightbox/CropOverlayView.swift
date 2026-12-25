@@ -719,11 +719,22 @@ struct CropBarOptionButton: View {
         Button(action: action) {
             Text(title)
                 .font(StudioTheme.ui(11.5, weight: isActive ? .medium : .regular))
-                .foregroundStyle(isActive ? StudioTheme.textPrimary : (isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary))
-                .padding(StudioTheme.pillRegular)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(
+                    isDisabled
+                        ? StudioTheme.textMuted.opacity(0.8)
+                        : (isActive || isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
+                )
+                .padding(.horizontal, 8)
+                .frame(height: 24)
                 .background {
                     RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
-                        .fill(isActive ? StudioTheme.bgChip : (isHovered ? StudioTheme.bgSurfaceHover : Color.clear))
+                        .fill(
+                            isActive
+                                ? StudioTheme.bgChip
+                                : ((!isDisabled && isHovered) ? StudioTheme.bgSurfaceHover : Color.clear)
+                        )
                         .overlay {
                             if isActive {
                                 RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
@@ -733,7 +744,7 @@ struct CropBarOptionButton: View {
                 }
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .disabled(isDisabled)
         .onHover { isHovered = $0 }
     }
@@ -754,7 +765,7 @@ struct CropBarIconButton: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(
                     isDisabled
-                        ? StudioTheme.textMuted.opacity(0.45)
+                        ? StudioTheme.textMuted.opacity(0.8)
                         : (isActive || isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                 )
                 .frame(width: 26, height: 24)
@@ -774,7 +785,7 @@ struct CropBarIconButton: View {
                 }
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .disabled(isDisabled)
         .help(help)
         .onHover { isHovered = $0 }
@@ -792,15 +803,18 @@ struct CropBarTextButton: View {
         Button(action: action) {
             Text(title)
                 .font(StudioTheme.ui(11.5))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(
                     isDisabled
-                        ? StudioTheme.textMuted.opacity(0.45)
+                        ? StudioTheme.textMuted.opacity(0.8)
                         : (isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary)
                 )
-                .padding(StudioTheme.pillRegular)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .disabled(isDisabled)
         .onHover { isHovered = $0 }
     }
@@ -816,9 +830,11 @@ struct CropBarPrimaryButton: View {
         Button(action: action) {
             Text(title)
                 .font(StudioTheme.ui(11.5, weight: .medium))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(isDisabled ? StudioTheme.textMuted : StudioTheme.bgCanvas)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 4)
+                .frame(height: 24)
                 .background(
                     isDisabled
                         ? StudioTheme.bgChip
@@ -827,7 +843,7 @@ struct CropBarPrimaryButton: View {
                 )
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .disabled(isDisabled)
         .onHover { isHovered = $0 }
     }

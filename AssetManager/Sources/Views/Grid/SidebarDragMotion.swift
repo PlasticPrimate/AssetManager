@@ -487,6 +487,7 @@ private struct DropAbsorbGhostView: View {
                 if ghost.count > 1 {
                     Text("\(ghost.count)")
                         .font(StudioTheme.ui(11, weight: .semibold))
+                        .monospacedDigit()
                         .foregroundStyle(Color.black)
                         .padding(StudioTheme.pillSmall)
                         .background(StudioTheme.accentFocus, in: Capsule())

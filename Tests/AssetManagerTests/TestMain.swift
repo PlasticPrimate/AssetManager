@@ -41,6 +41,7 @@ struct AssetManagerTestMain {
         await runVectorSVGTests()
         await runAnimatedImageTests()
         await runLoaderCacheAndBoardSyncTests()
+        await runVisualQARegressionTests()
 
         print("\nSummary: \(TestRunner.passed) passed, \(TestRunner.failed) failed")
         exit(TestRunner.failed == 0 ? 0 : 1)
@@ -6589,6 +6590,148 @@ struct AssetManagerTestMain {
                 onFolderAOK && onFolderBOK && sameFolderDefersOK,
                 "Folder switch updates renderedGridColumns synchronously on Frame 1 (no stale-column crossfade) while same-folder slider drags stay isolated",
                 "folderA=\(onFolderAOK) folderB=\(onFolderBOK) sliderDefers=\(sameFolderDefersOK) crossfade=\(crossfadeTriggered)"
+            )
+        }
+    }
+
+    // MARK: - Visual QA & Edge-Case Regression Tests
+
+    static func runVisualQARegressionTests() async {
+        print("\n[Visual QA & Layout Invariants]")
+
+        // 1. StudioDropdownPlacement flips upward on short windows and never clips past container bounds
+        do {
+            // Plenty of room below (800pt window, trigger at 160..190, menu 180pt) -> opens downward
+            let down = StudioDropdownPlacement.resolveVerticalPlacement(
+                triggerMinY: 160, triggerMaxY: 190, containerHeight: 800, menuHeight: 180
+            )
+            // Short 480pt window, Browser Login trigger at 370..400, 176pt menu -> flips upward cleanly
+            let up = StudioDropdownPlacement.resolveVerticalPlacement(
+                triggerMinY: 370, triggerMaxY: 400, containerHeight: 480, menuHeight: 176
+            )
+            // Tight 200pt container, 180pt menu -> stays clamped inside [8, containerHeight - menuHeight - 8]
+            let tight = StudioDropdownPlacement.resolveVerticalPlacement(
+                triggerMinY: 90, triggerMaxY: 120, containerHeight: 200, menuHeight: 180
+            )
+            let downOK = !down.opensUpward && abs(down.top - (190 + StudioTheme.menuGap)) < 0.01
+            let upOK = up.opensUpward
+                && up.top >= 8
+                && abs(up.top - (370 - StudioTheme.menuGap - 176)) < 0.01
+                && (up.top + 176) <= 480 - 8
+            let tightOK = tight.top >= 8 && (tight.top + 180) <= 200 - 8
+            TestRunner.check(
+                downOK && upOK && tightOK,
+                "StudioDropdownPlacement opens downward with room, flips upward on short windows, and clamps inside container bounds",
+                "down=\(down) up=\(up) tight=\(tight)"
+            )
+        }
+
+        // 2. Narrow-window 3-pane clamping preserves >=240pt center, ignores hidden panels, and divider drag +1pt == +1pt shown
+        do {
+            let wide = MainWindowView.clampedPaneWidths(
+                sidebar: 380, inspector: 440, sidebarVisible: true, inspectorVisible: true, windowWidth: 1280
+            )
+            let wideOK = wide.sidebar == 380 && wide.inspector == 440
+
+            // 720pt window with saved 380/440 -> center stays >= 240pt
+            let narrow = MainWindowView.clampedPaneWidths(
+                sidebar: 380, inspector: 440, sidebarVisible: true, inspectorVisible: true, windowWidth: 720
+            )
+            let narrowCenterOK = (720 - narrow.sidebar - narrow.inspector) >= 240
+                && narrow.sidebar > 0 && narrow.inspector > 0
+
+            // Hidden inspector (e.g. Settings/Downloads) never steals budget from sidebar, and hidden sidebar never steals from inspector
+            let settingsOnly = MainWindowView.clampedPaneWidths(
+                sidebar: 380, inspector: 440, sidebarVisible: true, inspectorVisible: false, windowWidth: 720
+            )
+            let photoLightboxOnly = MainWindowView.clampedPaneWidths(
+                sidebar: 380, inspector: 440, sidebarVisible: false, inspectorVisible: true, windowWidth: 720
+            )
+            let hiddenPanelOK = settingsOnly.sidebar == 380 && photoLightboxOnly.inspector == 440
+
+            // Simulate narrow-window divider drag after locking both clamped widths at mouseDown (900pt, saved 380/440)
+            let startClamped = MainWindowView.clampedPaneWidths(
+                sidebar: 380, inspector: 440, sidebarVisible: true, inspectorVisible: true, windowWidth: 900
+            )
+            var savedSidebar = startClamped.sidebar
+            let savedInspector = startClamped.inspector
+            // Drag sidebar 1pt narrower and 1pt wider (within max = 900 - savedInspector - 240)
+            let dragMax = max(190, 900 - savedInspector - 240)
+            let steppedNarrower = min(max(savedSidebar - 1, 190), dragMax)
+            savedSidebar = steppedNarrower
+            let afterMinus1 = MainWindowView.clampedPaneWidths(
+                sidebar: savedSidebar, inspector: savedInspector, sidebarVisible: true, inspectorVisible: true, windowWidth: 900
+            )
+            let steppedBack = min(max(savedSidebar + 1, 190), dragMax)
+            savedSidebar = steppedBack
+            let afterPlus1 = MainWindowView.clampedPaneWidths(
+                sidebar: savedSidebar, inspector: savedInspector, sidebarVisible: true, inspectorVisible: true, windowWidth: 900
+            )
+            let dragMonotonicOK = afterMinus1.sidebar == startClamped.sidebar - 1
+                && afterPlus1.sidebar == startClamped.sidebar
+                && afterMinus1.inspector == savedInspector
+                && afterPlus1.inspector == savedInspector
+
+            TestRunner.check(
+                wideOK && narrowCenterOK && hiddenPanelOK && dragMonotonicOK,
+                "3-pane clamping preserves 240pt center, excludes hidden panels, and keeps narrow divider drags monotonic (+1pt in == +1pt shown)",
+                "wide=\(wide) narrow=\(narrow) settings=\(settingsOnly) start=\(startClamped) minus1=\(afterMinus1) plus1=\(afterPlus1)"
+            )
+        }
+
+        // 3. RenameAssetSheet inline filename validation catches leading periods and path separators
+        do {
+            let validOK = RenameAssetSheet.validateFileName("Poster_Final_v2") == nil
+                && RenameAssetSheet.validateFileName("   ") == nil
+            let dotOK = RenameAssetSheet.validateFileName(".hidden") != nil
+                && RenameAssetSheet.validateFileName("..") != nil
+            let sepOK = RenameAssetSheet.validateFileName("a/b") != nil
+                && RenameAssetSheet.validateFileName("a:b") != nil
+            TestRunner.check(
+                validOK && dotOK && sepOK,
+                "RenameAssetSheet.validateFileName rejects leading dots and / or : while accepting normal names"
+            )
+        }
+
+        // 4. Multi-select Favorites toast uses singular phrasing when only 1 of 2 selected items is newly added
+        do {
+            let tmpDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("qa-fav-plural-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            let suiteName = "qa.fav.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defer {
+                try? FileManager.default.removeItem(at: tmpDir)
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+            let lib = LibraryStore(catalog: CatalogStore(directory: tmpDir, userDefaults: defaults), startMonitoring: false)
+            let rootID = UUID()
+            let now = Date()
+            let a = AssetItem(
+                url: URL(fileURLWithPath: "/tmp/qa_fav/a.jpg"),
+                rootID: rootID, filename: "a.jpg", fileExtension: "jpg",
+                mediaType: .image, fileSize: 100, dateModified: now, dateAdded: now,
+                pixelWidth: 200, pixelHeight: 200,
+                durationSeconds: nil, sourceURL: nil, sourceTool: nil
+            )
+            let b = AssetItem(
+                url: URL(fileURLWithPath: "/tmp/qa_fav/b.jpg"),
+                rootID: rootID, filename: "b.jpg", fileExtension: "jpg",
+                mediaType: .image, fileSize: 100, dateModified: now, dateAdded: now,
+                pixelWidth: 200, pixelHeight: 200,
+                durationSeconds: nil, sourceURL: nil, sourceTool: nil
+            )
+            lib.favoritePaths = [a.id]
+            lib.toggleFavorites([a, b])
+            let addMsg = lib.activeToast?.message ?? ""
+            let singularAddOK = addMsg == "Added to Favorites"
+            lib.triggerToastUndo()
+            let undoMsg = lib.activeToast?.message ?? ""
+            let singularUndoOK = undoMsg == "Removed from Favorites"
+            TestRunner.check(
+                singularAddOK && singularUndoOK,
+                "toggleFavorites uses singular phrasing when only 1 item in a multi-selection changes",
+                "add='\(addMsg)' undo='\(undoMsg)'"
             )
         }
     }

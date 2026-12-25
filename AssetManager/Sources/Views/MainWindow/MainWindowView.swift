@@ -12,19 +12,34 @@ struct MainWindowView: View {
     let windowRegistry: WindowRegistry
     /// Sort and Layout buttons' positions (global), read only when a menu opens (never invalidates body on resize).
     @ViewState private var buttonFrames = ToolbarButtonFrames()
+    /// Only tracks widths below the worst-case 3-pane clamp threshold (380 + 440 + 240 = 1060)
+    /// so normal desktop resizes (1060–2560px+) trigger zero `MainWindowView.body` invalidations.
+    @ViewState private var narrowWindowWidth: CGFloat? = nil
+
+    private nonisolated static let paneClampThreshold: CGFloat = 1060
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             // Core 3-Pane Layout
             HStack(spacing: 0) {
                 if library.isSidebarVisible {
-                    SidebarPaneHost(library: library, downloads: downloads)
-                        .zIndex(2)
-                        .transition(.move(edge: .leading))
+                    SidebarPaneHost(
+                        library: library,
+                        downloads: downloads,
+                        narrowWindowWidth: narrowWindowWidth
+                    )
+                    .zIndex(2)
+                    .transition(StudioMotion.shouldReduceMotion ? .opacity : .move(edge: .leading))
                 }
 
-                MainWorkspaceContent(library: library, downloads: downloads, buttonFrames: buttonFrames)
+                MainWorkspaceContent(
+                    library: library,
+                    downloads: downloads,
+                    buttonFrames: buttonFrames,
+                    narrowWindowWidth: narrowWindowWidth
+                )
             }
+            .animation(StudioMotion.easeOut(duration: 0.18), value: library.isSidebarVisible)
             .background(StudioTheme.bgCanvas)
             .ignoresSafeArea(.container, edges: .top)
 
@@ -61,7 +76,13 @@ struct MainWindowView: View {
             MainToastOverlay(library: library)
                 .zIndex(30)
         }
-        .animation(.easeOut(duration: 0.18), value: library.isSidebarVisible)
+        .onGeometryChange(for: CGFloat?.self) { geo in
+            let w = geo.size.width
+            return w < Self.paneClampThreshold ? w : nil
+        } action: { newWidth in
+            narrowWindowWidth = newWidth
+        }
+        .background(MainWindowMenuDismissalObserver(library: library))
         .preferredColorScheme(.dark)
         .background(WindowChromeConfigurator(topBarHeight: 48))
         .background(WindowHostBridge(library: library, registry: windowRegistry))
@@ -84,6 +105,57 @@ struct MainWindowView: View {
         }
     }
 
+    static func dismissTransientMenus(in library: LibraryStore) {
+        if library.isSortMenuOpen { library.isSortMenuOpen = false }
+        if library.isLayoutMenuOpen { library.isLayoutMenuOpen = false }
+        _ = library.dismissActiveDropdown?()
+    }
+
+    /// Clamps displayed sidebar and inspector widths so the center workspace never drops below `minCenterWidth`,
+    /// trimming proportional slack above each pane's natural minimum (190 / 240) first.
+    nonisolated static func clampedPaneWidths(
+        sidebar: CGFloat,
+        inspector: CGFloat,
+        sidebarVisible: Bool,
+        inspectorVisible: Bool,
+        windowWidth: CGFloat,
+        minCenterWidth: CGFloat = 240
+    ) -> (sidebar: CGFloat, inspector: CGFloat) {
+        let budget = max(0, windowWidth - minCenterWidth)
+        switch (sidebarVisible, inspectorVisible) {
+        case (false, false):
+            return (sidebar, inspector)
+        case (true, false):
+            return (min(sidebar, budget), inspector)
+        case (false, true):
+            return (sidebar, min(inspector, budget))
+        case (true, true):
+            if sidebar + inspector <= budget {
+                return (sidebar, inspector)
+            }
+            let excess = sidebar + inspector - budget
+            let sidebarSlack = max(0, sidebar - 190)
+            let inspectorSlack = max(0, inspector - 240)
+            let totalSlack = sidebarSlack + inspectorSlack
+
+            var s = sidebar
+            var i = inspector
+            if totalSlack > 0 {
+                let slackReduction = min(excess, totalSlack)
+                let sidebarCut = slackReduction * (sidebarSlack / totalSlack)
+                let inspectorCut = slackReduction - sidebarCut
+                s -= sidebarCut
+                i -= inspectorCut
+            }
+            if s + i > budget, s + i > 0 {
+                let scale = budget / (s + i)
+                s *= scale
+                i *= scale
+            }
+            return (floor(s), floor(i))
+        }
+    }
+
     /// Menu motion: strong ease-out, 200ms, same path in and out.
     static let sortMenuAnimation = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.2)
 
@@ -100,6 +172,7 @@ private struct MainWorkspaceContent: View {
     @Bindable var library: LibraryStore
     @Bindable var downloads: DownloadManager
     let buttonFrames: ToolbarButtonFrames
+    let narrowWindowWidth: CGFloat?
 
     var body: some View {
         if library.selection == .downloads {
@@ -119,15 +192,38 @@ private struct MainWorkspaceContent: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     if library.isInspectorVisible {
-                        MainWorkspaceInspectorSlot(library: library)
+                        MainWorkspaceInspectorSlot(library: library, narrowWindowWidth: narrowWindowWidth)
                             .zIndex(2)
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                            .transition(
+                                StudioMotion.shouldReduceMotion
+                                    ? .opacity
+                                    : .move(edge: .trailing).combined(with: .opacity)
+                            )
                     }
                 }
-                .animation(.easeOut(duration: 0.16), value: library.isInspectorVisible)
+                .animation(StudioMotion.easeOut(duration: 0.16), value: library.isInspectorVisible)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+}
+
+/// Observation-isolated dismissal watcher so `MainWindowView.body` never re-evaluates on
+/// folder navigation or Lightbox stepping while utility dropdowns still close reliably.
+private struct MainWindowMenuDismissalObserver: View {
+    let library: LibraryStore
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: library.selection) { _, _ in
+                MainWindowView.dismissTransientMenus(in: library)
+            }
+            .onChange(of: library.lightboxAssetID) { _, newValue in
+                if newValue != nil {
+                    MainWindowView.dismissTransientMenus(in: library)
+                }
+            }
     }
 }
 
@@ -136,15 +232,27 @@ private struct MainWorkspaceContent: View {
 /// Keeps `InspectorPaneHost` mounted while HeroZoom is opening/closing so the backdrop fade never exposes a hole.
 private struct MainWorkspaceInspectorSlot: View {
     let library: LibraryStore
+    var narrowWindowWidth: CGFloat? = nil
+
+    private var effectiveWidth: CGFloat {
+        guard let narrowWindowWidth else { return library.inspectorWidth }
+        return MainWindowView.clampedPaneWidths(
+            sidebar: library.sidebarWidth,
+            inspector: library.inspectorWidth,
+            sidebarVisible: library.isSidebarVisible,
+            inspectorVisible: library.isInspectorVisible,
+            windowWidth: narrowWindowWidth
+        ).inspector
+    }
 
     var body: some View {
         let hideBehindLightbox = library.lightboxAssetID != nil
             && library.heroZoom == nil
             && library.pendingHeroOpen == nil
         if !hideBehindLightbox {
-            InspectorPaneHost(library: library)
+            InspectorPaneHost(library: library, narrowWindowWidth: narrowWindowWidth)
         } else {
-            Color.clear.frame(width: library.inspectorWidth)
+            Color.clear.frame(width: effectiveWidth)
         }
     }
 }
@@ -153,17 +261,60 @@ private struct MainWorkspaceInspectorSlot: View {
 private struct SidebarPaneHost: View {
     let library: LibraryStore
     let downloads: DownloadManager
+    var narrowWindowWidth: CGFloat? = nil
+
+    private var inspectorShownInWorkspace: Bool {
+        library.isInspectorVisible && library.selection != .settings && library.selection != .downloads
+    }
+
+    private var effectiveWidth: CGFloat {
+        guard let narrowWindowWidth else { return library.sidebarWidth }
+        return MainWindowView.clampedPaneWidths(
+            sidebar: library.sidebarWidth,
+            inspector: library.inspectorWidth,
+            sidebarVisible: library.isSidebarVisible,
+            inspectorVisible: inspectorShownInWorkspace,
+            windowWidth: narrowWindowWidth
+        ).sidebar
+    }
 
     var body: some View {
         SidebarView(library: library, downloads: downloads)
-            .frame(width: library.sidebarWidth)
+            .frame(width: effectiveWidth)
             .overlay(alignment: .trailing) {
                 NativePaneDivider(
                     isLeadingPane: true,
-                    currentWidth: { library.sidebarWidth },
+                    currentWidth: { effectiveWidth },
                     minWidth: 190,
                     maxWidth: 380,
                     defaultWidth: 240,
+                    maxWidthForWindow: { windowWidth in
+                        let other = inspectorShownInWorkspace
+                            ? MainWindowView.clampedPaneWidths(
+                                sidebar: library.sidebarWidth,
+                                inspector: library.inspectorWidth,
+                                sidebarVisible: library.isSidebarVisible,
+                                inspectorVisible: true,
+                                windowWidth: windowWidth
+                            ).inspector
+                            : 0
+                        return max(190, windowWidth - other - 240)
+                    },
+                    onDragStart: {
+                        // Lock both displayed clamped widths before dragging so +1pt drag always produces +1pt displayed.
+                        guard let narrowWindowWidth else { return }
+                        let clamped = MainWindowView.clampedPaneWidths(
+                            sidebar: library.sidebarWidth,
+                            inspector: library.inspectorWidth,
+                            sidebarVisible: library.isSidebarVisible,
+                            inspectorVisible: inspectorShownInWorkspace,
+                            windowWidth: narrowWindowWidth
+                        )
+                        library.sidebarWidth = clamped.sidebar
+                        if inspectorShownInWorkspace {
+                            library.inspectorWidth = clamped.inspector
+                        }
+                    },
                     onResize: { library.sidebarWidth = $0 },
                     onEnd: { library.persistPaneWidths() }
                 )
@@ -177,17 +328,68 @@ private struct SidebarPaneHost: View {
 /// Shared by both the grid workspace and the Lightbox so the Inspector always keeps the user's saved width.
 struct InspectorPaneHost: View {
     let library: LibraryStore
+    var narrowWindowWidth: CGFloat? = nil
+    /// Explicit leading sidebar width when hosted outside the main grid (e.g. `0` in photo Lightbox,
+    /// `210` in multi-page PDF Lightbox). `nil` uses the main library sidebar state.
+    var leadingSidebarWidth: CGFloat? = nil
+
+    private var activeSidebarWidth: CGFloat {
+        leadingSidebarWidth ?? (library.isSidebarVisible ? library.sidebarWidth : 0)
+    }
+
+    private var activeSidebarVisible: Bool {
+        if let leadingSidebarWidth { return leadingSidebarWidth > 0 }
+        return library.isSidebarVisible
+    }
+
+    private var effectiveWidth: CGFloat {
+        guard let narrowWindowWidth else { return library.inspectorWidth }
+        return MainWindowView.clampedPaneWidths(
+            sidebar: activeSidebarWidth,
+            inspector: library.inspectorWidth,
+            sidebarVisible: activeSidebarVisible,
+            inspectorVisible: library.isInspectorVisible,
+            windowWidth: narrowWindowWidth
+        ).inspector
+    }
 
     var body: some View {
         InspectorView(library: library)
-            .frame(width: library.inspectorWidth)
+            .frame(width: effectiveWidth)
             .overlay(alignment: .leading) {
                 NativePaneDivider(
                     isLeadingPane: false,
-                    currentWidth: { library.inspectorWidth },
+                    currentWidth: { effectiveWidth },
                     minWidth: 240,
                     maxWidth: 440,
                     defaultWidth: 296,
+                    maxWidthForWindow: { windowWidth in
+                        let other = activeSidebarVisible
+                            ? MainWindowView.clampedPaneWidths(
+                                sidebar: activeSidebarWidth,
+                                inspector: library.inspectorWidth,
+                                sidebarVisible: true,
+                                inspectorVisible: library.isInspectorVisible,
+                                windowWidth: windowWidth
+                            ).sidebar
+                            : 0
+                        return max(240, windowWidth - other - 240)
+                    },
+                    onDragStart: {
+                        // Lock both displayed clamped widths before dragging so +1pt drag always produces +1pt displayed.
+                        guard let narrowWindowWidth else { return }
+                        let clamped = MainWindowView.clampedPaneWidths(
+                            sidebar: activeSidebarWidth,
+                            inspector: library.inspectorWidth,
+                            sidebarVisible: activeSidebarVisible,
+                            inspectorVisible: library.isInspectorVisible,
+                            windowWidth: narrowWindowWidth
+                        )
+                        if leadingSidebarWidth == nil && library.isSidebarVisible {
+                            library.sidebarWidth = clamped.sidebar
+                        }
+                        library.inspectorWidth = clamped.inspector
+                    },
                     onResize: { library.inspectorWidth = $0 },
                     onEnd: { library.persistPaneWidths() }
                 )
@@ -224,13 +426,16 @@ private struct MainTopToolbarView: View {
                         isCurrent: isLast,
                         action: isLast ? nil : segment.selection.map { target in { library.selection = target } }
                     )
+                    .layoutPriority(isLast ? 0.5 : 0)
                 }
 
-                Text("\(library.filteredAssets.count)")
+                Text(library.filteredAssets.count.formatted())
                     .font(StudioTheme.mono(10.5))
                     .foregroundStyle(StudioTheme.textMuted)
                     .padding(StudioTheme.pillSmall)
                     .background(StudioTheme.bgSurface, in: Capsule())
+                    .fixedSize()
+                    .layoutPriority(1)
             }
             // Pull back by the first name's cushion so its text sits on the bar's 16pt margin.
             .padding(.leading, -BreadcrumbCrumb.hoverInset)
@@ -255,6 +460,7 @@ private struct MainTopToolbarView: View {
                 } icon: {
                     LayoutGlyph(mode: library.viewMode)
                 }
+                .accessibilityLabel("Layout")
                 .onGeometryChange(for: CGRect.self) { geo in
                     geo.frame(in: .global)
                 } action: { frame in
@@ -279,6 +485,7 @@ private struct MainTopToolbarView: View {
 
                 StudioToolbarIconButton(isActive: library.isInspectorVisible) {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
+                    MainWindowView.dismissTransientMenus(in: library)
                     library.isInspectorVisible.toggle()
                 } icon: {
                     Image(systemName: "info.circle")
@@ -287,7 +494,8 @@ private struct MainTopToolbarView: View {
                 .studioTooltip(
                     library.isInspectorVisible ? "Hide Inspector" : "Show Inspector",
                     shortcut: "I",
-                    alignment: .trailing
+                    alignment: .trailing,
+                    isSuppressed: library.isSortMenuOpen || library.isLayoutMenuOpen
                 )
             }
         }
@@ -336,10 +544,11 @@ private struct MainSidebarToggleButton: View {
             height: 26,
             idleColor: activeSidebarOpen ? StudioTheme.textSecondary : StudioTheme.textPrimary
         ) {
+            MainWindowView.dismissTransientMenus(in: library)
             if isInPDF {
                 library.activePDFToggleSidebar?()
             } else {
-                withAnimation(.easeOut(duration: 0.18)) {
+                withAnimation(StudioMotion.opacityOrEaseOut(duration: 0.18)) {
                     library.isSidebarVisible.toggle()
                 }
             }
@@ -436,22 +645,28 @@ private struct MainToastOverlay: View {
     let library: LibraryStore
 
     var body: some View {
-        Group {
+        ZStack(alignment: .bottom) {
             if let toast = library.activeToast {
-                VStack {
-                    Spacer()
-                    StudioToastPill(
-                        toast: toast,
-                        onUndo: { library.triggerToastUndo() },
-                        onDismiss: { library.dismissToast() }
-                    )
-                    .padding(.bottom, library.lightboxAssetID == nil ? 24 : 84)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                StudioToastPill(
+                    toast: toast,
+                    onUndo: { library.triggerToastUndo() },
+                    onDismiss: { library.dismissToast() }
+                )
+                .padding(.horizontal, 24)
+                .frame(maxWidth: 608)
+                .padding(.bottom, library.lightboxAssetID == nil ? 24 : 84)
+                .id(toast.id)
+                .transition(
+                    StudioMotion.shouldReduceMotion
+                        ? .opacity
+                        : .offset(y: 16)
+                            .combined(with: .opacity)
+                            .combined(with: .scale(scale: 0.96, anchor: .bottom))
+                )
             }
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: library.activeToast)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .animation(StudioMotion.opacityOrEaseOut(duration: 0.22, reducedDuration: 0.14), value: library.activeToast?.id)
     }
 }
 
@@ -463,21 +678,69 @@ private struct TrashTopBarActions: View {
     var body: some View {
         let selected = library.selectedAssetIDs.isEmpty ? [] : library.selectedAssets.filter { library.isTrashed($0) }
         let restoreLabel = selected.isEmpty ? "Restore All" : "Restore (\(selected.count))"
+        let compactRestoreLabel = selected.isEmpty ? "Restore" : "Restore (\(selected.count))"
 
         let emptyingNow = isEmptying || library.isEmptyingTrash
         let isBusy = emptyingNow || library.isRestoringAllTrash
 
-        HStack(spacing: 8) {
-            TrashToolbarButton(title: restoreLabel, isDestructive: false, isDisabled: isBusy) {
-                if selected.isEmpty {
-                    library.restoreAllTrashAnimated()
-                } else {
-                    library.restoreFromTrash(selected)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                TrashToolbarButton(title: restoreLabel, isDestructive: false, isDisabled: isBusy) {
+                    if selected.isEmpty {
+                        library.restoreAllTrashAnimated()
+                    } else {
+                        library.restoreFromTrash(selected)
+                    }
+                }
+
+                TrashToolbarButton(title: emptyingNow ? "Emptying…" : "Empty Trash…", isDestructive: true, isDisabled: isBusy) {
+                    confirmAndEmptyTrash(library.trashedAssets)
                 }
             }
 
-            TrashToolbarButton(title: emptyingNow ? "Emptying…" : "Empty Trash…", isDestructive: true, isDisabled: isBusy) {
-                confirmAndEmptyTrash(library.trashedAssets)
+            HStack(spacing: 6) {
+                TrashToolbarButton(title: compactRestoreLabel, isDestructive: false, isDisabled: isBusy) {
+                    if selected.isEmpty {
+                        library.restoreAllTrashAnimated()
+                    } else {
+                        library.restoreFromTrash(selected)
+                    }
+                }
+
+                TrashToolbarButton(title: emptyingNow ? "Emptying…" : "Empty…", isDestructive: true, isDisabled: isBusy) {
+                    confirmAndEmptyTrash(library.trashedAssets)
+                }
+            }
+
+            HStack(spacing: 4) {
+                StudioToolbarIconButton(isActive: false, width: 28, height: 26) {
+                    if selected.isEmpty {
+                        library.restoreAllTrashAnimated()
+                    } else {
+                        library.restoreFromTrash(selected)
+                    }
+                } icon: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .disabled(isBusy)
+                .studioTooltip(restoreLabel, alignment: .trailing)
+                .accessibilityLabel(restoreLabel)
+
+                StudioToolbarIconButton(
+                    isActive: false,
+                    width: 28,
+                    height: 26,
+                    idleColor: StudioTheme.accentError.opacity(0.9)
+                ) {
+                    confirmAndEmptyTrash(library.trashedAssets)
+                } icon: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .disabled(isBusy)
+                .studioTooltip(emptyingNow ? "Emptying…" : "Empty Trash…", alignment: .trailing)
+                .accessibilityLabel(emptyingNow ? "Emptying…" : "Empty Trash…")
             }
         }
         .padding(.trailing, 8)
@@ -568,6 +831,9 @@ private struct TrashToolbarButton: View {
         Button(action: action) {
             Text(title)
                 .font(StudioTheme.ui(11.5, weight: .medium))
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(
                     isDisabled
                         ? StudioTheme.textMuted
@@ -576,7 +842,7 @@ private struct TrashToolbarButton: View {
                             : (isHovered ? StudioTheme.textPrimary : StudioTheme.textSecondary))
                 )
                 .padding(.horizontal, 12)
-                .padding(.vertical, 4)
+                .frame(height: 26)
                 .background(
                     RoundedRectangle(cornerRadius: StudioTheme.radiusControl)
                         .fill(isHovered && !isDisabled ? StudioTheme.bgSurfaceHover : StudioTheme.bgSurface)
@@ -592,7 +858,7 @@ private struct TrashToolbarButton: View {
                 )
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressButtonStyle())
         .disabled(isDisabled)
         .onHover { isHovered = $0 }
     }

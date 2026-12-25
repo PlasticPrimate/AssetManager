@@ -982,7 +982,8 @@ final class DownloadManager {
                     jobs[idx].progress = pct
                     jobs[idx].detailText = "\(jobs[idx].filesDownloaded) / \(total) · \(Int(pct * 100))% · \(filename)"
                 } else {
-                    jobs[idx].detailText = "\(jobs[idx].filesDownloaded) files · \(filename)"
+                    let n = jobs[idx].filesDownloaded
+                    jobs[idx].detailText = "\(n) \(n == 1 ? "file" : "files") · \(filename)"
                 }
             } else if !line.hasPrefix("[download]") {
                 jobs[idx].detailText = String(line.prefix(72))

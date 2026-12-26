@@ -17,6 +17,8 @@ struct LightboxView: View {
     @ViewState var isChromeless: Bool = false
     @ViewState var isEditBarVisible: Bool = false
     @ViewState var isCropping: Bool = false
+    @ViewState var lastToolMode: Int = 0
+    @ViewState var wasToolBarShown: Bool = false
     @ViewState var brightness: Double = 0.0
     @ViewState var contrast: Double = 1.0
     @ViewState var saturation: Double = 1.0
@@ -215,7 +217,12 @@ struct LightboxView: View {
                             : (isClosingViewer
                                 ? HeroZoom.ChromeTiming.filmstripCloseOffset
                                 : (deferHeavyOpenChrome ? HeroZoom.ChromeTiming.filmstripOpenOffset : 0))
-                        let showsBottomToolBar = (isCropping || isEditBarVisible) && asset.mediaType == .image
+                        let showsBottomToolBar = (isCropping || isEditBarVisible) && asset.mediaType == .image && !asset.isSVG
+                        let filmstripHandoffAnimation: Animation = reduceMotion
+                            ? .easeOut(duration: 0.10)
+                            : (showsBottomToolBar
+                                ? .timingCurve(0.23, 1, 0.32, 1, duration: 0.08)
+                                : .timingCurve(0.23, 1, 0.32, 1, duration: 0.14).delay(0.04))
                         ZStack {
                             Color.clear
                             filmstripView
@@ -223,10 +230,7 @@ struct LightboxView: View {
                                 // landing and Crop/Edit toggles never tear down and recreate the ScrollView.
                                 .compositingGroup()
                                 .opacity(showsBottomToolBar ? 0 : 1)
-                                .animation(
-                                    StudioMotion.opacityOrEaseOut(duration: 0.16, reducedDuration: 0.10),
-                                    value: showsBottomToolBar
-                                )
+                                .animation(filmstripHandoffAnimation, value: showsBottomToolBar)
                                 .offset(y: filmstripOffsetY)
                                 .opacity(hideFilmstrip ? 0 : 1)
                                 .animation(
@@ -237,12 +241,49 @@ struct LightboxView: View {
                                 )
                                 .allowsHitTesting(!showsBottomToolBar && !hideFilmstrip)
 
-                            if isCropping && asset.mediaType == .image {
-                                cropBar
-                                    .transition(.opacity)
-                            } else if isEditBarVisible && asset.mediaType == .image {
-                                quickEditBar
-                                    .transition(.opacity)
+                            if asset.mediaType == .image && !asset.isSVG {
+                                let activeToolMode: Int? = isCropping ? 1 : (isEditBarVisible ? 0 : nil)
+                                let displayedToolMode = activeToolMode ?? lastToolMode
+                                let editActive = displayedToolMode == 0
+                                let cropActive = displayedToolMode == 1
+                                let swapWidthAnimation: Animation? = (wasToolBarShown && !reduceMotion)
+                                    ? .timingCurve(0.77, 0, 0.175, 1, duration: 0.2)
+                                    : nil
+                                let innerFadeOut: Animation? = wasToolBarShown
+                                    ? (reduceMotion ? .easeOut(duration: 0.10) : .timingCurve(0.23, 1, 0.32, 1, duration: 0.08))
+                                    : nil
+                                let innerFadeIn: Animation? = wasToolBarShown
+                                    ? (reduceMotion ? .easeOut(duration: 0.10) : .timingCurve(0.23, 1, 0.32, 1, duration: 0.14).delay(0.04))
+                                    : nil
+                                let barHandoffAnimation: Animation = reduceMotion
+                                    ? .easeOut(duration: 0.10)
+                                    : (showsBottomToolBar
+                                        ? .timingCurve(0.23, 1, 0.32, 1, duration: 0.14).delay(0.04)
+                                        : .timingCurve(0.23, 1, 0.32, 1, duration: 0.08))
+
+                                LightboxToolSwapLayout(activeIndex: displayedToolMode) {
+                                    quickEditBar
+                                        .opacity(editActive ? 1 : 0)
+                                        .animation(editActive ? innerFadeIn : innerFadeOut, value: displayedToolMode)
+                                        .allowsHitTesting(showsBottomToolBar && editActive)
+                                        .disabled(!(showsBottomToolBar && editActive))
+                                        .accessibilityHidden(!showsBottomToolBar || !editActive)
+
+                                    cropBar
+                                        .opacity(cropActive ? 1 : 0)
+                                        .animation(cropActive ? innerFadeIn : innerFadeOut, value: displayedToolMode)
+                                        .allowsHitTesting(showsBottomToolBar && cropActive)
+                                        .disabled(!(showsBottomToolBar && cropActive))
+                                        .accessibilityHidden(!showsBottomToolBar || !cropActive)
+                                }
+                                .modifier(LightboxToolBarContainerModifier())
+                                .animation(swapWidthAnimation, value: displayedToolMode)
+                                .padding(.horizontal, 12)
+                                .opacity(showsBottomToolBar ? 1 : 0)
+                                .animation(barHandoffAnimation, value: showsBottomToolBar)
+                                .allowsHitTesting(showsBottomToolBar)
+                                .disabled(!showsBottomToolBar)
+                                .accessibilityHidden(!showsBottomToolBar)
                             }
                         }
                         .frame(height: 68)
@@ -334,6 +375,12 @@ struct LightboxView: View {
         }
         .onChange(of: isCropping, initial: true) { _, value in
             library.isLightboxCropping = value
+            if value { lastToolMode = 1 }
+            wasToolBarShown = (value || isEditBarVisible) && asset.mediaType == .image && !asset.isSVG
+        }
+        .onChange(of: isEditBarVisible, initial: true) { _, value in
+            if value { lastToolMode = 0 }
+            wasToolBarShown = (isCropping || value) && asset.mediaType == .image && !asset.isSVG
         }
         .task(id: asset.id) {
             preloadTask?.cancel()
@@ -944,7 +991,6 @@ struct LightboxView: View {
                 openEditorTitle: "Editor"
             )
         }
-        .padding(.horizontal, 12)
     }
 
     private func quickEditBarContent(
@@ -999,7 +1045,6 @@ struct LightboxView: View {
                 }
             }
         }
-        .modifier(LightboxToolBarContainerModifier())
     }
 
     func adjustSlider(
@@ -1191,6 +1236,39 @@ struct LightboxView: View {
                 guard !isCropping else { return }
                 setChromeless(!isChromeless)
             }
+    }
+}
+
+/// Measures the active Lightbox bottom tool bar (0 = Edit, 1 = Crop) while placing both
+/// control sets centered at their own ideal sizes so the fading-out controls never squish
+/// during a direct Edit ↔ Crop width morph.
+private struct LightboxToolSwapLayout: Layout {
+    let activeIndex: Int
+
+    struct Cache {
+        var measureProposal: ProposedViewSize = .unspecified
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        cache.measureProposal = proposal
+        guard subviews.indices.contains(activeIndex) else { return .zero }
+        return subviews[activeIndex].sizeThatFits(proposal)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        for subview in subviews {
+            let ideal = subview.sizeThatFits(cache.measureProposal)
+            subview.place(
+                at: center,
+                anchor: .center,
+                proposal: ProposedViewSize(ideal)
+            )
+        }
     }
 }
 

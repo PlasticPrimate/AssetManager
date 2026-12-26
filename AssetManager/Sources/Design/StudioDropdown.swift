@@ -11,11 +11,6 @@ enum StudioDropdownMotion {
     static var animation: Animation {
         StudioMotion.opacityOrEaseOut(duration: 0.2, reducedDuration: 0.12)
     }
-
-    static func transition(anchor: UnitPoint) -> AnyTransition {
-        if StudioMotion.shouldReduceMotion { return .opacity }
-        return .opacity.combined(with: .scale(scale: 0.95, anchor: anchor))
-    }
 }
 
 /// Pure vertical placement helper for floating dropdown menus (flip above trigger when space below is tight,
@@ -92,6 +87,7 @@ struct StudioDropdownTrigger: View {
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(isDisabled ? StudioTheme.textMuted : (isOpen ? StudioTheme.textPrimary : StudioTheme.textMuted))
                     .rotationEffect(.degrees(isOpen && !isDisabled ? 180 : 0))
+                    .animation(StudioDropdownMotion.animation, value: isOpen)
             }
             .padding(.horizontal, 12)
             .frame(width: width, height: height)
@@ -178,23 +174,48 @@ private struct StudioDropdownPositionLayout: Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard let menu = subviews.first else { return }
-        let measured = menu.sizeThatFits(ProposedViewSize(width: menuWidth, height: nil))
-        let placement = StudioDropdownPlacement.resolveVerticalPlacement(
-            triggerMinY: triggerInOverlay.minY,
-            triggerMaxY: triggerInOverlay.maxY,
-            containerHeight: bounds.height,
-            menuHeight: measured.height
-        )
-        let idealLeft = alignment == .trailing
-            ? (triggerInOverlay.maxX - menuWidth)
-            : triggerInOverlay.minX
-        let left = max(8, min(idealLeft, bounds.width - menuWidth - 8))
-        menu.place(
-            at: CGPoint(x: bounds.minX + left, y: bounds.minY + placement.top),
-            anchor: .topLeading,
-            proposal: ProposedViewSize(width: menuWidth, height: measured.height)
-        )
+        for menu in subviews {
+            let measured = menu.sizeThatFits(ProposedViewSize(width: menuWidth, height: nil))
+            let placement = StudioDropdownPlacement.resolveVerticalPlacement(
+                triggerMinY: triggerInOverlay.minY,
+                triggerMaxY: triggerInOverlay.maxY,
+                containerHeight: bounds.height,
+                menuHeight: measured.height
+            )
+            let idealLeft = alignment == .trailing
+                ? (triggerInOverlay.maxX - menuWidth)
+                : triggerInOverlay.minX
+            let left = max(8, min(idealLeft, bounds.width - menuWidth - 8))
+            menu.place(
+                at: CGPoint(x: bounds.minX + left, y: bounds.minY + placement.top),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: menuWidth, height: measured.height)
+            )
+        }
+    }
+}
+
+/// Scales and fades a floating dropdown menu from the exact corner touching its trigger,
+/// flipping smoothly to `.bottomLeading` / `.bottomTrailing` when the menu opens upward.
+private struct StudioDropdownMenuScaleModifier: ViewModifier {
+    let hidden: Bool
+    let trigger: CGRect
+    let isTrailing: Bool
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        content.visualEffect { [hidden, trigger, isTrailing, reduceMotion] c, p in
+            let upward = p.frame(in: .global).midY < trigger.midY
+            let anchor: UnitPoint = switch (isTrailing, upward) {
+            case (true, false): .topTrailing
+            case (false, false): .topLeading
+            case (true, true): .bottomTrailing
+            case (false, true): .bottomLeading
+            }
+            return c
+                .scaleEffect((hidden && !reduceMotion) ? 0.95 : 1, anchor: anchor)
+                .opacity(hidden ? 0 : 1)
+        }
     }
 }
 
@@ -208,10 +229,6 @@ struct StudioDropdownOverlay<MenuContent: View>: View {
     let onDismiss: () -> Void
     @ViewBuilder let content: () -> MenuContent
 
-    private var anchor: UnitPoint {
-        alignment == .trailing ? .topTrailing : .topLeading
-    }
-
     var body: some View {
         ZStack(alignment: .topLeading) {
             // Permanent click-outside layer (never removed on close so the next click is never lost).
@@ -224,22 +241,24 @@ struct StudioDropdownOverlay<MenuContent: View>: View {
                 }
                 .allowsHitTesting(isOpen)
 
-            if isOpen {
-                GeometryReader { geo in
-                    let origin = geo.frame(in: .global).origin
-                    let trigger = frameBox.frame
-                    let localTrigger = CGRect(
-                        x: trigger.minX - origin.x,
-                        y: trigger.minY - origin.y,
-                        width: trigger.width,
-                        height: trigger.height
-                    )
+            GeometryReader { geo in
+                let origin = geo.frame(in: .global).origin
+                let trigger = frameBox.frame
+                let localTrigger = CGRect(
+                    x: trigger.minX - origin.x,
+                    y: trigger.minY - origin.y,
+                    width: trigger.width,
+                    height: trigger.height
+                )
+                let isTrailing = alignment == .trailing
+                let reduceMotion = StudioMotion.shouldReduceMotion
 
-                    StudioDropdownPositionLayout(
-                        triggerInOverlay: localTrigger,
-                        alignment: alignment,
-                        menuWidth: menuWidth
-                    ) {
+                StudioDropdownPositionLayout(
+                    triggerInOverlay: localTrigger,
+                    alignment: alignment,
+                    menuWidth: menuWidth
+                ) {
+                    if isOpen {
                         VStack(spacing: 2) {
                             content()
                         }
@@ -254,11 +273,26 @@ struct StudioDropdownOverlay<MenuContent: View>: View {
                                 )
                                 .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
                         )
-                        .transition(StudioDropdownMotion.transition(anchor: anchor))
+                        .transition(
+                            .modifier(
+                                active: StudioDropdownMenuScaleModifier(
+                                    hidden: true,
+                                    trigger: trigger,
+                                    isTrailing: isTrailing,
+                                    reduceMotion: reduceMotion
+                                ),
+                                identity: StudioDropdownMenuScaleModifier(
+                                    hidden: false,
+                                    trigger: trigger,
+                                    isTrailing: isTrailing,
+                                    reduceMotion: reduceMotion
+                                )
+                            )
+                        )
                     }
-                    .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
                 }
-                .transition(.identity)
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                .animation(StudioDropdownMotion.animation, value: isOpen)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

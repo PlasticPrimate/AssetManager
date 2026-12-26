@@ -6734,5 +6734,47 @@ struct AssetManagerTestMain {
                 "add='\(addMsg)' undo='\(undoMsg)'"
             )
         }
+
+        // 5. StudioTooltipCoordinator enforces single-slot warm handoff and suppresses fast exit-sweep flashes
+        do {
+            let coord = StudioTooltipCoordinator()
+            let idA = UUID()
+            let idB = UUID()
+            let idC = UUID()
+
+            // Cold hover waits 220ms before presenting A
+            coord.hoverEntered(id: idA)
+            let notImmediateOK = !coord.isShown && coord.presentedID == nil
+            try? await Task.sleep(for: .milliseconds(260))
+            let coldOpenedOK = coord.isShown && coord.presentedID == idA
+
+            // Warm handoff to B swaps cleanly into the single slot after 30ms dwell
+            coord.hoverExited(id: idA)
+            coord.hoverEntered(id: idB)
+            try? await Task.sleep(for: .milliseconds(55))
+            let warmSwappedOK = coord.isShown && coord.presentedID == idB
+
+            // Fast exit sweep across C (<15ms) must NEVER flash C, and B closes cleanly after grace
+            coord.hoverExited(id: idB)
+            coord.hoverEntered(id: idC)
+            try? await Task.sleep(for: .milliseconds(10))
+            coord.hoverExited(id: idC)
+            let neverFlashedCImmediately = coord.presentedID != idC
+            try? await Task.sleep(for: .milliseconds(190))
+            let closedCleanlyOK = !coord.isShown && coord.presentedID == nil
+
+            // Immediate dismiss cancels any open tooltip cleanly
+            coord.hoverEntered(id: idA)
+            try? await Task.sleep(for: .milliseconds(60))
+            let warmReopenOK = coord.isShown && coord.presentedID == idA
+            coord.dismissImmediately(id: idA)
+            let dismissedOK = !coord.isShown && coord.presentedID == nil
+
+            TestRunner.check(
+                notImmediateOK && coldOpenedOK && warmSwappedOK && neverFlashedCImmediately && closedCleanlyOK && warmReopenOK && dismissedOK,
+                "StudioTooltipCoordinator enforces single-slot warm handoff, blocks fast exit-sweep flashes, and dismisses immediately",
+                "notImm=\(notImmediateOK) cold=\(coldOpenedOK) warm=\(warmSwappedOK) noFlashC=\(neverFlashedCImmediately) closed=\(closedCleanlyOK) reopen=\(warmReopenOK) dismiss=\(dismissedOK)"
+            )
+        }
     }
 }

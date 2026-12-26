@@ -145,14 +145,114 @@ struct NativePaneDivider: NSViewRepresentable {
 
 
 @MainActor
-private enum StudioTooltipGroup {
-    static var activeTooltipID: UUID?
-    static var lastClosedAt: TimeInterval = 0
-    static let warmWindow: TimeInterval = 0.35
+@Observable
+final class StudioTooltipCoordinator {
+    static let shared = StudioTooltipCoordinator()
 
-    static func isWarm(for id: UUID) -> Bool {
-        if let active = activeTooltipID, active != id { return true }
-        return lastClosedAt > 0 && (ProcessInfo.processInfo.systemUptime - lastClosedAt) <= warmWindow
+    var presentedID: UUID? = nil
+    var isShown: Bool = false
+
+    @ObservationIgnored private var pendingID: UUID?
+    @ObservationIgnored private var openTask: Task<Void, Never>?
+    @ObservationIgnored private var closeTask: Task<Void, Never>?
+    @ObservationIgnored private var cleanupTask: Task<Void, Never>?
+    @ObservationIgnored private var lastClosedAt: TimeInterval = 0
+
+    private static let warmWindow: TimeInterval = 0.35
+
+    init() {}
+
+    func hoverEntered(id: UUID) {
+        openTask?.cancel()
+        openTask = nil
+        closeTask?.cancel()
+        closeTask = nil
+        cleanupTask?.cancel()
+        cleanupTask = nil
+        pendingID = id
+
+        if presentedID == id && isShown {
+            return
+        }
+
+        let isWarm = (presentedID != nil && presentedID != id)
+            || (lastClosedAt > 0 && ProcessInfo.processInfo.systemUptime - lastClosedAt <= Self.warmWindow)
+
+        if isWarm {
+            openTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(30))
+                guard !Task.isCancelled, self.pendingID == id else { return }
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) {
+                    self.presentedID = id
+                    self.isShown = true
+                }
+            }
+        } else {
+            openTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(220))
+                guard !Task.isCancelled, self.pendingID == id else { return }
+                withAnimation(StudioMotion.opacityOrEaseOut(duration: 0.125, reducedDuration: 0.08)) {
+                    self.presentedID = id
+                    self.isShown = true
+                }
+            }
+        }
+    }
+
+    func hoverExited(id: UUID) {
+        if pendingID == id {
+            openTask?.cancel()
+            openTask = nil
+            pendingID = nil
+        }
+
+        if let activeID = presentedID, activeID == id || (pendingID == nil && closeTask == nil) {
+            scheduleClose(for: activeID)
+        }
+    }
+
+    func dismissImmediately(id: UUID) {
+        if pendingID == id {
+            openTask?.cancel()
+            openTask = nil
+            pendingID = nil
+        }
+        guard presentedID == id else { return }
+        closeTask?.cancel()
+        closeTask = nil
+        cleanupTask?.cancel()
+        cleanupTask = nil
+        lastClosedAt = ProcessInfo.processInfo.systemUptime
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            isShown = false
+            presentedID = nil
+        }
+    }
+
+    private func scheduleClose(for id: UUID) {
+        closeTask?.cancel()
+        closeTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled, self.presentedID == id else { return }
+            self.lastClosedAt = ProcessInfo.processInfo.systemUptime
+            withAnimation(StudioMotion.opacityOrEaseOut(duration: 0.08, reducedDuration: 0.06)) {
+                self.isShown = false
+            }
+            self.cleanupTask?.cancel()
+            self.cleanupTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(90))
+                guard !Task.isCancelled, self.presentedID == id, !self.isShown else { return }
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) {
+                    self.presentedID = nil
+                }
+            }
+        }
     }
 }
 
@@ -163,71 +263,34 @@ struct StudioTooltipModifier: ViewModifier {
     var isSuppressed: Bool = false
 
     @ViewState private var tooltipID = UUID()
-    @ViewState private var isVisible: Bool = false
-    @ViewState private var hoverTask: Task<Void, Never>?
-
-    private func markHidden() {
-        if StudioTooltipGroup.activeTooltipID == tooltipID {
-            StudioTooltipGroup.activeTooltipID = nil
-        }
-        StudioTooltipGroup.lastClosedAt = ProcessInfo.processInfo.systemUptime
-    }
 
     func body(content: Content) -> some View {
+        let coordinator = StudioTooltipCoordinator.shared
+        let topAnchor: UnitPoint = alignment == .leading ? .topLeading : .topTrailing
+        let reduce = StudioMotion.shouldReduceMotion
+
         content
             .simultaneousGesture(TapGesture().onEnded {
-                hoverTask?.cancel()
-                hoverTask = nil
-                if isVisible { markHidden() }
-                var t = Transaction()
-                t.disablesAnimations = true
-                withTransaction(t) { isVisible = false }
+                coordinator.dismissImmediately(id: tooltipID)
             })
             .onChange(of: isSuppressed) { _, suppressed in
                 if suppressed {
-                    hoverTask?.cancel()
-                    hoverTask = nil
-                    if isVisible { markHidden() }
-                    var t = Transaction()
-                    t.disablesAnimations = true
-                    withTransaction(t) { isVisible = false }
+                    coordinator.dismissImmediately(id: tooltipID)
                 }
             }
             .onDisappear {
-                hoverTask?.cancel()
-                hoverTask = nil
-                if isVisible { markHidden() }
-                isVisible = false
+                coordinator.dismissImmediately(id: tooltipID)
             }
             .onHover { hovering in
-                hoverTask?.cancel()
-                hoverTask = nil
                 if hovering {
                     guard !isSuppressed else { return }
-                    if StudioTooltipGroup.isWarm(for: tooltipID) {
-                        StudioTooltipGroup.activeTooltipID = tooltipID
-                        var t = Transaction()
-                        t.disablesAnimations = true
-                        withTransaction(t) { isVisible = true }
-                    } else {
-                        hoverTask = Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(220))
-                            guard !Task.isCancelled, !isSuppressed else { return }
-                            StudioTooltipGroup.activeTooltipID = tooltipID
-                            withAnimation(StudioMotion.opacityOrEaseOut(duration: 0.125, reducedDuration: 0.08)) {
-                                isVisible = true
-                            }
-                        }
-                    }
+                    coordinator.hoverEntered(id: tooltipID)
                 } else {
-                    if isVisible { markHidden() }
-                    withAnimation(StudioMotion.opacityOrEaseOut(duration: 0.08, reducedDuration: 0.06)) {
-                        isVisible = false
-                    }
+                    coordinator.hoverExited(id: tooltipID)
                 }
             }
-            .overlay(alignment: alignment == .leading ? .bottomLeading : .bottomTrailing) {
-                if isVisible {
+            .overlay(alignment: alignment == .leading ? .topLeading : .topTrailing) {
+                if coordinator.presentedID == tooltipID && !isSuppressed {
                     HStack(spacing: 8) {
                         Text(title)
                             .font(StudioTheme.ui(11, weight: .medium))
@@ -252,14 +315,17 @@ struct StudioTooltipModifier: ViewModifier {
                             )
                             .shadow(color: Color.black.opacity(0.45), radius: 10, y: 4)
                     )
+                    .scaleEffect((coordinator.isShown || reduce) ? 1.0 : 0.97, anchor: topAnchor)
+                    .opacity(coordinator.isShown ? 1.0 : 0.0)
                     .offset(y: 34)
                     .allowsHitTesting(false)
                     .transition(
-                        StudioMotion.shouldReduceMotion
-                            ? .opacity
-                            : .opacity.combined(
-                                with: .scale(scale: 0.97, anchor: alignment == .leading ? .topLeading : .topTrailing)
-                            )
+                        .asymmetric(
+                            insertion: reduce
+                                ? .opacity
+                                : .opacity.combined(with: .scale(scale: 0.97, anchor: topAnchor)),
+                            removal: .identity
+                        )
                     )
                 }
             }
@@ -289,6 +355,7 @@ struct StudioToastPill: View {
                 Image(systemName: icon)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(toast.isError ? StudioTheme.accentError : StudioTheme.textSecondary)
+                    .transition(.opacity)
             }
 
             Text(toast.message)
@@ -296,30 +363,35 @@ struct StudioToastPill: View {
                 .foregroundStyle(StudioTheme.textPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .contentTransition(.identity)
 
             if let undoLabel = toast.undoLabel {
-                Rectangle()
-                    .fill(StudioTheme.borderStrong)
-                    .frame(width: 1, height: 12)
+                HStack(spacing: 12) {
+                    Rectangle()
+                        .fill(StudioTheme.borderStrong)
+                        .frame(width: 1, height: 12)
 
-                Button {
-                    onUndo()
-                } label: {
-                    Text(undoLabel)
-                        .font(StudioTheme.ui(12.5, weight: .semibold))
-                        .foregroundStyle(StudioTheme.textPrimary)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
+                    Button {
+                        onUndo()
+                    } label: {
+                        Text(undoLabel)
+                            .font(StudioTheme.ui(12.5, weight: .semibold))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(StudioPressButtonStyle())
+                    .layoutPriority(1)
                 }
-                .buttonStyle(StudioPressButtonStyle())
-                .layoutPriority(1)
+                .transition(.opacity)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
+        .clipShape(Capsule())
         .background(
             Capsule()
                 .fill(StudioTheme.bgSurface.opacity(0.96))

@@ -858,10 +858,11 @@ struct LightboxToolBarContainerModifier: ViewModifier {
             .background(
                 RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
                     .fill(StudioTheme.bgSurface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
-                            .stroke(StudioTheme.borderStrong, lineWidth: 1)
-                    )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: StudioTheme.radiusMenu))
+            .overlay(
+                RoundedRectangle(cornerRadius: StudioTheme.radiusMenu)
+                    .stroke(StudioTheme.borderStrong, lineWidth: 1)
             )
             .padding(.bottom, 12)
     }

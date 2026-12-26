@@ -93,7 +93,6 @@ extension LightboxView {
                 }
             }
         }
-        .modifier(LightboxToolBarContainerModifier())
     }
 
     func cropStageView(

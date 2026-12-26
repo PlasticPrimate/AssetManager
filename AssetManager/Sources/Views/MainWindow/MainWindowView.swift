@@ -453,9 +453,17 @@ private struct MainTopToolbarView: View {
 
                 StudioToolbarIconButton(isActive: library.isLayoutMenuOpen) {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
-                    withAnimation(MainWindowView.sortMenuAnimation) {
-                        library.isSortMenuOpen = false
-                        library.isLayoutMenuOpen.toggle()
+                    if library.isSortMenuOpen {
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) {
+                            library.isSortMenuOpen = false
+                            library.isLayoutMenuOpen = true
+                        }
+                    } else {
+                        withAnimation(MainWindowView.sortMenuAnimation) {
+                            library.isLayoutMenuOpen.toggle()
+                        }
                     }
                 } icon: {
                     LayoutGlyph(mode: library.viewMode)
@@ -469,9 +477,17 @@ private struct MainTopToolbarView: View {
 
                 StudioToolbarIconButton(isActive: library.isSortMenuOpen) {
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
-                    withAnimation(MainWindowView.sortMenuAnimation) {
-                        library.isLayoutMenuOpen = false
-                        library.isSortMenuOpen.toggle()
+                    if library.isLayoutMenuOpen {
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) {
+                            library.isLayoutMenuOpen = false
+                            library.isSortMenuOpen = true
+                        }
+                    } else {
+                        withAnimation(MainWindowView.sortMenuAnimation) {
+                            library.isSortMenuOpen.toggle()
+                        }
                     }
                 } icon: {
                     Image(systemName: "arrow.up.arrow.down")
@@ -586,12 +602,16 @@ private struct MainToolbarMenusOverlay: View {
                 .onTapGesture(coordinateSpace: .global) { location in
                     library.lastSelectionPreservingTap = ProcessInfo.processInfo.systemUptime
                     if library.isLayoutMenuOpen, buttonFrames.sort.contains(location) {
-                        withAnimation(MainWindowView.sortMenuAnimation) {
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) {
                             library.isLayoutMenuOpen = false
                             library.isSortMenuOpen = true
                         }
                     } else if library.isSortMenuOpen, buttonFrames.layout.contains(location) {
-                        withAnimation(MainWindowView.sortMenuAnimation) {
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) {
                             library.isSortMenuOpen = false
                             library.isLayoutMenuOpen = true
                         }
@@ -620,19 +640,18 @@ private struct MainToolbarMenusOverlay: View {
         @ViewBuilder menu: @escaping () -> Menu
     ) -> some View {
         ZStack(alignment: .topTrailing) {
-            if isOpen {
-                GeometryReader { geo in
-                    let origin = geo.frame(in: .global).origin
-                    let frame = buttonFrame()
-                    ZStack(alignment: .topTrailing) {
+            GeometryReader { geo in
+                let origin = geo.frame(in: .global).origin
+                let frame = buttonFrame()
+                ZStack(alignment: .topTrailing) {
+                    if isOpen {
                         menu()
                             .transition(MainWindowView.sortMenuTransition)
                     }
-                    .padding(.top, max(0, frame.maxY - origin.y + StudioTheme.menuGap))
-                    .padding(.trailing, max(8, geo.size.width - (frame.maxX - origin.x)))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 }
-                .transition(.identity)
+                .padding(.top, max(0, frame.maxY - origin.y + StudioTheme.menuGap))
+                .padding(.trailing, max(8, geo.size.width - (frame.maxX - origin.x)))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
@@ -643,30 +662,58 @@ private struct MainToolbarMenusOverlay: View {
 
 private struct MainToastOverlay: View {
     let library: LibraryStore
+    @ViewState private var displayedToast: ToastNotice? = nil
+    @ViewState private var wasShown: Bool = false
+
+    private static let placeholderToast = ToastNotice(
+        message: "",
+        icon: nil,
+        undoLabel: nil,
+        isError: false
+    )
 
     var body: some View {
+        let isShown = library.activeToast != nil
+        let notice = library.activeToast ?? displayedToast ?? Self.placeholderToast
+        let reduce = StudioMotion.shouldReduceMotion
+
         ZStack(alignment: .bottom) {
-            if let toast = library.activeToast {
-                StudioToastPill(
-                    toast: toast,
-                    onUndo: { library.triggerToastUndo() },
-                    onDismiss: { library.dismissToast() }
-                )
-                .padding(.horizontal, 24)
-                .frame(maxWidth: 608)
-                .padding(.bottom, library.lightboxAssetID == nil ? 24 : 84)
-                .id(toast.id)
-                .transition(
-                    StudioMotion.shouldReduceMotion
-                        ? .opacity
-                        : .offset(y: 16)
-                            .combined(with: .opacity)
-                            .combined(with: .scale(scale: 0.96, anchor: .bottom))
-                )
+            StudioToastPill(
+                toast: notice,
+                onUndo: { library.triggerToastUndo() },
+                onDismiss: { library.dismissToast() }
+            )
+            .animation(
+                wasShown && !reduce
+                    ? .timingCurve(0.23, 1, 0.32, 1, duration: 0.18)
+                    : nil,
+                value: notice.id
+            )
+            .padding(.horizontal, 24)
+            .frame(maxWidth: 608)
+            .padding(.bottom, library.lightboxAssetID == nil ? 24 : 84)
+            .animation(
+                .timingCurve(0.25, 0.1, 0.25, 1, duration: isShown ? 0.4 : 0.2)
+            ) { content in
+                content.visualEffect { [isShown, reduce] c, _ in
+                    c
+                        .scaleEffect(isShown || reduce ? 1 : 0.96, anchor: .bottom)
+                        .offset(y: isShown || reduce ? 0 : 16)
+                        .opacity(isShown ? 1 : 0)
+                }
             }
+            .allowsHitTesting(isShown)
+            .accessibilityHidden(!isShown)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .animation(StudioMotion.opacityOrEaseOut(duration: 0.22, reducedDuration: 0.14), value: library.activeToast?.id)
+        .onChange(of: library.activeToast, initial: true) { _, newToast in
+            if let newToast {
+                displayedToast = newToast
+                wasShown = true
+            } else {
+                wasShown = false
+            }
+        }
     }
 }
 

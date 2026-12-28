@@ -34,9 +34,6 @@ struct LightboxView: View {
     @ViewState var pdfController = PDFReaderController()
     @ViewState var lastReportedPDFZoom: Double?
     @ViewState var svgBackground: SVGViewerBackground = .stored
-    @ViewState var narrowLightboxWidth: CGFloat? = nil
-
-    private nonisolated static let paneClampThreshold: CGFloat = 1060
 
     init(asset: AssetItem, library: LibraryStore) {
         self.asset = asset
@@ -196,7 +193,6 @@ struct LightboxView: View {
                                 : 0
                             InspectorPaneHost(
                                 library: library,
-                                narrowWindowWidth: narrowLightboxWidth,
                                 leadingSidebarWidth: pdfSidebarWidth
                             )
                             .zIndex(2)
@@ -218,30 +214,24 @@ struct LightboxView: View {
                                 ? HeroZoom.ChromeTiming.filmstripCloseOffset
                                 : (deferHeavyOpenChrome ? HeroZoom.ChromeTiming.filmstripOpenOffset : 0))
                         let showsBottomToolBar = (isCropping || isEditBarVisible) && asset.mediaType == .image && !asset.isSVG
-                        let filmstripHandoffAnimation: Animation = reduceMotion
-                            ? .easeOut(duration: 0.10)
-                            : (showsBottomToolBar
-                                ? .timingCurve(0.23, 1, 0.32, 1, duration: 0.08)
-                                : .timingCurve(0.23, 1, 0.32, 1, duration: 0.14).delay(0.04))
+                        let compositeFilmstrip = hideFilmstrip || showsBottomToolBar || isHeroOpening || isClosingViewer
                         ZStack {
                             Color.clear
                             filmstripView
-                                // Stable view identity: always composite the 68pt strip directly so HeroZoom
-                                // landing and Crop/Edit toggles never tear down and recreate the ScrollView.
-                                .compositingGroup()
-                                .opacity(showsBottomToolBar ? 0 : 1)
-                                .animation(filmstripHandoffAnimation, value: showsBottomToolBar)
+                                // Composite the whole filmstrip strip as one GPU layer only while sliding/fading
+                                // so idle viewing doesn't keep an offscreen compositing buffer allocated.
+                                .modifier(ConditionalCompositingGroup(active: compositeFilmstrip))
                                 .offset(y: filmstripOffsetY)
-                                .opacity(hideFilmstrip ? 0 : 1)
+                                .opacity(hideFilmstrip || showsBottomToolBar ? 0 : 1)
+                                .allowsHitTesting(!showsBottomToolBar)
                                 .animation(
                                     isClosingViewer
                                         ? HeroZoom.ChromeTiming.filmstripCloseAnimation
-                                        : HeroZoom.ChromeTiming.openFlightAnimation,
-                                    value: hideFilmstrip
+                                        : (showsBottomToolBar ? .easeOut(duration: 0.14) : HeroZoom.ChromeTiming.openFlightAnimation),
+                                    value: hideFilmstrip || showsBottomToolBar
                                 )
-                                .allowsHitTesting(!showsBottomToolBar && !hideFilmstrip)
 
-                            if asset.mediaType == .image && !asset.isSVG {
+                            if showsBottomToolBar {
                                 let activeToolMode: Int? = isCropping ? 1 : (isEditBarVisible ? 0 : nil)
                                 let displayedToolMode = activeToolMode ?? lastToolMode
                                 let editActive = displayedToolMode == 0
@@ -255,35 +245,26 @@ struct LightboxView: View {
                                 let innerFadeIn: Animation? = wasToolBarShown
                                     ? (reduceMotion ? .easeOut(duration: 0.10) : .timingCurve(0.23, 1, 0.32, 1, duration: 0.14).delay(0.04))
                                     : nil
-                                let barHandoffAnimation: Animation = reduceMotion
-                                    ? .easeOut(duration: 0.10)
-                                    : (showsBottomToolBar
-                                        ? .timingCurve(0.23, 1, 0.32, 1, duration: 0.14).delay(0.04)
-                                        : .timingCurve(0.23, 1, 0.32, 1, duration: 0.08))
 
                                 LightboxToolSwapLayout(activeIndex: displayedToolMode) {
                                     quickEditBar
                                         .opacity(editActive ? 1 : 0)
                                         .animation(editActive ? innerFadeIn : innerFadeOut, value: displayedToolMode)
-                                        .allowsHitTesting(showsBottomToolBar && editActive)
-                                        .disabled(!(showsBottomToolBar && editActive))
-                                        .accessibilityHidden(!showsBottomToolBar || !editActive)
+                                        .allowsHitTesting(editActive)
+                                        .disabled(!editActive)
+                                        .accessibilityHidden(!editActive)
 
                                     cropBar
                                         .opacity(cropActive ? 1 : 0)
                                         .animation(cropActive ? innerFadeIn : innerFadeOut, value: displayedToolMode)
-                                        .allowsHitTesting(showsBottomToolBar && cropActive)
-                                        .disabled(!(showsBottomToolBar && cropActive))
-                                        .accessibilityHidden(!showsBottomToolBar || !cropActive)
+                                        .allowsHitTesting(cropActive)
+                                        .disabled(!cropActive)
+                                        .accessibilityHidden(!cropActive)
                                 }
                                 .modifier(LightboxToolBarContainerModifier())
                                 .animation(swapWidthAnimation, value: displayedToolMode)
                                 .padding(.horizontal, 12)
-                                .opacity(showsBottomToolBar ? 1 : 0)
-                                .animation(barHandoffAnimation, value: showsBottomToolBar)
-                                .allowsHitTesting(showsBottomToolBar)
-                                .disabled(!showsBottomToolBar)
-                                .accessibilityHidden(!showsBottomToolBar)
+                                .transition(.opacity)
                             }
                         }
                         .frame(height: 68)
@@ -318,12 +299,6 @@ struct LightboxView: View {
             }
         }
         .ignoresSafeArea(.container, edges: .top)
-        .onGeometryChange(for: CGFloat?.self) { geo in
-            let w = geo.size.width
-            return w < Self.paneClampThreshold ? w : nil
-        } action: { newWidth in
-            narrowLightboxWidth = newWidth
-        }
         .task {
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 isTopBarContentVisible = true
@@ -1236,6 +1211,19 @@ struct LightboxView: View {
                 guard !isCropping else { return }
                 setChromeless(!isChromeless)
             }
+    }
+}
+
+private struct ConditionalCompositingGroup: ViewModifier {
+    let active: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if active {
+            content.compositingGroup()
+        } else {
+            content
+        }
     }
 }
 

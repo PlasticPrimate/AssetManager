@@ -155,11 +155,7 @@ private struct AssetManagerCommands: Commands {
 
             Button("Tidy Columns") {
                 guard let library = activeLibrary else { return }
-                if StudioMotion.shouldReduceMotion {
-                    library.tidyColumns()
-                } else {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.94)) { library.tidyColumns() }
-                }
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.94)) { library.tidyColumns() }
             }
             .disabled(activeLibrary == nil || activeLibrary?.viewMode != .masonry || activeLibrary?.sortOrder != .custom)
 
